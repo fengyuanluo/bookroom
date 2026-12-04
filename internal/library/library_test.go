@@ -1,14 +1,24 @@
 package library
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/api"
+	"bookroom/internal/store"
+	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
 
@@ -156,4 +166,267 @@ func TestNaturalOrder(t *testing.T) {
 func TestNormalizeShelfAndGroupID(t *testing.T) {
 	assert.Equal(t, "小说/仙侠", NormalizeShelf(" 小说// 仙侠 /"))
 	assert.Equal(t, md5Hex("小说/仙侠")[:7], GroupID("小说/仙侠"))
+}
+
+func TestParseEPUBEncodedAndFragmentCoverHref(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add := func(name string, body []byte) {
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write(body)
+		require.NoError(t, err)
+	}
+	add("mimetype", []byte("application/epub+zip"))
+	add("META-INF/container.xml", []byte(`<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`))
+	add("OEBPS/content.opf", []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0">
+  <metadata><dc:title>Encoded Cover</dc:title></metadata>
+  <manifest>
+    <item id="cover" href="images/%E5%B0%81%E9%9D%A2%20page.png#top" media-type="image/png" properties="cover-image"/>
+  </manifest>
+</package>`))
+	add("OEBPS/images/封面 page.png", testutil.PNG(t))
+	require.NoError(t, zw.Close())
+
+	p := testutil.WriteFile(t, t.TempDir(), "enc.epub", buf.Bytes())
+	m := Parse(context.Background(), p, EPUB, "enc.epub")
+	assert.Equal(t, "Encoded Cover", m.Title)
+	assert.Equal(t, "png", m.CoverExt)
+	assert.NotEmpty(t, m.Cover)
+}
+
+func openTestLib(t *testing.T) (*Service, *store.Store, string) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "lib.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { st.Close() })
+	svc, err := New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+	now := time.Now().UnixMilli()
+	require.NoError(t, st.WQ.CreateUser(ctx, db.CreateUserParams{
+		ID: "u1", Username: "admin", PasswordHash: "x", IsAdmin: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+	return svc, st, "u1"
+}
+
+func TestPropagatePreservesUserCoverOnNonCoverEdit(t *testing.T) {
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	p := testutil.WriteEPUB(t, t.TempDir(), "nocov.epub", testutil.EPUB{Title: "Original", Author: "A"})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	require.NoError(t, err)
+
+	// User customizes cover on their Readest row while library still has no cover.
+	row, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
+	require.NoError(t, err)
+	customHash, customAt := "usercustomcover", int64(5000)
+	row.CoverHash, row.CoverUpdatedAt = &customHash, &customAt
+	require.NoError(t, st.WQ.UpsertBook(ctx, db.UpsertBookParams{
+		UserID: row.UserID, BookHash: row.BookHash, Format: row.Format, Title: row.Title, Author: row.Author,
+		CoverHash: row.CoverHash, CoverUpdatedAt: row.CoverUpdatedAt, SyncedAt: row.SyncedAt,
+	}))
+
+	// Non-cover metadata edit must not clear the user's cover_hash or touch cover_updated_at.
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Title: new("Renamed")})
+	require.NoError(t, err)
+	after, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
+	require.NoError(t, err)
+	assert.Equal(t, "Renamed", after.Title)
+	require.NotNil(t, after.CoverHash)
+	assert.Equal(t, customHash, *after.CoverHash)
+	require.NotNil(t, after.CoverUpdatedAt)
+	assert.Equal(t, customAt, *after.CoverUpdatedAt)
+
+	// Adopting a library cover SHOULD propagate cover_hash and cover_updated_at.
+	taken, err := svc.SetCoverIfMissing(ctx, b.Hash, testutil.PNG(t))
+	require.NoError(t, err)
+	assert.True(t, taken)
+	withCov, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
+	require.NoError(t, err)
+	require.NotNil(t, withCov.CoverHash)
+	assert.NotEqual(t, customHash, *withCov.CoverHash)
+	firstCoverAt := *withCov.CoverUpdatedAt
+
+	// Subsequent non-cover edit must NOT advance cover_updated_at.
+	time.Sleep(5 * time.Millisecond)
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Description: new("New desc")})
+	require.NoError(t, err)
+	after2, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
+	require.NoError(t, err)
+	assert.Equal(t, firstCoverAt, *after2.CoverUpdatedAt)
+}
+
+func TestApplyReadestEditSeriesIndexAndPartialMetadata(t *testing.T) {
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	p := testutil.WriteEPUB(t, t.TempDir(), "s.epub", testutil.EPUB{
+		Title: "Dune", Author: "Frank Herbert", Description: "Keep me", Series: "Dune", SeriesIndex: "1",
+	})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	require.NoError(t, err)
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Publisher: new("Chilton")})
+	require.NoError(t, err)
+
+	// Partial metadata edit carrying only seriesIndex must update & lock seriesIndex without erasing description/publisher.
+	err = st.Tx(ctx, func(q *db.Queries) error {
+		return ApplyReadestEdit(ctx, q, b.Hash, uid, ReadestEdit{
+			Title:    "Dune",
+			Author:   "Frank Herbert",
+			Metadata: json.RawMessage(`{"seriesIndex": 2.5}`),
+		}, time.Now().UnixMilli())
+	})
+	require.NoError(t, err)
+
+	got, err := svc.Get(ctx, uid, b.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, got.SeriesIndex)
+	assert.InDelta(t, 2.5, *got.SeriesIndex, 0)
+	assert.Contains(t, got.LockedFields, api.MetadataFieldSeriesIndex)
+	require.NotNil(t, got.Description)
+	assert.Equal(t, "Keep me", *got.Description, "omitted description key must not be cleared")
+	require.NotNil(t, got.Publisher)
+	assert.Equal(t, "Chilton", *got.Publisher, "omitted publisher key must not be cleared")
+}
+
+func TestConcurrentUpdateMetadataAndReadestEditNoLostUpdates(t *testing.T) {
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	p := testutil.WriteEPUB(t, t.TempDir(), "race.epub", testutil.EPUB{Title: "Start", Author: "A"})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Title: new("TitleFromAPI")})
+		assert.NoError(t, err)
+	}()
+	go func() {
+		defer wg.Done()
+		err := st.Tx(ctx, func(q *db.Queries) error {
+			return ApplyReadestEdit(ctx, q, b.Hash, uid, ReadestEdit{
+				Tags:     []string{"tag-from-readest"},
+				Metadata: json.RawMessage(`{"publisher":"PubFromReadest"}`),
+			}, time.Now().UnixMilli())
+		})
+		assert.NoError(t, err)
+	}()
+	wg.Wait()
+
+	got, err := svc.Get(ctx, uid, b.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, "TitleFromAPI", got.Title)
+	assert.Equal(t, []string{"tag-from-readest"}, got.Tags)
+	require.NotNil(t, got.Publisher)
+	assert.Equal(t, "PubFromReadest", *got.Publisher)
+	assert.Contains(t, got.LockedFields, api.MetadataFieldTitle)
+	assert.Contains(t, got.LockedFields, api.MetadataFieldTags)
+	assert.Contains(t, got.LockedFields, api.MetadataFieldPublisher)
+}
+
+func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	var hashes []string
+	for i, salt := range []string{"a", "b", "c", "d"} {
+		p := testutil.WriteEPUB(t, dir, fmt.Sprintf("%d.epub", i), testutil.EPUB{Title: "T" + salt, Author: "A", Salt: salt})
+		b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+		require.NoError(t, err)
+		hashes = append(hashes, b.Hash)
+	}
+	now := time.Now().UnixMilli()
+	// Simulate unnormalized group_names written via Readest sync.
+	rawGroups := []string{"/", "   ", " 小说 / 玄幻 ", "小说//仙侠"}
+	for i, raw := range rawGroups {
+		_, err := st.WQ.SetBookGroup(ctx, db.SetBookGroupParams{
+			GroupID: new(GroupID(raw)), GroupName: new(raw), Now: &now, UserID: uid, BookHash: hashes[i],
+		})
+		require.NoError(t, err)
+	}
+
+	shelves, err := svc.Shelves(ctx, uid)
+	require.NoError(t, err)
+	for _, s := range shelves {
+		assert.NotEmpty(t, s.Path, "must never emit empty ghost shelf")
+	}
+	assert.Equal(t, 3, len(shelves)) // 小说, 小说/仙侠, 小说/玄幻
+
+	moved, err := svc.RenameShelf(ctx, uid, "小说", "网文")
+	require.NoError(t, err)
+	assert.Equal(t, 2, moved, "both unnormalized sub-shelves must be moved")
+
+	b2, err := svc.Get(ctx, uid, hashes[2])
+	require.NoError(t, err)
+	require.NotNil(t, b2.State.Shelf)
+	assert.Equal(t, "网文/玄幻", *b2.State.Shelf)
+	b3, err := svc.Get(ctx, uid, hashes[3])
+	require.NoError(t, err)
+	require.NotNil(t, b3.State.Shelf)
+	assert.Equal(t, "网文/仙侠", *b3.State.Shelf)
+}
+
+func TestProjectIntoPaginated(t *testing.T) {
+	_, st, _ := openTestLib(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	const total = 550
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		for i := range total {
+			format := "EPUB"
+			if i == total-1 {
+				format = "CBR" // must stay out of Readest projection
+			}
+			lb := db.LibraryBook{
+				Hash: fmt.Sprintf("%032x", i), Format: format, Size: 10, FileName: "f.epub",
+				OriginalFilename: "f.epub", FilenameMd5: fmt.Sprintf("%032x", i), Title: fmt.Sprintf("B%d", i),
+				Authors: "[]", Tags: "[]", WorkType: string(api.WorkTypeUnknown), LockedFields: "[]",
+				CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
+			}
+			if err := q.InsertLibraryBook(ctx, insertParams(&lb)); err != nil {
+				return err
+			}
+		}
+		return q.CreateUser(ctx, db.CreateUserParams{
+			ID: "u2", Username: "bob", PasswordHash: "x", CreatedAt: now, UpdatedAt: now,
+		})
+	}))
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		return ProjectInto(ctx, q, "u2", now)
+	}))
+	rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+	require.NoError(t, err)
+	assert.Len(t, rows, total-1)
+}
+
+func TestSaveMetadataPreservesOldCoverOnTxFailure(t *testing.T) {
+	svc, _, uid := openTestLib(t)
+	ctx := context.Background()
+	p := testutil.WriteEPUB(t, t.TempDir(), "cov.epub", testutil.EPUB{Title: "C", Author: "A", Cover: true})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	require.NoError(t, err)
+
+	origFile, _, err := svc.CoverFile(ctx, b.Hash)
+	require.NoError(t, err)
+	origBytes, err := os.ReadFile(origFile.Path)
+	require.NoError(t, err)
+
+	// Cancelled context makes Tx fail; old cover must stay intact and no .part file left behind.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = svc.ApplyMetadata(cctx, b.Hash, &Metadata{Cover: []byte{0xFF, 0xD8, 0xFF, 0xE0}, CoverExt: "jpg"}, []api.MetadataField{api.MetadataFieldCover}, true, "test")
+	require.Error(t, err)
+
+	afterBytes, err := os.ReadFile(origFile.Path)
+	require.NoError(t, err)
+	assert.Equal(t, origBytes, afterBytes)
+	_, statErr := os.Stat(filepath.Join(svc.coverDir, b.Hash[:2], b.Hash+".jpg.part"))
+	assert.True(t, os.IsNotExist(statErr))
 }

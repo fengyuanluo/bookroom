@@ -69,7 +69,7 @@ type feed struct {
 	Title        string   `xml:"title"`
 	Updated      string   `xml:"updated"`
 	Author       person   `xml:"author"`
-	TotalResults int      `xml:"opensearch:totalResults,omitempty"`
+	TotalResults *int     `xml:"opensearch:totalResults,omitempty"`
 	ItemsPerPage int      `xml:"opensearch:itemsPerPage,omitempty"`
 	StartIndex   int      `xml:"opensearch:startIndex,omitempty"`
 	Links        []link   `xml:"link"`
@@ -144,14 +144,14 @@ type BookQuery struct {
 
 // Books renders one page of books; self is the feed path with its query (without page).
 func (c *Catalog) Books(ctx context.Context, base, userID, title, id, self string, q BookQuery) (Feed, error) {
-	f, err := c.booksFeed(ctx, base, userID, title, id, self, q)
+	f, err := c.booksFeed(ctx, base, userID, title, id, self, base+"/opds", q)
 	if err != nil {
 		return Feed{}, err
 	}
 	return render(f, Acquisition)
 }
 
-func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self string, q BookQuery) (*feed, error) {
+func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, up string, q BookQuery) (*feed, error) {
 	if q.Page < 1 {
 		q.Page = 1
 	}
@@ -166,15 +166,28 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self s
 	if err != nil {
 		return nil, err
 	}
+	var coverHashes []string
+	for i := range page.Items {
+		if page.Items[i].HasCover {
+			coverHashes = append(coverHashes, page.Items[i].Hash)
+		}
+	}
+	var coverMIMEs map[string]string
+	if len(coverHashes) > 0 {
+		coverMIMEs, err = c.Lib.CoverMIMEs(ctx, coverHashes)
+		if err != nil {
+			return nil, err
+		}
+	}
 	f := newFeed(base, id, title)
-	f.TotalResults, f.ItemsPerPage, f.StartIndex = page.Total, pageSize, (q.Page-1)*pageSize+1
+	f.TotalResults, f.ItemsPerPage, f.StartIndex = new(page.Total), pageSize, (q.Page-1)*pageSize+1
 	pageURL := func(n int) string { return withPage(base+self, n) }
 	last := max(1, (page.Total+pageSize-1)/pageSize)
 	f.Links = append(f.Links,
 		link{Rel: "self", Href: pageURL(q.Page), Type: Acquisition},
 		link{Rel: "first", Href: pageURL(1), Type: Acquisition},
 		link{Rel: "last", Href: pageURL(last), Type: Acquisition},
-		link{Rel: "up", Href: base + "/opds", Type: Navigation},
+		link{Rel: "up", Href: up, Type: Navigation},
 	)
 	if q.Page > 1 {
 		f.Links = append(f.Links, link{Rel: "previous", Href: pageURL(q.Page - 1), Type: Acquisition})
@@ -183,7 +196,7 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self s
 		f.Links = append(f.Links, link{Rel: "next", Href: pageURL(q.Page + 1), Type: Acquisition})
 	}
 	for i := range page.Items {
-		f.Entries = append(f.Entries, bookEntry(base, &page.Items[i]))
+		f.Entries = append(f.Entries, bookEntry(base, &page.Items[i], coverMIMEs[page.Items[i].Hash]))
 	}
 	return f, nil
 }
@@ -204,7 +217,7 @@ func withPage(u string, page int) string {
 	return u + sep + "page=" + strconv.Itoa(page)
 }
 
-func bookEntry(base string, b *api.Book) entry {
+func bookEntry(base string, b *api.Book, coverType string) entry {
 	e := entry{
 		Title: b.Title, ID: "urn:bookroom:book:" + b.Hash, Updated: stamp(b.UpdatedAt),
 		Language: deref(b.Language), Publisher: deref(b.Publisher), Issued: deref(b.Published),
@@ -232,9 +245,12 @@ func bookEntry(base string, b *api.Book) entry {
 	e.Links = append(e.Links, link{Rel: "http://opds-spec.org/acquisition", Href: file, Type: mediaType(b.Format), Title: string(b.Format)})
 	if b.HasCover {
 		cover := fmt.Sprintf("%s/opds/books/%s/cover", base, b.Hash)
+		if coverType == "" {
+			coverType = "image/jpeg"
+		}
 		e.Links = append(e.Links,
-			link{Rel: "http://opds-spec.org/image", Href: cover},
-			link{Rel: "http://opds-spec.org/image/thumbnail", Href: cover})
+			link{Rel: "http://opds-spec.org/image", Href: cover, Type: coverType},
+			link{Rel: "http://opds-spec.org/image/thumbnail", Href: cover, Type: coverType})
 	}
 	return e
 }
@@ -287,7 +303,11 @@ func (c *Catalog) Shelf(ctx context.Context, base, userID, path string, page int
 		f.Entries = subs
 		return render(f, Navigation)
 	}
-	f, err := c.booksFeed(ctx, base, userID, path, "shelf:"+path, "/opds/shelves?path="+url.QueryEscape(path),
+	up := base + "/opds/shelves"
+	if i := strings.LastIndexByte(path, '/'); i > 0 {
+		up = base + "/opds/shelves?path=" + url.QueryEscape(path[:i])
+	}
+	f, err := c.booksFeed(ctx, base, userID, path, "shelf:"+path, "/opds/shelves?path="+url.QueryEscape(path), up,
 		BookQuery{Shelf: &path, Page: page})
 	if err != nil {
 		return Feed{}, err

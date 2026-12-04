@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/stretchr/testify/assert"
@@ -17,6 +21,8 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/library"
+	"bookroom/internal/store"
+	"bookroom/internal/testutil"
 )
 
 func TestGoogleParsesVolumes(t *testing.T) {
@@ -215,4 +221,162 @@ func TestMatchingAndScoring(t *testing.T) {
 
 func candMeta(title, author string) library.Metadata {
 	return library.Metadata{Title: title, Authors: []string{author}}
+}
+
+func TestGoogleSearchUsesSpaceBeforeInauthor(t *testing.T) {
+	var gotQ, gotRaw string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQ = r.URL.Query().Get("q")
+		gotRaw = r.URL.RawQuery
+		fmt.Fprint(w, `{"items":[]}`)
+	}))
+	defer srv.Close()
+	g := NewGoogle("k1")
+	g.Base = srv.URL
+	_, err := g.Search(context.Background(), Query{Title: "Dune", Author: "Frank Herbert"})
+	require.NoError(t, err)
+	assert.Equal(t, `intitle:"Dune" inauthor:"Frank Herbert"`, gotQ)
+	assert.NotContains(t, gotRaw, "%2Binauthor")
+}
+
+func TestHardcoverGetRetainsEditionPublisher(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query string
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Contains(t, body.Query, "editions(limit: 1)")
+		fmt.Fprint(w, `{"data":{"books_by_pk":{"id":7,"title":"The Three-Body Problem","pages":400,"slug":"tbp",
+			"contributions":[{"author":{"name":"Liu Cixin"}}],
+			"editions":[{"isbn_13":"9780765382030","publisher":{"name":"Tor Books"}}]}}}`)
+	}))
+	defer srv.Close()
+	h := NewHardcover("tok")
+	h.Endpoint = srv.URL
+	c, err := h.Get(context.Background(), "7")
+	require.NoError(t, err)
+	assert.Equal(t, "Tor Books", c.Publisher)
+	assert.Equal(t, "9780765382030", c.ISBN)
+}
+
+func TestXiaoshuohubRejectsEmptyToken(t *testing.T) {
+	var tokenCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/authorization/token" {
+			tokenCalls.Add(1)
+			fmt.Fprint(w, `{"access_token":"","expires_in":3600}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	x := NewXiaoshuohub(true, srv.URL, "app", "secret")
+	_, err := x.Search(context.Background(), Query{Title: "T"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty access_token")
+	assert.Empty(t, x.token)
+	assert.True(t, x.expires.IsZero())
+	assert.Equal(t, int32(1), tokenCalls.Load())
+}
+
+func TestDoubanGetLimitsBodySize(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><body><h1><span property="v:itemreviewed">BigBook</span></h1><!--`)
+		chunk := strings.Repeat("a", 64*1024)
+		for range 300 { // ~19.2 MiB > 16 MiB cap
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, `--></body></html>`)
+	}))
+	defer srv.Close()
+	d := NewDouban(true)
+	d.Base = srv.URL
+	c, err := d.Get(context.Background(), "12345")
+	require.NoError(t, err)
+	assert.Equal(t, "BigBook", c.Title)
+}
+
+type stubProvider struct {
+	id       string
+	workType api.WorkType
+	search   func(context.Context, Query) ([]Candidate, error)
+	get      func(context.Context, string) (Candidate, error)
+}
+
+func (p *stubProvider) ID() string              { return p.id }
+func (p *stubProvider) Name() string            { return p.id }
+func (p *stubProvider) WorkType() api.WorkType  { return p.workType }
+func (p *stubProvider) Enabled() (bool, string) { return true, "" }
+func (p *stubProvider) Search(ctx context.Context, q Query) ([]Candidate, error) {
+	return p.search(ctx, q)
+}
+func (p *stubProvider) Get(ctx context.Context, id string) (Candidate, error) { return p.get(ctx, id) }
+
+func TestAutoFillContinuesPastNonPauseErrorAndFetchCoverSSRF(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "sc.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+
+	const isbn = "9780765382030"
+	p := testutil.WriteEPUB(t, dir, "tbp.epub", testutil.EPUB{Title: "TBP", Author: "Liu", ISBN: isbn})
+	b, _, err := lib.IngestFile(ctx, p, library.IngestOptions{})
+	require.NoError(t, err)
+
+	// Cover server on loopback: default SSRF-hardened fetchCover must refuse it!
+	bigPNG := append(testutil.PNG(t), make([]byte, 1200)...)
+	coverSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(bigPNG)
+	}))
+	defer coverSrv.Close()
+
+	failing := &stubProvider{
+		id: "p1", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) { return nil, errors.New("HTTP 500 boom") },
+		get:    func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
+	}
+	healthy := &stubProvider{
+		id: "p2", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "p2", ProviderID: "ok1", Metadata: library.Metadata{Title: "TBP", ISBN: isbn, Publisher: "Tor"}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "p2", ProviderID: "ok1", CoverURL: coverSrv.URL + "/c.png",
+				Metadata: library.Metadata{Title: "TBP", Description: "Filled by second provider"}}, nil
+		},
+	}
+
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := New(st, lib, time.Millisecond, log, failing, healthy)
+
+	// Verify SSRF guard blocks loopback cover URL by default.
+	cov, ext := svc.fetchCover(ctx, coverSrv.URL+"/c.png")
+	assert.Nil(t, cov)
+	assert.Empty(t, ext)
+	cov, ext = svc.fetchCover(ctx, "file:///etc/passwd")
+	assert.Nil(t, cov)
+	assert.Empty(t, ext)
+
+	// autoFill continues past failing p1, succeeds on p2, and preserves candidate Publisher.
+	status, err := svc.autoFill(ctx, b.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, string(api.Done), status)
+	md, hasCover, err := lib.Metadata(ctx, b.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, "Filled by second provider", md.Description)
+	assert.Equal(t, "Tor", md.Publisher)
+	assert.False(t, hasCover, "loopback cover must have been blocked by SSRF guard")
+
+	// With a test client injected, valid cover fetch succeeds.
+	svc.SetCoverHTTPClient(coverSrv.Client())
+	cov, ext = svc.fetchCover(ctx, coverSrv.URL+"/c.png")
+	assert.Equal(t, "png", ext)
+	assert.NotEmpty(t, cov)
 }

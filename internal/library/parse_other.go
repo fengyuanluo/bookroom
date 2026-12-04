@@ -125,7 +125,11 @@ func parseCBZ(filePath string) (Metadata, error) {
 	}
 	defer zr.Close()
 	var m Metadata
-	var pages []*zip.File
+	type zipPage struct {
+		f   *zip.File
+		key string
+	}
+	var pages []zipPage
 	for _, f := range zr.File {
 		if strings.EqualFold(path.Base(f.Name), "ComicInfo.xml") {
 			if rc, err := f.Open(); err == nil {
@@ -133,16 +137,16 @@ func parseCBZ(filePath string) (Metadata, error) {
 				rc.Close()
 			}
 		} else if !f.FileInfo().IsDir() && imageExt(f.Name) != "" && !hiddenEntry(f.Name) {
-			pages = append(pages, f)
+			pages = append(pages, zipPage{f: f, key: naturalKey(f.Name)})
 		}
 	}
-	slices.SortFunc(pages, func(a, b *zip.File) int { return cmpNatural(a.Name, b.Name) })
+	slices.SortFunc(pages, func(a, b zipPage) int { return cmpNaturalClean(a.key, b.key) })
 	if len(pages) > 0 {
 		if m.PageCount == nil {
 			m.PageCount = new(len(pages))
 		}
-		if pages[0].UncompressedSize64 <= maxCoverBytes {
-			if b, err := readZipFile(pages[0]); err == nil {
+		if pages[0].f.UncompressedSize64 <= maxCoverBytes {
+			if b, err := readZipFile(pages[0].f); err == nil {
 				m.Cover, m.CoverExt = b, SniffImage(b)
 			}
 		}
@@ -154,13 +158,17 @@ func parseCBZ(filePath string) (Metadata, error) {
 // by position.
 func parseCBR(filePath string) (Metadata, error) {
 	var m Metadata
-	var pages []string
+	type rarPage struct {
+		name string
+		key  string
+	}
+	var pages []rarPage
 	err := walkRAR(filePath, func(h *rardecode.FileHeader, r io.Reader) error {
 		switch {
 		case strings.EqualFold(path.Base(h.Name), "ComicInfo.xml"):
 			m, _ = parseComicInfo(r)
 		case !h.IsDir && imageExt(h.Name) != "" && !hiddenEntry(h.Name):
-			pages = append(pages, h.Name)
+			pages = append(pages, rarPage{name: h.Name, key: naturalKey(h.Name)})
 		}
 		return nil
 	})
@@ -170,13 +178,13 @@ func parseCBR(filePath string) (Metadata, error) {
 	if len(pages) == 0 {
 		return m, nil
 	}
-	slices.SortFunc(pages, cmpNatural)
+	slices.SortFunc(pages, func(a, b rarPage) int { return cmpNaturalClean(a.key, b.key) })
 	if m.PageCount == nil {
 		m.PageCount = new(len(pages))
 	}
 	errDone := errors.New("done")
 	err = walkRAR(filePath, func(h *rardecode.FileHeader, r io.Reader) error {
-		if h.Name != pages[0] || h.UnPackedSize > maxCoverBytes {
+		if h.Name != pages[0].name || h.UnPackedSize > maxCoverBytes {
 			return nil
 		}
 		if b, err := io.ReadAll(io.LimitReader(r, maxCoverBytes)); err == nil {
@@ -213,16 +221,6 @@ func walkRAR(filePath string, fn func(*rardecode.FileHeader, io.Reader) error) e
 func hiddenEntry(name string) bool {
 	base := path.Base(name)
 	return strings.HasPrefix(base, ".") || strings.HasPrefix(name, "__MACOSX/")
-}
-
-func cmpNatural(a, b string) int {
-	switch {
-	case naturalLess(a, b):
-		return -1
-	case naturalLess(b, a):
-		return 1
-	}
-	return 0
 }
 
 var (

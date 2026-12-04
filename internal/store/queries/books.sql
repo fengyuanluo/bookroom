@@ -53,8 +53,10 @@ WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash)
 
 -- name: PropagateLibraryMetadata :exec
 UPDATE books SET title = sqlc.arg(title), author = sqlc.arg(author), tags = sqlc.arg(tags),
-  metadata = sqlc.arg(metadata), metadata_updated_at = sqlc.arg(now), cover_hash = sqlc.arg(cover_hash),
-  cover_updated_at = sqlc.arg(cover_updated_at), page_count = COALESCE(page_count, sqlc.arg(page_count)),
+  metadata = sqlc.arg(metadata), metadata_updated_at = sqlc.arg(now),
+  cover_hash = CASE WHEN sqlc.arg(update_cover) != 0 THEN sqlc.arg(cover_hash) ELSE cover_hash END,
+  cover_updated_at = CASE WHEN sqlc.arg(update_cover) != 0 THEN sqlc.arg(cover_updated_at) ELSE cover_updated_at END,
+  page_count = COALESCE(page_count, sqlc.arg(page_count)),
   synced_at = sqlc.arg(now)
 WHERE book_hash = sqlc.arg(book_hash) AND user_id != sqlc.arg(except_user);
 
@@ -72,10 +74,13 @@ UPDATE books SET reading_status = sqlc.arg(reading_status), reading_status_updat
   synced_at = sqlc.arg(now)
 WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash);
 
--- name: BooksInShelfTree :many
+-- name: DistinctUserShelves :many
+SELECT DISTINCT group_name FROM books
+WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND group_name IS NOT NULL AND group_name != '';
+
+-- name: BooksByGroupNames :many
 SELECT book_hash, group_name FROM books
-WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL
-  AND (group_name = sqlc.arg(path) OR substr(group_name, 1, length(sqlc.arg(prefix))) = sqlc.arg(prefix));
+WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND group_name IN (sqlc.slice(names));
 
 -- name: GetConfigsByHashes :many
 SELECT * FROM book_configs WHERE user_id = ? AND book_hash IN (sqlc.slice(hashes));
@@ -95,9 +100,13 @@ ON CONFLICT (user_id, book_hash) DO UPDATE SET
   deleted_at = excluded.deleted_at;
 
 -- name: PullConfigs :many
-SELECT * FROM book_configs
-WHERE user_id = sqlc.arg(user_id) AND (updated_at > sqlc.arg(since) OR deleted_at > sqlc.arg(since))
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
+SELECT c1.* FROM book_configs c1
+WHERE c1.user_id = sqlc.arg(user_id) AND c1.updated_at > sqlc.arg(since)
+  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c1.book_hash = sqlc.narg(book) OR c1.meta_hash = sqlc.narg(meta))
+UNION
+SELECT c2.* FROM book_configs c2
+WHERE c2.user_id = sqlc.arg(user_id) AND c2.deleted_at > sqlc.arg(since)
+  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c2.book_hash = sqlc.narg(book) OR c2.meta_hash = sqlc.narg(meta))
 ORDER BY updated_at DESC;
 
 -- name: GetNotesByIDs :many
@@ -116,7 +125,11 @@ ON CONFLICT (user_id, book_hash, id) DO UPDATE SET
   deleted_at = excluded.deleted_at;
 
 -- name: PullNotes :many
-SELECT * FROM book_notes
-WHERE user_id = sqlc.arg(user_id) AND (updated_at > sqlc.arg(since) OR deleted_at > sqlc.arg(since))
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
+SELECT n1.* FROM book_notes n1
+WHERE n1.user_id = sqlc.arg(user_id) AND n1.updated_at > sqlc.arg(since)
+  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n1.book_hash = sqlc.narg(book) OR n1.meta_hash = sqlc.narg(meta))
+UNION
+SELECT n2.* FROM book_notes n2
+WHERE n2.user_id = sqlc.arg(user_id) AND n2.deleted_at > sqlc.arg(since)
+  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n2.book_hash = sqlc.narg(book) OR n2.meta_hash = sqlc.narg(meta))
 ORDER BY updated_at DESC;

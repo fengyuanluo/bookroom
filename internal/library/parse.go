@@ -100,28 +100,50 @@ func SniffImage(b []byte) string {
 	return ""
 }
 
-// naturalLess orders comic page names so that "page2" precedes "page10".
-func naturalLess(a, b string) bool {
-	a, b = strings.ToLower(path.Clean(a)), strings.ToLower(path.Clean(b))
+// naturalKey normalizes a comic archive entry path once before sorting.
+func naturalKey(s string) string { return strings.ToLower(path.Clean(s)) }
+
+// cmpNaturalClean compares two already-normalized keys in natural order ("page2" < "page10").
+func cmpNaturalClean(a, b string) int {
 	for a != "" && b != "" {
 		da, db := digitPrefix(a), digitPrefix(b)
 		if da != "" && db != "" {
 			na, nb := strings.TrimLeft(da, "0"), strings.TrimLeft(db, "0")
 			if len(na) != len(nb) {
-				return len(na) < len(nb)
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
 			}
 			if na != nb {
-				return na < nb
+				if na < nb {
+					return -1
+				}
+				return 1
 			}
 			a, b = a[len(da):], b[len(db):]
 			continue
 		}
 		if a[0] != b[0] {
-			return a[0] < b[0]
+			if a[0] < b[0] {
+				return -1
+			}
+			return 1
 		}
 		a, b = a[1:], b[1:]
 	}
-	return len(a) < len(b)
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	}
+	return 0
+}
+
+// naturalLess orders comic page names so that "page2" precedes "page10".
+func naturalLess(a, b string) bool {
+	return cmpNaturalClean(naturalKey(a), naturalKey(b)) < 0
 }
 
 func digitPrefix(s string) string {

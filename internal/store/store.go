@@ -43,12 +43,15 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	w.SetMaxOpenConns(1)
+	w.SetMaxIdleConns(1)
 	r, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode())
 	if err != nil {
 		_ = w.Close()
 		return nil, err
 	}
-	r.SetMaxOpenConns(max(4, runtime.NumCPU()))
+	maxRead := max(4, runtime.NumCPU())
+	r.SetMaxOpenConns(maxRead)
+	r.SetMaxIdleConns(maxRead)
 	s := &Store{R: r, W: w, Q: db.New(r), WQ: db.New(w)}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
@@ -101,8 +104,8 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if err := fn(db.New(tx)); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -84,7 +85,7 @@ func parseEPUB(filePath string) (Metadata, error) {
 	m := opfMetadata(&pkg)
 
 	if href := coverHref(&pkg); href != "" {
-		if f := files[path.Join(path.Dir(opfPath), href)]; f != nil && f.UncompressedSize64 <= maxCoverBytes {
+		if f := lookupEPUBEntry(files, path.Dir(opfPath), href); f != nil && f.UncompressedSize64 <= maxCoverBytes {
 			if b, err := readZipFile(f); err == nil {
 				if ext := SniffImage(b); ext != "" {
 					m.Cover, m.CoverExt = b, ext
@@ -93,6 +94,24 @@ func parseEPUB(filePath string) (Metadata, error) {
 		}
 	}
 	return m, nil
+}
+
+// lookupEPUBEntry resolves an OPF manifest href against the OPF directory: strip #fragment and
+// percent-decode first (OPF hrefs are URIs while zip.File.Name is decoded), falling back to raw href.
+func lookupEPUBEntry(files map[string]*zip.File, dir, href string) *zip.File {
+	clean, _, _ := strings.Cut(href, "#")
+	if decoded, err := url.PathUnescape(clean); err == nil {
+		if f := files[path.Join(dir, decoded)]; f != nil {
+			return f
+		}
+	}
+	if f := files[path.Join(dir, clean)]; f != nil {
+		return f
+	}
+	if clean != href {
+		return files[path.Join(dir, href)]
+	}
+	return nil
 }
 
 func opfMetadata(pkg *opfPackage) Metadata {

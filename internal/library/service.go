@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ type Service struct {
 	maxUpload  int64
 	autoScrape bool
 
-	locks sync.Map // hash -> *sync.Mutex, serializes concurrent ingests of the same file
+	locks [1024]sync.Mutex // hash-sharded locks serializing concurrent ingests/edits of the same book
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
 	OnScrapeQueued func()
@@ -54,9 +55,13 @@ func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Se
 // TmpDir is where streamed uploads are spooled before they are hashed.
 func (s *Service) TmpDir() string { return s.tmpDir }
 
+// MaxUpload is the configured maximum upload size in bytes.
+func (s *Service) MaxUpload() int64 { return s.maxUpload }
+
 func (s *Service) lock(hash string) func() {
-	m, _ := s.locks.LoadOrStore(hash, &sync.Mutex{})
-	mu := m.(*sync.Mutex)
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(hash))
+	mu := &s.locks[h.Sum32()%uint32(len(s.locks))]
 	mu.Lock()
 	return mu.Unlock
 }
@@ -170,11 +175,12 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		return api.Book{}, false, err
 	}
 	if err := placeFile(src, dest, owned); err != nil {
+		os.RemoveAll(filepath.Dir(dest))
 		return api.Book{}, false, err
 	}
 	if len(m.Cover) > 0 && m.CoverExt != "" {
 		if err := s.writeCover(&lb, m.Cover, m.CoverExt); err != nil {
-			os.Remove(dest)
+			os.RemoveAll(filepath.Dir(dest))
 			return api.Book{}, false, err
 		}
 	}
@@ -208,7 +214,7 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		return nil
 	})
 	if err != nil {
-		os.Remove(dest)
+		os.RemoveAll(filepath.Dir(dest))
 		if lb.CoverFile != "" {
 			os.Remove(s.coverPath(&lb))
 		}
@@ -253,7 +259,11 @@ func copyFile(src, dest string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func insertParams(lb *db.LibraryBook) db.InsertLibraryBookParams {
@@ -275,26 +285,58 @@ func (s *Service) coverPath(lb *db.LibraryBook) string {
 	return filepath.Join(s.coverDir, lb.Hash[:2], lb.CoverFile)
 }
 
-// writeCover stores cover bytes and updates the row's cover fields (not persisted here).
-func (s *Service) writeCover(lb *db.LibraryBook, data []byte, ext string) error {
+type stagedCover struct {
+	tmp   string
+	final string
+	old   string
+}
+
+func (c *stagedCover) commit() error {
+	if err := os.Rename(c.tmp, c.final); err != nil {
+		os.Remove(c.tmp)
+		return err
+	}
+	if c.old != "" && c.old != c.final {
+		os.Remove(c.old)
+	}
+	return nil
+}
+
+func (c *stagedCover) abort() {
+	if c != nil && c.tmp != "" {
+		os.Remove(c.tmp)
+	}
+}
+
+// stageCover writes cover bytes to a temporary file alongside the final path and updates lb's cover fields
+// without touching any previous cover file yet; the caller commits it only after the database transaction succeeds.
+func (s *Service) stageCover(lb *db.LibraryBook, data []byte, ext string) (*stagedCover, error) {
 	sum := sha256.Sum256(data)
 	name := lb.Hash + "." + ext
 	p := filepath.Join(s.coverDir, lb.Hash[:2], name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		return err
+		return nil, err
 	}
 	tmp := p + ".part"
 	if err := os.WriteFile(tmp, data, 0o640); err != nil {
-		return err
+		os.Remove(tmp)
+		return nil, err
 	}
-	if err := os.Rename(tmp, p); err != nil {
-		return err
-	}
+	oldPath := ""
 	if lb.CoverFile != "" && lb.CoverFile != name {
-		os.Remove(s.coverPath(lb))
+		oldPath = s.coverPath(lb)
 	}
 	lb.CoverFile, lb.CoverHash = name, hex.EncodeToString(sum[:8])
-	return nil
+	return &stagedCover{tmp: tmp, final: p, old: oldPath}, nil
+}
+
+// writeCover stores cover bytes immediately (used during fresh ingest before the row exists) and updates lb's cover fields.
+func (s *Service) writeCover(lb *db.LibraryBook, data []byte, ext string) error {
+	st, err := s.stageCover(lb, data, ext)
+	if err != nil {
+		return err
+	}
+	return st.commit()
 }
 
 // File locates a book file for download.
@@ -320,6 +362,22 @@ func (s *Service) BookFile(ctx context.Context, hash string) (File, error) {
 		Modified: time.UnixMilli(lb.CreatedAt)}, nil
 }
 
+// coverMIME maps a cover file name to its image MIME type.
+func coverMIME(coverFile string) string {
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(coverFile), "."))
+	switch ext {
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	}
+	return "image/jpeg"
+}
+
 // CoverFile returns the stored cover of a book.
 func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, error) {
 	lb, err := s.row(ctx, hash)
@@ -330,11 +388,25 @@ func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, err
 		return File{}, "", apperr.NotFound("book has no cover")
 	}
 	ext := strings.TrimPrefix(filepath.Ext(lb.CoverFile), ".")
-	mime := "image/" + ext
-	if ext == "jpg" {
-		mime = "image/jpeg"
+	return File{Path: s.coverPath(&lb), Name: "cover." + ext, MIME: coverMIME(lb.CoverFile), Modified: time.UnixMilli(lb.UpdatedAt)}, lb.CoverHash, nil
+}
+
+// CoverMIMEs resolves cover image MIME types for a batch of book hashes (used by OPDS feeds).
+func (s *Service) CoverMIMEs(ctx context.Context, hashes []string) (map[string]string, error) {
+	out := make(map[string]string, len(hashes))
+	const batch = 500
+	for start := 0; start < len(hashes); start += batch {
+		rows, err := s.st.Q.GetLibraryBooksByHashes(ctx, hashes[start:min(start+batch, len(hashes))])
+		if err != nil {
+			return nil, err
+		}
+		for _, lb := range rows {
+			if lb.CoverFile != "" {
+				out[lb.Hash] = coverMIME(lb.CoverFile)
+			}
+		}
 	}
-	return File{Path: s.coverPath(&lb), Name: "cover." + ext, MIME: mime, Modified: time.UnixMilli(lb.UpdatedAt)}, lb.CoverHash, nil
+	return out, nil
 }
 
 // HasBook reports whether hash is in the library.
@@ -385,30 +457,45 @@ func (s *Service) SetCoverIfMissing(ctx context.Context, hash string, data []byt
 	}
 	unlock := s.lock(hash)
 	defer unlock()
-	lb, err := s.row(ctx, hash)
-	if err != nil || lb.CoverFile != "" {
+	written, err := s.saveMetadata(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []api.MetadataField{api.MetadataFieldCover}, applyFillIfEmpty, "")
+	if err != nil {
 		return false, err
 	}
-	return true, s.saveMetadata(ctx, &lb, &Metadata{Cover: data, CoverExt: ext}, []api.MetadataField{api.MetadataFieldCover}, applyOverwrite, "")
+	return len(written) > 0, nil
 }
 
 // ProjectInto inserts every library book into a new user's Readest rows (auth.UserHook).
+// It keyset-pages library_books in batches to keep memory bounded on large libraries.
 func ProjectInto(ctx context.Context, q *db.Queries, userID string, now int64) error {
-	books, err := q.ListLibraryBooks(ctx)
-	if err != nil {
-		return err
-	}
-	for i := range books {
-		if !ReadestCanOpen(books[i].Format) {
-			continue
-		}
-		row := projection(&books[i], now)
-		row.UserID = userID
-		if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+	const pageSize = 500
+	after := ""
+	for {
+		books, err := q.ListLibraryBooksForProjection(ctx, db.ListLibraryBooksForProjectionParams{AfterHash: after, Lim: pageSize})
+		if err != nil {
 			return err
 		}
+		for i := range books {
+			b := &books[i]
+			if !ReadestCanOpen(b.Format) {
+				continue
+			}
+			lb := db.LibraryBook{
+				Hash: b.Hash, Format: b.Format, OriginalFilename: b.OriginalFilename, Title: b.Title,
+				Authors: b.Authors, Series: b.Series, SeriesIndex: b.SeriesIndex, Description: b.Description,
+				Publisher: b.Publisher, Published: b.Published, Language: b.Language, Isbn: b.Isbn,
+				Tags: b.Tags, PageCount: b.PageCount, CoverHash: b.CoverHash, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt,
+			}
+			row := projection(&lb, now)
+			row.UserID = userID
+			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+				return err
+			}
+		}
+		if len(books) < pageSize {
+			return nil
+		}
+		after = books[len(books)-1].Hash
 	}
-	return nil
 }
 
 // ReadestCanOpen reports whether Readest reads the format. CBR is the only library format it cannot open

@@ -3,6 +3,7 @@ package scrape
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -69,26 +70,37 @@ func (x *Xiaoshuohub) header(ctx context.Context) (http.Header, error) {
 		return h, nil
 	}
 	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.token == "" || time.Now().After(x.expires) {
-		req, err := http.NewRequest(http.MethodPost, x.Base+"/authorization/token", strings.NewReader("grant_type=client_credentials"))
-		if err != nil {
-			return nil, err
-		}
-		req.SetBasicAuth(x.Key, x.Secret)
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		var tok struct {
-			AccessToken string `json:"access_token"`
-			ExpiresIn   int    `json:"expires_in"`
-		}
-		if err := x.c.decode(ctx, req, &tok); err != nil {
-			return nil, err
-		}
-		x.token = tok.AccessToken
-		// Refresh an hour early (tokens live 48 h).
-		x.expires = time.Now().Add(time.Duration(max(tok.ExpiresIn-3600, 60)) * time.Second)
+	if x.token != "" && time.Now().Before(x.expires) {
+		tok := x.token
+		x.mu.Unlock()
+		h.Set("Authorization", "Bearer "+tok)
+		return h, nil
 	}
-	h.Set("Authorization", "Bearer "+x.token)
+	x.mu.Unlock()
+
+	req, err := http.NewRequest(http.MethodPost, x.Base+"/authorization/token", strings.NewReader("grant_type=client_credentials"))
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(x.Key, x.Secret)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	var tok struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := x.c.decode(ctx, req, &tok); err != nil {
+		return nil, err
+	}
+	if tok.AccessToken == "" {
+		return nil, fmt.Errorf("xiaoshuohub: empty access_token in response")
+	}
+	// Refresh an hour early (tokens live 48 h).
+	exp := time.Now().Add(time.Duration(max(tok.ExpiresIn-3600, 60)) * time.Second)
+	x.mu.Lock()
+	x.token = tok.AccessToken
+	x.expires = exp
+	x.mu.Unlock()
+	h.Set("Authorization", "Bearer "+tok.AccessToken)
 	return h, nil
 }
 
@@ -112,7 +124,7 @@ type xshWork struct {
 	} `json:"genre"`
 }
 
-func (w *xshWork) candidate(base string) Candidate {
+func (w *xshWork) candidate() Candidate {
 	c := Candidate{Provider: "xiaoshuohub", ProviderID: strconv.FormatInt(w.ID, 10),
 		SourceURL: fmt.Sprintf("https://www.xiaoshuohub.com/book/%d/", w.ID), CoverURL: w.Cover}
 	c.Title = w.Title
@@ -183,7 +195,7 @@ func (x *Xiaoshuohub) Search(ctx context.Context, q Query) ([]Candidate, error) 
 	}
 	out := make([]Candidate, 0, len(res.Items))
 	for i := range res.Items {
-		out = append(out, res.Items[i].candidate(x.Base))
+		out = append(out, res.Items[i].candidate())
 	}
 	return out, nil
 }
@@ -200,7 +212,7 @@ func (x *Xiaoshuohub) Get(ctx context.Context, id string) (Candidate, error) {
 	if err := x.c.getJSON(ctx, x.Base+"/v1/works/"+id, h, &w); err != nil {
 		return Candidate{}, err
 	}
-	return w.candidate(x.Base), nil
+	return w.candidate(), nil
 }
 
 // ── Douban ──
@@ -276,7 +288,7 @@ func (d *Douban) Get(ctx context.Context, id string) (Candidate, error) {
 		return Candidate{}, err
 	}
 	defer resp.Body.Close()
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return Candidate{}, err
 	}

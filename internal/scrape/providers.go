@@ -87,7 +87,7 @@ func (g *Google) Search(ctx context.Context, q Query) ([]Candidate, error) {
 	} else {
 		query = fmt.Sprintf("intitle:%q", q.Title)
 		if q.Author != "" {
-			query += fmt.Sprintf("+inauthor:%q", q.Author)
+			query += fmt.Sprintf(" inauthor:%q", q.Author)
 		}
 	}
 	var res struct {
@@ -350,15 +350,23 @@ func (h *Hardcover) query(ctx context.Context, q string, vars map[string]any, ou
 	return json.Unmarshal(res.Data, out)
 }
 
+type hcEdition struct {
+	ISBN13    string `json:"isbn_13"`
+	Publisher *struct {
+		Name string `json:"name"`
+	} `json:"publisher"`
+}
+
 type hcBook struct {
-	ID            int     `json:"id"`
-	Title         string  `json:"title"`
-	Description   string  `json:"description"`
-	ReleaseDate   string  `json:"release_date"`
-	Pages         int     `json:"pages"`
-	Slug          string  `json:"slug"`
-	Image         *hcURL  `json:"image"`
-	Contributions []hcCon `json:"contributions"`
+	ID            int         `json:"id"`
+	Title         string      `json:"title"`
+	Description   string      `json:"description"`
+	ReleaseDate   string      `json:"release_date"`
+	Pages         int         `json:"pages"`
+	Slug          string      `json:"slug"`
+	Image         *hcURL      `json:"image"`
+	Contributions []hcCon     `json:"contributions"`
+	Editions      []hcEdition `json:"editions"`
 }
 
 type hcURL struct {
@@ -385,6 +393,16 @@ func (b *hcBook) candidate() Candidate {
 	}
 	for _, a := range b.Contributions {
 		c.Authors = append(c.Authors, a.Author.Name)
+	}
+	for _, ed := range b.Editions {
+		if c.Publisher == "" && ed.Publisher != nil && ed.Publisher.Name != "" {
+			c.Publisher = ed.Publisher.Name
+		}
+		if c.ISBN == "" && ed.ISBN13 != "" {
+			if n, ok := library.NormalizeISBN(ed.ISBN13); ok {
+				c.ISBN = n
+			}
+		}
 	}
 	return c
 }
@@ -478,7 +496,7 @@ func (h *Hardcover) Get(ctx context.Context, id string) (Candidate, error) {
 	var res struct {
 		Book *hcBook `json:"books_by_pk"`
 	}
-	if err := h.query(ctx, `query ($id: Int!) { books_by_pk(id: $id) { `+hcBookFields+` } }`, map[string]any{"id": n}, &res); err != nil {
+	if err := h.query(ctx, `query ($id: Int!) { books_by_pk(id: $id) { `+hcBookFields+` editions(limit: 1) { isbn_13 publisher { name } } } }`, map[string]any{"id": n}, &res); err != nil {
 		return Candidate{}, err
 	}
 	if res.Book == nil {

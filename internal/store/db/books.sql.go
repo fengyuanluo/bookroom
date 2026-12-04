@@ -77,36 +77,73 @@ func (q *Queries) BooksAtSyncedAt(ctx context.Context, arg BooksAtSyncedAtParams
 	return items, nil
 }
 
-const booksInShelfTree = `-- name: BooksInShelfTree :many
+const booksByGroupNames = `-- name: BooksByGroupNames :many
 SELECT book_hash, group_name FROM books
-WHERE user_id = ?1 AND deleted_at IS NULL
-  AND (group_name = ?2 OR substr(group_name, 1, length(?3)) = ?3)
+WHERE user_id = ?1 AND deleted_at IS NULL AND group_name IN (/*SLICE:names*/?)
 `
 
-type BooksInShelfTreeParams struct {
+type BooksByGroupNamesParams struct {
 	UserID string
-	Path   *string
-	Prefix interface{}
+	Names  []*string
 }
 
-type BooksInShelfTreeRow struct {
+type BooksByGroupNamesRow struct {
 	BookHash  string
 	GroupName *string
 }
 
-func (q *Queries) BooksInShelfTree(ctx context.Context, arg BooksInShelfTreeParams) ([]BooksInShelfTreeRow, error) {
-	rows, err := q.db.QueryContext(ctx, booksInShelfTree, arg.UserID, arg.Path, arg.Prefix)
+func (q *Queries) BooksByGroupNames(ctx context.Context, arg BooksByGroupNamesParams) ([]BooksByGroupNamesRow, error) {
+	query := booksByGroupNames
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.UserID)
+	if len(arg.Names) > 0 {
+		for _, v := range arg.Names {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:names*/?", strings.Repeat(",?", len(arg.Names))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:names*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BooksInShelfTreeRow{}
+	items := []BooksByGroupNamesRow{}
 	for rows.Next() {
-		var i BooksInShelfTreeRow
+		var i BooksByGroupNamesRow
 		if err := rows.Scan(&i.BookHash, &i.GroupName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const distinctUserShelves = `-- name: DistinctUserShelves :many
+SELECT DISTINCT group_name FROM books
+WHERE user_id = ?1 AND deleted_at IS NULL AND group_name IS NOT NULL AND group_name != ''
+`
+
+func (q *Queries) DistinctUserShelves(ctx context.Context, userID string) ([]*string, error) {
+	rows, err := q.db.QueryContext(ctx, distinctUserShelves, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []*string{}
+	for rows.Next() {
+		var group_name *string
+		if err := rows.Scan(&group_name); err != nil {
+			return nil, err
+		}
+		items = append(items, group_name)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -429,10 +466,12 @@ func (q *Queries) InsertBookIfAbsent(ctx context.Context, arg InsertBookIfAbsent
 
 const propagateLibraryMetadata = `-- name: PropagateLibraryMetadata :exec
 UPDATE books SET title = ?1, author = ?2, tags = ?3,
-  metadata = ?4, metadata_updated_at = ?5, cover_hash = ?6,
-  cover_updated_at = ?7, page_count = COALESCE(page_count, ?8),
+  metadata = ?4, metadata_updated_at = ?5,
+  cover_hash = CASE WHEN ?6 != 0 THEN ?7 ELSE cover_hash END,
+  cover_updated_at = CASE WHEN ?6 != 0 THEN ?8 ELSE cover_updated_at END,
+  page_count = COALESCE(page_count, ?9),
   synced_at = ?5
-WHERE book_hash = ?9 AND user_id != ?10
+WHERE book_hash = ?10 AND user_id != ?11
 `
 
 type PropagateLibraryMetadataParams struct {
@@ -441,6 +480,7 @@ type PropagateLibraryMetadataParams struct {
 	Tags           *string
 	Metadata       *string
 	Now            *int64
+	UpdateCover    interface{}
 	CoverHash      *string
 	CoverUpdatedAt *int64
 	PageCount      *int64
@@ -455,6 +495,7 @@ func (q *Queries) PropagateLibraryMetadata(ctx context.Context, arg PropagateLib
 		arg.Tags,
 		arg.Metadata,
 		arg.Now,
+		arg.UpdateCover,
 		arg.CoverHash,
 		arg.CoverUpdatedAt,
 		arg.PageCount,
@@ -604,9 +645,13 @@ func (q *Queries) PullBooksPage(ctx context.Context, arg PullBooksPageParams) ([
 }
 
 const pullConfigs = `-- name: PullConfigs :many
-SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM book_configs
-WHERE user_id = ?1 AND (updated_at > ?2 OR deleted_at > ?2)
-  AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
+SELECT c1.user_id, c1.book_hash, c1.meta_hash, c1.location, c1.xpointer, c1.progress, c1.rsvp_position, c1.search_config, c1.view_settings, c1.tts_packs, c1.created_at, c1.updated_at, c1.deleted_at FROM book_configs c1
+WHERE c1.user_id = ?1 AND c1.updated_at > ?2
+  AND ((?3 IS NULL AND ?4 IS NULL) OR c1.book_hash = ?3 OR c1.meta_hash = ?4)
+UNION
+SELECT c2.user_id, c2.book_hash, c2.meta_hash, c2.location, c2.xpointer, c2.progress, c2.rsvp_position, c2.search_config, c2.view_settings, c2.tts_packs, c2.created_at, c2.updated_at, c2.deleted_at FROM book_configs c2
+WHERE c2.user_id = ?1 AND c2.deleted_at > ?2
+  AND ((?3 IS NULL AND ?4 IS NULL) OR c2.book_hash = ?3 OR c2.meta_hash = ?4)
 ORDER BY updated_at DESC
 `
 
@@ -660,9 +705,13 @@ func (q *Queries) PullConfigs(ctx context.Context, arg PullConfigsParams) ([]Boo
 }
 
 const pullNotes = `-- name: PullNotes :many
-SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM book_notes
-WHERE user_id = ?1 AND (updated_at > ?2 OR deleted_at > ?2)
-  AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
+SELECT n1.user_id, n1.book_hash, n1.id, n1.meta_hash, n1.type, n1.cfi, n1.xpointer0, n1.xpointer1, n1.page, n1.text, n1.style, n1.color, n1.note, n1.global, n1.ink, n1.crosspoint, n1.created_at, n1.updated_at, n1.deleted_at FROM book_notes n1
+WHERE n1.user_id = ?1 AND n1.updated_at > ?2
+  AND ((?3 IS NULL AND ?4 IS NULL) OR n1.book_hash = ?3 OR n1.meta_hash = ?4)
+UNION
+SELECT n2.user_id, n2.book_hash, n2.id, n2.meta_hash, n2.type, n2.cfi, n2.xpointer0, n2.xpointer1, n2.page, n2.text, n2.style, n2.color, n2.note, n2.global, n2.ink, n2.crosspoint, n2.created_at, n2.updated_at, n2.deleted_at FROM book_notes n2
+WHERE n2.user_id = ?1 AND n2.deleted_at > ?2
+  AND ((?3 IS NULL AND ?4 IS NULL) OR n2.book_hash = ?3 OR n2.meta_hash = ?4)
 ORDER BY updated_at DESC
 `
 

@@ -7,11 +7,15 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"code.dny.dev/ssrf"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -34,7 +38,42 @@ type Service struct {
 // New builds the service; providers are queried in the given order.
 func New(st *store.Store, lib *library.Service, interval time.Duration, log *slog.Logger, providers ...Provider) *Service {
 	return &Service{st: st, lib: lib, providers: providers, interval: interval, log: log,
-		http: &http.Client{Timeout: 30 * time.Second}, wake: make(chan struct{}, 1)}
+		http: newCoverClient(), wake: make(chan struct{}, 1)}
+}
+
+// SetCoverHTTPClient overrides the HTTP client used to download candidate covers (intended for tests).
+func (s *Service) SetCoverHTTPClient(c *http.Client) {
+	if c != nil {
+		s.http = c
+	}
+}
+
+// newCoverClient returns an SSRF-hardened HTTP client for cover image downloads: dial-time IP checks
+// block loopback, link-local, and private addresses on every hop, and redirects are validated per hop.
+func newCoverClient() *http.Client {
+	guard := ssrf.New(ssrf.WithAnyPort())
+	return &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, Control: guard.Safe}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			MaxIdleConnsPerHost:   4,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("scrape: too many cover redirects")
+			}
+			if !validCoverURL(req.URL) {
+				return errors.New("scrape: invalid cover redirect URL")
+			}
+			return nil
+		},
+	}
+}
+
+func validCoverURL(u *url.URL) bool {
+	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
 }
 
 func (s *Service) provider(id string) Provider {
@@ -188,7 +227,11 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 
 // fetchCover downloads a cover image (≤10 MiB); failures just mean no cover.
 func (s *Service) fetchCover(ctx context.Context, u string) ([]byte, string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	parsed, err := url.Parse(u)
+	if err != nil || !validCoverURL(parsed) {
+		return nil, ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, ""
 	}
@@ -298,6 +341,7 @@ func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
 		return "", err
 	}
 	var paused *PauseError // the earliest pause among relevant sources; the job waits for it
+	var lastErr error
 	wait := func(pe *PauseError) {
 		if paused == nil || pe.RetryAt.Before(paused.RetryAt) {
 			paused = pe
@@ -328,13 +372,17 @@ func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
 			s.pause(ctx, pe)
 			wait(pe)
 		case err != nil:
-			return "", err
+			s.log.Warn("scrape: provider failed, trying next", "provider", p.ID(), "hash", hash, "err", err)
+			lastErr = err
 		case done:
 			return string(api.Done), nil
 		}
 	}
 	if paused != nil {
 		return "", paused
+	}
+	if lastErr != nil {
+		return "", lastErr
 	}
 	return string(api.NoMatch), nil
 }
@@ -355,6 +403,9 @@ func (s *Service) fillFrom(ctx context.Context, p Provider, hash string, q Query
 		}
 		if !webnovel && full.ISBN == "" {
 			full.ISBN = q.ISBN // an edition lookup may omit the ISBN it was found by
+		}
+		if full.Publisher == "" && cands[i].Publisher != "" {
+			full.Publisher = cands[i].Publisher
 		}
 		if !hasCover && full.CoverURL != "" {
 			full.Cover, full.CoverExt = s.fetchCover(ctx, full.CoverURL)

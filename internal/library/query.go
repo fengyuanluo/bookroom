@@ -421,7 +421,9 @@ func (s *Service) Shelves(ctx context.Context, userID string) ([]api.Shelf, erro
 		if err := rows.Scan(&name, &n); err != nil {
 			return nil, err
 		}
-		direct[NormalizeShelf(name)] += n
+		if norm := NormalizeShelf(name); norm != "" {
+			direct[norm] += n
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -457,19 +459,39 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 	moved := 0
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
-		rows, err := q.BooksInShelfTree(ctx, db.BooksInShelfTreeParams{UserID: userID, Path: &from, Prefix: from + "/"})
+		rawNames, err := q.DistinctUserShelves(ctx, userID)
 		if err != nil {
 			return err
 		}
-		for _, r := range rows {
-			target := ""
-			if to != "" {
-				target = to + strings.TrimPrefix(NormalizeShelf(*r.GroupName), from)
+		var matched []*string
+		prefix := from + "/"
+		for _, raw := range rawNames {
+			if raw == nil {
+				continue
 			}
-			if _, err := setGroup(ctx, q, userID, r.BookHash, target, now); err != nil {
+			norm := NormalizeShelf(*raw)
+			if norm == from || strings.HasPrefix(norm, prefix) {
+				matched = append(matched, raw)
+			}
+		}
+		const batch = 500
+		for start := 0; start < len(matched); start += batch {
+			rows, err := q.BooksByGroupNames(ctx, db.BooksByGroupNamesParams{
+				UserID: userID, Names: matched[start:min(start+batch, len(matched))],
+			})
+			if err != nil {
 				return err
 			}
-			moved++
+			for _, r := range rows {
+				target := ""
+				if to != "" {
+					target = to + strings.TrimPrefix(NormalizeShelf(*r.GroupName), from)
+				}
+				if _, err := setGroup(ctx, q, userID, r.BookHash, target, now); err != nil {
+					return err
+				}
+				moved++
+			}
 		}
 		return nil
 	})

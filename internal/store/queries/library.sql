@@ -11,6 +11,14 @@ SELECT * FROM library_books WHERE hash = ?;
 -- name: ListLibraryBooks :many
 SELECT * FROM library_books ORDER BY created_at;
 
+-- name: ListLibraryBooksForProjection :many
+SELECT hash, format, original_filename, title, authors, series, series_index, description,
+  publisher, published, language, isbn, tags, page_count, cover_hash, created_at, updated_at
+FROM library_books
+WHERE hash > sqlc.arg(after_hash)
+ORDER BY hash
+LIMIT sqlc.arg(lim);
+
 -- name: GetLibraryBooksByHashes :many
 SELECT * FROM library_books WHERE hash IN (sqlc.slice(hashes));
 
@@ -23,9 +31,6 @@ WHERE hash = ?;
 
 -- name: DeleteLibraryBook :execrows
 DELETE FROM library_books WHERE hash = ?;
-
--- name: LibraryHashesByFilenameMD5 :many
-SELECT hash FROM library_books WHERE filename_md5 = ?;
 
 -- name: EnqueueScrapeJob :exec
 INSERT INTO scrape_jobs (hash, status, attempts, next_run_at, last_error, updated_at)

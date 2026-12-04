@@ -240,33 +240,6 @@ func (q *Queries) InsertLibraryBook(ctx context.Context, arg InsertLibraryBookPa
 	return err
 }
 
-const libraryHashesByFilenameMD5 = `-- name: LibraryHashesByFilenameMD5 :many
-SELECT hash FROM library_books WHERE filename_md5 = ?
-`
-
-func (q *Queries) LibraryHashesByFilenameMD5(ctx context.Context, filenameMd5 string) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, libraryHashesByFilenameMD5, filenameMd5)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var hash string
-		if err := rows.Scan(&hash); err != nil {
-			return nil, err
-		}
-		items = append(items, hash)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listLibraryBooks = `-- name: ListLibraryBooks :many
 SELECT hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index, description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at FROM library_books ORDER BY created_at
 `
@@ -305,6 +278,81 @@ func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
 			&i.LockedFields,
 			&i.MetadataSource,
 			&i.AddedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLibraryBooksForProjection = `-- name: ListLibraryBooksForProjection :many
+SELECT hash, format, original_filename, title, authors, series, series_index, description,
+  publisher, published, language, isbn, tags, page_count, cover_hash, created_at, updated_at
+FROM library_books
+WHERE hash > ?1
+ORDER BY hash
+LIMIT ?2
+`
+
+type ListLibraryBooksForProjectionParams struct {
+	AfterHash string
+	Lim       int64
+}
+
+type ListLibraryBooksForProjectionRow struct {
+	Hash             string
+	Format           string
+	OriginalFilename string
+	Title            string
+	Authors          string
+	Series           string
+	SeriesIndex      *float64
+	Description      string
+	Publisher        string
+	Published        string
+	Language         string
+	Isbn             string
+	Tags             string
+	PageCount        *int64
+	CoverHash        string
+	CreatedAt        int64
+	UpdatedAt        int64
+}
+
+func (q *Queries) ListLibraryBooksForProjection(ctx context.Context, arg ListLibraryBooksForProjectionParams) ([]ListLibraryBooksForProjectionRow, error) {
+	rows, err := q.db.QueryContext(ctx, listLibraryBooksForProjection, arg.AfterHash, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLibraryBooksForProjectionRow{}
+	for rows.Next() {
+		var i ListLibraryBooksForProjectionRow
+		if err := rows.Scan(
+			&i.Hash,
+			&i.Format,
+			&i.OriginalFilename,
+			&i.Title,
+			&i.Authors,
+			&i.Series,
+			&i.SeriesIndex,
+			&i.Description,
+			&i.Publisher,
+			&i.Published,
+			&i.Language,
+			&i.Isbn,
+			&i.Tags,
+			&i.PageCount,
+			&i.CoverHash,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
