@@ -1,19 +1,24 @@
 -- name: UpsertStatBook :exec
+-- Readest v0.12.26 (#7664): live upsert does not overwrite deleted_at, preventing stale devices from undoing a deletion.
 INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (user_id, book_hash) DO UPDATE SET
   title = excluded.title, authors = excluded.authors, updated_at = excluded.updated_at;
 
 -- name: DeleteStatBook :exec
+-- Readest v0.12.26 (#7664): deletion stamps server current time into updated_at and deleted_at.
 INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
 VALUES (sqlc.arg(user_id), sqlc.arg(book_hash), sqlc.arg(title), sqlc.arg(authors), sqlc.arg(now), sqlc.arg(now))
 ON CONFLICT (user_id, book_hash) DO UPDATE SET
-  title = excluded.title, authors = excluded.authors, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at;
+  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE stat_books.title END,
+  authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE stat_books.authors END,
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at;
 
 -- name: UpsertStatPage :exec
+-- Readest v0.12.26 (#8023 / migration 036): keep existing ext (reading speed) when a longer duplicate omits it.
 INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
-  duration = excluded.duration, total_pages = excluded.total_pages, ext = excluded.ext,
+  duration = excluded.duration, total_pages = excluded.total_pages, ext = COALESCE(excluded.ext, stat_pages.ext),
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
 WHERE excluded.duration > stat_pages.duration;
 
@@ -41,14 +46,53 @@ SELECT * FROM stat_pages
 WHERE user_id = sqlc.arg(user_id) AND updated_at = sqlc.arg(updated_at)
   AND (sqlc.narg(book) IS NULL OR book_hash = sqlc.narg(book));
 
--- name: StatEvents :many
--- Page events of live (not statistics-deleted) books between two epoch seconds.
-SELECT p.book_hash, p.page, p.start_time, p.duration
+-- name: StatSummaryRange :one
+-- Totals for live (not statistics-deleted) page events in [from_s, to_s).
+SELECT
+  CAST(COALESCE(SUM(p.duration), 0) AS INTEGER) AS total_seconds,
+  CAST(COUNT(DISTINCT p.book_hash || char(0) || p.page) AS INTEGER) AS total_pages,
+  CAST(COUNT(DISTINCT p.book_hash) AS INTEGER) AS books_read
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = sqlc.arg(user_id) AND p.start_time >= sqlc.arg(from_s) AND p.start_time < sqlc.arg(to_s)
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at);
+
+-- name: StatActiveBuckets :many
+-- Distinct 15-minute UTC buckets across all history; every modern IANA zone offset is a multiple of 15 min,
+-- so all events in one bucket fall on the same local calendar day.
+SELECT DISTINCT CAST((p.start_time / 900) * 900 AS INTEGER) AS bucket
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = sqlc.arg(user_id) AND p.start_time >= 0
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+ORDER BY bucket ASC;
+
+-- name: StatDailyAgg :many
+-- Per-day totals within a constant-UTC-offset interval [from_s, to_s).
+SELECT
+  CAST(((p.start_time + sqlc.arg(offset_s) + 8640000000) / 86400) - 100000 AS INTEGER) AS day_num,
+  CAST(SUM(p.duration) AS INTEGER) AS seconds,
+  CAST(COUNT(DISTINCT p.book_hash || char(0) || p.page) AS INTEGER) AS pages
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
 WHERE p.user_id = sqlc.arg(user_id) AND p.start_time >= sqlc.arg(from_s) AND p.start_time < sqlc.arg(to_s)
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
-ORDER BY p.start_time;
+GROUP BY day_num
+ORDER BY day_num ASC;
 
--- name: StatBookTitles :many
-SELECT book_hash, title, authors FROM stat_books WHERE user_id = ? AND book_hash IN (sqlc.slice(hashes));
+-- name: StatBooksAgg :many
+-- Per-book reading totals in [from_s, to_s), ordered by reading time descending.
+SELECT
+  p.book_hash,
+  CAST(COALESCE(MAX(b.title), '') AS TEXT) AS title,
+  CAST(COALESCE(MAX(b.authors), '') AS TEXT) AS authors,
+  CAST(SUM(p.duration) AS INTEGER) AS seconds,
+  CAST(COUNT(DISTINCT p.page) AS INTEGER) AS pages,
+  CAST(MAX(p.start_time + p.duration) AS INTEGER) AS last_read
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = sqlc.arg(user_id) AND p.start_time >= sqlc.arg(from_s) AND p.start_time < sqlc.arg(to_s)
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+GROUP BY p.book_hash
+ORDER BY seconds DESC, last_read DESC, p.book_hash ASC
+LIMIT sqlc.arg(lim);

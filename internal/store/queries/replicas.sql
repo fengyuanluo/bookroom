@@ -19,6 +19,11 @@ WHERE user_id = sqlc.arg(user_id) AND kind = sqlc.arg(kind)
 ORDER BY updated_at_ts
 LIMIT 1000;
 
+-- name: ReplicasAtUpdatedAt :many
+SELECT * FROM replicas
+WHERE user_id = sqlc.arg(user_id) AND kind = sqlc.arg(kind)
+  AND updated_at_ts = sqlc.arg(updated_at_ts);
+
 -- name: ListUserReplicas :many
 SELECT * FROM replicas WHERE user_id = ?;
 

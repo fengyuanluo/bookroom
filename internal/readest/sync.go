@@ -164,22 +164,20 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 		byHash[b.BookHash] = b
 		order = append(order, b.BookHash)
 	}
-	// A statistics deletion (#7494) flags every earlier event of the book; deletions committed after the
-	// stat_books read above are returned too because the cursor moves on pages alone.
+	// Cross-device reading stats deletion (Readest v0.12.26, #7494/#7664): flag every page event of a deleted
+	// book whose start_time*1000 < deleted_at, and merge any deletion committed after the PullStatBooks read.
 	deletedAt := map[string]int64{}
-	if len(pages) > 0 {
-		deletions, err := q.DeletedStatBooks(ctx, userID)
-		if err != nil {
-			return err
-		}
-		for _, d := range deletions {
-			deletedAt[d.BookHash] = ms(d.DeletedAt)
-			if d.UpdatedAt > since {
-				if _, ok := byHash[d.BookHash]; !ok {
-					order = append(order, d.BookHash)
-				}
-				byHash[d.BookHash] = d
+	deletions, err := q.DeletedStatBooks(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, d := range deletions {
+		deletedAt[d.BookHash] = ms(d.DeletedAt)
+		if d.UpdatedAt > since {
+			if _, ok := byHash[d.BookHash]; !ok {
+				order = append(order, d.BookHash)
 			}
+			byHash[d.BookHash] = d
 		}
 	}
 	for _, h := range order {
@@ -189,7 +187,9 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 	for i := range pages {
 		p := &pages[i]
 		if at, ok := deletedAt[p.BookHash]; ok && p.StartTime*1000 < at {
-			p.DeletedAt = new(at)
+			if p.DeletedAt == nil || at > *p.DeletedAt {
+				p.DeletedAt = new(at)
+			}
 		}
 		res.StatPages = append(res.StatPages, statPageRow(p))
 	}
@@ -217,15 +217,18 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 			}
 		}
 		if req.StatBooks != nil {
+			// Readest v0.12.26 (#7664, #8095/#8097): strip NUL bytes from title/authors; keep live upserts
+			// from clearing deleted_at, and stamp deletions with server current time.
 			for _, b := range *req.StatBooks {
 				if b.BookHash == "" {
 					continue
 				}
+				title, authors := sanitizeStr(b.Title), sanitizeStr(b.Authors)
 				var err error
-				if b.DeletedAt != nil && *b.DeletedAt != "" || b.DeletedAtMs != nil && *b.DeletedAtMs != 0 {
-					err = q.DeleteStatBook(ctx, db.DeleteStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: str(b.Title), Authors: str(b.Authors), Now: now})
+				if (b.DeletedAt != nil && *b.DeletedAt != "") || (b.DeletedAtMs != nil && *b.DeletedAtMs != 0) {
+					err = q.DeleteStatBook(ctx, db.DeleteStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: title, Authors: authors, Now: now})
 				} else {
-					err = q.UpsertStatBook(ctx, db.UpsertStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: str(b.Title), Authors: str(b.Authors), UpdatedAt: now})
+					err = q.UpsertStatBook(ctx, db.UpsertStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: title, Authors: authors, UpdatedAt: now})
 				}
 				if err != nil {
 					return err
@@ -248,6 +251,8 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 					if t, ok := parseISO(*p.DeletedAt); ok {
 						row.DeletedAt = &t
 					}
+				} else if p.DeletedAtMs != nil && *p.DeletedAtMs != 0 {
+					row.DeletedAt = new(*p.DeletedAtMs)
 				}
 				if err := q.UpsertStatPage(ctx, row); err != nil {
 					return err

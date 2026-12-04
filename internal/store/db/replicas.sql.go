@@ -191,6 +191,53 @@ func (q *Queries) PullReplicas(ctx context.Context, arg PullReplicasParams) ([]R
 	return items, nil
 }
 
+const replicasAtUpdatedAt = `-- name: ReplicasAtUpdatedAt :many
+SELECT user_id, kind, replica_id, fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version, created_at, modified_at FROM replicas
+WHERE user_id = ?1 AND kind = ?2
+  AND updated_at_ts = ?3
+`
+
+type ReplicasAtUpdatedAtParams struct {
+	UserID      string
+	Kind        string
+	UpdatedAtTs string
+}
+
+func (q *Queries) ReplicasAtUpdatedAt(ctx context.Context, arg ReplicasAtUpdatedAtParams) ([]Replica, error) {
+	rows, err := q.db.QueryContext(ctx, replicasAtUpdatedAt, arg.UserID, arg.Kind, arg.UpdatedAtTs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Replica{}
+	for rows.Next() {
+		var i Replica
+		if err := rows.Scan(
+			&i.UserID,
+			&i.Kind,
+			&i.ReplicaID,
+			&i.FieldsJsonb,
+			&i.ManifestJsonb,
+			&i.DeletedAtTs,
+			&i.Reincarnation,
+			&i.UpdatedAtTs,
+			&i.SchemaVersion,
+			&i.CreatedAt,
+			&i.ModifiedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setReplicaFields = `-- name: SetReplicaFields :exec
 UPDATE replicas SET fields_jsonb = ?, modified_at = ? WHERE user_id = ? AND kind = ? AND replica_id = ?
 `

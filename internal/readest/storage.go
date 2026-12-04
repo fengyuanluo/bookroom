@@ -132,6 +132,9 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req api.UploadU
 	if req.FileSize <= 0 || req.FileSize > math.MaxInt64/2 {
 		return api.UploadUrlResponse{}, Fail(http.StatusBadRequest, "Invalid fileSize")
 	}
+	if maxUpload := s.lib.MaxUpload(); maxUpload > 0 && req.FileSize > maxUpload {
+		return api.UploadUrlResponse{}, Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
+	}
 	fileName := req.FileName
 	if req.Temp != nil && *req.Temp || req.Media != nil && *req.Media != "" {
 		fileName = "temp/" + req.FileName // share images: private here, signed download for 3 days
@@ -175,11 +178,34 @@ func nonEmptyPtr(s *string) *string {
 	return s
 }
 
+// exactSizeReader enforces that an upload stream delivers exactly want bytes (matching the signed grant).
+type exactSizeReader struct {
+	r    io.Reader
+	want int64
+	read int64
+}
+
+func (e *exactSizeReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	e.read += int64(n)
+	if e.read > e.want {
+		return n, Fail(http.StatusBadRequest, "Uploaded size exceeds declared fileSize")
+	}
+	if err == io.EOF && e.read != e.want {
+		return n, Fail(http.StatusBadRequest, "Uploaded size does not match declared fileSize")
+	}
+	return n, err
+}
+
 // Put receives the bytes of a signed upload.
 func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 	g, err := s.verify(token, "put")
 	if err != nil {
 		return err
+	}
+	maxUpload := s.lib.MaxUpload()
+	if maxUpload > 0 && g.Size > maxUpload {
+		return Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
 	}
 	userID, fileName, _ := strings.Cut(g.Key, "/")
 	switch kind, hash := classify(fileName); kind {
@@ -187,17 +213,43 @@ func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 		if ok, err := s.lib.HasBook(ctx, hash); err != nil {
 			return err
 		} else if ok {
-			_, err := io.Copy(io.Discard, body) // already in the library; the client still sends the bytes
-			return err
+			// Already in the library; bound the drained body and verify declared grant size.
+			limit := maxUpload
+			if limit <= 0 {
+				limit = math.MaxInt64 - 1
+			}
+			if g.Size > 0 && g.Size < limit {
+				limit = g.Size
+			}
+			n, err := io.Copy(io.Discard, io.LimitReader(body, limit+1))
+			if err != nil {
+				return err
+			}
+			if maxUpload > 0 && n > maxUpload {
+				return Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
+			}
+			if g.Size > 0 && n != g.Size {
+				return Fail(http.StatusBadRequest, "Uploaded size does not match declared fileSize")
+			}
+			return nil
+		}
+		if g.Size > 0 {
+			body = &exactSizeReader{r: body, want: g.Size}
 		}
 		_, _, err := s.lib.IngestReader(ctx, body, path.Base(fileName), library.IngestOptions{
 			AddedBy: userID, ExpectHash: hash, SkipProjection: userID,
 		})
 		return err
 	case kindCover:
+		if g.Size > 0 {
+			body = &exactSizeReader{r: body, want: g.Size}
+		}
 		data, err := io.ReadAll(io.LimitReader(body, 10<<20+1))
 		if err != nil {
 			return err
+		}
+		if len(data) > 10<<20 {
+			return Fail(http.StatusRequestEntityTooLarge, "Cover exceeds maximum size")
 		}
 		if ok, err := s.lib.HasBook(ctx, hash); err != nil {
 			return err
@@ -207,6 +259,9 @@ func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 		}
 		return s.storeObject(ctx, userID, g.Key, bytes.NewReader(data), &hash)
 	default:
+		if g.Size > 0 {
+			body = &exactSizeReader{r: body, want: g.Size}
+		}
 		return s.storeObject(ctx, userID, g.Key, body, nil)
 	}
 }
@@ -283,15 +338,47 @@ func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []strin
 			stored[r.FileKey] = true
 		}
 	}
+	// Batch-resolve shared library books and covers for keys absent from the per-user files table.
+	needHashSet := map[string]bool{}
+	var needHashes []string
+	type classifiedKey struct {
+		kind objectKind
+		hash string
+	}
+	classified := make(map[string]classifiedKey, len(own))
+	for _, k := range own {
+		if stored[k] {
+			continue
+		}
+		kind, hash := classify(strings.TrimPrefix(k, user.ID+"/"))
+		classified[k] = classifiedKey{kind: kind, hash: hash}
+		if (kind == kindBook || kind == kindCover) && !needHashSet[hash] {
+			needHashSet[hash] = true
+			needHashes = append(needHashes, hash)
+		}
+	}
+	hasBook := make(map[string]bool, len(needHashes))
+	hasCover := make(map[string]bool, len(needHashes))
+	for start := 0; start < len(needHashes); start += batch {
+		rows, err := s.st.Q.GetLibraryBooksByHashes(ctx, needHashes[start:min(start+batch, len(needHashes))])
+		if err != nil {
+			return nil, err
+		}
+		for _, lb := range rows {
+			hasBook[lb.Hash] = true
+			if lb.CoverFile != "" {
+				hasCover[lb.Hash] = true
+			}
+		}
+	}
 	for _, k := range own {
 		ok := stored[k]
 		if !ok {
-			switch kind, hash := classify(strings.TrimPrefix(k, user.ID+"/")); kind {
+			switch ck := classified[k]; ck.kind {
 			case kindBook:
-				ok, _ = s.lib.HasBook(ctx, hash)
+				ok = hasBook[ck.hash]
 			case kindCover:
-				_, _, err := s.lib.CoverFile(ctx, hash)
-				ok = err == nil
+				ok = hasCover[ck.hash]
 			}
 		}
 		if !ok {
@@ -363,12 +450,15 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 		return api.StorageListResponse{}, err
 	}
 	// Every other file of the same book or replica comes along (Readest groups them in its UI).
+	seenHash, seenRep := map[string]bool{}, map[string]bool{}
 	var hashes, replicaIDs []*string
 	for _, k := range order {
-		if h := files[k].BookHash; h != nil {
+		if h := files[k].BookHash; h != nil && !seenHash[*h] {
+			seenHash[*h] = true
 			hashes = append(hashes, h)
 		}
-		if r := files[k].ReplicaID; r != nil {
+		if r := files[k].ReplicaID; r != nil && !seenRep[*r] {
+			seenRep[*r] = true
 			replicaIDs = append(replicaIDs, r)
 		}
 	}
@@ -381,13 +471,17 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 		}
 		return err
 	}
-	if len(hashes) > 0 {
-		if err := absorb(s.st.Q.StoredFilesByBookHashes(ctx, db.StoredFilesByBookHashesParams{UserID: user.ID, Hashes: hashes})); err != nil {
+	for start := 0; start < len(hashes); start += batch {
+		if err := absorb(s.st.Q.StoredFilesByBookHashes(ctx, db.StoredFilesByBookHashesParams{
+			UserID: user.ID, Hashes: hashes[start:min(start+batch, len(hashes))],
+		})); err != nil {
 			return api.StorageListResponse{}, err
 		}
 	}
-	if len(replicaIDs) > 0 {
-		if err := absorb(s.st.Q.StoredFilesByReplicaIDs(ctx, db.StoredFilesByReplicaIDsParams{UserID: user.ID, Ids: replicaIDs})); err != nil {
+	for start := 0; start < len(replicaIDs); start += batch {
+		if err := absorb(s.st.Q.StoredFilesByReplicaIDs(ctx, db.StoredFilesByReplicaIDsParams{
+			UserID: user.ID, Ids: replicaIDs[start:min(start+batch, len(replicaIDs))],
+		})); err != nil {
 			return api.StorageListResponse{}, err
 		}
 	}
@@ -398,22 +492,38 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 			ReplicaKind: f.ReplicaKind, ReplicaId: f.ReplicaID, CreatedAt: *isoMillis(&f.CreatedAt), UpdatedAt: *isoMillis(&f.UpdatedAt)})
 	}
 	if p.BookHash != "" {
+		matchesSearch := func(key string) bool {
+			return p.Search == "" || strings.Contains(strings.ToLower(key), strings.ToLower(p.Search))
+		}
 		if bf, err := s.lib.BookFile(ctx, p.BookHash); err == nil {
 			key := fmt.Sprintf("%s/Readest/Books/%s/%s", user.ID, p.BookHash, filepath.Base(bf.Path))
-			created := bf.Modified.UnixMilli()
-			res.Files = append(res.Files, api.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
-				CreatedAt: *isoMillis(&created), UpdatedAt: *isoMillis(&created)})
-			total++
-			if cf, _, err := s.lib.CoverFile(ctx, p.BookHash); err == nil {
-				st, _ := os.Stat(cf.Path)
-				size := int64(0)
-				if st != nil {
-					size = st.Size()
+			if matchesSearch(key) {
+				if _, exists := files[key]; !exists {
+					total++
+					if p.Page == 1 {
+						created := bf.Modified.UnixMilli()
+						res.Files = append(res.Files, api.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
+							CreatedAt: *isoMillis(&created), UpdatedAt: *isoMillis(&created)})
+					}
 				}
-				mod := cf.Modified.UnixMilli()
-				res.Files = append(res.Files, api.StorageFile{FileKey: fmt.Sprintf("%s/Readest/Books/%s/cover.png", user.ID, p.BookHash),
-					FileSize: size, BookHash: &p.BookHash, CreatedAt: *isoMillis(&mod), UpdatedAt: *isoMillis(&mod)})
-				total++
+			}
+			if cf, _, err := s.lib.CoverFile(ctx, p.BookHash); err == nil {
+				coverKey := fmt.Sprintf("%s/Readest/Books/%s/cover.png", user.ID, p.BookHash)
+				if matchesSearch(coverKey) {
+					if _, exists := files[coverKey]; !exists {
+						total++
+						if p.Page == 1 {
+							st, _ := os.Stat(cf.Path)
+							size := int64(0)
+							if st != nil {
+								size = st.Size()
+							}
+							mod := cf.Modified.UnixMilli()
+							res.Files = append(res.Files, api.StorageFile{FileKey: coverKey,
+								FileSize: size, BookHash: &p.BookHash, CreatedAt: *isoMillis(&mod), UpdatedAt: *isoMillis(&mod)})
+						}
+					}
+				}
 			}
 		}
 	}

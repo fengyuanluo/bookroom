@@ -131,9 +131,13 @@ func (q *Queries) UserBookHashesByFilenameMD5(ctx context.Context, arg UserBookH
 }
 
 const userBooksByTitle = `-- name: UserBooksByTitle :many
-SELECT book_hash, title, source_title, author FROM books
-WHERE user_id = ?1 AND deleted_at IS NULL AND format = 'EPUB'
-  AND (lower(title) = lower(?2) OR lower(source_title) = lower(?2))
+SELECT b1.book_hash, b1.title, b1.source_title, b1.author, b1.updated_at FROM books b1
+WHERE b1.user_id = ?1 AND b1.deleted_at IS NULL AND b1.format = 'EPUB'
+  AND lower(b1.title) = lower(?2)
+UNION
+SELECT b2.book_hash, b2.title, b2.source_title, b2.author, b2.updated_at FROM books b2
+WHERE b2.user_id = ?1 AND b2.deleted_at IS NULL AND b2.format = 'EPUB'
+  AND b2.source_title IS NOT NULL AND lower(b2.source_title) = lower(?2)
 ORDER BY updated_at DESC
 `
 
@@ -147,6 +151,7 @@ type UserBooksByTitleRow struct {
 	Title       string
 	SourceTitle *string
 	Author      string
+	UpdatedAt   *int64
 }
 
 func (q *Queries) UserBooksByTitle(ctx context.Context, arg UserBooksByTitleParams) ([]UserBooksByTitleRow, error) {
@@ -163,6 +168,7 @@ func (q *Queries) UserBooksByTitle(ctx context.Context, arg UserBooksByTitlePara
 			&i.Title,
 			&i.SourceTitle,
 			&i.Author,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

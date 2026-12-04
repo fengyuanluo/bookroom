@@ -1,6 +1,6 @@
 // Package readest implements the Readest cloud contract (/api/sync, /api/sync/replicas, /api/storage) on top
-// of the BookRoom store. Merge rules are ported from Readest v0.12.20 `pages/api/sync.ts`; the function
-// names below match the TypeScript ones so the two can be compared side by side.
+// of the BookRoom store. Merge rules are ported from Readest v0.12.26 `pages/api/sync.ts` (including #7664,
+// #8023, #8095); the function names below match the TypeScript ones so the two can be compared side by side.
 package readest
 
 import (

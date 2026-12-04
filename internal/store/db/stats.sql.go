@@ -7,14 +7,15 @@ package db
 
 import (
 	"context"
-	"strings"
 )
 
 const deleteStatBook = `-- name: DeleteStatBook :exec
 INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
 ON CONFLICT (user_id, book_hash) DO UPDATE SET
-  title = excluded.title, authors = excluded.authors, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE stat_books.title END,
+  authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE stat_books.authors END,
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
 `
 
 type DeleteStatBookParams struct {
@@ -25,6 +26,7 @@ type DeleteStatBookParams struct {
 	Now      int64
 }
 
+// Readest v0.12.26 (#7664): deletion stamps server current time into updated_at and deleted_at.
 func (q *Queries) DeleteStatBook(ctx context.Context, arg DeleteStatBookParams) error {
 	_, err := q.db.ExecContext(ctx, deleteStatBook,
 		arg.UserID,
@@ -208,42 +210,96 @@ func (q *Queries) PullStatPagesPage(ctx context.Context, arg PullStatPagesPagePa
 	return items, nil
 }
 
-const statBookTitles = `-- name: StatBookTitles :many
-SELECT book_hash, title, authors FROM stat_books WHERE user_id = ? AND book_hash IN (/*SLICE:hashes*/?)
+const statActiveBuckets = `-- name: StatActiveBuckets :many
+SELECT DISTINCT CAST((p.start_time / 900) * 900 AS INTEGER) AS bucket
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = ?1 AND p.start_time >= 0
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+ORDER BY bucket ASC
 `
 
-type StatBookTitlesParams struct {
-	UserID string
-	Hashes []string
-}
-
-type StatBookTitlesRow struct {
-	BookHash string
-	Title    string
-	Authors  string
-}
-
-func (q *Queries) StatBookTitles(ctx context.Context, arg StatBookTitlesParams) ([]StatBookTitlesRow, error) {
-	query := statBookTitles
-	var queryParams []interface{}
-	queryParams = append(queryParams, arg.UserID)
-	if len(arg.Hashes) > 0 {
-		for _, v := range arg.Hashes {
-			queryParams = append(queryParams, v)
-		}
-		query = strings.Replace(query, "/*SLICE:hashes*/?", strings.Repeat(",?", len(arg.Hashes))[1:], 1)
-	} else {
-		query = strings.Replace(query, "/*SLICE:hashes*/?", "NULL", 1)
-	}
-	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+// Distinct 15-minute UTC buckets across all history; every modern IANA zone offset is a multiple of 15 min,
+// so all events in one bucket fall on the same local calendar day.
+func (q *Queries) StatActiveBuckets(ctx context.Context, userID string) ([]int64, error) {
+	rows, err := q.db.QueryContext(ctx, statActiveBuckets, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []StatBookTitlesRow{}
+	items := []int64{}
 	for rows.Next() {
-		var i StatBookTitlesRow
-		if err := rows.Scan(&i.BookHash, &i.Title, &i.Authors); err != nil {
+		var bucket int64
+		if err := rows.Scan(&bucket); err != nil {
+			return nil, err
+		}
+		items = append(items, bucket)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const statBooksAgg = `-- name: StatBooksAgg :many
+SELECT
+  p.book_hash,
+  CAST(COALESCE(MAX(b.title), '') AS TEXT) AS title,
+  CAST(COALESCE(MAX(b.authors), '') AS TEXT) AS authors,
+  CAST(SUM(p.duration) AS INTEGER) AS seconds,
+  CAST(COUNT(DISTINCT p.page) AS INTEGER) AS pages,
+  CAST(MAX(p.start_time + p.duration) AS INTEGER) AS last_read
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = ?1 AND p.start_time >= ?2 AND p.start_time < ?3
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+GROUP BY p.book_hash
+ORDER BY seconds DESC, last_read DESC, p.book_hash ASC
+LIMIT ?4
+`
+
+type StatBooksAggParams struct {
+	UserID string
+	FromS  int64
+	ToS    int64
+	Lim    int64
+}
+
+type StatBooksAggRow struct {
+	BookHash string
+	Title    string
+	Authors  string
+	Seconds  int64
+	Pages    int64
+	LastRead int64
+}
+
+// Per-book reading totals in [from_s, to_s), ordered by reading time descending.
+func (q *Queries) StatBooksAgg(ctx context.Context, arg StatBooksAggParams) ([]StatBooksAggRow, error) {
+	rows, err := q.db.QueryContext(ctx, statBooksAgg,
+		arg.UserID,
+		arg.FromS,
+		arg.ToS,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatBooksAggRow{}
+	for rows.Next() {
+		var i StatBooksAggRow
+		if err := rows.Scan(
+			&i.BookHash,
+			&i.Title,
+			&i.Authors,
+			&i.Seconds,
+			&i.Pages,
+			&i.LastRead,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -257,44 +313,48 @@ func (q *Queries) StatBookTitles(ctx context.Context, arg StatBookTitlesParams) 
 	return items, nil
 }
 
-const statEvents = `-- name: StatEvents :many
-SELECT p.book_hash, p.page, p.start_time, p.duration
+const statDailyAgg = `-- name: StatDailyAgg :many
+SELECT
+  CAST(((p.start_time + ?1 + 8640000000) / 86400) - 100000 AS INTEGER) AS day_num,
+  CAST(SUM(p.duration) AS INTEGER) AS seconds,
+  CAST(COUNT(DISTINCT p.book_hash || char(0) || p.page) AS INTEGER) AS pages
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
-WHERE p.user_id = ?1 AND p.start_time >= ?2 AND p.start_time < ?3
+WHERE p.user_id = ?2 AND p.start_time >= ?3 AND p.start_time < ?4
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
-ORDER BY p.start_time
+GROUP BY day_num
+ORDER BY day_num ASC
 `
 
-type StatEventsParams struct {
-	UserID string
-	FromS  int64
-	ToS    int64
+type StatDailyAggParams struct {
+	OffsetS int64
+	UserID  string
+	FromS   int64
+	ToS     int64
 }
 
-type StatEventsRow struct {
-	BookHash  string
-	Page      int64
-	StartTime int64
-	Duration  int64
+type StatDailyAggRow struct {
+	DayNum  int64
+	Seconds int64
+	Pages   int64
 }
 
-// Page events of live (not statistics-deleted) books between two epoch seconds.
-func (q *Queries) StatEvents(ctx context.Context, arg StatEventsParams) ([]StatEventsRow, error) {
-	rows, err := q.db.QueryContext(ctx, statEvents, arg.UserID, arg.FromS, arg.ToS)
+// Per-day totals within a constant-UTC-offset interval [from_s, to_s).
+func (q *Queries) StatDailyAgg(ctx context.Context, arg StatDailyAggParams) ([]StatDailyAggRow, error) {
+	rows, err := q.db.QueryContext(ctx, statDailyAgg,
+		arg.OffsetS,
+		arg.UserID,
+		arg.FromS,
+		arg.ToS,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []StatEventsRow{}
+	items := []StatDailyAggRow{}
 	for rows.Next() {
-		var i StatEventsRow
-		if err := rows.Scan(
-			&i.BookHash,
-			&i.Page,
-			&i.StartTime,
-			&i.Duration,
-		); err != nil {
+		var i StatDailyAggRow
+		if err := rows.Scan(&i.DayNum, &i.Seconds, &i.Pages); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -353,6 +413,37 @@ func (q *Queries) StatPagesAt(ctx context.Context, arg StatPagesAtParams) ([]Sta
 	return items, nil
 }
 
+const statSummaryRange = `-- name: StatSummaryRange :one
+SELECT
+  CAST(COALESCE(SUM(p.duration), 0) AS INTEGER) AS total_seconds,
+  CAST(COUNT(DISTINCT p.book_hash || char(0) || p.page) AS INTEGER) AS total_pages,
+  CAST(COUNT(DISTINCT p.book_hash) AS INTEGER) AS books_read
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = ?1 AND p.start_time >= ?2 AND p.start_time < ?3
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+`
+
+type StatSummaryRangeParams struct {
+	UserID string
+	FromS  int64
+	ToS    int64
+}
+
+type StatSummaryRangeRow struct {
+	TotalSeconds int64
+	TotalPages   int64
+	BooksRead    int64
+}
+
+// Totals for live (not statistics-deleted) page events in [from_s, to_s).
+func (q *Queries) StatSummaryRange(ctx context.Context, arg StatSummaryRangeParams) (StatSummaryRangeRow, error) {
+	row := q.db.QueryRowContext(ctx, statSummaryRange, arg.UserID, arg.FromS, arg.ToS)
+	var i StatSummaryRangeRow
+	err := row.Scan(&i.TotalSeconds, &i.TotalPages, &i.BooksRead)
+	return i, err
+}
+
 const upsertStatBook = `-- name: UpsertStatBook :exec
 INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at) VALUES (?, ?, ?, ?, ?)
 ON CONFLICT (user_id, book_hash) DO UPDATE SET
@@ -367,6 +458,7 @@ type UpsertStatBookParams struct {
 	UpdatedAt int64
 }
 
+// Readest v0.12.26 (#7664): live upsert does not overwrite deleted_at, preventing stale devices from undoing a deletion.
 func (q *Queries) UpsertStatBook(ctx context.Context, arg UpsertStatBookParams) error {
 	_, err := q.db.ExecContext(ctx, upsertStatBook,
 		arg.UserID,
@@ -382,7 +474,7 @@ const upsertStatPage = `-- name: UpsertStatPage :exec
 INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
-  duration = excluded.duration, total_pages = excluded.total_pages, ext = excluded.ext,
+  duration = excluded.duration, total_pages = excluded.total_pages, ext = COALESCE(excluded.ext, stat_pages.ext),
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
 WHERE excluded.duration > stat_pages.duration
 `
@@ -399,6 +491,7 @@ type UpsertStatPageParams struct {
 	DeletedAt  *int64
 }
 
+// Readest v0.12.26 (#8023 / migration 036): keep existing ext (reading speed) when a longer duplicate omits it.
 func (q *Queries) UpsertStatPage(ctx context.Context, arg UpsertStatPageParams) error {
 	_, err := q.db.ExecContext(ctx, upsertStatPage,
 		arg.UserID,

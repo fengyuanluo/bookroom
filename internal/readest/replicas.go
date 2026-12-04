@@ -83,20 +83,32 @@ func (e envelope) str(k string) (string, bool) {
 	return s, json.Unmarshal(raw, &s) == nil
 }
 
-// validEnvelope accepts {v, t, s} field envelopes and {c, i, s, alg, h} cipher envelopes.
+// validEnvelope accepts {v, t, s} field envelopes. Top-level string t and s are mandatory so every
+// envelope participates in mergeFields; when v is an encrypted cipher object (carries "alg"), it must
+// carry all five non-empty string fields {c, i, s, alg, h}, matching ForgetKeys.
 func validEnvelope(raw json.RawMessage) bool {
 	var e envelope
 	if json.Unmarshal(raw, &e) != nil || e == nil {
 		return false
 	}
-	if _, ok := e["v"]; ok {
-		_, t := e.str("t")
-		_, s := e.str("s")
-		return t && s
+	vRaw, ok := e["v"]
+	if !ok {
+		return false
 	}
-	for _, k := range []string{"c", "i", "s", "alg", "h"} {
-		if _, ok := e.str(k); !ok {
-			return false
+	t, tok := e.str("t")
+	s, sok := e.str("s")
+	if !tok || !sok || t == "" || s == "" {
+		return false
+	}
+	var v envelope
+	if json.Unmarshal(vRaw, &v) == nil && v != nil {
+		if _, enc := v["alg"]; enc {
+			for _, k := range []string{"c", "i", "s", "alg", "h"} {
+				val, ok := v.str(k)
+				if !ok || val == "" {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -357,6 +369,24 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 	rows, err := r.st.Q.PullReplicas(ctx, db.PullReplicasParams{UserID: userID, Kind: kind, Since: cursor})
 	if err != nil {
 		return nil, err
+	}
+	if len(rows) == pullPageSize {
+		// Complete the page to its trailing updated_at_ts so a strict `> cursor` skips nothing.
+		extra, err := r.st.Q.ReplicasAtUpdatedAt(ctx, db.ReplicasAtUpdatedAtParams{
+			UserID: userID, Kind: kind, UpdatedAtTs: rows[len(rows)-1].UpdatedAtTs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			seen[row.ReplicaID] = true
+		}
+		for _, row := range extra {
+			if !seen[row.ReplicaID] {
+				rows = append(rows, row)
+			}
+		}
 	}
 	out := make([]api.ReplicaRow, len(rows))
 	for i := range rows {

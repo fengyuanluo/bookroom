@@ -53,7 +53,8 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 	if !validDocument(in.Document) {
 		return api.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
 	}
-	if in.Progress == "" || in.Device == "" || len(in.Progress) > maxProgressLength || math.IsNaN(in.Percentage) {
+	if in.Progress == "" || in.Device == "" || len(in.Progress) > maxProgressLength ||
+		math.IsNaN(in.Percentage) || math.IsInf(in.Percentage, 0) || in.Percentage < 0 || in.Percentage > 1 {
 		return api.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidRequest, "Invalid request")
 	}
 	now := time.Now()
@@ -90,7 +91,7 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 		return err
 	}
 	stored := parsePages(cfg.Progress)
-	if stored != nil && (newLink || cfg.Xpointer == nil || *cfg.Xpointer == "") && pct < stored[0]/stored[1] {
+	if exists && cfg.DeletedAt == nil && stored != nil && (newLink || cfg.Xpointer == nil || *cfg.Xpointer == "") && pct < stored[0]/stored[1] {
 		return nil
 	}
 	total := float64(percentPages)
@@ -98,14 +99,17 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 		total = stored[1]
 	}
 	pages := []float64{math.Max(1, math.Round(pct*total)), total}
-	pagesJSON, _ := json.Marshal(pages)
+	pagesJSON, err := json.Marshal(pages)
+	if err != nil {
+		return err
+	}
 	if exists && cfg.UpdatedAt != nil && *cfg.UpdatedAt >= now {
 		return nil
 	}
 	if !exists {
 		cfg = db.BookConfig{UserID: userID, BookHash: bookHash, CreatedAt: &now}
 	}
-	cfg.Xpointer, cfg.Progress, cfg.UpdatedAt = &xp, new(string(pagesJSON)), &now
+	cfg.Xpointer, cfg.Progress, cfg.UpdatedAt, cfg.DeletedAt = &xp, new(string(pagesJSON)), &now, nil
 	if err := q.UpsertConfig(ctx, db.UpsertConfigParams{
 		UserID: cfg.UserID, BookHash: cfg.BookHash, MetaHash: cfg.MetaHash, Location: cfg.Location, Xpointer: cfg.Xpointer,
 		Progress: cfg.Progress, RsvpPosition: cfg.RsvpPosition, SearchConfig: cfg.SearchConfig, ViewSettings: cfg.ViewSettings,
@@ -159,7 +163,12 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 			}
 			first := firstAuthor(authors)
 			for _, r := range rows {
-				if len(rows) == 1 || first != "" && firstAuthor(r.Author) == first {
+				if first != "" {
+					if firstAuthor(r.Author) == first {
+						link = r.BookHash
+						break
+					}
+				} else if len(rows) == 1 {
 					link = r.BookHash
 					break
 				}

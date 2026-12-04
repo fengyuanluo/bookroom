@@ -1,11 +1,17 @@
 package readest
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
 
@@ -121,4 +127,50 @@ func TestSafeObjectKeyName(t *testing.T) {
 	for _, bad := range []string{"", "/a", "a//b", "a/../b", "a/%2e%2e/b", `a\b`, "a/./b"} {
 		assert.False(t, SafeObjectKeyName(bad), bad)
 	}
+}
+
+func TestValidEnvelopeUnifiedWithMergeAndForgetKeys(t *testing.T) {
+	// Plain field envelope {v, t, s} is accepted.
+	assert.True(t, validEnvelope(json.RawMessage(`{"v":"Oxford","t":"0000000000002-00000000-d1","s":"d1"}`)))
+	// Cipher envelope nested inside v with top-level t and s is accepted.
+	assert.True(t, validEnvelope(json.RawMessage(`{"v":{"c":"aa","i":"bb","s":"cc","alg":"AES-GCM","h":"dd"},"t":"0000000000002-00000000-d1","s":"d1"}`)))
+	// Top-level cipher without v/t is rejected (would fail mergeFields and ForgetKeys).
+	assert.False(t, validEnvelope(json.RawMessage(`{"c":"aa","i":"bb","s":"cc","alg":"AES-GCM","h":"dd"}`)))
+	// Incomplete cipher inside v is rejected.
+	assert.False(t, validEnvelope(json.RawMessage(`{"v":{"alg":"AES-GCM"},"t":"0000000000002-00000000-d1","s":"d1"}`)))
+	// Empty t or s is rejected.
+	assert.False(t, validEnvelope(json.RawMessage(`{"v":"x","t":"","s":"d1"}`)))
+	assert.False(t, validEnvelope(json.RawMessage(`{"v":"x","t":"0000000000002-00000000-d1","s":""}`)))
+}
+
+func TestPullReplicasCompletesBoundaryTies(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "rep.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	require.NoError(t, st.WQ.CreateUser(ctx, db.CreateUserParams{
+		ID: "u1", Username: "u", PasswordHash: "x", CreatedAt: now, UpdatedAt: now,
+	}))
+	const total = 1005
+	tieHLC := fmt.Sprintf("%013x-00000000-dev1", now)
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		for i := range total {
+			hlc := fmt.Sprintf("%013x-00000000-dev1", now-int64(total-i))
+			if i >= 995 {
+				hlc = tieHLC // 10 rows share the trailing HLC across the 1000-row boundary
+			}
+			if err := q.UpsertReplica(ctx, db.UpsertReplicaParams{
+				UserID: "u1", Kind: "dictionary", ReplicaID: fmt.Sprintf("r-%04d", i),
+				FieldsJsonb: `{}`, UpdatedAtTs: hlc, SchemaVersion: 1, CreatedAt: now, ModifiedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	svc := NewReplicas(st)
+	rows, err := svc.Pull(ctx, "u1", "dictionary", nil)
+	require.NoError(t, err)
+	assert.Len(t, rows, total, "rows sharing the 1000th updated_at_ts must be completed in the same page")
 }

@@ -21,7 +21,11 @@ WHERE b.user_id = ? AND b.deleted_at IS NULL AND l.filename_md5 = ?
 ORDER BY b.updated_at DESC;
 
 -- name: UserBooksByTitle :many
-SELECT book_hash, title, source_title, author FROM books
-WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND format = 'EPUB'
-  AND (lower(title) = lower(sqlc.arg(title)) OR lower(source_title) = lower(sqlc.arg(title)))
+SELECT b1.book_hash, b1.title, b1.source_title, b1.author, b1.updated_at FROM books b1
+WHERE b1.user_id = sqlc.arg(user_id) AND b1.deleted_at IS NULL AND b1.format = 'EPUB'
+  AND lower(b1.title) = lower(sqlc.arg(title))
+UNION
+SELECT b2.book_hash, b2.title, b2.source_title, b2.author, b2.updated_at FROM books b2
+WHERE b2.user_id = sqlc.arg(user_id) AND b2.deleted_at IS NULL AND b2.format = 'EPUB'
+  AND b2.source_title IS NOT NULL AND lower(b2.source_title) = lower(sqlc.arg(title))
 ORDER BY updated_at DESC;
