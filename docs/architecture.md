@@ -33,14 +33,14 @@ flowchart LR
 | 数据访问 | `internal/store` + `internal/store/db` | 连接池、事务、迁移；类型安全的查询 | 迁移与查询 SQL 手写，Go 代码 sqlc 生成 |
 | 入口 | `cmd/bookroom` | `serve`、`import`、`user`、`backup` 命令，依赖装配 | 手写 |
 
-规则：服务只返回 `apperr.Error`（带 HTTP 状态和稳定代码）或普通 error；HTTP 层决定线格式。服务之间只有 `scrape → library`、`readest → library` 两条依赖，`library.ProjectInto` 作为钩子注入 `auth`，避免循环。
+规则：服务只返回 `apperr.Error`（带 HTTP 状态和稳定代码）或普通 error；HTTP 层决定线格式。服务之间只有 `scrape → library`、`readest → library` 两条依赖。
 
 ## 服务一览
 
 | 包 | 拥有的数据 | 要点 |
 |---|---|---|
 | `auth` | `users` `refresh_tokens` `devices` | Argon2id 密码；HS256 访问令牌（默认 1 h）+ 轮换的刷新令牌（只存 SHA-256，用过即删）；设备密钥只存 `sha256(md5hex(key))`，正好对上 KOSync 发来的 `x-auth-key`；OPDS Basic 认证的口令校验结果缓存 5 分钟，改密码或吊销即清空 |
-| `library` | `library_books`，文件与封面 | partialMD5（与 KOReader 金向量一致）；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；同一哈希的并发入库串行化；投影进 Readest 书记录（ADR 0013）；元数据编辑、锁定和传播；列表、书单、标签 |
+| `library` | `library_books`，文件与封面 | partialMD5（与 KOReader 金向量一致）；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；同一哈希的并发入库串行化；按需物化用户的 Readest 书单记录（ADR 0014）；元数据编辑、锁定和传播；列表、书单、标签 |
 | `readest` | `books` `book_configs` `book_notes` `stat_*` `replicas` `replica_keys` `files` | `/api/sync` 合并规则逐函数移植自 Readest v0.12.20（`merge.go` 与 `pages/api/sync.ts` 同名对照）；存储签名 URL；副本 CRDT（移植 `crdt_merge_replica`） |
 | `kosync` | `kosync_progress` `kosync_links` | 协议逐字节兼容；EPUB XPointer 写进 Readest 的书配置，防回退规则照搬 Readest 的 CrossPoint 实现 |
 | `opds` | — | OPDS 1.2 Atom：根导航、最新、按书名、在读、书单层级、标签、OpenSearch，25 条一页 |
@@ -56,7 +56,7 @@ flowchart LR
 2. 计算 partialMD5；已在书库则直接返回（幂等）。
 3. 解析内嵌元数据；`TXT`、`MOBI` 等无内嵌元数据的格式从文件名取书名作者（规则移植自 Readest `extractTxtFilenameMetadata`）。
 4. 文件放到 `library/<哈希前两位>/<哈希>/<哈希>.<扩展名>`，封面写 `covers/`。
-5. 一个事务里：插入 `library_books`；给每个用户插入一条 Readest 书记录（CBR 除外，ADR 0012）；排队刮削任务。
+5. 一个事务里：插入 `library_books`；仅当同时提供上传用户与显式书单时为该用户插入一条 Readest 书记录（CBR 除外，ADR 0012、ADR 0014）；排队刮削任务。
 6. 唤醒刮削 worker。
 
 ### Readest 同步

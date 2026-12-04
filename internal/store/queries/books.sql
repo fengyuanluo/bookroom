@@ -49,7 +49,7 @@ WHERE user_id = sqlc.arg(user_id) AND synced_at = sqlc.arg(synced_at)
 -- name: SetBookProgressIfOlder :exec
 UPDATE books SET progress = sqlc.arg(progress), updated_at = sqlc.arg(updated_at), synced_at = sqlc.arg(synced_at)
 WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash)
-  AND (updated_at IS NULL OR updated_at < sqlc.arg(updated_at));
+  AND (updated_at IS NULL OR updated_at < sqlc.arg(updated_at) OR (updated_at = sqlc.arg(updated_at) AND progress IS NULL));
 
 -- name: PropagateLibraryMetadata :exec
 UPDATE books SET title = sqlc.arg(title), author = sqlc.arg(author), tags = sqlc.arg(tags),

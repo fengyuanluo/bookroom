@@ -29,3 +29,13 @@ SELECT b2.book_hash, b2.title, b2.source_title, b2.author, b2.updated_at FROM bo
 WHERE b2.user_id = sqlc.arg(user_id) AND b2.deleted_at IS NULL AND b2.format = 'EPUB'
   AND b2.source_title IS NOT NULL AND lower(b2.source_title) = lower(sqlc.arg(title))
 ORDER BY updated_at DESC;
+
+-- name: LibraryHashesByFilenameMD5 :many
+SELECT hash FROM library_books
+WHERE filename_md5 = ?
+ORDER BY created_at DESC;
+
+-- name: LibraryBooksByTitle :many
+SELECT hash, title, authors, updated_at FROM library_books
+WHERE format = 'EPUB' AND title = sqlc.arg(title) COLLATE NOCASE
+ORDER BY updated_at DESC;

@@ -219,7 +219,7 @@ func TestPropagatePreservesUserCoverOnNonCoverEdit(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
 	p := testutil.WriteEPUB(t, t.TempDir(), "nocov.epub", testutil.EPUB{Title: "Original", Author: "A"})
-	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid, Shelf: "Reading"})
 	require.NoError(t, err)
 
 	// User customizes cover on their Readest row while library still has no cover.
@@ -338,7 +338,7 @@ func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {
 	var hashes []string
 	for i, salt := range []string{"a", "b", "c", "d"} {
 		p := testutil.WriteEPUB(t, dir, fmt.Sprintf("%d.epub", i), testutil.EPUB{Title: "T" + salt, Author: "A", Salt: salt})
-		b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+		b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid, Shelf: "Init"})
 		require.NoError(t, err)
 		hashes = append(hashes, b.Hash)
 	}
@@ -373,37 +373,97 @@ func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {
 	assert.Equal(t, "网文/仙侠", *b3.State.Shelf)
 }
 
-func TestProjectIntoPaginated(t *testing.T) {
-	_, st, _ := openTestLib(t)
+func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
+	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
-	const total = 550
-	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
-		for i := range total {
-			format := "EPUB"
-			if i == total-1 {
-				format = "CBR" // must stay out of Readest projection
-			}
-			lb := db.LibraryBook{
-				Hash: fmt.Sprintf("%032x", i), Format: format, Size: 10, FileName: "f.epub",
-				OriginalFilename: "f.epub", FilenameMd5: fmt.Sprintf("%032x", i), Title: fmt.Sprintf("B%d", i),
-				Authors: "[]", Tags: "[]", WorkType: string(api.WorkTypeUnknown), LockedFields: "[]",
-				CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
-			}
-			if err := q.InsertLibraryBook(ctx, insertParams(&lb)); err != nil {
-				return err
-			}
-		}
-		return q.CreateUser(ctx, db.CreateUserParams{
-			ID: "u2", Username: "bob", PasswordHash: "x", CreatedAt: now, UpdatedAt: now,
-		})
+	require.NoError(t, st.WQ.CreateUser(ctx, db.CreateUserParams{
+		ID: "u2", Username: "bob", PasswordHash: "x", CreatedAt: now, UpdatedAt: now,
 	}))
-	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
-		return ProjectInto(ctx, q, "u2", now)
-	}))
-	rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+
+	dir := t.TempDir()
+	p1 := testutil.WriteEPUB(t, dir, "unshelved.epub", testutil.EPUB{Title: "Big Catalog Book", Author: "Author 1", Cover: true, Salt: "1"})
+	b1, created, err := svc.IngestFile(ctx, p1, IngestOptions{AddedBy: uid})
 	require.NoError(t, err)
-	assert.Len(t, rows, total-1)
+	assert.True(t, created)
+
+	// Under ADR 0014, ingesting without a shelf must NOT project into any user's books table.
+	u1Rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: uid, Since: 0})
+	require.NoError(t, err)
+	assert.Empty(t, u1Rows)
+	u2Rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+	require.NoError(t, err)
+	assert.Empty(t, u2Rows)
+
+	// Clearing shelf/status on an unshelved book must not materialize a blank books row.
+	empty := ""
+	_, err = svc.SetState(ctx, uid, b1.Hash, &empty, true, nil, false)
+	require.NoError(t, err)
+	u1Rows, err = st.Q.PullBooks(ctx, db.PullBooksParams{UserID: uid, Since: 0})
+	require.NoError(t, err)
+	assert.Empty(t, u1Rows)
+
+	// Ingesting with an explicit shelf creates a row only for AddedBy, not other users.
+	p2 := testutil.WriteEPUB(t, dir, "shelved.epub", testutil.EPUB{Title: "Shelved Book", Author: "Author 2", Salt: "2"})
+	b2, _, err := svc.IngestFile(ctx, p2, IngestOptions{AddedBy: uid, Shelf: "小说/科幻"})
+	require.NoError(t, err)
+	require.NotNil(t, b2.State.Shelf)
+	assert.Equal(t, "小说/科幻", *b2.State.Shelf)
+	u2Rows, err = st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+	require.NoError(t, err)
+	assert.Empty(t, u2Rows)
+
+	// Setting shelf & status materializes b1 for bob with library cover & metadata.
+	shelf := "必读"
+	status := "abandoned"
+	got, err := svc.SetState(ctx, "u2", b1.Hash, &shelf, true, &status, true)
+	require.NoError(t, err)
+	require.NotNil(t, got.State.Shelf)
+	assert.Equal(t, "必读", *got.State.Shelf)
+	require.NotNil(t, got.State.ReadingStatus)
+	assert.Equal(t, api.ReadingStatus("abandoned"), *got.State.ReadingStatus)
+
+	// Tombstone bob's books row (as Readest delete does): b1 must stay searchable in List with empty state.
+	delAt := time.Now().UnixMilli() + 50
+	existing, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: "u2", BookHash: b1.Hash})
+	require.NoError(t, err)
+	existing.DeletedAt = &delAt
+	existing.UpdatedAt = &delAt
+	existing.SyncedAt = delAt
+	require.NoError(t, st.WQ.UpsertBook(ctx, upsertParams(&existing)))
+
+	page, err := svc.List(ctx, "u2", ListQuery{Q: "Big Catalog"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Nil(t, page.Items[0].State.Shelf)
+	assert.Nil(t, page.Items[0].State.ReadingStatus)
+
+	// Clearing state on a tombstoned row stays tombstoned.
+	_, err = svc.SetState(ctx, "u2", b1.Hash, nil, true, nil, false)
+	require.NoError(t, err)
+	stillDead, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: "u2", BookHash: b1.Hash})
+	require.NoError(t, err)
+	assert.NotNil(t, stillDead.DeletedAt)
+
+	// Updating shared metadata while tombstoned, then reviving via SetState refreshes metadata and clears stale status.
+	_, err = svc.UpdateMetadata(ctx, uid, b1.Hash, api.BookMetadataPatch{Title: new("Big Catalog Book v2")})
+	require.NoError(t, err)
+	newShelf := "重读"
+	revived, err := svc.SetState(ctx, "u2", b1.Hash, &newShelf, true, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, "Big Catalog Book v2", revived.Title)
+	require.NotNil(t, revived.State.Shelf)
+	assert.Equal(t, "重读", *revived.State.Shelf)
+	assert.Nil(t, revived.State.ReadingStatus, "stale pre-delete readingStatus must be cleared on revive")
+
+	rowAfter, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: "u2", BookHash: b1.Hash})
+	require.NoError(t, err)
+	assert.Nil(t, rowAfter.DeletedAt)
+	require.NotNil(t, rowAfter.UpdatedAt)
+	assert.Greater(t, *rowAfter.UpdatedAt, delAt, "revive must outrank tombstone clock on peers")
+	assert.Equal(t, "Big Catalog Book v2", rowAfter.Title)
+	assert.NotNil(t, rowAfter.CoverHash)
 }
 
 func TestSaveMetadataPreservesOldCoverOnTxFailure(t *testing.T) {

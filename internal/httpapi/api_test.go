@@ -179,19 +179,31 @@ type pullResponse struct {
 
 func TestReadestSyncProjectionAndMerge(t *testing.T) {
 	e := newEnv(t)
-	p := testutil.WriteEPUB(t, t.TempDir(), "b.epub", testutil.EPUB{Title: "Dune", Author: "Frank Herbert"})
+	p := testutil.WriteEPUB(t, t.TempDir(), "b.epub", testutil.EPUB{Title: "Dune", Author: "Frank Herbert", Cover: true})
 	var b book
 	e.expect(e.upload(e.admin, p), 201, &b)
 
-	// A user created later sees the library book, downloadable, on the first pull.
+	// Under ADR 0014, a newly created user does NOT receive un-shelved library books on initial pull:
+	// an empty initial pull carries only Readest's deleted dummy row.
 	_, alice := e.user("alice")
 	var pull pullResponse
 	e.expect(e.call("GET", "/api/sync?since=0&type=books", alice, nil), 200, &pull)
 	require.Len(t, pull.Books, 1)
-	assert.Equal(t, b.Hash, pull.Books[0].BookHash)
-	assert.NotNil(t, pull.Books[0].UploadedAt)
+	assert.Equal(t, "00000000000000000000000000000000", pull.Books[0].BookHash)
+	assert.NotNil(t, pull.Books[0].DeletedAt)
 
-	// Pushing an older row with a fresher shelf: the shelf is grafted, the row's progress stays.
+	// Alice can still browse and search the entire shared library via /api/v1/books.
+	var catalog struct {
+		Items []book
+		Total int
+	}
+	e.expect(e.call("GET", "/api/v1/books?q=Dune", alice, nil), 200, &catalog)
+	require.Equal(t, 1, catalog.Total)
+	assert.Equal(t, b.Hash, catalog.Items[0].Hash)
+	assert.Empty(t, catalog.Items[0].State.Shelf)
+
+	// Pushing a library book from the client materializes it into alice's sync table, hydrated with
+	// authoritative uploaded_at, cover_hash, metadata and original_filename from library_books.
 	now := time.Now().UnixMilli()
 	push := map[string]any{
 		"books": []map[string]any{{"hash": b.Hash, "title": "Dune", "author": "Frank Herbert", "format": "EPUB",
@@ -202,7 +214,10 @@ func TestReadestSyncProjectionAndMerge(t *testing.T) {
 	}
 	var pushed struct {
 		Books []struct {
-			GroupName *string `json:"group_name"`
+			GroupName        *string `json:"group_name"`
+			UploadedAt       *string `json:"uploaded_at"`
+			CoverHash        *string `json:"cover_hash"`
+			OriginalFilename *string `json:"original_filename"`
 		} `json:"books"`
 		Configs []any `json:"configs"`
 		Notes   []any `json:"notes"`
@@ -210,6 +225,10 @@ func TestReadestSyncProjectionAndMerge(t *testing.T) {
 	e.expect(e.call("POST", "/api/sync", alice, push), 200, &pushed)
 	require.Len(t, pushed.Books, 1)
 	assert.Equal(t, "SF", *pushed.Books[0].GroupName)
+	assert.NotNil(t, pushed.Books[0].UploadedAt)
+	assert.NotNil(t, pushed.Books[0].CoverHash)
+	require.NotNil(t, pushed.Books[0].OriginalFilename)
+	assert.Equal(t, "b.epub", *pushed.Books[0].OriginalFilename)
 	assert.Len(t, pushed.Configs, 1)
 	assert.Len(t, pushed.Notes, 1)
 
@@ -219,6 +238,27 @@ func TestReadestSyncProjectionAndMerge(t *testing.T) {
 	require.Len(t, pull.Configs, 1)
 	assert.Equal(t, "/body/DocFragment[3]/body/p[2]/text().0", *pull.Configs[0].Xpointer)
 	require.Len(t, pull.Notes, 1)
+
+	// Removing the book from alice's Readest client tombstones her books row, but leaves the book
+	// visible and searchable in /api/v1/books so she can re-add it to a shelf later.
+	delAt := time.Now().Add(time.Second).UnixMilli()
+	e.expect(e.call("POST", "/api/sync", alice, map[string]any{
+		"books": []map[string]any{{"hash": b.Hash, "title": "Dune", "author": "Frank Herbert", "format": "EPUB",
+			"deletedAt": delAt, "updatedAt": delAt}},
+	}), 200, nil)
+	e.expect(e.call("GET", "/api/v1/books?q=Dune", alice, nil), 200, &catalog)
+	require.Equal(t, 1, catalog.Total, "deleted personal shelf book stays searchable in shared library")
+	assert.Empty(t, catalog.Items[0].State.Shelf)
+
+	// Re-adding via PUT /api/v1/books/{hash}/state revives alice's row with the new shelf.
+	var revived book
+	e.expect(e.call("PUT", "/api/v1/books/"+b.Hash+"/state", alice, map[string]any{"shelf": "Classics"}), 200, &revived)
+	assert.Equal(t, "Classics", revived.State.Shelf)
+	e.expect(e.call("GET", "/api/sync?since=0&type=books", alice, nil), 200, &pull)
+	require.Len(t, pull.Books, 1)
+	assert.Nil(t, pull.Books[0].DeletedAt)
+	require.NotNil(t, pull.Books[0].GroupName)
+	assert.Equal(t, "Classics", *pull.Books[0].GroupName)
 
 	// The admin's own library is untouched by alice's shelf.
 	e.expect(e.call("GET", "/api/v1/books/"+b.Hash, e.admin, nil), 200, &b)
@@ -233,7 +273,7 @@ func TestReadestSyncProjectionAndMerge(t *testing.T) {
 	e.expect(e.call("GET", "/api/sync?since=abc", alice, nil), 400, nil)
 	e.expect(e.call("GET", "/api/sync?since=0", "", nil), 403, nil)
 
-	// Library deletion tombstones the row for everyone.
+	// Library deletion tombstones the row for everyone who has it.
 	e.expect(e.call("DELETE", "/api/v1/books/"+b.Hash, e.admin, nil), 204, nil)
 	e.expect(e.call("GET", "/api/sync?since=0&type=books", alice, nil), 200, &pull)
 	require.Len(t, pull.Books, 1)
@@ -405,9 +445,31 @@ func TestKosyncProtocol(t *testing.T) {
 	assert.Equal(t, "Readest", got.Device)
 	assert.InDelta(t, 0.8, got.Percentage, 0.001)
 
-	// File-name checksum mode resolves through the library's original file name.
-	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{"document": md5hex("k.epub"), "progress": "12",
+	// File-name checksum mode resolves through the library's original file name even when unshelved.
+	xp2 := "/body/DocFragment[2]/body/p[1]/text().5"
+	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{"document": md5hex("k.epub"), "progress": xp2,
 		"percentage": 0.1, "device": "Kobo"}, h...), 200, nil)
+	e.expect(e.call("GET", "/kosync/syncs/progress/"+md5hex("k.epub"), "", nil, h...), 200, &got)
+	assert.Equal(t, newer, got.Progress, "filename MD5 linked to unshelved library book sees Readest newer XPointer")
+
+	// Title + author metadata resolves an unshelved library EPUB for another user too.
+	_, alice := e.user("alice")
+	var aliceDev struct {
+		Key            string
+		KosyncUsername string
+	}
+	e.expect(e.call("POST", "/api/v1/devices", alice, map[string]string{"name": "Boox"}), 201, &aliceDev)
+	ah := []string{"x-auth-user", aliceDev.KosyncUsername, "x-auth-key", md5hex(aliceDev.Key)}
+	xpAlice := "/body/DocFragment[3]/body/p[4]/text().1"
+	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{
+		"document": "00001111222233334444555566667777", "progress": xpAlice, "percentage": 0.25, "device": "Boox",
+		"metadata": map[string]any{"title": "K", "authors": "A"},
+	}, ah...), 200, nil)
+	e.expect(e.call("GET", "/api/sync?since=0&type=configs", alice, nil), 200, &pull)
+	require.Len(t, pull.Configs, 1)
+	assert.Equal(t, b.Hash, pull.Configs[0].BookHash)
+	assert.Equal(t, xpAlice, *pull.Configs[0].Xpointer)
+
 	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{"document": "bad:doc", "progress": "1", "percentage": 0.1, "device": "x"}, h...), 403, nil)
 }
 

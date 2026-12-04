@@ -14,7 +14,7 @@ import (
 
 var seedNow = time.Now().UnixMilli()
 
-// seed fills a library of n books projected into one user's Readest rows, a third of them shelved.
+// seed fills a library of n books where a third are materialized in the user's shelves (ADR 0014).
 func seed(b *testing.B, n int) (*Service, string) {
 	b.Helper()
 	dir := b.TempDir()
@@ -44,12 +44,12 @@ func seed(b *testing.B, n int) (*Service, string) {
 			if err := q.InsertLibraryBook(ctx, insertParams(&lb)); err != nil {
 				return err
 			}
-			row := projection(&lb, now)
-			row.UserID = uid
-			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
-				return err
-			}
 			if i%3 == 0 {
+				row := projection(&lb, now)
+				row.UserID = uid
+				if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+					return err
+				}
 				if _, err := setGroup(ctx, q, uid, lb.Hash, fmt.Sprintf("小说/分类%d", i%20), now); err != nil {
 					return err
 				}

@@ -103,4 +103,107 @@ func TestIndexesAndIncrementalSyncQueryPlans(t *testing.T) {
 		ORDER BY updated_at DESC`, "u1", "Dune")
 	assert.Contains(t, plan, "books_title_lower (user_id=? AND <expr>=?)", plan)
 	assert.Contains(t, plan, "books_source_title_lower (user_id=? AND <expr>=?)", plan)
+
+	// KOSync library_books fallback uses existing library_books_filename_md5 and library_books_title indexes.
+	plan = explain(`SELECT hash FROM library_books WHERE filename_md5 = ? ORDER BY created_at DESC`, "abcd")
+	assert.Contains(t, plan, "library_books_filename_md5", plan)
+	plan = explain(`SELECT hash, title, authors, updated_at FROM library_books WHERE format = 'EPUB' AND title = ? COLLATE NOCASE ORDER BY updated_at DESC`, "Dune")
+	assert.Contains(t, plan, "library_books_title", plan)
+}
+
+func TestMigration00004PrunesOnlyUntouchedProjections(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+	st, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer st.Close()
+
+	now := time.Now().UnixMilli()
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		if err := q.CreateUser(ctx, db.CreateUserParams{
+			ID: "u1", Username: "u1", PasswordHash: "x", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		addLib := func(hash string) error {
+			return q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+				Hash: hash, Format: "EPUB", Size: 1, FileName: hash + ".epub", OriginalFilename: hash + ".epub",
+				FilenameMd5: hash, Title: hash, Authors: "[]", Tags: "[]", WorkType: "unknown", LockedFields: "[]",
+				CreatedAt: now, UpdatedAt: now,
+			})
+		}
+		addBook := func(b db.UpsertBookParams) error {
+			b.UserID = "u1"
+			b.Format = "EPUB"
+			b.Title = b.BookHash
+			b.SyncedAt = now
+			return q.UpsertBook(ctx, b)
+		}
+		for _, h := range []string{"untouched", "shelved", "statused", "progressed", "configured", "noted", "statted", "tombstoned"} {
+			if err := addLib(h); err != nil {
+				return err
+			}
+		}
+		// 1. Untouched ADR 0013 auto-projection -> MUST BE DELETED.
+		if err := addBook(db.UpsertBookParams{BookHash: "untouched"}); err != nil {
+			return err
+		}
+		// 2. Shelved -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "shelved", GroupName: new("科幻"), GroupID: new("1234567")}); err != nil {
+			return err
+		}
+		// 3. Reading status set -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "statused", ReadingStatus: new("reading")}); err != nil {
+			return err
+		}
+		// 4. Progress set -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "progressed", Progress: new("[10,100]")}); err != nil {
+			return err
+		}
+		// 5. Has book_configs -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "configured"}); err != nil {
+			return err
+		}
+		if err := q.UpsertConfig(ctx, db.UpsertConfigParams{UserID: "u1", BookHash: "configured", UpdatedAt: &now}); err != nil {
+			return err
+		}
+		// 6. Has book_notes -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "noted"}); err != nil {
+			return err
+		}
+		if err := q.UpsertNote(ctx, db.UpsertNoteParams{UserID: "u1", BookHash: "noted", ID: "n1", UpdatedAt: &now}); err != nil {
+			return err
+		}
+		// 7. Has stat_books -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "statted"}); err != nil {
+			return err
+		}
+		if err := q.UpsertStatBook(ctx, db.UpsertStatBookParams{UserID: "u1", BookHash: "statted", Title: "T", Authors: "A", UpdatedAt: now}); err != nil {
+			return err
+		}
+		// 8. Tombstoned -> MUST SURVIVE.
+		if err := addBook(db.UpsertBookParams{BookHash: "tombstoned", DeletedAt: &now}); err != nil {
+			return err
+		}
+		// 9. Private user-only book not in library_books -> MUST SURVIVE.
+		return addBook(db.UpsertBookParams{BookHash: "private-only"})
+	}))
+
+	// Re-run migration 00004 SQL directly to simulate upgrading an ADR 0013 database.
+	_, err = st.W.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = 4`)
+	require.NoError(t, err)
+	require.NoError(t, st.Close())
+
+	st2, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer st2.Close()
+
+	rows, err := st2.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u1", Since: 0})
+	require.NoError(t, err)
+	hashes := make([]string, 0, len(rows))
+	for _, r := range rows {
+		hashes = append(hashes, r.BookHash)
+	}
+	assert.NotContains(t, hashes, "untouched")
+	assert.ElementsMatch(t, []string{"shelved", "statused", "progressed", "configured", "noted", "statted", "tombstoned", "private-only"}, hashes)
 }

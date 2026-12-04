@@ -11,9 +11,6 @@ SELECT * FROM users WHERE username = sqlc.arg(login) OR email = sqlc.arg(login) 
 -- name: ListUsers :many
 SELECT * FROM users ORDER BY created_at;
 
--- name: ListUserIDs :many
-SELECT id FROM users;
-
 -- name: CountUsers :one
 SELECT COUNT(*) FROM users;
 

@@ -40,7 +40,7 @@ func scanBook(sc interface{ Scan(...any) error }) (db.LibraryBook, userState, er
 	return lb, u, err
 }
 
-const userJoin = ` FROM library_books l LEFT JOIN books b ON b.user_id = ? AND b.book_hash = l.hash`
+const userJoin = ` FROM library_books l LEFT JOIN books b ON b.user_id = ? AND b.book_hash = l.hash AND b.deleted_at IS NULL`
 
 // Get returns one book with the user's state.
 func (s *Service) Get(ctx context.Context, userID, hash string) (api.Book, error) {
@@ -133,8 +133,10 @@ func (f *filter) and() string {
 	return " AND " + strings.Join(f.where, " AND ")
 }
 
-// List returns one page of books visible to the user (books they deleted in Readest are hidden). Pages are
-// keyset-paged on the sort column, so deep pages cost the same as the first.
+// List returns one page of books from the shared library with the user's active shelf/status state.
+// Removing a book from a Readest client tombstones only the user's `books` row; the book stays searchable
+// and browsable in the shared library with empty user state (ADR 0014). Pages are keyset-paged on the sort
+// column, so deep pages cost the same as the first.
 func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
 	cur, err := decodeCursor(lq.Cursor)
 	if err != nil {
@@ -197,7 +199,6 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 		dir, cmp = " DESC", "<"
 	}
 	page := filter{args: []any{userID}}
-	page.add("b.deleted_at IS NULL")
 	page.where = append(page.where, lib.where...)
 	page.args = append(page.args, lib.args...)
 	page.where = append(page.where, user.where...)
@@ -210,8 +211,12 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 		// A row-value comparison is a single range on the (sort column, hash) index.
 		page.add(fmt.Sprintf("(%s, l.hash) %s (?, ?)", key.expr, cmp), v, cur.Hash)
 	}
+	where := ""
+	if len(page.where) > 0 {
+		where = " WHERE " + strings.Join(page.where, " AND ")
+	}
 	query := `SELECT ` + libraryColumns + `, b.group_name, b.reading_status, b.progress, b.updated_at` + userJoin +
-		` WHERE ` + strings.Join(page.where, " AND ") + ` ORDER BY ` + key.expr + dir + `, l.hash` + dir + ` LIMIT ? OFFSET ?`
+		where + ` ORDER BY ` + key.expr + dir + `, l.hash` + dir + ` LIMIT ? OFFSET ?`
 	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, lq.Limit+1, cur.Offset)...)
 	if err != nil {
 		return api.BookPage{}, err
@@ -252,14 +257,15 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 }
 
 // count counts the books a listing matches without joining every library book with the user's rows where
-// it can: library filters alone count library rows minus the user's hidden ones; a shelf or status filter
-// starts from the user's rows. Only "unshelved" needs the full join (a book without a row is unshelved).
+// it can: library filters alone count library_books directly; a shelf or status filter starts from the
+// user's rows. Only "unshelved" needs the left join (a book without a live row is unshelved).
 func (s *Service) count(ctx context.Context, userID string, lib, user *filter, unshelved bool) (int, error) {
 	var n int
 	switch {
 	case unshelved:
 		args := append(append([]any{userID}, lib.args...), user.args...)
-		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*)`+userJoin+` WHERE b.deleted_at IS NULL`+lib.and()+user.and(), args...).Scan(&n)
+		conds := append(append([]string{}, lib.where...), user.where...)
+		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*)`+userJoin+` WHERE `+strings.Join(conds, " AND "), args...).Scan(&n)
 		return n, err
 	case len(user.where) > 0:
 		args := append(append([]any{userID}, user.args...), lib.args...)
@@ -267,17 +273,12 @@ func (s *Service) count(ctx context.Context, userID string, lib, user *filter, u
 			WHERE b.user_id = ? AND b.deleted_at IS NULL`+user.and()+lib.and(), args...).Scan(&n)
 		return n, err
 	}
-	var all, hidden int
 	where := ""
 	if len(lib.where) > 0 {
 		where = " WHERE " + strings.Join(lib.where, " AND ")
 	}
-	if err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books l`+where, lib.args...).Scan(&all); err != nil {
-		return 0, err
-	}
-	err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM books b JOIN library_books l ON l.hash = b.book_hash
-		WHERE b.user_id = ? AND b.deleted_at IS NOT NULL`+lib.and(), append([]any{userID}, lib.args...)...).Scan(&hidden)
-	return all - hidden, err
+	err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books l`+where, lib.args...).Scan(&n)
+	return n, err
 }
 
 func escapeLike(s string) string {
@@ -346,6 +347,9 @@ func NormalizeShelf(p string) string {
 func GroupID(path string) string { return md5Hex(path)[:7] }
 
 // SetState changes a user's shelf and/or reading status of a book with fresh Readest field clocks.
+// Under ADR 0014, setting a non-empty shelf or reading status materializes or revives the user's `books`
+// row on demand; clearing shelf/status on an absent or tombstoned row is a no-op so untouched library books
+// never bloat client sync.
 func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *string, shelfSet bool, status *string, statusSet bool) (api.Book, error) {
 	if !shelfSet && !statusSet {
 		return api.Book{}, apperr.BadRequest("nothing to update")
@@ -357,26 +361,68 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 	if !ReadestCanOpen(lb.Format) {
 		return api.Book{}, apperr.Conflict(lb.Format + " books have no shelf or reading status: Readest cannot open them")
 	}
+	wantShelf := ""
+	if shelfSet && shelf != nil {
+		wantShelf = NormalizeShelf(*shelf)
+	}
+	wantStatus := ""
+	if statusSet && status != nil {
+		wantStatus = *status
+	}
+	activating := (shelfSet && wantShelf != "") || (statusSet && wantStatus != "")
 	now := time.Now().UnixMilli()
 	err = s.st.Tx(ctx, func(q *db.Queries) error {
-		row := projection(&lb, now)
-		row.UserID = userID
-		if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+		existing, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: hash})
+		switch {
+		case store.IsNotFound(err):
+			if !activating {
+				return nil
+			}
+			row := projection(&lb, now)
+			row.UserID = userID
+			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+				return err
+			}
+		case err != nil:
 			return err
+		case existing.DeletedAt != nil:
+			if !activating {
+				return nil
+			}
+			// Revive a previously removed book with a strictly newer clock so every synced device
+			// resurrects it cleanly, refreshes library metadata/cover, and clears pre-delete shelf/status.
+			reviveAt := max(now, msPtr(existing.UpdatedAt)+1, msPtr(existing.DeletedAt)+1)
+			row := BookRow(&lb, userID, reviveAt)
+			row.MetaHash = existing.MetaHash
+			row.SourceTitle = existing.SourceTitle
+			row.Progress = existing.Progress
+			if existing.CreatedAt != nil {
+				row.CreatedAt = existing.CreatedAt
+			}
+			row.UpdatedAt = &reviveAt
+			row.DeletedAt = nil
+			row.SyncedAt = reviveAt
+			if shelfSet && wantShelf != "" {
+				row.GroupID, row.GroupName, row.GroupUpdatedAt = new(GroupID(wantShelf)), new(wantShelf), &reviveAt
+			} else if existing.GroupUpdatedAt != nil || existing.GroupName != nil {
+				row.GroupUpdatedAt = &reviveAt
+			}
+			if statusSet && wantStatus != "" {
+				row.ReadingStatus, row.ReadingStatusUpdatedAt = new(wantStatus), &reviveAt
+			} else if existing.ReadingStatusUpdatedAt != nil || existing.ReadingStatus != nil {
+				row.ReadingStatusUpdatedAt = &reviveAt
+			}
+			return q.UpsertBook(ctx, upsertParams(&row))
 		}
 		if shelfSet {
-			path := ""
-			if shelf != nil {
-				path = *shelf
-			}
-			if _, err := setGroup(ctx, q, userID, hash, path, now); err != nil {
+			if _, err := setGroup(ctx, q, userID, hash, wantShelf, now); err != nil {
 				return err
 			}
 		}
 		if statusSet {
 			var st *string
-			if status != nil && *status != "" {
-				st = status
+			if wantStatus != "" {
+				st = &wantStatus
 			}
 			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{ReadingStatus: st, Now: new(now), UserID: userID, BookHash: hash}); err != nil {
 				return err
@@ -388,6 +434,25 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 		return api.Book{}, err
 	}
 	return s.Get(ctx, userID, hash)
+}
+
+func msPtr(v *int64) int64 {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+func upsertParams(b *db.Book) db.UpsertBookParams {
+	return db.UpsertBookParams{
+		UserID: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
+		SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author, GroupID: b.GroupID,
+		GroupName: b.GroupName, GroupUpdatedAt: b.GroupUpdatedAt, Tags: b.Tags, Progress: b.Progress,
+		ReadingStatus: b.ReadingStatus, ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt, CoverHash: b.CoverHash,
+		CoverUpdatedAt: b.CoverUpdatedAt, PageCount: b.PageCount, Metadata: b.Metadata,
+		MetadataUpdatedAt: b.MetadataUpdatedAt, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, DeletedAt: b.DeletedAt,
+		UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
+	}
 }
 
 func (s *Service) setShelf(ctx context.Context, userID, hash, shelf string) error {

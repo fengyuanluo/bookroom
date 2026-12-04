@@ -143,7 +143,7 @@ func open(ctx context.Context) (*app, error) {
 	}
 	a := &app{
 		cfg: cfg, log: log, store: st, lib: lib, storage: storage,
-		auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, library.ProjectInto),
+		auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil),
 	}
 	a.scrape = scrape.New(st, lib, cfg.ScrapeInterval, log,
 		scrape.NewGoogle(cfg.GoogleBooksKey),

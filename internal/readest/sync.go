@@ -293,14 +293,44 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 			}
 			client := bookFromWire(&chunk[i], user.ID, now)
 			stored := server[client.BookHash]
+			lb := inLibrary[client.BookHash]
 			var write *db.Book
 			if stored == nil {
 				client.UpdatedAt = new(now) // an insert is stamped now (Readest does the same)
-				write = &client
+				if lb != nil {
+					// Under ADR 0014 a library book has no pre-projected row: hydrate authoritative library
+					// metadata, cover, filename, page count and uploaded_at underneath the client's shelf/status.
+					base := library.BookRow(lb, user.ID, now)
+					base.UpdatedAt = new(now - 1) // insert always lets client own the row while inheriting library fields
+					write = mergeBook(&client, &base)
+					if write.Format == "" {
+						write.Format = lb.Format
+					}
+					if write.CreatedAt == nil {
+						write.CreatedAt = base.CreatedAt
+					}
+				} else {
+					write = &client
+				}
 			} else {
 				write = mergeBook(&client, stored)
+				if write != nil && stored.DeletedAt != nil && write.DeletedAt == nil && lb != nil {
+					// Resurrecting a previously removed library book: backfill any missing library fields.
+					base := library.BookRow(lb, user.ID, now)
+					if write.CoverHash == nil && base.CoverHash != nil {
+						write.CoverHash, write.CoverUpdatedAt = base.CoverHash, base.CoverUpdatedAt
+					}
+					if write.Metadata == nil {
+						write.Metadata, write.MetadataUpdatedAt = base.Metadata, base.MetadataUpdatedAt
+					}
+					if str(write.OriginalFilename) == "" {
+						write.OriginalFilename = base.OriginalFilename
+					}
+					if write.PageCount == nil {
+						write.PageCount = base.PageCount
+					}
+				}
 			}
-			lb := inLibrary[client.BookHash]
 			if write == nil {
 				res.Books = append(res.Books, bookRow(stored))
 				continue

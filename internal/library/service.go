@@ -1,5 +1,5 @@
-// Package library owns the shared book collection: ingesting files, their metadata, covers, the per-user
-// shelf/status state, and the projection of library books into every user's Readest `books` rows.
+// Package library owns the shared book collection: ingesting files, their metadata, covers, and per-user
+// shelf/status state materialized into Readest `books` rows on demand (ADR 0014).
 package library
 
 import (
@@ -189,21 +189,12 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		if err := q.InsertLibraryBook(ctx, insertParams(&lb)); err != nil {
 			return err
 		}
-		users, err := q.ListUserIDs(ctx)
-		if err != nil {
-			return err
-		}
-		row := projection(&lb, now)
-		for _, uid := range users {
-			if uid == opts.SkipProjection || !ReadestCanOpen(lb.Format) {
-				continue
-			}
-			row.UserID = uid
+		if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection && ReadestCanOpen(lb.Format) {
+			row := projection(&lb, now)
+			row.UserID = opts.AddedBy
 			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
 				return err
 			}
-		}
-		if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection && ReadestCanOpen(lb.Format) {
 			if _, err := setGroup(ctx, q, opts.AddedBy, hash, opts.Shelf, now); err != nil {
 				return err
 			}
@@ -464,58 +455,37 @@ func (s *Service) SetCoverIfMissing(ctx context.Context, hash string, data []byt
 	return len(written) > 0, nil
 }
 
-// ProjectInto inserts every library book into a new user's Readest rows (auth.UserHook).
-// It keyset-pages library_books in batches to keep memory bounded on large libraries.
-func ProjectInto(ctx context.Context, q *db.Queries, userID string, now int64) error {
-	const pageSize = 500
-	after := ""
-	for {
-		books, err := q.ListLibraryBooksForProjection(ctx, db.ListLibraryBooksForProjectionParams{AfterHash: after, Lim: pageSize})
-		if err != nil {
-			return err
-		}
-		for i := range books {
-			b := &books[i]
-			if !ReadestCanOpen(b.Format) {
-				continue
-			}
-			lb := db.LibraryBook{
-				Hash: b.Hash, Format: b.Format, OriginalFilename: b.OriginalFilename, Title: b.Title,
-				Authors: b.Authors, Series: b.Series, SeriesIndex: b.SeriesIndex, Description: b.Description,
-				Publisher: b.Publisher, Published: b.Published, Language: b.Language, Isbn: b.Isbn,
-				Tags: b.Tags, PageCount: b.PageCount, CoverHash: b.CoverHash, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt,
-			}
-			row := projection(&lb, now)
-			row.UserID = userID
-			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
-				return err
-			}
-		}
-		if len(books) < pageSize {
-			return nil
-		}
-		after = books[len(books)-1].Hash
-	}
-}
-
 // ReadestCanOpen reports whether Readest reads the format. CBR is the only library format it cannot open
 // (no RAR support in foliate-js), so CBR books stay out of Readest libraries and have no per-user state;
 // KOReader and other OPDS readers get them from the catalog (docs/adr/0012-cbr-outside-readest.md).
 func ReadestCanOpen(format string) bool { return format != string(CBR) }
 
-// projection is the Readest books row a library book starts as in a user's library: uploaded (so Readest
-// offers the download), dated by when it entered the library.
-func projection(lb *db.LibraryBook, now int64) db.InsertBookIfAbsentParams {
-	p := db.InsertBookIfAbsentParams{
-		BookHash: lb.Hash, Format: lb.Format, Title: lb.Title, OriginalFilename: new(lb.OriginalFilename),
-		Author: strings.Join(decodeList(lb.Authors), ", "), Tags: new(lb.Tags), PageCount: lb.PageCount,
-		Metadata: new(readestMetadata(lb)), MetadataUpdatedAt: new(lb.UpdatedAt), CreatedAt: new(lb.CreatedAt),
-		UpdatedAt: new(lb.CreatedAt), UploadedAt: new(lb.CreatedAt), SyncedAt: now,
+// BookRow builds the authoritative Readest `books` row for a library book materialized into a user's
+// personal shelves or reading list (ADR 0014): marked uploaded so Readest offers on-demand download, with
+// library metadata and cover clocks aligned to library_books.updated_at.
+func BookRow(lb *db.LibraryBook, userID string, now int64) db.Book {
+	b := db.Book{
+		UserID: userID, BookHash: lb.Hash, Format: lb.Format, Title: lb.Title,
+		OriginalFilename: new(lb.OriginalFilename), Author: strings.Join(decodeList(lb.Authors), ", "),
+		Tags: new(lb.Tags), PageCount: lb.PageCount, Metadata: new(readestMetadata(lb)),
+		MetadataUpdatedAt: new(lb.UpdatedAt), CreatedAt: new(lb.CreatedAt), UpdatedAt: new(lb.CreatedAt),
+		UploadedAt: new(lb.CreatedAt), SyncedAt: now,
 	}
 	if lb.CoverHash != "" {
-		p.CoverHash, p.CoverUpdatedAt = new(lb.CoverHash), new(lb.UpdatedAt)
+		b.CoverHash, b.CoverUpdatedAt = new(lb.CoverHash), new(lb.UpdatedAt)
 	}
-	return p
+	return b
+}
+
+// projection is the InsertBookIfAbsentParams form of BookRow.
+func projection(lb *db.LibraryBook, now int64) db.InsertBookIfAbsentParams {
+	b := BookRow(lb, "", now)
+	return db.InsertBookIfAbsentParams{
+		BookHash: b.BookHash, Format: b.Format, Title: b.Title, OriginalFilename: b.OriginalFilename,
+		Author: b.Author, Tags: b.Tags, CoverHash: b.CoverHash, CoverUpdatedAt: b.CoverUpdatedAt,
+		PageCount: b.PageCount, Metadata: b.Metadata, MetadataUpdatedAt: b.MetadataUpdatedAt,
+		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
+	}
 }
 
 // readestMetadata renders the library fields as Readest's BookMetadata JSON.

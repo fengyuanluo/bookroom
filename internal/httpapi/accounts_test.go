@@ -144,7 +144,7 @@ func TestReadestCoverUploadIsAdopted(t *testing.T) {
 	e := newEnv(t)
 	p := testutil.WriteEPUB(t, t.TempDir(), "nocover.epub", testutil.EPUB{Title: "No Cover", Author: "A"})
 	var b book
-	e.expect(e.upload(e.admin, p), 201, &b)
+	e.expect(e.upload(e.admin, p, "shelf", "Reading"), 201, &b)
 	assert.False(t, b.HasCover)
 	png := testutil.PNG(t)
 	var up struct {

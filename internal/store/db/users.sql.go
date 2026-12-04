@@ -253,33 +253,6 @@ func (q *Queries) ListDevices(ctx context.Context, userID string) ([]Device, err
 	return items, nil
 }
 
-const listUserIDs = `-- name: ListUserIDs :many
-SELECT id FROM users
-`
-
-func (q *Queries) ListUserIDs(ctx context.Context) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listUserIDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []string{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		items = append(items, id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listUsers = `-- name: ListUsers :many
 SELECT id, username, email, password_hash, is_admin, created_at, updated_at FROM users ORDER BY created_at
 `

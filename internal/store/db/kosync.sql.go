@@ -49,6 +49,76 @@ func (q *Queries) GetKosyncProgress(ctx context.Context, arg GetKosyncProgressPa
 	return i, err
 }
 
+const libraryBooksByTitle = `-- name: LibraryBooksByTitle :many
+SELECT hash, title, authors, updated_at FROM library_books
+WHERE format = 'EPUB' AND title = ?1 COLLATE NOCASE
+ORDER BY updated_at DESC
+`
+
+type LibraryBooksByTitleRow struct {
+	Hash      string
+	Title     string
+	Authors   string
+	UpdatedAt int64
+}
+
+func (q *Queries) LibraryBooksByTitle(ctx context.Context, title string) ([]LibraryBooksByTitleRow, error) {
+	rows, err := q.db.QueryContext(ctx, libraryBooksByTitle, title)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LibraryBooksByTitleRow{}
+	for rows.Next() {
+		var i LibraryBooksByTitleRow
+		if err := rows.Scan(
+			&i.Hash,
+			&i.Title,
+			&i.Authors,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const libraryHashesByFilenameMD5 = `-- name: LibraryHashesByFilenameMD5 :many
+SELECT hash FROM library_books
+WHERE filename_md5 = ?
+ORDER BY created_at DESC
+`
+
+func (q *Queries) LibraryHashesByFilenameMD5(ctx context.Context, filenameMd5 string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, libraryHashesByFilenameMD5, filenameMd5)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		items = append(items, hash)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const saveKosyncLink = `-- name: SaveKosyncLink :exec
 INSERT INTO kosync_links (user_id, document, book_hash) VALUES (?, ?, ?)
 ON CONFLICT (user_id, document) DO NOTHING

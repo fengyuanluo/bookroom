@@ -300,7 +300,8 @@ paths:
       summary: List and search the library
       description: |
         `q` matches title, authors and series with a substring match (works for one- and two-character Chinese
-        queries). Filters combine with AND. Books the current user deleted in Readest are hidden.
+        queries). Filters combine with AND. Books removed from a user's Readest shelves remain searchable and
+        browsable in the shared library with an empty `state` (ADR 0014).
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Substring of title, author or series.}
         - {name: shelf, in: query, schema: {type: string}, description: 'Exact shelf path, e.g. `小说/仙侠`. Empty string selects books without a shelf.'}

@@ -801,7 +801,7 @@ func (q *Queries) SetBookGroup(ctx context.Context, arg SetBookGroupParams) (int
 const setBookProgressIfOlder = `-- name: SetBookProgressIfOlder :exec
 UPDATE books SET progress = ?1, updated_at = ?2, synced_at = ?3
 WHERE user_id = ?4 AND book_hash = ?5
-  AND (updated_at IS NULL OR updated_at < ?2)
+  AND (updated_at IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND progress IS NULL))
 `
 
 type SetBookProgressIfOlderParams struct {

@@ -147,11 +147,23 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 	} else if !store.IsNotFound(err) {
 		return "", false, err
 	}
+	if _, err := q.GetLibraryBook(ctx, document); err == nil {
+		return document, false, nil
+	} else if !store.IsNotFound(err) {
+		return "", false, err
+	}
 	link := ""
 	if hashes, err := q.UserBookHashesByFilenameMD5(ctx, db.UserBookHashesByFilenameMD5Params{UserID: userID, FilenameMd5: document}); err != nil {
 		return "", false, err
 	} else if len(hashes) > 0 {
 		link = hashes[0]
+	}
+	if link == "" {
+		if hashes, err := q.LibraryHashesByFilenameMD5(ctx, document); err != nil {
+			return "", false, err
+		} else if len(hashes) > 0 {
+			link = hashes[0]
+		}
 	}
 	if link == "" && metadata != nil {
 		title, _ := (*metadata)["title"].(string)
@@ -173,6 +185,23 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 					break
 				}
 			}
+			if link == "" {
+				libRows, err := q.LibraryBooksByTitle(ctx, title)
+				if err != nil {
+					return "", false, err
+				}
+				for _, r := range libRows {
+					if first != "" {
+						if firstLibraryAuthor(r.Authors) == first {
+							link = r.Hash
+							break
+						}
+					} else if len(libRows) == 1 {
+						link = r.Hash
+						break
+					}
+				}
+			}
 		}
 	}
 	if link == "" {
@@ -190,6 +219,14 @@ func firstAuthor(s string) string {
 	s = strings.NewReplacer(" and ", ",", " & ", ",", "、", ",").Replace(strings.ToLower(s))
 	first, _, _ := strings.Cut(s, ",")
 	return strings.TrimSpace(first)
+}
+
+func firstLibraryAuthor(authorsJSON string) string {
+	var authors []string
+	if json.Unmarshal([]byte(authorsJSON), &authors) == nil && len(authors) > 0 {
+		return firstAuthor(authors[0])
+	}
+	return firstAuthor(authorsJSON)
 }
 
 // Get returns the newest position: KOSync's own or Readest's XPointer, whichever is newer.
