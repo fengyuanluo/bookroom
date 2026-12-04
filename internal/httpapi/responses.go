@@ -12,6 +12,17 @@ import (
 	"bookroom/internal/proxy"
 )
 
+// rawJSONResponse writes pre-serialized JSON bytes without re-encoding per request.
+type rawJSONResponse []byte
+
+func (r rawJSONResponse) VisitGetOpenAPIResponse(w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(r)))
+	w.WriteHeader(http.StatusOK)
+	_, err := w.Write(r)
+	return err
+}
+
 // fileResponse serves a file with Range, conditional requests and HEAD via http.ServeContent. It satisfies
 // every generated response interface that returns file bytes.
 type fileResponse struct {

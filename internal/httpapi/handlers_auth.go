@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 
 	"bookroom/internal/api"
@@ -31,15 +30,7 @@ func (s *Server) GetHealth(ctx context.Context, _ api.GetHealthRequestObject) (a
 }
 
 func (s *Server) GetOpenAPI(context.Context, api.GetOpenAPIRequestObject) (api.GetOpenAPIResponseObject, error) {
-	b, err := s.spec.MarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	return api.GetOpenAPI200JSONResponse(m), nil
+	return rawJSONResponse(s.openapiJSON), nil
 }
 
 func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.LoginResponseObject, error) {
@@ -187,7 +178,17 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 		ExpiresAt: t.ExpiresAt.Unix(), RefreshToken: t.Refresh, User: goTrueUser(t.User)}, nil
 }
 
-func (s *Server) GotrueLogout(ctx context.Context, _ api.GotrueLogoutRequestObject) (api.GotrueLogoutResponseObject, error) {
+func (s *Server) GotrueLogout(ctx context.Context, r api.GotrueLogoutRequestObject) (api.GotrueLogoutResponseObject, error) {
+	// Access tokens are stateless JWTs not bound to individual refresh tokens, so GoTrue's scope
+	// parameter (global/local/others) is accepted for wire compatibility and always revokes every
+	// refresh token of the user; single-session revocation uses POST /api/v1/auth/logout.
+	if r.Params.Scope != nil {
+		switch *r.Params.Scope {
+		case api.Global, api.Local, api.Others:
+		default:
+			return nil, apperr.BadRequest("unsupported logout scope")
+		}
+	}
 	if err := s.Auth.RevokeAll(rc(ctx), currentUser(ctx).ID); err != nil {
 		return nil, err
 	}

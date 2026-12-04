@@ -37,7 +37,8 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 |---|---|---|
 | `ADDR` | `:8080` | 监听地址 |
 | `DATA_DIR` | `./data` | 数据目录，自动创建 |
-| `PUBLIC_URL` | 空 | 外部访问地址，用于签名下载链接和 OPDS 绝对链接；为空时取请求的 Host 及 `X-Forwarded-Proto/Host` |
+| `PUBLIC_URL` | 空 | 外部访问地址，用于签名下载链接和 OPDS 绝对链接；为空时取请求的 Host（仅当配置 `TRUSTED_PROXIES` 且来源 IP 命中时采信 `X-Forwarded-Proto/Host`） |
+| `TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `127.0.0.1,10.0.0.0/8`）；未配置时不采信 `X-Forwarded-Proto/Host` |
 | `WEB_DIR` | 空 | BookRoom Reader（Readest 分叉）Web 静态导出目录（`pnpm build-web` 产出的 `out/`）；设置后在 `/` 提供，无扩展名的未知路径回退到 `index.html`，带扩展名的缺失文件返回 404。所有文件带 `Cross-Origin-Opener-Policy: same-origin` 与 `Cross-Origin-Embedder-Policy: require-corp`（书内与书库搜索依赖 SharedArrayBuffer），反向代理不能去掉这两个头 |
 | `JWT_SECRET` | 自动生成 | ≥32 字符；为空时生成并保存到 `DATA_DIR/jwt.key`。更换会让所有访问令牌和签名链接失效 |
 | `ACCESS_TTL` | `1h` | 访问令牌有效期 |
@@ -81,7 +82,7 @@ DATA_DIR/
 
 ## 反向代理
 
-签名链接、OPDS 链接需要知道外部地址：设置 `BOOKROOM_PUBLIC_URL`，或让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传大文件要放开代理的请求体上限，例如 nginx：
+签名链接、OPDS 链接需要知道外部地址：推荐直接设置 `BOOKROOM_PUBLIC_URL`，或同时配置 `BOOKROOM_TRUSTED_PROXIES`（例如 `127.0.0.1`）并让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传大文件要放开代理的请求体上限，例如 nginx：
 
 ```nginx
 server {

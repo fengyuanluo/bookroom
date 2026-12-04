@@ -590,7 +590,11 @@ func TestVocabularySync(t *testing.T) {
 		tooMany[i] = word(fmt.Sprintf("w%d", i), "none", 1)
 	}
 	e.expect(e.call("POST", "/api/sync/vocabulary", e.admin, map[string]any{"rows": tooMany}), 413, nil)
-	e.expect(e.call("GET", "/api/sync/vocabulary", "", nil), 401, nil)
+	var verr struct{ Error string }
+	e.expect(e.call("GET", "/api/sync/vocabulary", "", nil), 403, &verr)
+	assert.Equal(t, "Not authenticated", verr.Error)
+	e.expect(e.call("POST", "/api/sync/vocabulary", "", map[string]any{"rows": []any{}}), 403, &verr)
+	assert.Equal(t, "Not authenticated", verr.Error)
 }
 
 func TestProxySSRFAndPassthrough(t *testing.T) {

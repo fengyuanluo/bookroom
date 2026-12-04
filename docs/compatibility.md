@@ -4,7 +4,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 
 ## Readest 云契约
 
-基准：Readest v0.12.20（`apps/readest-app/src/pages/api/sync.ts`、`pages/api/sync/replicas.ts`、`pages/api/sync/replica-keys.ts`、`pages/api/storage/*`、`libs/replicaSyncServer.ts`、`libs/crdt.ts` 与 Supabase 迁移 `004/005/008/010/019`）。合并逻辑逐函数移植到 `internal/readest/merge.go`，函数名保持一致以便对照。
+基准：Readest v0.12.26（`apps/readest-app/src/pages/api/sync.ts`、`pages/api/sync/replicas.ts`、`pages/api/sync/replica-keys.ts`、`pages/api/storage/*`、`libs/replicaSyncServer.ts`、`libs/crdt.ts` 与 Supabase 迁移 `004/005/008/010/019/036`，含 `#7664`、`#8023`、`#8095`）。合并逻辑逐函数移植到 `internal/readest/merge.go`，函数名保持一致以便对照。
 
 | 端点 | 状态 | 说明 |
 |---|---|---|
@@ -23,8 +23,9 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 - **不计配额。** `usage` 为实际占用，`quota` 固定为 2⁵⁰。
 - **`temp`/`media` 上传** 存在用户私有区，返回 72 小时有效的签名下载地址，而不是公共 CDN。
 - **没有统计冷归档。** 所有翻页事件都在库里，响应格式不变。
-- **副本字段只校验信封。** 每个字段必须是 `{v,t,s}` 或密文信封，字段数 ≤64、总大小 ≤64 KiB、清单文件名合法；各类副本内部字段的形状不校验（由客户端负责），每用户行数上限不强制。
+- **副本字段只校验信封。** 每个字段顶层必须是 `{v,t,s}`（加密字段的 `{c,i,s,alg,h}` 密文信封位于 `v` 内），字段数 ≤64、总大小 ≤64 KiB、清单文件名合法；各类副本内部字段的形状不校验（由客户端负责），每用户行数上限不强制。
 - **鉴权失败** 与 Readest 一样返回 403 `{"error":"Not authenticated"}`（副本接口为 401 `code: AUTH`）。
+- **GoTrue 登出 `scope`**：访问令牌为无状态 JWT，未与单个刷新令牌绑定，因此 `POST /auth/v1/logout` 兼容接收 `scope=global|local|others` 但始终吊销该用户的全部刷新令牌；单会话登出请使用 `POST /api/v1/auth/logout`。
 - **未实现：** CrossPoint 设备码绑定（`/api/crosspoint/*`，改用原生 KOSync + 设备密钥）、分享链接、邮件投递、Readest Voice、翻译配额路由、支付（ADR 0009 中删除的功能）。
 - **CBR 不出现在 Readest 书库里**（ADR 0012）。
 
@@ -32,7 +33,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 
 - API 基址：`NEXT_PUBLIC_API_BASE_URL=https://书库地址`（Readest 自动加 `/api`）。
 - 登录：把 Supabase 登录换成 `POST /api/v1/auth/login`（或沿用 GoTrue 形状的 `POST /auth/v1/token?grant_type=password`），令牌放进现有的 `getAccessToken()`；用户 ID 取响应里的 `user.id`，存储键前缀是它。
-- 签名 URL 由 `BOOKROOM_PUBLIC_URL`（未设置时取请求的 Host 与 `X-Forwarded-*`）拼成，客户端必须能访问这个地址。
+- 签名 URL 由 `BOOKROOM_PUBLIC_URL`（未设置时取请求的 Host；仅在配置 `BOOKROOM_TRUSTED_PROXIES` 且来源 IP 命中时采信 `X-Forwarded-Proto`/`X-Forwarded-Host`）拼成，客户端必须能访问这个地址。
 - Web 版的跨域代理改为调用 BookRoom，并带上 `Authorization: Bearer`：
   - OPDS：`/api/opds/proxy?url=…`，上游凭据放 `auth` 参数或 `X-Upstream-Authorization` 头；`<img>` 里用 `&access_token=`。
   - KOSync / BookOrbit / Grimmory：请求体与 Readest 原路由相同。

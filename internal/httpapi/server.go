@@ -5,12 +5,16 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,8 +62,10 @@ type Deps struct {
 // Server implements api.StrictServerInterface.
 type Server struct {
 	Deps
-	spec     *openapi3.T
-	security map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
+	spec           *openapi3.T
+	openapiJSON    []byte
+	trustedProxies []netip.Prefix
+	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)
@@ -73,7 +79,21 @@ func New(d Deps) (*Server, error) {
 		return nil, err
 	}
 	spec.Servers = nil
-	s := &Server{Deps: d, spec: spec, security: map[string]openapi3.SecurityRequirements{}}
+	openapiJSON, err := spec.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	var proxies []netip.Prefix
+	if d.Cfg != nil && len(d.Cfg.TrustedProxies) > 0 {
+		proxies, err = parseTrustedProxies(d.Cfg.TrustedProxies)
+		if err != nil {
+			return nil, err
+		}
+	}
+	s := &Server{
+		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
+		security: map[string]openapi3.SecurityRequirements{},
+	}
 	for path, item := range spec.Paths.Map() {
 		ginPath := toGinPath(path)
 		for method, op := range item.Operations() {
@@ -85,6 +105,31 @@ func New(d Deps) (*Server, error) {
 		}
 	}
 	return s, nil
+}
+
+func parseTrustedProxies(list []string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, raw := range list {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			p, err := netip.ParsePrefix(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", raw, err)
+			}
+			out = append(out, p)
+			continue
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", raw, err)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
 }
 
 func toGinPath(p string) string {
@@ -312,8 +357,9 @@ func ginCtx(ctx context.Context) *gin.Context {
 	return c
 }
 
-// baseURL is the external origin for absolute links: BOOKROOM_PUBLIC_URL, else the request's scheme and host
-// (honouring X-Forwarded-Proto/Host from a reverse proxy).
+// baseURL is the external origin for absolute links: BOOKROOM_PUBLIC_URL, else the request's scheme and host.
+// X-Forwarded-Proto and X-Forwarded-Host are honored only when BOOKROOM_TRUSTED_PROXIES includes the peer IP
+// and the forwarded host is a valid hostname[:port].
 func (s *Server) baseURL(ctx context.Context) string {
 	if s.Cfg.PublicURL != "" {
 		return s.Cfg.PublicURL
@@ -326,14 +372,98 @@ func (s *Server) baseURL(ctx context.Context) string {
 	if c.Request.TLS != nil {
 		scheme = "https"
 	}
-	if p := c.GetHeader("X-Forwarded-Proto"); p == "https" || p == "http" {
-		scheme = p
-	}
 	host := c.Request.Host
-	if h := c.GetHeader("X-Forwarded-Host"); h != "" && !strings.ContainsAny(h, "/\\ ") {
-		host = h
+	if s.fromTrustedProxy(c.Request.RemoteAddr) {
+		if p := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); p == "https" || p == "http" {
+			scheme = p
+		}
+		if h := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); validForwardedHost(h) {
+			host = h
+		}
 	}
 	return scheme + "://" + host
+}
+
+func (s *Server) fromTrustedProxy(remoteAddr string) bool {
+	if len(s.trustedProxies) == 0 {
+		return false
+	}
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.trustedProxies {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+// validForwardedHost accepts a single hostname[:port], IPv4[:port], or [IPv6][:port].
+func validForwardedHost(h string) bool {
+	if h == "" || len(h) > 255 || strings.ContainsAny(h, "/\\ \t\r\n@?#,") {
+		return false
+	}
+	host := h
+	if strings.HasPrefix(h, "[") {
+		if hOnly, port, err := net.SplitHostPort(h); err == nil {
+			if !validPort(port) {
+				return false
+			}
+			host = hOnly
+		} else {
+			if !strings.HasSuffix(h, "]") {
+				return false
+			}
+			host = h[1 : len(h)-1]
+		}
+		_, err := netip.ParseAddr(host)
+		return err == nil
+	}
+	if strings.Contains(h, ":") {
+		hOnly, port, err := net.SplitHostPort(h)
+		if err != nil || !validPort(port) {
+			return false
+		}
+		host = hOnly
+	}
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validPort(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 // serveWeb serves a static Readest web build. A Next.js export writes each route as `<route>.html`
@@ -351,11 +481,10 @@ func (s *Server) serveWeb(r *gin.Engine) {
 			s.renderError(c, apperr.NotFound("no such route"))
 			return
 		}
-		for _, prefix := range []string{"/api/", "/opds", "/kosync/", "/auth/v1/"} {
-			if strings.HasPrefix(p, prefix) {
-				s.renderError(c, apperr.NotFound("no such route"))
-				return
-			}
+		if p == "/opds" || strings.HasPrefix(p, "/opds/") ||
+			strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/kosync/") || strings.HasPrefix(p, "/auth/v1/") {
+			s.renderError(c, apperr.NotFound("no such route"))
+			return
 		}
 		clean := filepath.Join(root, filepath.FromSlash(filepath.Clean("/"+p)))
 		c.Header("Cross-Origin-Opener-Policy", "same-origin")

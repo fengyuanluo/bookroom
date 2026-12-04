@@ -29,7 +29,7 @@ func familyOf(path string) family {
 	switch {
 	case strings.HasPrefix(path, "/api/sync/replica"):
 		return readestReplica
-	case path == "/api/sync" || strings.HasPrefix(path, "/api/storage"):
+	case path == "/api/sync" || path == "/api/sync/vocabulary" || strings.HasPrefix(path, "/api/storage"):
 		return readestSync
 	case strings.HasPrefix(path, "/auth/v1/"):
 		return gotrue

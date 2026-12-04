@@ -17,10 +17,11 @@ import (
 // Config is the complete runtime configuration. Every field maps to one environment variable; see
 // docs/operations.md for the table.
 type Config struct {
-	Addr      string `env:"ADDR" envDefault:":8080"`
-	DataDir   string `env:"DATA_DIR" envDefault:"./data"`
-	PublicURL string `env:"PUBLIC_URL"` // external base URL for signed links; derived from the request when empty
-	WebDir    string `env:"WEB_DIR"`    // optional static Readest web build served at /
+	Addr           string   `env:"ADDR" envDefault:":8080"`
+	DataDir        string   `env:"DATA_DIR" envDefault:"./data"`
+	PublicURL      string   `env:"PUBLIC_URL"`                       // external base URL for signed links; derived from the request when empty
+	TrustedProxies []string `env:"TRUSTED_PROXIES" envSeparator:","` // proxy IPs/CIDRs whose X-Forwarded-Proto/Host headers are trusted
+	WebDir         string   `env:"WEB_DIR"`                          // optional static Readest web build served at /
 
 	JWTSecret  string        `env:"JWT_SECRET"` // generated into DATA_DIR/jwt.key when empty
 	AccessTTL  time.Duration `env:"ACCESS_TTL" envDefault:"1h"`

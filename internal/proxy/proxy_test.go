@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -187,4 +188,57 @@ func TestNotionAllowlist(t *testing.T) {
 	assert.Equal(t, "page_size=50&start_cursor=c1", got.URL.RawQuery)
 	_, err = p.Notion(context.Background(), "GET", []string{"users", "me"}, "Bearer nope", nil, nil)
 	assert.Equal(t, http.StatusUnauthorized, status(t, err))
+}
+
+func TestProxyHardeningValidationAndHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml")
+		if r.Header.Get("Accept-Encoding") == "gzip" {
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = gz.Write([]byte(`<feed><title>A & B</title></feed>`))
+			_ = gz.Close()
+			return
+		}
+		fmt.Fprint(w, `<feed><title>A & B</title></feed>`)
+	}))
+	defer srv.Close()
+	p := New(false, []string{"127.0.0.1"})
+
+	// Invalid headers JSON returns 400.
+	_, err := p.OPDS(context.Background(), OPDSRequest{URL: srv.URL, Headers: `{bad json`})
+	assert.Equal(t, http.StatusBadRequest, status(t, err))
+
+	// Embedded credentials in OPDS URL rejected.
+	_, err = p.OPDS(context.Background(), OPDSRequest{URL: "http://user:pass@127.0.0.1:8080/opds"})
+	assert.Equal(t, http.StatusBadRequest, status(t, err))
+
+	// Custom Accept-Encoding header is stripped so net/http transparently decompresses gzip before SanitizeXML.
+	resp, err := p.OPDS(context.Background(), OPDSRequest{URL: srv.URL, Headers: `{"Accept-Encoding":"gzip","X-Test":"1"}`})
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, `<feed><title>A &amp; B</title></feed>`, string(body))
+
+	// BookOrbit reuses baseURL() rejecting userinfo, query, and fragment.
+	for _, bad := range []string{
+		"https://user:pw@bo.example.com",
+		"https://bo.example.com/?a=1",
+		"https://bo.example.com/#frag",
+	} {
+		_, err := p.BookOrbit(context.Background(), bad, "/users/auth", "GET", nil, nil)
+		assert.Equal(t, http.StatusBadRequest, status(t, err), bad)
+	}
+
+	// Hardcover wraps response in cancelBody and maps timeout to 504.
+	hc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{}}`)
+	}))
+	defer hc.Close()
+	p.HardcoverEndpoint = hc.URL
+	resp, err = p.Hardcover(context.Background(), "Bearer tok", map[string]any{"query": "{}"})
+	require.NoError(t, err)
+	_, isCancel := resp.Body.(*cancelBody)
+	assert.True(t, isCancel, "Hardcover response body must cancel timeout context on Close")
+	resp.Body.Close()
 }

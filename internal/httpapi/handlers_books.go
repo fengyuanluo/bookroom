@@ -254,7 +254,7 @@ func (s *Server) GetStatsDaily(ctx context.Context, r api.GetStatsDailyRequestOb
 }
 
 func (s *Server) GetStatsBooks(ctx context.Context, r api.GetStatsBooksRequestObject) (api.GetStatsBooksResponseObject, error) {
-	rng, err := stats.NewRange(r.Params.From, r.Params.To, nil)
+	rng, err := stats.NewRange(r.Params.From, r.Params.To, r.Params.Tz)
 	if err != nil {
 		return nil, err
 	}

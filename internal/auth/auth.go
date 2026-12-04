@@ -65,6 +65,11 @@ type Service struct {
 
 	basicMu    sync.Mutex
 	basicCache map[[32]byte]basicEntry
+
+	touchMu     sync.Mutex
+	lastTouched map[string]time.Time
+	touchClosed bool
+	touchWG     sync.WaitGroup
 }
 
 type basicEntry struct {
@@ -72,14 +77,25 @@ type basicEntry struct {
 	expires time.Time
 }
 
-const basicCacheTTL = 5 * time.Minute
+const (
+	basicCacheTTL       = 5 * time.Minute
+	deviceTouchInterval = time.Minute
+)
 
 // New builds the service. onCreate may be nil.
 func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, onCreate UserHook) *Service {
 	return &Service{
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
-		basicCache: map[[32]byte]basicEntry{},
+		basicCache: map[[32]byte]basicEntry{}, lastTouched: map[string]time.Time{},
 	}
+}
+
+// Close stops scheduling asynchronous device-touch writes and waits for any in-flight ones to finish.
+func (s *Service) Close() {
+	s.touchMu.Lock()
+	s.touchClosed = true
+	s.touchMu.Unlock()
+	s.touchWG.Wait()
 }
 
 func toUser(id, username string, email *string, admin int64, created int64) User {
@@ -117,10 +133,14 @@ func (s *Service) CreateUser(ctx context.Context, username, password, email stri
 	err = s.st.Tx(ctx, func(q *db.Queries) error {
 		if _, err := q.GetUserByLogin(ctx, username); err == nil {
 			return apperr.Conflict("username is taken")
+		} else if !store.IsNotFound(err) {
+			return err
 		}
 		if row.Email != nil {
 			if _, err := q.GetUserByLogin(ctx, email); err == nil {
 				return apperr.Conflict("email is taken")
+			} else if !store.IsNotFound(err) {
+				return err
 			}
 		}
 		if err := q.CreateUser(ctx, db.CreateUserParams{
@@ -378,6 +398,9 @@ func (s *Service) DeleteDevice(ctx context.Context, userID, id string) error {
 		return apperr.NotFound("no such device")
 	}
 	s.clearBasicCache()
+	s.touchMu.Lock()
+	delete(s.lastTouched, id)
+	s.touchMu.Unlock()
 	return nil
 }
 
@@ -390,11 +413,34 @@ func (s *Service) UserByDeviceKeyMD5(ctx context.Context, keyMD5 string) (User, 
 	if err != nil {
 		return User{}, err
 	}
-	// Last-use bookkeeping must not slow the sync path or fail it.
-	go func(id string) {
-		_ = s.st.WQ.TouchDevice(context.Background(), db.TouchDeviceParams{LastUsedAt: new(time.Now().UnixMilli()), ID: id})
-	}(row.DeviceID)
+	// Last-use bookkeeping must not slow the sync path or fail it; throttle writes per device.
+	s.touchDevice(row.DeviceID)
 	return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt), nil
+}
+
+func (s *Service) touchDevice(id string) {
+	now := time.Now()
+	s.touchMu.Lock()
+	if s.touchClosed {
+		s.touchMu.Unlock()
+		return
+	}
+	if last, ok := s.lastTouched[id]; ok && now.Sub(last) < deviceTouchInterval {
+		s.touchMu.Unlock()
+		return
+	}
+	if len(s.lastTouched) > 4096 {
+		clear(s.lastTouched)
+	}
+	s.lastTouched[id] = now
+	s.touchWG.Add(1)
+	s.touchMu.Unlock()
+	go func() {
+		defer s.touchWG.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.st.WQ.TouchDevice(ctx, db.TouchDeviceParams{LastUsedAt: new(now.UnixMilli()), ID: id})
+	}()
 }
 
 // Basic authenticates HTTP Basic credentials (OPDS): the password may be a device key or the account
@@ -463,16 +509,28 @@ func randomToken(n int) string {
 const keyAlphabet = "23456789abcdefghjkmnpqrstuvwxyz"
 
 func newDeviceKey() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic(fmt.Errorf("auth: crypto/rand: %w", err))
-	}
+	// Rejection-sample bytes < 248 (8 * 31) so every character of the 31-char alphabet is uniform.
+	const maxUniform = byte(256 - 256%len(keyAlphabet))
 	var sb strings.Builder
-	for i, c := range b {
-		if i > 0 && i%4 == 0 {
-			sb.WriteByte('-')
+	buf := make([]byte, 32)
+	written := 0
+	for written < 16 {
+		if _, err := rand.Read(buf); err != nil {
+			panic(fmt.Errorf("auth: crypto/rand: %w", err))
 		}
-		sb.WriteByte(keyAlphabet[int(c)%len(keyAlphabet)])
+		for _, c := range buf {
+			if c >= maxUniform {
+				continue
+			}
+			if written > 0 && written%4 == 0 {
+				sb.WriteByte('-')
+			}
+			sb.WriteByte(keyAlphabet[int(c)%len(keyAlphabet)])
+			written++
+			if written == 16 {
+				break
+			}
+		}
 	}
 	return sb.String()
 }

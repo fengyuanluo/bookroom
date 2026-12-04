@@ -112,8 +112,8 @@ func (s *Server) StorageUploadUrl(ctx context.Context, r api.StorageUploadUrlReq
 
 // rawFileKey reproduces Readest's tolerance for unencoded '&' and '+' in fileKey (pages/api/storage/download.ts).
 func rawFileKey(rawQuery, parsed string) string {
-	i := strings.Index(rawQuery, "fileKey=")
-	if i < 0 || !strings.Contains(rawQuery, "&") {
+	i := queryParamIndex(rawQuery, "fileKey")
+	if i < 0 || !strings.Contains(rawQuery[i:], "&") {
 		return parsed
 	}
 	v := rawQuery[i+len("fileKey="):]
@@ -172,10 +172,11 @@ func (s *Server) StorageList(ctx context.Context, r api.StorageListRequestObject
 }
 
 func (s *Server) StorageDelete(ctx context.Context, r api.StorageDeleteRequestObject) (api.StorageDeleteResponseObject, error) {
-	if r.Params.FileKey == "" {
+	key := rawFileKey(ginCtx(ctx).Request.URL.RawQuery, r.Params.FileKey)
+	if key == "" {
 		return nil, readest.Fail(http.StatusBadRequest, "Missing or invalid fileKey")
 	}
-	if err := s.Storage.Delete(rc(ctx), currentUser(ctx), r.Params.FileKey); err != nil {
+	if err := s.Storage.Delete(rc(ctx), currentUser(ctx), key); err != nil {
 		return nil, err
 	}
 	return api.StorageDelete200JSONResponse{Message: "File deleted successfully"}, nil

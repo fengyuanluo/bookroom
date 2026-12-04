@@ -179,7 +179,7 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 		return nil, Fail(http.StatusBadRequest, "Missing URL parameter. Usage: /api/opds/proxy?url=YOUR_OPDS_URL")
 	}
 	start, err := url.Parse(r.URL)
-	if err != nil || start.Host == "" {
+	if err != nil || start.Host == "" || start.User != nil {
 		return nil, Fail(http.StatusBadRequest, "Invalid URL format")
 	}
 	header := http.Header{}
@@ -187,10 +187,12 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 	header.Set("Accept", "application/atom+xml, application/xml, text/xml, application/json, */*")
 	custom := map[string]string{}
 	if r.Headers != "" {
-		_ = json.Unmarshal([]byte(r.Headers), &custom)
+		if err := json.Unmarshal([]byte(r.Headers), &custom); err != nil {
+			return nil, Fail(http.StatusBadRequest, "Invalid headers JSON")
+		}
 	}
 	for k, v := range custom {
-		if k = http.CanonicalHeaderKey(strings.TrimSpace(k)); k != "" && !strings.ContainsAny(k+v, "\r\n") {
+		if k = http.CanonicalHeaderKey(strings.TrimSpace(k)); k != "" && k != "Accept-Encoding" && !strings.ContainsAny(k+v, "\r\n") {
 			header.Set(k, v)
 		}
 	}
@@ -220,7 +222,7 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 			return nil, Fail(http.StatusBadRequest, "Too many redirects")
 		}
 		next, err := current.Parse(loc)
-		if err != nil {
+		if err != nil || next.User != nil {
 			cancel()
 			return nil, Fail(http.StatusBadRequest, "Invalid redirect")
 		}
@@ -416,23 +418,27 @@ func (p *Proxy) Kosync(ctx context.Context, serverURL, endpoint, method string, 
 	h.Set("Accept", "application/vnd.koreader.v1+json")
 	h.Set("Content-Type", "application/json")
 	data := bodyBytes(body)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	current := &target
 	for hop := 0; ; hop++ {
 		resp, err := p.do(ctx, method, current.String(), h, data)
 		if err != nil {
+			cancel()
 			return nil, failFor(err)
 		}
 		loc := resp.Header.Get("Location")
 		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
-			return jsonResponse(resp)
+			return jsonResponse(resp, cancel)
 		}
 		resp.Body.Close()
 		next, err := current.Parse(loc)
 		if err != nil {
+			cancel()
 			return nil, Fail(http.StatusInternalServerError, "Proxy request failed", "invalid redirect")
 		}
 		upgrade := current.Scheme == "http" && next.Scheme == "https" && current.Hostname() == next.Hostname() && next.Port() == ""
 		if hop >= 5 || next.User != nil || (next.Scheme+"://"+next.Host != current.Scheme+"://"+current.Host && !upgrade) {
+			cancel()
 			return nil, Fail(http.StatusInternalServerError, "Proxy request failed", "Redirect destination is not allowed")
 		}
 		if resp.StatusCode == http.StatusSeeOther || (resp.StatusCode <= 302 && method == http.MethodPost) {
@@ -450,22 +456,27 @@ func (p *Proxy) BookOrbit(ctx context.Context, serverURL, endpoint, method strin
 	if !matchAny(bookorbitEndpoints, endpoint) {
 		return nil, Fail(http.StatusBadRequest, "Invalid endpoint")
 	}
-	base, err := url.Parse(serverURL)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return nil, Fail(http.StatusBadRequest, "Invalid serverUrl")
+	base, err := baseURL(serverURL)
+	if err != nil {
+		return nil, err
 	}
+	target := *base
+	target.Path = strings.TrimRight(base.Path, "/") + "/api/v1/koreader" + endpoint
 	h := headerFrom(headers)
 	h.Set("Accept", "application/json")
 	h.Set("Content-Type", "application/json")
-	resp, err := p.do(ctx, method, strings.TrimRight(serverURL, "/")+"/api/v1/koreader"+endpoint, h, bodyBytes(body))
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	resp, err := p.do(ctx, method, target.String(), h, bodyBytes(body))
 	if err != nil {
+		cancel()
 		return nil, failFor(err)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		resp.Body.Close()
+		cancel()
 		return nil, Fail(http.StatusInternalServerError, "Proxy request failed", fmt.Sprintf("Redirects are not followed (status %d)", resp.StatusCode))
 	}
-	return jsonResponse(resp)
+	return jsonResponse(resp, cancel)
 }
 
 // Grimmory forwards an allow-listed Grimmory API call with a raw string body.
@@ -490,12 +501,15 @@ func (p *Proxy) Grimmory(ctx context.Context, serverURL, path, method string, he
 	if body != nil {
 		data = []byte(*body)
 	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	resp, err := p.do(ctx, method, base.Scheme+"://"+base.Host+strings.TrimRight(base.Path, "/")+path, headerFrom(headers), data)
 	if err != nil {
+		cancel()
 		return nil, failFor(err)
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		resp.Body.Close()
+		cancel()
 		return nil, Fail(http.StatusInternalServerError, "Proxy request failed", fmt.Sprintf("Redirects are not followed (status %d)", resp.StatusCode))
 	}
 	h := http.Header{}
@@ -504,18 +518,18 @@ func (p *Proxy) Grimmory(ctx context.Context, serverURL, path, method string, he
 			h.Set(k, v)
 		}
 	}
-	return &Response{Status: resp.StatusCode, Header: h, Body: resp.Body}, nil
+	return &Response{Status: resp.StatusCode, Header: h, Body: &cancelBody{resp.Body, cancel}}, nil
 }
 
 // jsonResponse passes a JSON (or text) body through with its status.
-func jsonResponse(resp *http.Response) (*Response, error) {
+func jsonResponse(resp *http.Response, cancel context.CancelFunc) (*Response, error) {
 	h := http.Header{}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "application/json"
 	}
 	h.Set("Content-Type", ct)
-	return &Response{Status: resp.StatusCode, Header: h, Body: resp.Body}, nil
+	return &Response{Status: resp.StatusCode, Header: h, Body: &cancelBody{resp.Body, cancel}}, nil
 }
 
 // ── Hardcover ──
@@ -529,13 +543,19 @@ func (p *Proxy) Hardcover(ctx context.Context, token string, body map[string]any
 	}
 	data, _ := json.Marshal(body)
 	h := http.Header{"Content-Type": {"application/json"}, "Authorization": {token}}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.HardcoverEndpoint, bytes.NewReader(data))
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	req.Header = h
 	resp, err := p.trusted.Do(req)
 	if err != nil {
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
+		}
 		return nil, Fail(http.StatusBadGateway, "Failed to reach Hardcover API")
 	}
 	out := http.Header{"Content-Type": {"application/json"}}
@@ -544,7 +564,7 @@ func (p *Proxy) Hardcover(ctx context.Context, token string, body map[string]any
 			out.Set(k, v)
 		}
 	}
-	return &Response{Status: resp.StatusCode, Header: out, Body: resp.Body}, nil
+	return &Response{Status: resp.StatusCode, Header: out, Body: &cancelBody{resp.Body, cancel}}, nil
 }
 
 // ── Notion ──

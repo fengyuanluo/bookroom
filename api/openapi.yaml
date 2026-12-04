@@ -667,6 +667,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/From'
         - $ref: '#/components/parameters/To'
+        - $ref: '#/components/parameters/TZ'
         - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
       responses:
         '200':
@@ -684,9 +685,10 @@ paths:
       operationId: readestPull
       summary: Pull rows changed since a timestamp
       description: |
-        Readest v0.12.20 `GET /api/sync`. `books` page on the server-assigned `synced_at` cursor, `configs` and
-        `notes` on `updated_at`/`deleted_at`, stats on `updated_at`. With `limit` and `type=books|stats` one page is
-        returned, completed to the trailing millisecond so a strict `> cursor` never skips rows.
+        Readest v0.12.26 `GET /api/sync`. `books` page on the server-assigned `synced_at` cursor, `configs` and
+        `notes` on `updated_at`/`deleted_at`, stats on `updated_at` (with deleted `stat_books` carrying `deleted_at_ms`
+        and flagging earlier `stat_pages` events). With `limit` and `type=books|stats` one page is returned, completed
+        to the trailing millisecond so a strict `> cursor` never skips rows.
       parameters:
         - {name: since, in: query, required: true, schema: {type: string}, description: Epoch milliseconds.}
         - {name: type, in: query, schema: {type: string, enum: [books, configs, notes, stats]}}
@@ -822,7 +824,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/VocabularyPullResponse'}
         '400': {$ref: '#/components/responses/ReadestError'}
-        '401': {$ref: '#/components/responses/ReadestError'}
+        '403': {$ref: '#/components/responses/ReadestError'}
     post:
       tags: [readest-sync]
       operationId: readestPushVocabulary
@@ -842,7 +844,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/VocabularyPushResponse'}
         '400': {$ref: '#/components/responses/ReadestError'}
-        '401': {$ref: '#/components/responses/ReadestError'}
+        '403': {$ref: '#/components/responses/ReadestError'}
         '413': {$ref: '#/components/responses/ReadestError'}
 
   # ───────────────────────── Readest storage ─────────────────────────
@@ -1006,10 +1008,19 @@ paths:
       tags: [gotrue]
       operationId: gotrueLogout
       summary: Revoke every refresh token of the user
+      description: |
+        GoTrue-compatible logout. BookRoom access tokens are stateless JWTs not bound to individual refresh tokens,
+        so `scope` (`global`, `local`, `others`) is accepted for wire compatibility and every call revokes all
+        refresh tokens of the user (existing access tokens remain valid until they expire). To revoke a single
+        refresh token, use `POST /api/v1/auth/logout`.
       parameters:
-        - {name: scope, in: query, schema: {type: string, enum: [global, local, others]}}
+        - name: scope
+          in: query
+          description: GoTrue logout scope accepted for wire compatibility; all values revoke every refresh token of the user.
+          schema: {type: string, enum: [global, local, others]}
       responses:
         '204': {description: Logged out.}
+        '400': {$ref: '#/components/responses/GoTrueError'}
         '401': {$ref: '#/components/responses/GoTrueError'}
   /auth/v1/user:
     get:

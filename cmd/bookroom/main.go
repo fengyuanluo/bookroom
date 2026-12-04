@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -174,10 +175,25 @@ func (a *app) serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
 	if a.cfg.ScrapeAuto {
-		go a.scrape.Run(ctx)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.scrape.Run(bgCtx)
+		}()
 	}
-	go a.housekeeping(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.housekeeping(bgCtx)
+	}()
+	defer func() {
+		bgCancel()
+		wg.Wait()
+		a.auth.Close()
+	}()
 	hs := &http.Server{Addr: a.cfg.Addr, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()

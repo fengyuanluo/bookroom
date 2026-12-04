@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,10 +84,19 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 	srv, err := httpapi.New(deps)
 	require.NoError(t, err)
 	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
 	runCtx, stop := context.WithCancel(context.Background())
-	t.Cleanup(stop)
-	go sc.Run(runCtx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sc.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		ts.Close()
+		stop()
+		wg.Wait()
+		deps.Auth.Close()
+	})
 	e := &env{t: t, srv: ts, dataDir: dir, deps: deps, scrape: sc}
 	_, err = deps.Auth.CreateUser(ctx, "admin", "adminpass", "admin@example.com", true)
 	require.NoError(t, err)

@@ -139,11 +139,23 @@ func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (a
 
 // ── proxies ──
 
+// queryParamIndex finds "key=" at the start of rawQuery or immediately after '&'.
+func queryParamIndex(rawQuery, key string) int {
+	prefix := key + "="
+	if strings.HasPrefix(rawQuery, prefix) {
+		return 0
+	}
+	if i := strings.Index(rawQuery, "&"+prefix); i >= 0 {
+		return i + 1
+	}
+	return -1
+}
+
 // opdsProxyRequest reads the query like Readest does: `url` runs up to the last &stream=, &auth= or
 // &headers=, so catalog URLs with their own unencoded query survive.
 func opdsProxyRequest(rawQuery string, p api.ProxyOpdsParams, upstreamAuth string) proxy.OPDSRequest {
 	req := proxy.OPDSRequest{URL: string(p.Url)}
-	if i := strings.Index(rawQuery, "url="); i >= 0 {
+	if i := queryParamIndex(rawQuery, "url"); i >= 0 {
 		end := len(rawQuery)
 		for _, marker := range []string{"&stream=", "&auth=", "&headers=", "&access_token="} {
 			if j := strings.LastIndex(rawQuery, marker); j > i && j < end {
