@@ -1,11 +1,13 @@
 # Static, CGO-free binary on a distroless base. Data lives in /data (mount a volume there).
-FROM golang:1.27-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/bookroom ./cmd/bookroom \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/bookroom ./cmd/bookroom \
  && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot
