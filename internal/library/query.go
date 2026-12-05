@@ -159,7 +159,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	var lib, user filter
 	if q := strings.TrimSpace(lq.Q); q != "" {
 		like := "%" + escapeLike(q) + "%"
-		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\')`, like, like, like)
+		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\' OR l.tags LIKE ? ESCAPE '\')`, like, like, like, like)
 	}
 	if lq.Tag != "" {
 		// instr on the JSON text is a cheap prefilter; json_each makes the match exact.

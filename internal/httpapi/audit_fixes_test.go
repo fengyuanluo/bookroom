@@ -393,3 +393,45 @@ func TestReplicaCipherEnvelopeAndForgetKeys(t *testing.T) {
 	assert.Contains(t, pulled.Rows[0].Fields, "plain")
 	assert.NotContains(t, pulled.Rows[0].Fields, "secret", "ForgetKeys must drop encrypted fields")
 }
+
+func TestListBooksSearchMatchesTags(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+
+	// Upload a book whose title, author, and series do not contain "修真" or "SciFi",
+	// only its tags do.
+	p1 := testutil.WriteEPUB(t, dir, "xianxia.epub", testutil.EPUB{
+		Title:    "青莲剑歌",
+		Author:   "墨白",
+		Subjects: []string{"古典修真", "SpaceOpera"},
+	})
+	p2 := testutil.WriteEPUB(t, dir, "other.epub", testutil.EPUB{
+		Title:    "百年孤独",
+		Author:   "加西亚·马尔克斯",
+		Subjects: []string{"魔幻现实主义"},
+	})
+	var b1, b2 book
+	e.expect(e.upload(e.admin, p1), 201, &b1)
+	e.expect(e.upload(e.admin, p2), 201, &b2)
+
+	var page struct {
+		Items []book
+		Total int
+	}
+	// Substring Chinese tag match.
+	e.expect(e.call("GET", "/api/v1/books?q="+url.QueryEscape("修真"), e.admin, nil), 200, &page)
+	require.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, b1.Hash, page.Items[0].Hash)
+
+	// Case-insensitive ASCII tag substring match.
+	e.expect(e.call("GET", "/api/v1/books?q=spaceopera", e.admin, nil), 200, &page)
+	require.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, b1.Hash, page.Items[0].Hash)
+
+	// Non-matching query returns 0.
+	e.expect(e.call("GET", "/api/v1/books?q="+url.QueryEscape("克苏鲁"), e.admin, nil), 200, &page)
+	assert.Equal(t, 0, page.Total)
+	assert.Empty(t, page.Items)
+}
