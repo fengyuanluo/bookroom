@@ -71,17 +71,24 @@ func ValidateBookFile(path string, format Format) error {
 	if err != nil {
 		return err
 	}
-	var buf [1024]byte
+	defer f.Close()
+	var buf [4096]byte
 	n, err := io.ReadFull(f, buf[:])
-	f.Close()
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return err
 	}
 	head := buf[:n]
-	if isBinaryFormat(format) && looksLikeHTML(head) {
+	if isBinaryFormat(format) && (looksLikeHTML(head) || looksLikeChallengeHTML(head)) {
 		return apperr.Unsupported("file appears to be HTML, not a valid " + string(format))
 	}
 	switch format {
+	case TXT:
+		if looksLikeHTML(head) || looksLikeChallengeHTML(head) {
+			return apperr.Unsupported("file appears to be HTML, not a valid TXT")
+		}
+		if isEmptyOrWhitespaceTXT(f, head) {
+			return apperr.Unsupported("TXT file is empty or whitespace-only")
+		}
 	case EPUB:
 		zr, err := zip.OpenReader(path)
 		if err != nil {
@@ -128,5 +135,34 @@ func isBinaryFormat(format Format) bool {
 
 func looksLikeHTML(head []byte) bool {
 	trimmed := strings.ToLower(strings.TrimSpace(string(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")))))
-	return strings.HasPrefix(trimmed, "<!doctype html") || strings.HasPrefix(trimmed, "<html")
+	return strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html") ||
+		strings.HasPrefix(trimmed, "<head")
+}
+
+func looksLikeChallengeHTML(head []byte) bool {
+	low := strings.ToLower(string(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf"))))
+	if strings.Contains(low, "cdn-cgi/challenge-platform") ||
+		strings.Contains(low, "cf-browser-verification") ||
+		strings.Contains(low, "cf_chl_opt") {
+		return true
+	}
+	return strings.Contains(low, "<title>") &&
+		(strings.Contains(low, "just a moment") || strings.Contains(low, "attention required"))
+}
+
+func isEmptyOrWhitespaceTXT(f *os.File, head []byte) bool {
+	if strings.TrimSpace(string(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")))) != "" {
+		return false
+	}
+	var chunk [4096]byte
+	for {
+		n, err := f.Read(chunk[:])
+		if n > 0 && strings.TrimSpace(string(chunk[:n])) != "" {
+			return false
+		}
+		if err != nil {
+			return true
+		}
+	}
 }

@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -208,7 +211,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 	if req.Headers != nil {
 		hdrs = *req.Headers
 	}
-	sfKey := req.Url + "\x00" + expectedHash
+	sfKey := req.Url + "\x00" + expectedHash + "\x00" + importAuthScope(hdrs)
 	baseCtx := rc(ctx)
 	v, err, shared := s.importGroup.Do(sfKey, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
@@ -244,16 +247,21 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		if err != nil {
 			return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
 		}
+		deferWake := req.CoverUrl != nil && *req.CoverUrl != ""
 		book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
-			AddedBy:      u.ID,
-			ExpectHash:   expectedHash,
-			SeedMetadata: seedMeta,
+			AddedBy:         u.ID,
+			ExpectHash:      expectedHash,
+			SeedMetadata:    seedMeta,
+			DeferScrapeWake: deferWake,
 		})
 		if err != nil {
 			return nil, err
 		}
-		if !book.HasCover && deref(req.CoverUrl) != "" {
+		if !book.HasCover && deferWake {
 			s.fetchAndAttachCover(sfCtx, book.Hash, req.Url, *req.CoverUrl, hdrs, created)
+		}
+		if deferWake && created {
+			s.Lib.WakeScrape()
 		}
 		return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
 	})
@@ -274,6 +282,42 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		return api.ImportBook201JSONResponse(book), nil
 	}
 	return api.ImportBook200JSONResponse(book), nil
+}
+
+func importAuthScope(hdrs map[string]string) string {
+	if len(hdrs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(hdrs))
+	for k := range hdrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	canon := make(http.Header, len(hdrs))
+	for _, k := range keys {
+		if ck := http.CanonicalHeaderKey(strings.TrimSpace(k)); ck != "" {
+			canon.Set(ck, strings.TrimSpace(hdrs[k]))
+		}
+	}
+	authKeys := [4]string{"Authorization", "Cookie", "X-Api-Key", "X-Upstream-Authorization"}
+	hasAny := false
+	for _, k := range authKeys {
+		if canon.Get(k) != "" {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return ""
+	}
+	h := sha256.New()
+	for _, k := range authKeys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(canon.Get(k)))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type upstreamStreamReader struct {

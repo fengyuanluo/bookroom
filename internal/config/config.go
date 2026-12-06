@@ -35,8 +35,9 @@ type Config struct {
 	LogLevel    string   `env:"LOG_LEVEL" envDefault:"info"`
 	LogFormat   string   `env:"LOG_FORMAT" envDefault:"text"`
 
-	ProxyAllowPrivate bool     `env:"PROXY_ALLOW_PRIVATE"`
-	ProxyTrustedHosts []string `env:"PROXY_TRUSTED_HOSTS" envSeparator:","`
+	ProxyAllowPrivate   bool          `env:"PROXY_ALLOW_PRIVATE"`
+	ProxyTrustedHosts   []string      `env:"PROXY_TRUSTED_HOSTS" envSeparator:","`
+	ImportHeaderTimeout time.Duration `env:"IMPORT_HEADER_TIMEOUT" envDefault:"120s"`
 
 	ScrapeAuto        bool          `env:"SCRAPE_AUTO" envDefault:"true"`
 	ScrapeInterval    time.Duration `env:"SCRAPE_INTERVAL" envDefault:"2s"`

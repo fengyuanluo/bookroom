@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
+	"bookroom/internal/apperr"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -552,4 +553,44 @@ func TestValidateBookFileAndEnsureUserBook(t *testing.T) {
 		_, _ = svc.EnsureUserBook(ctx, uid, b.Hash, "X", "", true)
 	}()
 	wg.Wait()
+}
+
+func TestDeferScrapeWakeAndTXTValidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "db.sqlite"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	svc, err := New(st, t.TempDir(), 10<<20, true)
+	require.NoError(t, err)
+
+	wakes := 0
+	svc.OnScrapeQueued = func() { wakes++ }
+
+	dir := t.TempDir()
+	_, created, err := svc.IngestReader(ctx, bytes.NewReader([]byte("第一章 开始")), "deferred.txt", IngestOptions{
+		DeferScrapeWake: true,
+	})
+	require.NoError(t, err)
+	require.True(t, created)
+	assert.Equal(t, 0, wakes, "DeferScrapeWake must hold wake until WakeScrape()")
+
+	svc.WakeScrape()
+	assert.Equal(t, 1, wakes)
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"empty.txt", nil},
+		{"spaces.txt", []byte(" \n\t \u3000 ")},
+		{"html.txt", []byte("\xef\xbb\xbf<!DOCTYPE html><html><body>err</body></html>")},
+		{"cf.txt", []byte("<head><title>Just a moment...</title></head><body>cf_chl_opt</body>")},
+	} {
+		p := testutil.WriteFile(t, dir, tc.name, tc.body)
+		err := ValidateBookFile(p, TXT)
+		ae, ok := apperr.As(err)
+		require.True(t, ok, tc.name)
+		assert.Equal(t, 415, ae.Status, tc.name)
+	}
 }

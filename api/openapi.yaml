@@ -399,16 +399,32 @@ paths:
               schema: {$ref: '#/components/schemas/Book'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '410':
+          description: Upstream resource is gone (`/problems/gone`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/Unsupported'}
         '422':
-          description: Upstream URL rejected by SSRF policy (`/problems/ssrf-blocked`).
+          description: Upstream URL rejected by SSRF policy (`/problems/ssrf-blocked`) or upstream rejected the request (`/problems/upstream-unprocessable`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '429':
+          description: Upstream rate limit or quota exceeded (`/problems/rate-limited`).
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
         '502':
-          description: Upstream server unreachable or returned a non-2xx status (`/problems/upstream`).
+          description: Upstream server unreachable or returned a gateway error (`/problems/upstream`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: Upstream service temporarily unavailable (`/problems/service-unavailable`).
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
@@ -1862,6 +1878,17 @@ components:
         updatedAt: {type: string, format: date-time}
         state: {$ref: '#/components/schemas/BookState'}
         source: {$ref: '#/components/schemas/BookSource'}
+        tier: {$ref: '#/components/schemas/BookTier'}
+        cached: {type: boolean}
+        sourceKind: {$ref: '#/components/schemas/BookSourceKind'}
+        quota: {$ref: '#/components/schemas/BookQuota'}
+        availableFormats:
+          type: array
+          items: {type: string}
+        chapterCount: {type: integer}
+        latestChapter: {type: string}
+        wordCount: {type: integer, format: int64}
+        verifiedPartialMd5: {type: string}
         alternates:
           type: array
           items: {$ref: '#/components/schemas/BookAlternate'}
@@ -1871,6 +1898,23 @@ components:
       properties:
         id: {type: string}
         name: {type: string}
+    BookTier:
+      type: string
+      description: Optional availability tier returned by an external search source.
+      enum: [cached, file, online]
+    BookSourceKind:
+      type: string
+      description: Optional upstream source kind returned by an external search source.
+      enum: [text, manga, file, catalog]
+    BookQuota:
+      type: object
+      description: Optional download quota metadata for an account-backed external source candidate.
+      properties:
+        cost: {type: integer}
+        remaining: {type: integer}
+        limit: {type: integer}
+        resetAt: {type: string}
+        label: {type: string}
     BookAlternate:
       type: object
       description: Optional alternate version/source candidate for a work returned by an external search source.
@@ -1889,6 +1933,17 @@ components:
         filePath: {type: string}
         coverPath: {type: string}
         directDownload: {type: boolean}
+        tier: {$ref: '#/components/schemas/BookTier'}
+        cached: {type: boolean}
+        sourceKind: {$ref: '#/components/schemas/BookSourceKind'}
+        quota: {$ref: '#/components/schemas/BookQuota'}
+        availableFormats:
+          type: array
+          items: {type: string}
+        chapterCount: {type: integer}
+        latestChapter: {type: string}
+        wordCount: {type: integer, format: int64}
+        verifiedPartialMd5: {type: string}
     ImportBookMetadata:
       type: object
       description: External metadata supplied with an import or fallback upload.

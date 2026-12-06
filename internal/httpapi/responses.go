@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -88,8 +89,37 @@ func (p passthrough) write(w http.ResponseWriter) error {
 		w.Header()[k] = vs
 	}
 	w.WriteHeader(p.Status)
-	_, err := io.Copy(w, p.Body)
-	return err
+
+	var rc *http.ResponseController
+	if p.Stream {
+		rc = http.NewResponseController(w)
+		_ = rc.Flush()
+	}
+
+	buf := make([]byte, 8*1024)
+	for {
+		n, rerr := p.Body.Read(buf)
+		if n > 0 {
+			nw, werr := w.Write(buf[:n])
+			if werr != nil {
+				return werr
+			}
+			if nw != n {
+				return io.ErrShortWrite
+			}
+			if rc != nil {
+				_ = rc.Flush()
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			// Upstream aborted or truncated after headers were sent; abort the HTTP response instead
+			// of returning cleanly and emitting a bogus EOF to the downstream client.
+			panic(http.ErrAbortHandler)
+		}
+	}
 }
 
 func (p passthrough) VisitProxyOpdsResponse(w http.ResponseWriter) error         { return p.write(w) }

@@ -23,8 +23,8 @@
 ### 1.2 搜索与详情
 
 - `GET /api/v1/books`
-  - 常用查询参数：`q`（关键词）、`limit`（建议默认 20–50，最大 200）、`cursor`（分页游标）、`format`、`sort`、`order`、`workType`、`tag`。
-  - 响应体（`200`）：
+  - 常用查询参数：`q`（关键词）、`limit`（建议默认 20–50，最大 200）、`cursor`（分页游标）、`format`、`sort`、`order`、`workType`、`tag`、`stream`（可选 `1`，用于协商流式响应）。
+  - 标准响应体（`200`，`application/json`）：
     ```json
     {
       "items": [ /* Book 对象数组 */ ],
@@ -32,8 +32,23 @@
       "nextCursor": "可选下一页游标"
     }
     ```
+  - **NDJSON 流式搜索协商（可选）**：
+    - 客户端发送 `Accept: application/x-ndjson, application/json;q=0.9` 与 `?stream=1`。未实现流式的标准 BookRoom 会忽略 `stream=1` 并正常返回 `application/json`，保持 100% 向后兼容。
+    - 支持流式的聚合源应立即（`<50ms`）刷出响应头：
+      - `Content-Type: application/x-ndjson; charset=utf-8`（代理亦兼容 `application/ndjson` 与 `text/event-stream`）
+      - `Cache-Control: no-store, no-transform`
+      - `X-Accel-Buffering: no`
+      - 省略 `Content-Length`（使用 chunked 传输）
+    - **帧类型（每行一个 UTF-8 JSON 对象，以 `\n` 分隔，严格 `camelCase`）**：
+      - `start`：`{"type":"start","protocolVersion":1,"query":"...","sourcesTotal":N,"fastPhaseMs":1000}`
+      - `batch`：`{"type":"batch","phase":"fast"|"slow","provider":"...","providerName":"...","sourcesDone":k,"sourcesTotal":N,"items":[Book,...]}` — 客户端按 `book.hash` 或 `workKey` 幂等合并更新，不重排已渲染列表。
+      - `progress`：`{"type":"progress","provider":"...","providerName":"...","sourcesDone":k,"sourcesTotal":N}`
+      - `warning`：`{"type":"warning","provider":"...","providerName":"...","code":"timeout|quota_exhausted|challenge_required|unsupported_browser_capability|session_expired|flood_wait|rate_limited|auth_required|upstream_error","message":"...","sourcesDone":k,"sourcesTotal":N}`
+      - `ping`：`{"type":"ping","ts":1733456789}` — **心跳间隔必须 `< 30s`（推荐 `12s`）**，避免慢速聚合搜索触发 BookRoom 代理 `30s` 读空闲超时或上游网关超时。
+      - `done`：`{"type":"done","sourcesDone":N,"sourcesTotal":N,"totalItems":M,"elapsedMs":T,"nextCursor":null}` — **必须发送的终止帧**；未收到 `done` 即 EOF 视为流被中断。
+      - `error`：`{"type":"error","code":"...","message":"..."}` — 响应头发出后的致命错误帧。
 - `GET /api/v1/books/{id}`
-  - `{id}` 在标准 BookRoom 中为 32 位小写十六进制 `partialMD5`；外部聚合搜索端可使用任意 `[A-Za-z0-9._-]+` 字符构成的不透明 ID。
+  - `{id}` 在标准 BookRoom 中为 32 位小写十六进制 `partialMD5`；外部聚合搜索端可使用符合 `^[A-Za-z0-9._-]+$`（不含 `.` 与 `..`）的不透明 ID，推荐新聚合端使用不含点号的 `^[A-Za-z0-9_-]{8,64}$`（如 `a_<16hex>`、`w_<16hex>`）。
   - 响应体（`200`）：单个 `Book` 对象。
 
 ### 1.3 封面与文件下载
@@ -60,21 +75,34 @@
     "name": "书源A"
   }
   ```
+- 分层候选扩展字段（均可选，不进入 `required`，同时适用于 `BookAlternate` 与主候选 `Book`）：
+  - `tier`（可选）：`"cached" | "file" | "online"`，表示候选版本在聚合端处于已缓存成品、文件直链还是在线抓取源。
+  - `cached`（可选 `boolean`）：是否已命中聚合端本地文件缓存。
+  - `sourceKind`（可选）：`"text" | "manga" | "file" | "catalog"`。
+  - `quota`（可选对象）：`{"cost": 1, "remaining": 9, "limit": 10, "resetAt": "...", "label": "每日限额"}`。
+  - `availableFormats`（可选 `string[]`）：同一在线源支持按需封装的格式列表（如 `["txt", "epub"]`）。
+  - `chapterCount`（可选 `integer`）、`latestChapter`（可选 `string`）、`wordCount`（可选 `integer` int64）。
+  - `verifiedPartialMd5`（可选 `string`）：聚合端已实算并缓存的真实 32 位 `partialMD5`（不替代不透明 `id`/`hash`）。
 - `alternates`（可选）：随搜索结果或详情一同返回的同作品候选版本数组（`BookAlternate[]`）：
   ```json
   [
     {
-      "id": "ext-1001",
+      "id": "a_0123456789abcdef",
       "sourceId": "site_b",
       "sourceName": "书源B",
-      "hash": "可选32位hex或外部ID",
+      "hash": "a_0123456789abcdef",
       "format": "EPUB",
       "size": 1234567,
       "title": "可选覆盖书名",
       "authors": ["可选覆盖作者"],
       "quality": "精校版",
-      "filePath": "/api/v1/books/ext-1001/file?source=site_b",
-      "coverPath": "/api/v1/books/ext-1001/cover?source=site_b",
+      "tier": "file",
+      "cached": false,
+      "sourceKind": "catalog",
+      "quota": {"cost": 1, "remaining": 9, "limit": 10},
+      "availableFormats": ["epub"],
+      "filePath": "/api/v1/books/a_0123456789abcdef/file?source=site_b",
+      "coverPath": "/api/v1/books/a_0123456789abcdef/cover?source=site_b",
       "directDownload": false
     }
   ]
@@ -96,7 +124,7 @@
 
 ## 3. ID、Hash 与入库对齐语义
 
-1. 外部列表或详情返回的 `Book.hash` / `BookAlternate.hash` 可以是真实 `partialMD5`，也可以是外部源的不透明标识（路径白名单允许 `[A-Za-z0-9._-]+`，禁止 `..` 与路径分隔符）。
+1. 外部列表或详情返回的 `Book.hash` / `BookAlternate.hash` 可以是真实 `partialMD5`，也可以是外部源的不透明标识（代理路径校验要求符合 `^[A-Za-z0-9._-]+$` 并禁止 `.`、`..` 与路径分隔符；新聚合端推荐统一采用 `^[A-Za-z0-9_-]{8,64}$`，避免 `:`、`/`、`%`、`.`）。
 2. 当用户把书导入主 BookRoom 书库时，主 BookRoom 服务端始终以文件内容实算的 32 位 `partialMD5` 作为权威 `Book.hash`；对于 TXT 等无内嵌元数据的格式，外部源在列表/详情中提供的 `title`、`authors`、`description`、`tags`、`series`、`seriesIndex`、`isbn`、`workType`、`webnovel` 与封面会随导入请求同步写入主书库。
 3. `filePath` 与 `coverPath` 应为相对外部源 `serverUrl` 的路径（可附带查询参数）；若需返回外部 CDN/OSS 地址，推荐由 `/api/v1/books/{id}/file` 返回 `301`/`302`/`307` 重定向。
 
@@ -106,8 +134,10 @@
 
 - **302 与流式下载**：
   - 主 BookRoom 代拉（`POST /api/v1/books/import`）和 Web 代理（`POST /api/search-source/proxy`）均最多跟随 5 跳 `301/302/303/307/308`。
+  - **代拉超时与确定性状态透传**：`POST /api/v1/books/import` 默认响应头等待超时为 `120s`（可通过 `BOOKROOM_IMPORT_HEADER_TIMEOUT` 调整），以兼容需要现场打包章节或检索网盘的外部聚合端；上游返回的确定性错误 `404`、`409`、`410`、`415`、`422`、`429`、`503`（含 `Retry-After` 头与脱敏后的 `detail`）会按原状态码以 RFC 9457 `application/problem+json` 透传给客户端，而 `502`/`504` 仅保留给传输失败、超时或上游 5xx 网关错误。
   - **注意**：跨域重定向时，代理与代拉端会自动剥离 `Authorization`、`X-Upstream-Authorization`、`Cookie` 与自定义请求头，并**拒绝带凭据的 `https -> http` 降级重定向**；请确保 CDN/OSS 下载链接要么使用预签名 URL（不依赖 `Authorization`），要么同域使用 HTTPS。
-  - 返回二进制电子书时务必设置准确的 `Content-Type`（如 `application/epub+zip`、`application/pdf`、`text/plain; charset=utf-8`）与 `Content-Disposition`；返回 `text/html` 登录页或报错页会被主服务端拒绝入库（`415`）。
+  - 返回二进制电子书或文本时务必设置准确的 `Content-Type`（代理白名单放行 `application/epub+zip`、`application/pdf`、`application/vnd.comicbook+zip`、`application/x-cbz`、`application/x-mobipocket-ebook`、`application/vnd.amazon.ebook`、`application/vnd.amazon.mobi8-ebook`、`application/x-fictionbook+xml`、`application/x-zip-compressed-fb2`、`text/plain`、`text/markdown` 及流式 `application/x-ndjson`、`application/ndjson`、`text/event-stream`）与 `Content-Disposition`；返回空文件、纯空白 TXT 或 `text/html`（含 Cloudflare 质询页）会被主服务端拒绝入库（`415`）。
+  - 代理流式透传（`application/x-ndjson` / `application/ndjson` / `text/event-stream`）会立即刷新响应头并逐块 `Flush`，若上游在响应头发出后发生非 `EOF` 读取中断（截断下载），代理将通过 `http.ErrAbortHandler` 中止连接，避免下游收到虚假的干净 `EOF`。
 - **CORS 建议（面向桌面/浏览器直连）**：
   - 若外部源希望允许浏览器客户端直接访问（不经过主服务端代理），建议配置：
     - `Access-Control-Allow-Origin`: 允许的客户端来源（或 `*`）

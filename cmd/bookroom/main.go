@@ -165,11 +165,15 @@ func (a *app) serve(ctx context.Context) error {
 	if n, _ := a.store.Q.CountUsers(ctx); n == 0 {
 		a.log.Warn("no accounts yet: run `bookroom user add -admin NAME` or set BOOKROOM_ADMIN_USER/BOOKROOM_ADMIN_PASSWORD")
 	}
+	px := proxy.New(a.cfg.ProxyAllowPrivate, a.cfg.ProxyTrustedHosts)
+	if a.cfg.ImportHeaderTimeout > 0 {
+		px.ImportHeaderTimeout = a.cfg.ImportHeaderTimeout
+	}
 	srv, err := httpapi.New(httpapi.Deps{
 		Cfg: a.cfg, Store: a.store, Auth: a.auth, Lib: a.lib, Sync: readest.NewSync(a.store), Storage: a.storage,
 		Replicas: readest.NewReplicas(a.store), Vocabulary: readest.NewVocabulary(a.store),
 		Kosync: kosync.New(a.store), OPDS: &opds.Catalog{Lib: a.lib},
-		Stats: stats.New(a.store), Scrape: a.scrape, Proxy: proxy.New(a.cfg.ProxyAllowPrivate, a.cfg.ProxyTrustedHosts),
+		Stats: stats.New(a.store), Scrape: a.scrape, Proxy: px,
 		Log: a.log, Version: version,
 	})
 	if err != nil {

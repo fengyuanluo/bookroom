@@ -50,6 +50,7 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `LOG_FORMAT` | `text` | `text` 或 `json` |
 | `PROXY_ALLOW_PRIVATE` | `false` | 允许代理访问私网地址（局域网里的 Komga、Calibre 等）；回环地址始终禁止 |
 | `PROXY_TRUSTED_HOSTS` | 空 | 逗号分隔的主机名，代理访问它们时不做 SSRF 检查 |
+| `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
 | `SCRAPE_AUTO` | `true` | 入库后自动补缺元数据 |
 | `SCRAPE_INTERVAL` | `2s` | 两个刮削任务之间的间隔 |
 | `GOOGLE_BOOKS_KEY` | 空 | Google Books API key；不配置则不启用（无 key 的日配额为 0） |

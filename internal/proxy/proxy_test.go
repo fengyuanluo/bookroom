@@ -390,3 +390,117 @@ func TestSearchSourceAndFetchHardening(t *testing.T) {
 	bResp.Body.Close()
 	assert.True(t, errors.Is(err, ErrTooLarge), "got %v", err)
 }
+
+func TestSafeMIMEAndStreamingSearchHeaders(t *testing.T) {
+	p := New(false, []string{"127.0.0.1"})
+	for _, ct := range []string{
+		"application/x-ndjson; charset=utf-8",
+		"application/ndjson",
+		"text/event-stream",
+		"application/vnd.comicbook+zip",
+		"application/x-cbz",
+		"text/markdown; charset=utf-8",
+		"application/x-mobipocket-ebook",
+		"application/vnd.amazon.ebook",
+		"application/vnd.amazon.mobi8-ebook",
+		"application/x-fictionbook+xml",
+		"application/x-zip-compressed-fb2",
+	} {
+		out := isolate(http.Header{"Content-Type": {ct}})
+		assert.Equal(t, ct, out.Get("Content-Type"), "safeMIME must preserve %s", ct)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Content-Length", "999")
+		fmt.Fprint(w, "{\"type\":\"start\"}\n")
+	}))
+	defer srv.Close()
+
+	resp, err := p.SearchSource(context.Background(), SearchSourceRequest{
+		ServerURL: srv.URL,
+		Path:      "/api/v1/books?q=test&stream=1",
+		Method:    "GET",
+	})
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.True(t, resp.Stream)
+	assert.Equal(t, "no", resp.Header.Get("X-Accel-Buffering"))
+	assert.Equal(t, "no-store, no-transform", resp.Header.Get("Cache-Control"))
+	assert.Empty(t, resp.Header.Get("Content-Length"))
+}
+
+func TestFetchBookStreamHeaderTimeoutAndStatusPropagation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow-headers.txt":
+			time.Sleep(80 * time.Millisecond)
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprint(w, "ok")
+		case "/conflict":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprintf(w, `{"detail":"job already running at http://127.0.0.1:8080/internal?tok=abc and https://cdn.example.com/x?sig=secret"}`)
+		case "/ratelimit":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "45")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"message":"daily quota exhausted"}`)
+		case "/gone":
+			w.WriteHeader(http.StatusGone)
+		case "/unavailable":
+			w.Header().Set("Retry-After", "12")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/unprocessable":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			fmt.Fprint(w, `{"detail":"archive encrypted"}`)
+		case "/gateway-500":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(false, []string{"127.0.0.1"})
+	p.ImportHeaderTimeout = 30 * time.Millisecond
+	_, err := p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + "/slow-headers.txt"})
+	assert.Equal(t, http.StatusGatewayTimeout, status(t, err))
+
+	p.ImportHeaderTimeout = 300 * time.Millisecond
+	okResp, err := p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + "/slow-headers.txt"})
+	require.NoError(t, err)
+	okResp.Body.Close()
+
+	_, err = p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + "/conflict"})
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusConflict, ae.Status)
+	assert.NotContains(t, ae.Detail, "127.0.0.1")
+	assert.NotContains(t, ae.Detail, "tok=abc")
+	assert.NotContains(t, ae.Detail, "sig=secret")
+	assert.Contains(t, ae.Detail, "https://cdn.example.com/x")
+
+	_, err = p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + "/ratelimit"})
+	ae, ok = apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusTooManyRequests, ae.Status)
+	assert.Equal(t, "45", ae.Header.Get("Retry-After"))
+	assert.Equal(t, "daily quota exhausted", ae.Detail)
+
+	for _, tc := range []struct {
+		path   string
+		status int
+		code   string
+	}{
+		{"/gone", http.StatusGone, "gone"},
+		{"/unavailable", http.StatusServiceUnavailable, "service-unavailable"},
+		{"/unprocessable", http.StatusUnprocessableEntity, "upstream-unprocessable"},
+		{"/gateway-500", http.StatusBadGateway, "upstream"},
+	} {
+		_, err := p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + tc.path})
+		ae, ok := apperr.As(err)
+		require.True(t, ok)
+		assert.Equal(t, tc.status, ae.Status, tc.path)
+		assert.Equal(t, tc.code, ae.Code, tc.path)
+	}
+}

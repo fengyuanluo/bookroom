@@ -2,9 +2,11 @@ package httpapi_test
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -293,6 +295,8 @@ func TestImportBookValidationSSRFRedirectsAndSingleflight(t *testing.T) {
 			_, _ = w.Write([]byte("not a pdf file"))
 		case "/not-found.epub":
 			w.WriteHeader(http.StatusNotFound)
+		case "/bad-gateway.epub":
+			w.WriteHeader(http.StatusInternalServerError)
 		case "/slow.txt":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("chunk1"))
@@ -334,7 +338,10 @@ func TestImportBookValidationSSRFRedirectsAndSingleflight(t *testing.T) {
 		e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + p}), 415, nil)
 	}
 
-	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/not-found.epub"}), 502, &prob)
+	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/not-found.epub"}), 404, &prob)
+	assert.Equal(t, "/problems/not-found", prob.Type)
+
+	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/bad-gateway.epub"}), 502, &prob)
 	assert.Equal(t, "/problems/upstream", prob.Type)
 
 	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/slow.txt"}), 504, &prob)
@@ -593,4 +600,157 @@ func TestProxySearchSourceAndSearchSourceReplica(t *testing.T) {
 	require.Equal(t, 1, len(repPull.Rows))
 	assert.Equal(t, "search_source", repPull.Rows[0].Kind)
 	assert.Equal(t, "src-1", repPull.Rows[0].ReplicaID)
+}
+
+func TestStreamingNDJSONFlushCBZMIMEAndTruncationAbort(t *testing.T) {
+	firstFrameRead := make(chan struct{})
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/books":
+			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"start","protocolVersion":1}` + "\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-firstFrameRead:
+			case <-time.After(3 * time.Second):
+			}
+			_, _ = w.Write([]byte(`{"type":"done","totalItems":0}` + "\n"))
+		case "/api/v1/books/cbz-1/file":
+			w.Header().Set("Content-Type", "application/vnd.comicbook+zip")
+			_, _ = w.Write([]byte("PK-cbz"))
+		case "/api/v1/books/trunc-1/file":
+			w.Header().Set("Content-Type", "application/epub+zip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("A"), 8192))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}))
+	defer ext.Close()
+
+	px := proxy.New(false, []string{"127.0.0.1"})
+	px.IdleTimeout = 60 * time.Millisecond
+	e := newEnv(t, envOptions{proxy: px})
+
+	// 1. Streaming NDJSON flushes first line immediately before upstream closes.
+	streamResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
+		"serverUrl": ext.URL,
+		"path":      "/api/v1/books?q=test&stream=1",
+		"method":    "GET",
+	})
+	defer streamResp.Body.Close()
+	require.Equal(t, 200, streamResp.StatusCode)
+	assert.Equal(t, "no", streamResp.Header.Get("X-Accel-Buffering"))
+	assert.Equal(t, "no-store, no-transform", streamResp.Header.Get("Cache-Control"))
+	assert.Empty(t, streamResp.Header.Get("Content-Length"))
+
+	br := bufio.NewReader(streamResp.Body)
+	line1, err := br.ReadString('\n')
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"start","protocolVersion":1}`, line1)
+	close(firstFrameRead)
+	line2, err := br.ReadString('\n')
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"done","totalItems":0}`, line2)
+	streamResp.Body.Close()
+
+	// 2. CBZ safeMIME preservation.
+	cbzResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
+		"serverUrl": ext.URL,
+		"path":      "/api/v1/books/cbz-1/file",
+		"method":    "GET",
+	})
+	assert.Equal(t, "application/vnd.comicbook+zip", cbzResp.Header.Get("Content-Type"))
+	assert.Equal(t, []byte("PK-cbz"), e.expect(cbzResp, 200, nil))
+
+	// 3. Truncation guard: upstream read error after WriteHeader aborts stream instead of clean EOF.
+	truncResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
+		"serverUrl": ext.URL,
+		"path":      "/api/v1/books/trunc-1/file",
+		"method":    "GET",
+	})
+	defer truncResp.Body.Close()
+	require.Equal(t, 200, truncResp.StatusCode)
+	_, readErr := io.ReadAll(truncResp.Body)
+	assert.Error(t, readErr, "truncated upstream body must abort downstream read rather than emitting clean EOF")
+}
+
+func TestImportBookErrorPropagationTXTValidationAndAuthScopedSingleflight(t *testing.T) {
+	var authHits atomic.Int32
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/conflict":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"detail":"export conflict"}`)
+		case "/rate-limited":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, `{"error":"quota exceeded"}`)
+		case "/ws.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fmt.Fprint(w, "   \r\n\t  ")
+		case "/cf.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fmt.Fprint(w, "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>/cdn-cgi/challenge-platform</body></html>")
+		case "/auth-book.txt":
+			authHits.Add(1)
+			time.Sleep(100 * time.Millisecond)
+			if r.Header.Get("Authorization") != "Bearer good" {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"detail":"wrong token"}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fmt.Fprint(w, "第一章 正文内容。")
+		}
+	}))
+	defer ext.Close()
+
+	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+
+	// 1. Non-fallback 409 & 429 propagation (with Retry-After).
+	var prob struct {
+		Type   string `json:"type"`
+		Detail string `json:"detail"`
+	}
+	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/conflict"}), 409, &prob)
+	assert.Equal(t, "/problems/conflict", prob.Type)
+	assert.Equal(t, "export conflict", prob.Detail)
+
+	rlResp := e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + "/rate-limited"})
+	assert.Equal(t, "30", rlResp.Header.Get("Retry-After"))
+	e.expect(rlResp, 429, &prob)
+	assert.Equal(t, "/problems/rate-limited", prob.Type)
+	assert.Equal(t, "quota exceeded", prob.Detail)
+
+	// 2. TXT rejects whitespace-only and Cloudflare HTML interstitials with 415.
+	for _, p := range []string{"/ws.txt", "/cf.txt"} {
+		e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + p}), 415, nil)
+	}
+
+	// 3. Auth-scoped singleflight: different auth headers do NOT coalesce.
+	var wg sync.WaitGroup
+	statuses := make([]int, 2)
+	wg.Add(2)
+	for i, hdr := range []string{"Bearer bad", "Bearer good"} {
+		go func(idx int, authHdr string) {
+			defer wg.Done()
+			r := e.call("POST", "/api/v1/books/import", e.admin, map[string]any{
+				"url":     ext.URL + "/auth-book.txt",
+				"headers": map[string]string{"Authorization": authHdr},
+			})
+			defer r.Body.Close()
+			statuses[idx] = r.StatusCode
+		}(i, hdr)
+	}
+	wg.Wait()
+	assert.Equal(t, int32(2), authHits.Load(), "different auth headers must not coalesce")
+	assert.Equal(t, []int{409, 201}, statuses)
 }

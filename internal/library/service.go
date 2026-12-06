@@ -82,6 +82,16 @@ type IngestOptions struct {
 	// (or when filling an existing coverless book if cover is unlocked).
 	SeedCover    []byte
 	SeedCoverExt string
+	// DeferScrapeWake skips waking the scrape worker at the end of ingest so callers attaching an
+	// external cover can call WakeScrape afterwards.
+	DeferScrapeWake bool
+}
+
+// WakeScrape notifies the background scrape worker when auto-scraping is enabled.
+func (s *Service) WakeScrape() {
+	if s.autoScrape && s.OnScrapeQueued != nil {
+		s.OnScrapeQueued()
+	}
 }
 
 // IngestReader spools r to disk and ingests it. created is false when the hash was already in the library.
@@ -238,8 +248,8 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		}
 		return api.Book{}, false, err
 	}
-	if s.autoScrape && s.OnScrapeQueued != nil {
-		s.OnScrapeQueued()
+	if !opts.DeferScrapeWake {
+		s.WakeScrape()
 	}
 	b, err := s.Get(ctx, opts.AddedBy, hash)
 	return b, true, err
