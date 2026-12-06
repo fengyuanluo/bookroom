@@ -138,6 +138,13 @@ func (f *filter) and() string {
 // and browsable in the shared library with empty user state (ADR 0014). Pages are keyset-paged on the sort
 // column, so deep pages cost the same as the first.
 func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
+	if lq.Sort == "relevance" {
+		if strings.TrimSpace(lq.Q) == "" {
+			lq.Sort = "added"
+		} else {
+			return s.listRelevance(ctx, userID, lq)
+		}
+	}
 	cur, err := decodeCursor(lq.Cursor)
 	if err != nil {
 		return api.BookPage{}, err
@@ -156,38 +163,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 
 	// Filters on library columns and on the user's row are kept apart: counting by library columns alone
 	// avoids joining every library book with the user's rows.
-	var lib, user filter
-	if q := strings.TrimSpace(lq.Q); q != "" {
-		like := "%" + escapeLike(q) + "%"
-		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\' OR l.tags LIKE ? ESCAPE '\')`, like, like, like, like)
-	}
-	if lq.Tag != "" {
-		// instr on the JSON text is a cheap prefilter; json_each makes the match exact.
-		tagJSON, _ := json.Marshal(lq.Tag)
-		lib.add("instr(l.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(l.tags) WHERE value = ?)", string(tagJSON), lq.Tag)
-	}
-	if lq.Format != "" {
-		lib.add("l.format = ?", lq.Format)
-	}
-	if lq.WorkType != "" {
-		lib.add("l.work_type = ?", lq.WorkType)
-	}
-	unshelved := false
-	if lq.Shelf != nil {
-		switch shelf := NormalizeShelf(*lq.Shelf); {
-		case shelf == "":
-			unshelved = true
-			user.add("(b.group_name IS NULL OR b.group_name = '')")
-		case lq.Recursive:
-			// '0' follows '/' in byte order, so the range holds exactly the paths below shelf.
-			user.add("(b.group_name = ? OR (b.group_name >= ? AND b.group_name < ?))", shelf, shelf+"/", shelf+"0")
-		default:
-			user.add("b.group_name = ?", shelf)
-		}
-	}
-	if lq.Status != "" {
-		user.add("b.reading_status = ?", lq.Status)
-	}
+	lib, user, unshelved := buildListFilters(lq)
 
 	total, err := s.count(ctx, userID, &lib, &user, unshelved)
 	if err != nil {

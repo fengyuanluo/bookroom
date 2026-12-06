@@ -800,10 +800,15 @@ var searchSourceGET = []*regexp.Regexp{
 	regexp.MustCompile(`^/api/v1/books$`),
 	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+$`),
 	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+/(cover|file|sources)$`),
+	regexp.MustCompile(`^/api/v1/sources$`),
+	regexp.MustCompile(`^/api/v1/explore/catalog$`),
+	regexp.MustCompile(`^/api/v1/explore/sources/[A-Za-z0-9._-]+/kinds$`),
+	regexp.MustCompile(`^/api/v1/explore/books$`),
 }
 
 var searchSourcePOST = []*regexp.Regexp{
 	regexp.MustCompile(`^/api/v1/auth/(login|refresh)$`),
+	regexp.MustCompile(`^/api/v1/explore/sources/[A-Za-z0-9._-]+/action$`),
 }
 
 func validSearchSourcePath(method, raw string) (rawPath, rawQuery string, hasQuery bool, ok bool) {

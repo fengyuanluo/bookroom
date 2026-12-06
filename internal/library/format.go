@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"bookroom/internal/apperr"
@@ -32,6 +33,11 @@ var formatByExt = map[string]Format{
 	"epub": EPUB, "pdf": PDF, "mobi": MOBI, "azw": AZW, "azw3": AZW3, "cbz": CBZ, "cbr": CBR,
 	"fb2": FB2, "fbz": FBZ, "txt": TXT, "md": MD,
 }
+
+var supportedFormats = []Format{EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD}
+
+// SupportedFormats returns all supported book formats in canonical display order.
+func SupportedFormats() []Format { return slices.Clone(supportedFormats) }
 
 var mimeByFormat = map[Format]string{
 	EPUB: "application/epub+zip",

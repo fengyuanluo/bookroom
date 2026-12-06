@@ -594,3 +594,50 @@ func TestDeferScrapeWakeAndTXTValidation(t *testing.T) {
 		assert.Equal(t, 415, ae.Status, tc.name)
 	}
 }
+
+func TestBuildExploreKindsLayoutAndDecode(t *testing.T) {
+	var shelves []api.Shelf
+	var tags []api.Tag
+	for i := range 15 {
+		shelves = append(shelves, api.Shelf{Path: fmt.Sprintf("Shelf/%02d", i), TotalCount: 20 - i})
+		tags = append(tags, api.Tag{Name: fmt.Sprintf("Tag%02d", i), Count: 20 - i})
+	}
+	kinds := BuildExploreKinds(ExploreFacets{Shelves: shelves, Tags: tags})
+	// Browse (1 section + 6 items) + Shelves (1 section + 12 top) + Tags (1 section + 12 top) = 33 items.
+	require.Len(t, kinds, 33)
+
+	rowSum := 0
+	for _, k := range kinds {
+		require.NotNil(t, k.Style)
+		require.NotNil(t, k.Style.Span)
+		span := *k.Style.Span
+		assert.GreaterOrEqual(t, span, 1)
+		assert.LessOrEqual(t, span, 6)
+		if k.Type == api.ExploreKindTypeSection {
+			assert.Equal(t, 0, rowSum, "section header must start on a fresh row")
+			assert.Equal(t, 6, span)
+			continue
+		}
+		rowSum += span
+		assert.LessOrEqual(t, rowSum, 6)
+		if rowSum == 6 {
+			rowSum = 0
+		}
+	}
+	assert.Equal(t, 0, rowSum, "final flex row must pack evenly to 6 columns")
+
+	var lq ListQuery
+	require.NoError(t, DecodeExploreKindID("shelf:Shelf/00", &lq, false))
+	require.NotNil(t, lq.Shelf)
+	assert.Equal(t, "Shelf/00", *lq.Shelf)
+	assert.True(t, lq.Recursive)
+
+	require.NoError(t, DecodeExploreKindID("format:epub", &lq, false))
+	assert.Equal(t, "EPUB", lq.Format)
+	require.NoError(t, DecodeExploreKindID("workType:webnovel", &lq, false))
+	assert.Equal(t, "webnovel", lq.WorkType)
+
+	for _, bad := range []string{"nope", "sort:bogus", "status:bogus", "tag:", "format:docx", "workType:bogus"} {
+		assert.Error(t, DecodeExploreKindID(bad, &ListQuery{}, false), bad)
+	}
+}

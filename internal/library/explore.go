@@ -1,0 +1,518 @@
+package library
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+
+	"github.com/fengyuanluo/bookroom-sdk/explore"
+	"github.com/fengyuanluo/bookroom-sdk/protocol"
+	"github.com/fengyuanluo/bookroom-sdk/relevance"
+
+	"bookroom/internal/api"
+	"bookroom/internal/apperr"
+)
+
+const (
+	// LibrarySourceID is the canonical sub-source ID for BookRoom's primary shared library.
+	LibrarySourceID = "library"
+	// LibrarySourceName is the display name for BookRoom's primary shared library.
+	LibrarySourceName = "BookRoom Library"
+	// LibrarySourceGroup is the group label for BookRoom's primary shared library.
+	LibrarySourceGroup = "Library"
+
+	maxExploreKindItems   = 12
+	maxRelevanceCandidate = 500
+)
+
+func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
+	if q := strings.TrimSpace(lq.Q); q != "" {
+		like := "%" + escapeLike(q) + "%"
+		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\' OR l.tags LIKE ? ESCAPE '\')`, like, like, like, like)
+	}
+	if lq.Tag != "" {
+		// instr on the JSON text is a cheap prefilter; json_each makes the match exact.
+		tagJSON, _ := json.Marshal(lq.Tag)
+		lib.add("instr(l.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(l.tags) WHERE value = ?)", string(tagJSON), lq.Tag)
+	}
+	if lq.Format != "" {
+		lib.add("l.format = ?", lq.Format)
+	}
+	if lq.WorkType != "" {
+		lib.add("l.work_type = ?", lq.WorkType)
+	}
+	if lq.Shelf != nil {
+		switch shelf := NormalizeShelf(*lq.Shelf); {
+		case shelf == "":
+			unshelved = true
+			user.add("(b.group_name IS NULL OR b.group_name = '')")
+		case lq.Recursive:
+			// '0' follows '/' in byte order, so the range holds exactly the paths below shelf.
+			user.add("(b.group_name = ? OR (b.group_name >= ? AND b.group_name < ?))", shelf, shelf+"/", shelf+"0")
+		default:
+			user.add("b.group_name = ?", shelf)
+		}
+	}
+	if lq.Status != "" {
+		user.add("b.reading_status = ?", lq.Status)
+	}
+	return lib, user, unshelved
+}
+
+func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
+	cur, err := decodeCursor(lq.Cursor)
+	if err != nil {
+		return api.BookPage{}, err
+	}
+	if cur.Hash != "" || (cur.Sort != "" && cur.Sort != "relevance") {
+		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+	}
+	if lq.Limit <= 0 || lq.Limit > 200 {
+		lq.Limit = 50
+	}
+
+	lib, user, unshelved := buildListFilters(lq)
+	total, err := s.count(ctx, userID, &lib, &user, unshelved)
+	if err != nil {
+		return api.BookPage{}, err
+	}
+	if total == 0 {
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+	}
+	// Avoid unbounded in-memory scans on huge libraries; fall back to keyset SQL ordering when broad.
+	if total > maxRelevanceCandidate {
+		lq.Sort = "added"
+		return s.List(ctx, userID, lq)
+	}
+
+	page := filter{args: []any{userID}}
+	page.where = append(page.where, lib.where...)
+	page.args = append(page.args, lib.args...)
+	page.where = append(page.where, user.where...)
+	page.args = append(page.args, user.args...)
+	where := ""
+	if len(page.where) > 0 {
+		where = " WHERE " + strings.Join(page.where, " AND ")
+	}
+	query := `SELECT ` + libraryColumns + `, b.group_name, b.reading_status, b.progress, b.updated_at` + userJoin +
+		where + ` ORDER BY l.created_at DESC, l.hash DESC LIMIT ?`
+	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, maxRelevanceCandidate)...)
+	if err != nil {
+		return api.BookPage{}, err
+	}
+	defer rows.Close()
+
+	candidates := make([]api.Book, 0, total)
+	for rows.Next() {
+		lb, u, err := scanBook(rows)
+		if err != nil {
+			return api.BookPage{}, err
+		}
+		candidates = append(candidates, toAPI(&lb, &u))
+	}
+	if err := rows.Err(); err != nil {
+		return api.BookPage{}, err
+	}
+
+	ranked := relevance.Rank(lq.Q, candidates, func(b api.Book) relevance.Candidate {
+		var desc string
+		if b.Description != nil {
+			desc = *b.Description
+		}
+		return relevance.Candidate{
+			Title:       b.Title,
+			Authors:     b.Authors,
+			Description: desc,
+			HasCover:    b.HasCover,
+		}
+	})
+
+	start := min(cur.Offset, len(ranked))
+	end := min(start+lq.Limit, len(ranked))
+	items := slices.Clone(ranked[start:end])
+	if items == nil {
+		items = []api.Book{}
+	}
+	out := api.BookPage{Items: items, Total: len(ranked)}
+	if end < len(ranked) {
+		out.NextCursor = new((cursor{Offset: end, Sort: "relevance"}).encode())
+	}
+	return out, nil
+}
+
+// ExploreFacets captures live library counts used to populate explore kinds and filter groups.
+type ExploreFacets struct {
+	Shelves   []api.Shelf
+	Tags      []api.Tag
+	Formats   map[string]int
+	WorkTypes map[string]int
+	Statuses  map[string]int
+}
+
+// ExploreFacets loads shelves, tags, formats, reading statuses, and work types for userID.
+func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFacets, error) {
+	shelves, err := s.Shelves(ctx, userID)
+	if err != nil {
+		return ExploreFacets{}, err
+	}
+	tags, err := s.Tags(ctx)
+	if err != nil {
+		return ExploreFacets{}, err
+	}
+	facets := ExploreFacets{
+		Shelves:   shelves,
+		Tags:      tags,
+		Formats:   map[string]int{},
+		WorkTypes: map[string]int{},
+		Statuses:  map[string]int{},
+	}
+
+	libRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_type, COUNT(*) FROM library_books GROUP BY format, work_type`)
+	if err != nil {
+		return ExploreFacets{}, err
+	}
+	defer libRows.Close()
+	for libRows.Next() {
+		var f, wt string
+		var cnt int
+		if err := libRows.Scan(&f, &wt, &cnt); err != nil {
+			return ExploreFacets{}, err
+		}
+		facets.Formats[f] += cnt
+		facets.WorkTypes[wt] += cnt
+	}
+	if err := libRows.Err(); err != nil {
+		return ExploreFacets{}, err
+	}
+
+	statusRows, err := s.st.R.QueryContext(ctx, `SELECT reading_status, COUNT(*) FROM books
+		WHERE user_id = ? AND deleted_at IS NULL AND reading_status IS NOT NULL AND reading_status != ''
+		GROUP BY reading_status`, userID)
+	if err != nil {
+		return ExploreFacets{}, err
+	}
+	defer statusRows.Close()
+	for statusRows.Next() {
+		var st string
+		var cnt int
+		if err := statusRows.Scan(&st, &cnt); err != nil {
+			return ExploreFacets{}, err
+		}
+		facets.Statuses[st] += cnt
+	}
+	if err := statusRows.Err(); err != nil {
+		return ExploreFacets{}, err
+	}
+	return facets, nil
+}
+
+// ExploreCatalog builds the unified explore catalog response for the primary BookRoom library.
+func (s *Service) ExploreCatalog(ctx context.Context, userID string) (api.ExploreCatalogResponse, error) {
+	facets, err := s.ExploreFacets(ctx, userID)
+	if err != nil {
+		return api.ExploreCatalogResponse{}, err
+	}
+	kinds := BuildExploreKinds(facets)
+	filters := BuildExploreFilters(facets)
+	group := LibrarySourceGroup
+	return api.ExploreCatalogResponse{
+		ProtocolVersion: protocol.ProtocolVersion,
+		Mode:            api.ExploreModeLibrary,
+		Sources: []api.ExploreSource{
+			{
+				Id:       LibrarySourceID,
+				Name:     LibrarySourceName,
+				Group:    &group,
+				Kind:     api.SubSourceKindLibrary,
+				HasKinds: true,
+				Kinds:    &kinds,
+			},
+		},
+		Filters: &filters,
+	}, nil
+}
+
+// ExploreKinds builds the primary library's explore kinds laid out via bookroom-sdk/explore.CalculateFlexRows.
+func (s *Service) ExploreKinds(ctx context.Context, userID string) ([]api.ExploreKind, error) {
+	facets, err := s.ExploreFacets(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return BuildExploreKinds(facets), nil
+}
+
+// BuildExploreKinds constructs 6-column flex-laid-out ExploreKind items from live library facets.
+func BuildExploreKinds(facets ExploreFacets) []api.ExploreKind {
+	sectionStyle := func() *protocol.FlexChildStyle {
+		st := explore.DefaultFlexChildStyle()
+		st.LayoutFlexBasisPercent = 1
+		st.LayoutWrapBefore = true
+		return &st
+	}
+	chipStyle := func() *protocol.FlexChildStyle {
+		st := explore.DefaultFlexChildStyle()
+		return &st
+	}
+
+	protoKinds := []protocol.ExploreKind{
+		{ID: "section:browse", Title: "Browse", Type: protocol.ExploreKindSection, Style: sectionStyle()},
+		{ID: "all", Title: "All Books", Type: protocol.ExploreKindURL, Style: chipStyle()},
+		{ID: "sort:added", Title: "Recently Added", Type: protocol.ExploreKindURL, FilterKey: "sort", FilterValue: "added", Style: chipStyle()},
+		{ID: "sort:updated", Title: "Recently Updated", Type: protocol.ExploreKindURL, FilterKey: "sort", FilterValue: "updated", Style: chipStyle()},
+		{ID: "status:reading", Title: "Reading", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "reading", Style: chipStyle()},
+		{ID: "status:unread", Title: "Unread", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "unread", Style: chipStyle()},
+		{ID: "status:finished", Title: "Finished", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "finished", Style: chipStyle()},
+	}
+
+	if len(facets.Shelves) > 0 {
+		protoKinds = append(protoKinds, protocol.ExploreKind{
+			ID: "section:shelves", Title: "Shelves", Type: protocol.ExploreKindSection, Style: sectionStyle(),
+		})
+		shelves := slices.Clone(facets.Shelves)
+		slices.SortFunc(shelves, func(a, b api.Shelf) int {
+			if c := cmp.Compare(b.TotalCount, a.TotalCount); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Path, b.Path)
+		})
+		for _, sh := range shelves[:min(maxExploreKindItems, len(shelves))] {
+			protoKinds = append(protoKinds, protocol.ExploreKind{
+				ID:          "shelf:" + sh.Path,
+				Title:       sh.Path,
+				Type:        protocol.ExploreKindURL,
+				FilterKey:   "shelf",
+				FilterValue: sh.Path,
+				Style:       chipStyle(),
+			})
+		}
+	}
+
+	if len(facets.Tags) > 0 {
+		protoKinds = append(protoKinds, protocol.ExploreKind{
+			ID: "section:tags", Title: "Tags", Type: protocol.ExploreKindSection, Style: sectionStyle(),
+		})
+		tags := slices.Clone(facets.Tags)
+		slices.SortFunc(tags, func(a, b api.Tag) int {
+			if c := cmp.Compare(b.Count, a.Count); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Name, b.Name)
+		})
+		for _, tg := range tags[:min(maxExploreKindItems, len(tags))] {
+			protoKinds = append(protoKinds, protocol.ExploreKind{
+				ID:          "tag:" + tg.Name,
+				Title:       tg.Name,
+				Type:        protocol.ExploreKindURL,
+				FilterKey:   "tag",
+				FilterValue: tg.Name,
+				Style:       chipStyle(),
+			})
+		}
+	}
+
+	rows := explore.CalculateFlexRows(protoKinds, 6)
+	idx := 0
+	for _, row := range rows {
+		for _, item := range row {
+			if idx < len(protoKinds) && protoKinds[idx].Style != nil {
+				protoKinds[idx].Style.Span = item.Span
+			}
+			idx++
+		}
+	}
+
+	out := make([]api.ExploreKind, len(protoKinds))
+	for i, k := range protoKinds {
+		out[i] = toAPIExploreKind(k)
+	}
+	return out
+}
+
+func toAPIExploreKind(k protocol.ExploreKind) api.ExploreKind {
+	out := api.ExploreKind{
+		Id:    k.ID,
+		Title: k.Title,
+		Type:  api.ExploreKindType(k.Type),
+	}
+	if k.DisplayName != "" {
+		out.DisplayName = new(k.DisplayName)
+	}
+	if k.Interactive {
+		out.Interactive = new(true)
+	}
+	if k.HasAction {
+		out.HasAction = new(true)
+	}
+	if len(k.Chars) > 0 {
+		out.Chars = new(slices.Clone(k.Chars))
+	}
+	if k.Default != "" {
+		out.Default = new(k.Default)
+	}
+	if k.Value != "" {
+		out.Value = new(k.Value)
+	}
+	if k.Error != "" {
+		out.Error = new(k.Error)
+	}
+	if k.FilterKey != "" {
+		out.FilterKey = new(k.FilterKey)
+	}
+	if k.FilterValue != "" {
+		out.FilterValue = new(k.FilterValue)
+	}
+	if k.Style != nil {
+		st := api.FlexChildStyle{
+			LayoutFlexGrow:         k.Style.LayoutFlexGrow,
+			LayoutFlexShrink:       k.Style.LayoutFlexShrink,
+			LayoutFlexBasisPercent: k.Style.LayoutFlexBasisPercent,
+		}
+		if k.Style.LayoutAlignSelf != "" {
+			st.LayoutAlignSelf = new(k.Style.LayoutAlignSelf)
+		}
+		if k.Style.LayoutJustifySelf != "" {
+			st.LayoutJustifySelf = new(k.Style.LayoutJustifySelf)
+		}
+		if k.Style.LayoutWrapBefore {
+			st.LayoutWrapBefore = new(true)
+		}
+		if k.Style.Span > 0 {
+			st.Span = new(k.Style.Span)
+		}
+		out.Style = &st
+	}
+	return out
+}
+
+// BuildExploreFilters creates structured facet filter groups populated from live library counts.
+func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
+	optCount := func(n int) *int {
+		if n <= 0 {
+			return nil
+		}
+		return new(n)
+	}
+
+	shelfOpts := make([]api.ExploreFilterOption, 0, len(facets.Shelves))
+	for _, sh := range facets.Shelves {
+		shelfOpts = append(shelfOpts, api.ExploreFilterOption{
+			Value: sh.Path,
+			Label: sh.Path,
+			Count: optCount(sh.TotalCount),
+		})
+	}
+
+	tags := slices.Clone(facets.Tags)
+	slices.SortFunc(tags, func(a, b api.Tag) int {
+		if c := cmp.Compare(b.Count, a.Count); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	tagOpts := make([]api.ExploreFilterOption, 0, len(tags))
+	for _, tg := range tags {
+		tagOpts = append(tagOpts, api.ExploreFilterOption{
+			Value: tg.Name,
+			Label: tg.Name,
+			Count: optCount(tg.Count),
+		})
+	}
+
+	formatOpts := make([]api.ExploreFilterOption, 0, len(supportedFormats))
+	for _, f := range supportedFormats {
+		if cnt := facets.Formats[string(f)]; cnt > 0 {
+			formatOpts = append(formatOpts, api.ExploreFilterOption{
+				Value: string(f),
+				Label: string(f),
+				Count: optCount(cnt),
+			})
+		}
+	}
+
+	statusOpts := []api.ExploreFilterOption{
+		{Value: string(api.Unread), Label: "Unread", Count: optCount(facets.Statuses[string(api.Unread)])},
+		{Value: string(api.Reading), Label: "Reading", Count: optCount(facets.Statuses[string(api.Reading)])},
+		{Value: string(api.Finished), Label: "Finished", Count: optCount(facets.Statuses[string(api.Finished)])},
+		{Value: string(api.Abandoned), Label: "Abandoned", Count: optCount(facets.Statuses[string(api.Abandoned)])},
+	}
+
+	workTypeOpts := []api.ExploreFilterOption{
+		{Value: string(api.WorkTypePublished), Label: "Published", Count: optCount(facets.WorkTypes[string(api.WorkTypePublished)])},
+		{Value: string(api.WorkTypeWebnovel), Label: "Webnovel", Count: optCount(facets.WorkTypes[string(api.WorkTypeWebnovel)])},
+		{Value: string(api.WorkTypeUnknown), Label: "Unknown", Count: optCount(facets.WorkTypes[string(api.WorkTypeUnknown)])},
+	}
+
+	sortOpts := []api.ExploreFilterOption{
+		{Value: "added", Label: "Recently Added"},
+		{Value: "updated", Label: "Recently Updated"},
+		{Value: "title", Label: "Title"},
+		{Value: "author", Label: "Author"},
+		{Value: "lastRead", Label: "Last Read"},
+		{Value: "relevance", Label: "Relevance"},
+	}
+
+	selectType := "select"
+	sortType := "sort"
+	return []api.ExploreFilterGroup{
+		{Key: "shelf", Label: "Shelf", Type: &selectType, Options: shelfOpts},
+		{Key: "tag", Label: "Tag", Type: &selectType, Options: tagOpts},
+		{Key: "format", Label: "Format", Type: &selectType, Options: formatOpts},
+		{Key: "status", Label: "Reading Status", Type: &selectType, Options: statusOpts},
+		{Key: "workType", Label: "Work Type", Type: &selectType, Options: workTypeOpts},
+		{Key: "sort", Label: "Sort", Type: &sortType, Options: sortOpts},
+	}
+}
+
+// DecodeExploreKindID applies an explore kindId preset onto lq.
+// When recursiveSet is false and kindId selects a non-empty shelf, Recursive defaults to true so
+// clicking a parent shelf node in explore surfaces books from its sub-shelves too.
+func DecodeExploreKindID(kindID string, lq *ListQuery, recursiveSet bool) error {
+	if kindID == "" || kindID == "all" || strings.HasPrefix(kindID, "section:") {
+		return nil
+	}
+	kind, val, ok := strings.Cut(kindID, ":")
+	if !ok {
+		return apperr.BadRequest("unknown explore kindId")
+	}
+	switch kind {
+	case "sort":
+		if val != "relevance" {
+			if _, exists := sortKeys[val]; !exists {
+				return apperr.BadRequest("unknown sort kindId")
+			}
+		}
+		lq.Sort = val
+	case "status":
+		if !api.ReadingStatus(val).Valid() {
+			return apperr.BadRequest("unknown status kindId")
+		}
+		lq.Status = val
+	case "shelf":
+		s := val
+		lq.Shelf = &s
+		if val != "" && !recursiveSet {
+			lq.Recursive = true
+		}
+	case "tag":
+		if val == "" {
+			return apperr.BadRequest("empty tag kindId")
+		}
+		lq.Tag = val
+	case "format":
+		f := Format(strings.ToUpper(val))
+		if _, ok := formatByExt[f.Ext()]; !ok {
+			return apperr.BadRequest("unknown format kindId")
+		}
+		lq.Format = string(f)
+	case "workType":
+		if !api.WorkType(val).Valid() {
+			return apperr.BadRequest("unknown workType kindId")
+		}
+		lq.WorkType = val
+	default:
+		return apperr.BadRequest("unknown explore kindId")
+	}
+	return nil
+}

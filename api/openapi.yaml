@@ -42,6 +42,10 @@ tags:
     description: The shared library and each user's state of a book.
   - name: shelves
     description: Nested single-membership folders (Readest groups) and tags.
+  - name: sources
+    description: Discovery of available search and explore sub-sources.
+  - name: explore
+    description: Unified online library showcase, faceted filters, and explore pass-through.
   - name: metadata
     description: Metadata scraping from external sources.
   - name: stats
@@ -693,6 +697,116 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/TagList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+
+  # ───────────────────────── sources & explore ─────────────────────────
+  /api/v1/sources:
+    get:
+      tags: [sources]
+      operationId: listSources
+      summary: List available search and explore sub-sources
+      description: Returns BookRoom's primary library source in the unified sub-source format.
+      responses:
+        '200':
+          description: Available sub-sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SubSourceListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/explore/catalog:
+    get:
+      tags: [explore]
+      operationId: getExploreCatalog
+      summary: Get the unified explore catalog and faceted filters
+      description: |
+        Returns BookRoom's primary library explore catalog (`mode: library`) with quick-view kinds laid out
+        in 6-column flex rows and live faceted filter groups (`shelf`, `tag`, `format`, `status`, `workType`, `sort`).
+      responses:
+        '200':
+          description: Explore catalog.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExploreCatalogResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/explore/sources/{sourceId}/kinds:
+    parameters:
+      - $ref: '#/components/parameters/ExploreSourceId'
+    get:
+      tags: [explore]
+      operationId: getExploreKinds
+      summary: Get explore kinds for a source
+      parameters:
+        - name: refresh
+          in: query
+          schema: {type: boolean, default: false}
+          description: Recompute explore kinds from live library state.
+      responses:
+        '200':
+          description: Explore kinds for the source.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExploreKindsResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/explore/sources/{sourceId}/action:
+    parameters:
+      - $ref: '#/components/parameters/ExploreSourceId'
+    post:
+      tags: [explore]
+      operationId: runExploreAction
+      summary: Run an interactive explore action for a source
+      description: Returns refreshed explore kinds for `library` (404 for unknown `sourceId`).
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExploreActionRequest'}
+      responses:
+        '200':
+          description: Action result and refreshed kinds.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ExploreActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/explore/books:
+    get:
+      tags: [explore]
+      operationId: listExploreBooks
+      summary: List books using the unified explore query contract
+      description: |
+        Decodes an optional `kindId` into library filters, combines them with any explicit query filters, and
+        returns a cursor-paged `BookPage`. When `q` is non-empty and `sort=relevance` is requested, results are
+        ranked with CJK+Latin relevance scoring when total matches are bounded (`<= 500`), falling back to keyset
+        ordering for larger match sets.
+      parameters:
+        - {name: sourceId, in: query, schema: {type: string}, description: Optional source identifier (`library` when omitted).}
+        - {name: kindId, in: query, schema: {type: string}, description: Explore kind identifier returned by `/api/v1/explore/catalog` or `/kinds`.}
+        - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Substring of title, author, series or tag.}
+        - {name: shelf, in: query, schema: {type: string}, description: 'Exact shelf path, e.g. `小说/仙侠`. Empty string selects books without a shelf.'}
+        - {name: recursive, in: query, schema: {type: boolean}, description: With `shelf`, also include books in sub-shelves.}
+        - {name: tag, in: query, schema: {type: string}}
+        - {name: format, in: query, schema: {$ref: '#/components/schemas/BookFormat'}}
+        - {name: status, in: query, schema: {$ref: '#/components/schemas/ReadingStatus'}}
+        - {name: workType, in: query, schema: {$ref: '#/components/schemas/WorkType'}}
+        - name: sort
+          in: query
+          schema: {type: string, enum: [added, updated, title, author, lastRead, relevance]}
+        - name: order
+          in: query
+          schema: {type: string, enum: [asc, desc]}
+        - {name: page, in: query, schema: {type: integer, minimum: 1}}
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of matching books.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BookPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
 
   # ───────────────────────── stats ─────────────────────────
   /api/v1/stats/summary:
@@ -1559,6 +1673,12 @@ components:
       in: path
       required: true
       schema: {type: string}
+    ExploreSourceId:
+      name: sourceId
+      in: path
+      required: true
+      description: Identifier of a sub-source (e.g. `library`).
+      schema: {type: string, minLength: 1}
     BookHash:
       name: hash
       in: path
@@ -2178,6 +2298,151 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/Tag'}
+
+    # ── sources & explore ──
+    SubSourceKind:
+      type: string
+      enum: [library, catalog, legado, opds, custom]
+    SubSource:
+      type: object
+      required: [id, name, kind, enabled, supportsSearch, supportsExplore]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        kind: {$ref: '#/components/schemas/SubSourceKind'}
+        enabled: {type: boolean}
+        supportsSearch: {type: boolean}
+        supportsExplore: {type: boolean}
+        description: {type: string}
+        formats:
+          type: array
+          items: {type: string}
+        weight: {type: integer}
+        hasLogin: {type: boolean}
+    SubSourceListResponse:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SubSource'}
+        groups:
+          type: array
+          items: {type: string}
+        total: {type: integer}
+    ExploreMode:
+      type: string
+      enum: [library, passthrough, hybrid]
+    ExploreKindType:
+      type: string
+      enum: [url, text, button, toggle, select, section]
+    FlexChildStyle:
+      type: object
+      required: [layout_flexGrow, layout_flexShrink, layout_flexBasisPercent]
+      properties:
+        layout_flexGrow: {type: number}
+        layout_flexShrink: {type: number}
+        layout_alignSelf: {type: string}
+        layout_justifySelf: {type: string}
+        layout_flexBasisPercent: {type: number}
+        layout_wrapBefore: {type: boolean}
+        span: {type: integer, minimum: 1, maximum: 6}
+    ExploreKind:
+      type: object
+      required: [id, title, type]
+      properties:
+        id: {type: string}
+        title: {type: string}
+        displayName: {type: string}
+        type: {$ref: '#/components/schemas/ExploreKindType'}
+        interactive: {type: boolean}
+        hasAction: {type: boolean}
+        chars:
+          type: array
+          items: {type: string}
+        default: {type: string}
+        value: {type: string}
+        error: {type: string}
+        style: {$ref: '#/components/schemas/FlexChildStyle'}
+        filterKey: {type: string}
+        filterValue: {type: string}
+    ExploreFilterOption:
+      type: object
+      required: [value, label]
+      properties:
+        value: {type: string}
+        label: {type: string}
+        count: {type: integer}
+    ExploreFilterGroup:
+      type: object
+      required: [key, label, options]
+      properties:
+        key: {type: string}
+        label: {type: string}
+        type: {type: string}
+        options:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreFilterOption'}
+    ExploreSource:
+      type: object
+      required: [id, name, kind, hasKinds]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        kind: {$ref: '#/components/schemas/SubSourceKind'}
+        description: {type: string}
+        hasKinds: {type: boolean}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+    ExploreCatalogResponse:
+      type: object
+      required: [protocolVersion, mode, sources]
+      properties:
+        protocolVersion: {type: integer}
+        mode: {$ref: '#/components/schemas/ExploreMode'}
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreSource'}
+        filters:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreFilterGroup'}
+    ExploreKindsResponse:
+      type: object
+      required: [sourceId, sourceName, kinds]
+      properties:
+        sourceId: {type: string}
+        sourceName: {type: string}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+        values:
+          type: object
+          additionalProperties: {type: string}
+    ExploreActionRequest:
+      type: object
+      properties:
+        kindId: {type: string}
+        title: {type: string}
+        value: {type: string}
+        values:
+          type: object
+          additionalProperties: {type: string}
+    ExploreActionResponse:
+      type: object
+      required: [sourceId, refreshed]
+      properties:
+        sourceId: {type: string}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/ExploreKind'}
+        values:
+          type: object
+          additionalProperties: {type: string}
+        refreshed: {type: boolean}
+        message: {type: string}
 
     # ── stats ──
     StatsSummary:

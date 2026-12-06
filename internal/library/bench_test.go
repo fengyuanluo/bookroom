@@ -103,4 +103,18 @@ func BenchmarkList20k(b *testing.B) {
 			}
 		}
 	})
+	b.Run("explore-catalog", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := lib.ExploreCatalog(ctx, uid); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("explore-relevance-rare", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := lib.List(ctx, uid, ListQuery{Q: "Book 19999", Sort: "relevance", Limit: 50}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

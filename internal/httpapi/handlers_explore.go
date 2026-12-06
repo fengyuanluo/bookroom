@@ -1,0 +1,131 @@
+package httpapi
+
+import (
+	"context"
+
+	"bookroom/internal/api"
+	"bookroom/internal/apperr"
+	"bookroom/internal/library"
+)
+
+func (s *Server) ListSources(_ context.Context, _ api.ListSourcesRequestObject) (api.ListSourcesResponseObject, error) {
+	fmts := library.SupportedFormats()
+	formats := make([]string, len(fmts))
+	for i, f := range fmts {
+		formats[i] = string(f)
+	}
+	group := library.LibrarySourceGroup
+	groups := []string{library.LibrarySourceGroup}
+	return api.ListSources200JSONResponse{
+		Items: []api.SubSource{
+			{
+				Id:              library.LibrarySourceID,
+				Name:            library.LibrarySourceName,
+				Group:           &group,
+				Kind:            api.SubSourceKindLibrary,
+				Enabled:         true,
+				SupportsSearch:  true,
+				SupportsExplore: true,
+				Formats:         &formats,
+			},
+		},
+		Groups: &groups,
+		Total:  1,
+	}, nil
+}
+
+func (s *Server) GetExploreCatalog(ctx context.Context, _ api.GetExploreCatalogRequestObject) (api.GetExploreCatalogResponseObject, error) {
+	cat, err := s.Lib.ExploreCatalog(rc(ctx), currentUser(ctx).ID)
+	if err != nil {
+		return nil, err
+	}
+	return api.GetExploreCatalog200JSONResponse(cat), nil
+}
+
+func (s *Server) GetExploreKinds(ctx context.Context, r api.GetExploreKindsRequestObject) (api.GetExploreKindsResponseObject, error) {
+	if r.SourceId != library.LibrarySourceID {
+		return nil, apperr.NotFound("unknown explore source")
+	}
+	kinds, err := s.Lib.ExploreKinds(rc(ctx), currentUser(ctx).ID)
+	if err != nil {
+		return nil, err
+	}
+	return api.GetExploreKinds200JSONResponse{
+		SourceId:   library.LibrarySourceID,
+		SourceName: library.LibrarySourceName,
+		Kinds:      kinds,
+	}, nil
+}
+
+func (s *Server) RunExploreAction(ctx context.Context, r api.RunExploreActionRequestObject) (api.RunExploreActionResponseObject, error) {
+	if r.SourceId != library.LibrarySourceID {
+		return nil, apperr.NotFound("unknown explore source")
+	}
+	kinds, err := s.Lib.ExploreKinds(rc(ctx), currentUser(ctx).ID)
+	if err != nil {
+		return nil, err
+	}
+	resp := api.ExploreActionResponse{
+		SourceId:  library.LibrarySourceID,
+		Kinds:     &kinds,
+		Refreshed: true,
+	}
+	if r.Body != nil && r.Body.Values != nil && len(*r.Body.Values) > 0 {
+		resp.Values = r.Body.Values
+	}
+	return api.RunExploreAction200JSONResponse(resp), nil
+}
+
+func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksRequestObject) (api.ListExploreBooksResponseObject, error) {
+	p := r.Params
+	if p.SourceId != nil && *p.SourceId != "" && *p.SourceId != library.LibrarySourceID {
+		return nil, apperr.NotFound("unknown explore source")
+	}
+	lq := library.ListQuery{
+		Q:      deref(p.Q),
+		Desc:   p.Order == nil || *p.Order != "asc",
+		Cursor: deref(p.Cursor),
+	}
+	if err := library.DecodeExploreKindID(deref(p.KindId), &lq, p.Recursive != nil); err != nil {
+		return nil, err
+	}
+	if p.Shelf != nil {
+		lq.Shelf = p.Shelf
+		if p.Recursive == nil {
+			lq.Recursive = false
+		}
+	}
+	if p.Recursive != nil {
+		lq.Recursive = *p.Recursive
+	}
+	if tag := deref(p.Tag); tag != "" {
+		lq.Tag = tag
+	}
+	if p.Format != nil {
+		lq.Format = string(*p.Format)
+	}
+	if p.Status != nil {
+		lq.Status = string(*p.Status)
+	}
+	if p.WorkType != nil {
+		lq.WorkType = string(*p.WorkType)
+	}
+	if p.Sort != nil {
+		lq.Sort = string(*p.Sort)
+	}
+	if p.Limit != nil {
+		lq.Limit = *p.Limit
+	}
+	if lq.Cursor == "" && p.Page != nil && *p.Page > 1 {
+		lim := lq.Limit
+		if lim <= 0 || lim > 200 {
+			lim = 50
+		}
+		lq.Cursor = library.EncodeCursor((*p.Page - 1) * lim)
+	}
+	page, err := s.Lib.List(rc(ctx), currentUser(ctx).ID, lq)
+	if err != nil {
+		return nil, err
+	}
+	return api.ListExploreBooks200JSONResponse(page), nil
+}
