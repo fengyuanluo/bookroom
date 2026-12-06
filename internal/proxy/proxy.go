@@ -16,7 +16,9 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"code.dny.dev/ssrf"
@@ -27,15 +29,25 @@ import (
 // Blocked is returned for a target the policy forbids.
 var Blocked = errors.New("proxy: target not allowed")
 
+// ErrUpstreamTimeout is returned when an upstream read stalls beyond the idle timeout.
+var ErrUpstreamTimeout = errors.New("proxy: upstream read timed out")
+
+// ErrTooLarge is returned when an upstream response exceeds the configured byte limit.
+var ErrTooLarge = errors.New("proxy: upstream response exceeds size limit")
+
+const defaultIdleTimeout = 30 * time.Second
+
 // Proxy holds the guarded clients.
 type Proxy struct {
-	guarded      *http.Client // dial guard on, no automatic redirects
-	trusted      *http.Client // no guard, for operator-trusted hosts
-	trustedHosts map[string]bool
-	allowPrivate bool
+	guarded          *http.Client // dial guard on, no automatic redirects
+	trusted          *http.Client // no guard, for operator-trusted hosts
+	trustedHosts     map[string]bool
+	trustedHostPorts map[string]bool
+	allowPrivate     bool
 
-	HardcoverEndpoint string // https://api.hardcover.app/v1/graphql
-	NotionBase        string // https://api.notion.com/v1
+	IdleTimeout       time.Duration // per-read idle timeout for streamed bodies (defaults to 30s)
+	HardcoverEndpoint string        // https://api.hardcover.app/v1/graphql
+	NotionBase        string        // https://api.notion.com/v1
 }
 
 // New builds the proxy. allowPrivate permits RFC 1918 / ULA targets (never loopback or link-local).
@@ -61,12 +73,24 @@ func New(allowPrivate bool, trustedHosts []string) *Proxy {
 		},
 		trusted:           &http.Client{CheckRedirect: noRedirect, Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second}},
 		trustedHosts:      map[string]bool{},
+		trustedHostPorts:  map[string]bool{},
 		allowPrivate:      allowPrivate,
+		IdleTimeout:       defaultIdleTimeout,
 		HardcoverEndpoint: "https://api.hardcover.app/v1/graphql",
 		NotionBase:        "https://api.notion.com/v1",
 	}
-	for _, h := range trustedHosts {
-		if h = normalizeHost(h); h != "" {
+	for _, raw := range trustedHosts {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if host, port, err := net.SplitHostPort(raw); err == nil && port != "" {
+			if h := normalizeHost(host); h != "" {
+				p.trustedHostPorts[h+":"+port] = true
+			}
+			continue
+		}
+		if h := normalizeHost(raw); h != "" {
 			p.trustedHosts[h] = true
 		}
 	}
@@ -76,6 +100,37 @@ func New(allowPrivate bool, trustedHosts []string) *Proxy {
 func normalizeHost(h string) string {
 	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
 	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
+}
+
+func (p *Proxy) isTrusted(u *url.URL) bool {
+	host := normalizeHost(u.Hostname())
+	if p.trustedHosts[host] {
+		return true
+	}
+	if port := effectivePort(u); port != "" {
+		return p.trustedHostPorts[host+":"+port]
+	}
+	return false
+}
+
+func (p *Proxy) idleTimeout() time.Duration {
+	if p.IdleTimeout > 0 {
+		return p.IdleTimeout
+	}
+	return defaultIdleTimeout
 }
 
 // blockedName mirrors Readest's isBlockedHost for names the dial guard cannot judge: localhost, mDNS and
@@ -102,13 +157,46 @@ func (p *Proxy) clientFor(u *url.URL) (*http.Client, error) {
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("%w: only http(s) URLs are supported", Blocked)
 	}
-	if p.trustedHosts[normalizeHost(u.Hostname())] {
+	if p.isTrusted(u) {
 		return p.trusted, nil
 	}
 	if p.blockedName(u.Hostname()) {
 		return nil, fmt.Errorf("%w: this URL is not allowed", Blocked)
 	}
 	return p.guarded, nil
+}
+
+// sanitizeURL strips query parameters, fragments, and userinfo before logging or returning URLs in errors.
+func sanitizeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid-url]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.ForceQuery = false
+	return u.String()
+}
+
+// sanitizeErr strips URL query strings and userinfo from any wrapped *url.Error.
+func sanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{Op: ue.Op, URL: sanitizeURL(ue.URL), Err: ue.Err}
+	}
+	return err
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUpstreamTimeout) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // do sends one request, translating guard rejections into Blocked.
@@ -134,14 +222,15 @@ func (p *Proxy) do(ctx context.Context, method, target string, header http.Heade
 	if err != nil && (errors.Is(err, ssrf.ErrProhibitedIP) || errors.Is(err, ssrf.ErrProhibitedNetwork) || errors.Is(err, ssrf.ErrProhibitedPort) || errors.Is(err, ssrf.ErrInvalidHostPort)) {
 		return nil, fmt.Errorf("%w: requests to private/internal addresses are not allowed", Blocked)
 	}
-	return resp, err
+	return resp, sanitizeErr(err)
 }
 
 // Response is an upstream answer to stream back.
 type Response struct {
-	Status int
-	Header http.Header
-	Body   io.ReadCloser
+	Status   int
+	Header   http.Header
+	Body     io.ReadCloser
+	FinalURL string
 }
 
 // Fail builds a proxy-style JSON error.
@@ -648,4 +737,365 @@ func (p *Proxy) Notion(ctx context.Context, method string, path []string, token 
 		return nil, Fail(http.StatusBadGateway, "Failed to reach Notion API")
 	}
 	return &Response{Status: resp.StatusCode, Header: http.Header{"Content-Type": {"application/json"}}, Body: &cancelBody{resp.Body, cancel}}, nil
+}
+
+// ── Multi-source search & book import ──
+
+const importUserAgent = "BookRoom (book importer; Readest compatible)"
+
+// FetchRequest configures an SSRF-guarded upstream download (for POST /api/v1/books/import).
+type FetchRequest struct {
+	URL      string
+	Headers  map[string]string
+	MaxBytes int64
+	Accept   string
+}
+
+// SearchSourceRequest configures an allow-listed Web CORS forward to an external BookRoom search source.
+type SearchSourceRequest struct {
+	ServerURL string
+	Path      string
+	Method    string
+	Headers   *map[string]string
+	Body      json.RawMessage
+	MaxBytes  int64
+}
+
+var searchSourceGET = []*regexp.Regexp{
+	regexp.MustCompile(`^/api/v1/books$`),
+	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+$`),
+	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+/(cover|file|sources)$`),
+}
+
+var searchSourcePOST = []*regexp.Regexp{
+	regexp.MustCompile(`^/api/v1/auth/(login|refresh)$`),
+}
+
+func validSearchSourcePath(method, raw string) (rawPath, rawQuery string, hasQuery bool, ok bool) {
+	if raw == "" {
+		return "", "", false, false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == '#' || c == '\\' {
+			return "", "", false, false
+		}
+	}
+	rawPath, rawQuery, hasQuery = strings.Cut(raw, "?")
+	low := strings.ToLower(rawPath)
+	if strings.Contains(low, "..") || strings.Contains(low, "%2f") || strings.Contains(low, "%2e") {
+		return "", "", false, false
+	}
+	// Reject a bare "." id segment like /api/v1/books/. or /api/v1/books/./file.
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == "." {
+			return "", "", false, false
+		}
+	}
+	switch method {
+	case http.MethodPost:
+		return rawPath, rawQuery, hasQuery, matchAny(searchSourcePOST, rawPath)
+	case http.MethodGet:
+		return rawPath, rawQuery, hasQuery, matchAny(searchSourceGET, rawPath)
+	default:
+		return "", "", false, false
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		normalizeHost(a.Hostname()) == normalizeHost(b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func hasAuthHeaders(h http.Header) bool {
+	return h.Get("Authorization") != "" ||
+		h.Get("X-Upstream-Authorization") != "" ||
+		h.Get("Cookie") != "" ||
+		h.Get("X-Api-Key") != ""
+}
+
+func copyUpstreamHeaders(src map[string]string) http.Header {
+	h := http.Header{}
+	for k, v := range src {
+		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if ck == "" || strings.ContainsAny(k+v, "\r\n") {
+			continue
+		}
+		switch ck {
+		case "Host", "Accept-Encoding", "Content-Length", "Transfer-Encoding", "Connection":
+			continue
+		}
+		h.Set(ck, v)
+	}
+	return h
+}
+
+// FetchBookStream opens an SSRF-guarded GET stream for importing a book or cover from an external URL.
+// It follows up to 5 redirects, strips credentials across origins, forbids credentialed https->http
+// downgrades, and returns RFC 9457 apperr errors for SSRF (422), timeouts (504), upstream failures (502),
+// and oversized responses (413).
+func (p *Proxy) FetchBookStream(ctx context.Context, r FetchRequest) (*Response, error) {
+	start, err := url.Parse(strings.TrimSpace(r.URL))
+	if err != nil || start.Host == "" || start.User != nil {
+		return nil, apperr.BadRequest("invalid url")
+	}
+	if start.Scheme != "http" && start.Scheme != "https" {
+		return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "only http(s) URLs are supported")
+	}
+	header := copyUpstreamHeaders(r.Headers)
+	header.Set("User-Agent", importUserAgent)
+	if header.Get("Accept") == "" {
+		if r.Accept != "" {
+			header.Set("Accept", r.Accept)
+		} else {
+			header.Set("Accept", "*/*")
+		}
+	}
+	hadCreds := hasAuthHeaders(header) || len(r.Headers) > 0
+	reqCtx, cancel := context.WithCancel(ctx)
+	current := start
+	var resp *http.Response
+	for hop := 0; ; hop++ {
+		resp, err = p.do(reqCtx, http.MethodGet, current.String(), header, nil)
+		if err != nil {
+			cancel()
+			return nil, importErrorFor(err)
+		}
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			break
+		}
+		resp.Body.Close()
+		if hop >= 5 {
+			cancel()
+			return nil, apperr.Upstream("upstream exceeded maximum redirects", nil)
+		}
+		next, err := current.Parse(loc)
+		if err != nil || next.Host == "" || next.User != nil {
+			cancel()
+			return nil, apperr.Upstream("upstream returned an invalid redirect", nil)
+		}
+		if next.Scheme != "http" && next.Scheme != "https" {
+			cancel()
+			return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "redirect scheme not allowed")
+		}
+		if strings.EqualFold(current.Scheme, "https") && strings.EqualFold(next.Scheme, "http") && hadCreds {
+			cancel()
+			return nil, apperr.Upstream("refusing credentialed https to http redirect", nil)
+		}
+		if !sameOrigin(current, next) {
+			accept := header.Get("Accept")
+			header = http.Header{}
+			header.Set("User-Agent", importUserAgent)
+			if accept != "" {
+				header.Set("Accept", accept)
+			}
+			hadCreds = false
+		}
+		current = next
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		cancel()
+		return nil, apperr.Upstream(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), nil)
+	}
+	if r.MaxBytes > 0 && resp.ContentLength > r.MaxBytes {
+		resp.Body.Close()
+		cancel()
+		return nil, apperr.TooLarge(fmt.Sprintf("upstream file exceeds %d bytes", r.MaxBytes))
+	}
+	return &Response{
+		Status:   resp.StatusCode,
+		Header:   resp.Header.Clone(),
+		Body:     wrapUpstreamBody(resp.Body, cancel, p.idleTimeout(), r.MaxBytes),
+		FinalURL: sanitizeURL(current.String()),
+	}, nil
+}
+
+func importErrorFor(err error) *apperr.Error {
+	if errors.Is(err, Blocked) {
+		return apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", strings.TrimPrefix(err.Error(), Blocked.Error()+": "))
+	}
+	if isTimeoutErr(err) {
+		return apperr.New(http.StatusGatewayTimeout, "upstream-timeout", "upstream server timed out")
+	}
+	return apperr.Upstream("failed to reach upstream server", sanitizeErr(err))
+}
+
+// SearchSource forwards an allow-listed BookRoom API call to an external search source for the Web client.
+// Unlike OPDS, it preserves upstream 401 and 206 responses, sets X-Proxy-Upstream-Status, and strips
+// Set-Cookie and WWW-Authenticate.
+func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Response, error) {
+	if r.ServerURL == "" || r.Path == "" || r.Method == "" {
+		return nil, Fail(http.StatusBadRequest, "serverUrl, path and method are required")
+	}
+	rawPath, rawQuery, hasQuery, ok := validSearchSourcePath(r.Method, r.Path)
+	if !ok {
+		return nil, Fail(http.StatusBadRequest, "Invalid endpoint")
+	}
+	base, err := baseURL(r.ServerURL)
+	if err != nil {
+		return nil, err
+	}
+	target := *base
+	target.Path = strings.TrimRight(base.Path, "/") + rawPath
+	if hasQuery {
+		target.RawQuery = rawQuery
+	}
+
+	var hdrMap map[string]string
+	if r.Headers != nil {
+		hdrMap = *r.Headers
+	}
+	header := copyUpstreamHeaders(hdrMap)
+	if r.Method == http.MethodPost && header.Get("Content-Type") == "" {
+		header.Set("Content-Type", "application/json")
+	}
+	if header.Get("Accept") == "" {
+		header.Set("Accept", "application/json, */*")
+	}
+	data := bodyBytes(r.Body)
+	hadCreds := hasAuthHeaders(header) || len(hdrMap) > 0 || (r.Method == http.MethodPost && len(data) > 0)
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	method := r.Method
+	current := &target
+	var resp *http.Response
+	for hop := 0; ; hop++ {
+		resp, err = p.do(reqCtx, method, current.String(), header, data)
+		if err != nil {
+			cancel()
+			if errors.Is(err, Blocked) {
+				return nil, Fail(http.StatusBadRequest, strings.TrimPrefix(err.Error(), Blocked.Error()+": "))
+			}
+			if isTimeoutErr(err) {
+				return nil, Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
+			}
+			return nil, Fail(http.StatusBadGateway, "Failed to reach search source", sanitizeErr(err).Error())
+		}
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			break
+		}
+		resp.Body.Close()
+		if hop >= 5 {
+			cancel()
+			return nil, Fail(http.StatusBadGateway, "Too many redirects")
+		}
+		next, err := current.Parse(loc)
+		if err != nil || next.Host == "" || next.User != nil {
+			cancel()
+			return nil, Fail(http.StatusBadGateway, "Invalid redirect")
+		}
+		if next.Scheme != "http" && next.Scheme != "https" {
+			cancel()
+			return nil, Fail(http.StatusBadRequest, "Only http and https URLs are allowed")
+		}
+		if strings.EqualFold(current.Scheme, "https") && strings.EqualFold(next.Scheme, "http") && hadCreds {
+			cancel()
+			return nil, Fail(http.StatusBadGateway, "Refusing https to http downgrade redirect with credentials")
+		}
+		if !sameOrigin(current, next) {
+			rng := header.Get("Range")
+			accept := header.Get("Accept")
+			header = http.Header{}
+			if accept != "" {
+				header.Set("Accept", accept)
+			}
+			if rng != "" && (method == http.MethodGet || resp.StatusCode == http.StatusSeeOther || resp.StatusCode <= 302) {
+				header.Set("Range", rng)
+			}
+			hadCreds = false
+		}
+		if resp.StatusCode == http.StatusSeeOther || (resp.StatusCode <= 302 && method == http.MethodPost) {
+			method, data = http.MethodGet, nil
+		}
+		current = next
+	}
+	if r.MaxBytes > 0 && resp.ContentLength > r.MaxBytes {
+		resp.Body.Close()
+		cancel()
+		return nil, Fail(http.StatusRequestEntityTooLarge, "Upstream response exceeds maximum size")
+	}
+	out := isolate(resp.Header)
+	out.Del("Www-Authenticate")
+	out.Del("Set-Cookie")
+	out.Set("X-Proxy-Upstream-Status", strconv.Itoa(resp.StatusCode))
+	if resp.StatusCode >= 400 || hadCreds {
+		out.Set("Cache-Control", "no-store")
+	}
+	return &Response{
+		Status: resp.StatusCode,
+		Header: out,
+		Body:   wrapUpstreamBody(resp.Body, cancel, p.idleTimeout(), r.MaxBytes),
+	}, nil
+}
+
+func wrapUpstreamBody(rc io.ReadCloser, cancel context.CancelFunc, idleTimeout time.Duration, maxBytes int64) io.ReadCloser {
+	wrapped := io.ReadCloser(&idleReadCloser{
+		rc:      rc,
+		cancel:  cancel,
+		timeout: idleTimeout,
+	})
+	if maxBytes > 0 {
+		wrapped = &limitReadCloser{ReadCloser: wrapped, limit: maxBytes}
+	}
+	return &cancelBody{ReadCloser: wrapped, cancel: cancel}
+}
+
+type idleReadCloser struct {
+	rc       io.ReadCloser
+	cancel   context.CancelFunc
+	timeout  time.Duration
+	timedOut atomic.Bool
+}
+
+func (r *idleReadCloser) Read(p []byte) (int, error) {
+	var timer *time.Timer
+	if r.timeout > 0 {
+		timer = time.AfterFunc(r.timeout, func() {
+			r.timedOut.Store(true)
+			r.cancel()
+		})
+	}
+	n, err := r.rc.Read(p)
+	if timer != nil {
+		timer.Stop()
+	}
+	if err != nil && r.timedOut.Load() {
+		return n, ErrUpstreamTimeout
+	}
+	return n, err
+}
+
+func (r *idleReadCloser) Close() error {
+	return r.rc.Close()
+}
+
+type limitReadCloser struct {
+	io.ReadCloser
+	limit int64
+	read  int64
+}
+
+func (l *limitReadCloser) Read(p []byte) (int, error) {
+	if l.limit <= 0 {
+		return l.ReadCloser.Read(p)
+	}
+	if l.read >= l.limit {
+		var probe [1]byte
+		n, err := l.ReadCloser.Read(probe[:])
+		if n > 0 {
+			return 0, ErrTooLarge
+		}
+		return 0, err
+	}
+	rem := l.limit - l.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.ReadCloser.Read(p)
+	l.read += int64(n)
+	return n, err
 }

@@ -12,6 +12,9 @@ import (
 // maxCoverBytes bounds embedded covers read into memory.
 const maxCoverBytes = 10 << 20
 
+// maxZIPEntries caps the central directory size of EPUB/CBZ archives to prevent entry bombs.
+const maxZIPEntries = 100000
+
 // Parse reads the embedded metadata of a book file. It never fails: unreadable files fall back to what the
 // file name says, because a damaged or exotic file is still a book the user wants in the library.
 func Parse(ctx context.Context, filePath string, format Format, originalName string) Metadata {

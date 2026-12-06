@@ -35,6 +35,7 @@ const (
 var replicaKinds = map[string]bool{
 	"bookshelf": true, "dictionary": true, "font": true, "texture": true, "opds_catalog": true, "abs_server": true,
 	"custom_translator": true, "translation_prompt": true, "custom_tts": true, "settings": true,
+	"search_source": true,
 }
 
 // Replicas implements /api/sync/replicas and /api/sync/replica-keys.

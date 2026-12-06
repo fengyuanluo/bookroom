@@ -490,3 +490,66 @@ func TestSaveMetadataPreservesOldCoverOnTxFailure(t *testing.T) {
 	_, statErr := os.Stat(filepath.Join(svc.coverDir, b.Hash[:2], b.Hash+".jpg.part"))
 	assert.True(t, os.IsNotExist(statErr))
 }
+
+func TestValidateBookFileAndEnsureUserBook(t *testing.T) {
+	dir := t.TempDir()
+	// HTML disguised as EPUB or PDF must fail validation.
+	htmlFile := testutil.WriteFile(t, dir, "fake.epub", []byte("  <!DOCTYPE HTML><html></html>"))
+	require.Error(t, ValidateBookFile(htmlFile, EPUB))
+	require.Error(t, ValidateBookFile(htmlFile, PDF))
+
+	// Valid PDF header passes.
+	goodPDF := testutil.WriteFile(t, dir, "good.pdf", []byte("%PDF-1.7\n%"))
+	require.NoError(t, ValidateBookFile(goodPDF, PDF))
+
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	p := testutil.WriteEPUB(t, dir, "ensure.epub", testutil.EPUB{Title: "Ensure", Author: "A"})
+	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
+	require.NoError(t, err)
+
+	// Materialize with empty shelf, then set shelf/status, then ensure with empty shelf preserves existing state.
+	b1, err := svc.EnsureUserBook(ctx, uid, b.Hash, "", "", true)
+	require.NoError(t, err)
+	assert.Nil(t, b1.State.Shelf)
+
+	b2, err := svc.EnsureUserBook(ctx, uid, b.Hash, "Fiction", "reading", true)
+	require.NoError(t, err)
+	require.NotNil(t, b2.State.Shelf)
+	assert.Equal(t, "Fiction", *b2.State.Shelf)
+	require.NotNil(t, b2.State.ReadingStatus)
+	assert.Equal(t, api.ReadingStatus("reading"), *b2.State.ReadingStatus)
+
+	b3, err := svc.EnsureUserBook(ctx, uid, b.Hash, "", "", true)
+	require.NoError(t, err)
+	require.NotNil(t, b3.State.Shelf)
+	assert.Equal(t, "Fiction", *b3.State.Shelf, "live row must preserve shelf when empty shelf passed")
+	require.NotNil(t, b3.State.ReadingStatus)
+	assert.Equal(t, api.ReadingStatus("reading"), *b3.State.ReadingStatus, "live row must preserve status")
+
+	// Future tombstone clock is strictly beaten by EnsureUserBook revival.
+	futureDel := time.Now().Add(time.Hour).UnixMilli()
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		return q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: &futureDel, BookHash: b.Hash})
+	}))
+	_, err = svc.EnsureUserBook(ctx, uid, b.Hash, "", "", true)
+	require.NoError(t, err)
+	row, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
+	require.NoError(t, err)
+	assert.Nil(t, row.DeletedAt)
+	require.NotNil(t, row.UpdatedAt)
+	assert.Greater(t, *row.UpdatedAt, futureDel)
+
+	// Concurrent Delete + EnsureUserBook under -race must serialize cleanly via s.lock(hash).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = svc.Delete(ctx, b.Hash)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = svc.EnsureUserBook(ctx, uid, b.Hash, "X", "", true)
+	}()
+	wg.Wait()
+}

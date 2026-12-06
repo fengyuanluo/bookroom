@@ -63,6 +63,9 @@ func parseEPUB(filePath string) (Metadata, error) {
 		return Metadata{}, err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxZIPEntries {
+		return Metadata{}, errors.New("too many zip entries")
+	}
 	files := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
 		files[f.Name] = f

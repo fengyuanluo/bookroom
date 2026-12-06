@@ -4,12 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/proxy"
 	"bookroom/internal/stats"
 )
 
@@ -39,11 +48,23 @@ func (s *Server) ListBooks(ctx context.Context, r api.ListBooksRequestObject) (a
 	return api.ListBooks200JSONResponse(page), nil
 }
 
+const maxImportCoverBytes = 10 << 20
+
 func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) (api.UploadBookResponseObject, error) {
 	u := currentUser(ctx)
-	var book *api.Book
-	created := false
-	shelf := ""
+	var (
+		tmpPath  string
+		filename string
+		shelf    string
+		seedMeta *library.Metadata
+		cover    []byte
+		coverExt string
+	)
+	defer func() {
+		if tmpPath != "" {
+			os.Remove(tmpPath)
+		}
+	}()
 	for {
 		part, err := r.Body.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -54,38 +75,417 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 		}
 		switch part.FormName() {
 		case "shelf":
-			b, _ := io.ReadAll(io.LimitReader(part, 4096))
+			b, err := io.ReadAll(io.LimitReader(part, 4096))
+			part.Close()
+			if err != nil {
+				return nil, apperr.BadRequest("invalid shelf field")
+			}
 			shelf = strings.TrimSpace(string(b))
+		case "metadata":
+			b, err := io.ReadAll(io.LimitReader(part, 1<<20+1))
+			part.Close()
+			if err != nil {
+				return nil, apperr.BadRequest("invalid metadata field")
+			}
+			if len(b) > 1<<20 {
+				return nil, apperr.TooLarge("metadata exceeds 1 MiB")
+			}
+			if len(strings.TrimSpace(string(b))) > 0 {
+				var im api.ImportBookMetadata
+				if err := json.Unmarshal(b, &im); err != nil {
+					return nil, apperr.BadRequest("invalid metadata JSON")
+				}
+				seedMeta = importMetadataToLibrary(&im)
+			}
+		case "cover":
+			b, err := io.ReadAll(io.LimitReader(part, maxImportCoverBytes+1))
+			part.Close()
+			if err != nil {
+				return nil, apperr.BadRequest("invalid cover field")
+			}
+			if len(b) > maxImportCoverBytes {
+				return nil, apperr.TooLarge("cover exceeds 10 MiB")
+			}
+			if len(b) > 0 {
+				ext := library.SniffImage(b)
+				if ext == "" {
+					return nil, apperr.BadRequest("unsupported cover image format")
+				}
+				cover, coverExt = b, ext
+			}
 		case "file":
-			if book != nil {
+			if tmpPath != "" {
+				part.Close()
 				return nil, apperr.BadRequest("send one file per request")
 			}
 			name := part.FileName()
 			if name == "" {
+				part.Close()
 				return nil, apperr.BadRequest("the file part needs a filename")
 			}
-			b, c, err := s.Lib.IngestReader(rc(ctx), part, name, library.IngestOptions{AddedBy: u.ID})
+			if _, ok := library.FormatOf(name); !ok {
+				part.Close()
+				return nil, apperr.Unsupported("unsupported file type: " + path.Ext(name))
+			}
+			tmp, err := s.Lib.Spool(part)
+			part.Close()
 			if err != nil {
 				return nil, err
 			}
-			book, created = &b, c
+			tmpPath, filename = tmp, name
+		default:
+			part.Close()
 		}
-		part.Close()
 	}
-	if book == nil {
+	if tmpPath == "" {
 		return nil, apperr.BadRequest("missing file part")
+	}
+	book, created, err := s.Lib.IngestSpooledFile(rc(ctx), tmpPath, filename, library.IngestOptions{
+		AddedBy:      u.ID,
+		SeedMetadata: seedMeta,
+		SeedCover:    cover,
+		SeedCoverExt: coverExt,
+	})
+	tmpPath = "" // ownership transferred to IngestSpooledFile
+	if err != nil {
+		return nil, err
 	}
 	if shelf != "" && library.ReadestCanOpen(string(book.Format)) {
 		b, err := s.Lib.SetState(rc(ctx), u.ID, book.Hash, &shelf, true, nil, false)
 		if err != nil {
 			return nil, err
 		}
-		book = &b
+		book = b
 	}
 	if created {
-		return api.UploadBook201JSONResponse(*book), nil
+		return api.UploadBook201JSONResponse(book), nil
 	}
-	return api.UploadBook200JSONResponse(*book), nil
+	return api.UploadBook200JSONResponse(book), nil
+}
+
+type importResult struct {
+	hash    string
+	created bool
+	claimed *atomic.Bool
+}
+
+func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) (api.ImportBookResponseObject, error) {
+	u := currentUser(ctx)
+	req := r.Body
+	shelf := deref(req.Shelf)
+	status := deref(req.ReadingStatus)
+	if status != "" {
+		switch status {
+		case "unread", "reading", "finished", "abandoned":
+		default:
+			return nil, apperr.BadRequest("readingStatus must be unread, reading, finished or abandoned")
+		}
+	}
+	materialize := req.Materialize == nil || *req.Materialize
+	expectedHash := deref(req.ExpectedHash)
+	seedMeta := importMetadataToLibrary(req.Metadata)
+
+	if expectedHash != "" {
+		has, err := s.Lib.HasBook(rc(ctx), expectedHash)
+		if err != nil {
+			return nil, err
+		}
+		if has {
+			if seedMeta != nil {
+				if err := s.Lib.FillMetadata(rc(ctx), expectedHash, seedMeta); err != nil {
+					return nil, err
+				}
+			}
+			book, err := s.Lib.EnsureUserBook(rc(ctx), u.ID, expectedHash, shelf, status, materialize)
+			if err != nil {
+				return nil, err
+			}
+			return api.ImportBook200JSONResponse(book), nil
+		}
+	}
+
+	var hdrs map[string]string
+	if req.Headers != nil {
+		hdrs = *req.Headers
+	}
+	sfKey := req.Url + "\x00" + expectedHash
+	baseCtx := rc(ctx)
+	v, err, shared := s.importGroup.Do(sfKey, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
+		defer cancel()
+
+		resp, err := s.Proxy.FetchBookStream(sfCtx, proxy.FetchRequest{
+			URL:      req.Url,
+			Headers:  hdrs,
+			MaxBytes: s.Cfg.MaxUpload,
+		})
+		if err != nil {
+			return nil, err
+		}
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
+			resp.Body.Close()
+			return nil, apperr.Unsupported("upstream returned HTML instead of a book file")
+		}
+		filename, err := resolveImportFilename(
+			resp.Header.Get("Content-Disposition"),
+			deref(req.Filename),
+			resp.FinalURL,
+			deref(req.Format),
+			mediaType,
+		)
+		if err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
+		resp.Body.Close()
+		if err != nil {
+			return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
+		}
+		book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
+			AddedBy:      u.ID,
+			ExpectHash:   expectedHash,
+			SeedMetadata: seedMeta,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !book.HasCover && deref(req.CoverUrl) != "" {
+			s.fetchAndAttachCover(sfCtx, book.Hash, req.Url, *req.CoverUrl, hdrs, created)
+		}
+		return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := v.(importResult)
+	if shared && seedMeta != nil {
+		if err := s.Lib.FillMetadata(rc(ctx), res.hash, seedMeta); err != nil {
+			return nil, err
+		}
+	}
+	book, err := s.Lib.EnsureUserBook(rc(ctx), u.ID, res.hash, shelf, status, materialize)
+	if err != nil {
+		return nil, err
+	}
+	if res.created && res.claimed.CompareAndSwap(false, true) {
+		return api.ImportBook201JSONResponse(book), nil
+	}
+	return api.ImportBook200JSONResponse(book), nil
+}
+
+type upstreamStreamReader struct {
+	r io.Reader
+}
+
+type upstreamReadErr struct {
+	err error
+}
+
+func (e upstreamReadErr) Error() string { return e.err.Error() }
+func (e upstreamReadErr) Unwrap() error { return e.err }
+
+func (u *upstreamStreamReader) Read(p []byte) (int, error) {
+	n, err := u.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, upstreamReadErr{err: err}
+	}
+	return n, err
+}
+
+func mapImportSpoolError(err error, maxUpload int64) error {
+	if errors.Is(err, proxy.ErrUpstreamTimeout) {
+		return apperr.New(http.StatusGatewayTimeout, "upstream-timeout", "upstream read timed out")
+	}
+	if errors.Is(err, proxy.ErrTooLarge) {
+		return apperr.TooLarge(fmt.Sprintf("file exceeds %d bytes", maxUpload))
+	}
+	var ue upstreamReadErr
+	if errors.As(err, &ue) {
+		return apperr.Upstream("failed reading upstream book stream", nil)
+	}
+	return err
+}
+
+func (s *Server) fetchAndAttachCover(ctx context.Context, hash, bookURL, coverURL string, bookHeaders map[string]string, created bool) {
+	bookU, bErr := url.Parse(bookURL)
+	covU, cErr := url.Parse(strings.TrimSpace(coverURL))
+	if cErr != nil || covU.Host == "" {
+		return
+	}
+	var covHeaders map[string]string
+	if bErr == nil && sameImportOrigin(bookU, covU) {
+		covHeaders = bookHeaders
+	}
+	resp, err := s.Proxy.FetchBookStream(ctx, proxy.FetchRequest{
+		URL:      coverURL,
+		Headers:  covHeaders,
+		MaxBytes: maxImportCoverBytes,
+		Accept:   "image/*",
+	})
+	if err != nil {
+		s.Log.Warn("import cover fetch failed", "hash", hash, "coverUrl", sanitizeLogURL(coverURL), "err", err)
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImportCoverBytes+1))
+	resp.Body.Close()
+	if err != nil || len(data) == 0 || len(data) > maxImportCoverBytes {
+		return
+	}
+	ext := library.SniffImage(data)
+	if ext == "" {
+		return
+	}
+	if created {
+		_, _ = s.Lib.SetCoverIfMissing(ctx, hash, data)
+		return
+	}
+	_ = s.Lib.FillMetadata(ctx, hash, &library.Metadata{Cover: data, CoverExt: ext})
+}
+
+func sameImportOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		if strings.EqualFold(u.Scheme, "http") {
+			return "80"
+		}
+		return ""
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		port(a) == port(b)
+}
+
+func sanitizeLogURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid-url]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.ForceQuery = false
+	return u.String()
+}
+
+func importMetadataToLibrary(im *api.ImportBookMetadata) *library.Metadata {
+	if im == nil {
+		return nil
+	}
+	m := &library.Metadata{
+		Title:       deref(im.Title),
+		Series:      deref(im.Series),
+		SeriesIndex: im.SeriesIndex,
+		Description: deref(im.Description),
+		Publisher:   deref(im.Publisher),
+		Published:   deref(im.Published),
+		Language:    deref(im.Language),
+		ISBN:        deref(im.Isbn),
+		Webnovel:    im.Webnovel,
+	}
+	if im.Authors != nil {
+		m.Authors = *im.Authors
+	}
+	if im.Tags != nil {
+		m.Tags = *im.Tags
+	}
+	if im.WorkType != nil {
+		m.WorkType = *im.WorkType
+	}
+	return m
+}
+
+func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat, mediaType string) (string, error) {
+	raw := ""
+	if contentDisposition != "" {
+		if _, params, err := mime.ParseMediaType(contentDisposition); err == nil {
+			if fn := strings.TrimSpace(params["filename"]); fn != "" {
+				raw = fn
+			}
+		}
+	}
+	if raw == "" && strings.TrimSpace(reqFilename) != "" {
+		raw = strings.TrimSpace(reqFilename)
+	}
+	if raw == "" && finalURL != "" {
+		if u, err := url.Parse(finalURL); err == nil {
+			seg := path.Base(u.Path)
+			if dec, derr := url.PathUnescape(seg); derr == nil {
+				seg = dec
+			}
+			if seg != "" && seg != "." && seg != "/" {
+				raw = seg
+			}
+		}
+	}
+	name := sanitizeFilename(raw)
+	if _, ok := library.FormatOf(name); ok {
+		return name, nil
+	}
+	if reqFormat != "" {
+		f := library.Format(strings.ToUpper(strings.TrimSpace(reqFormat)))
+		if _, ok := library.FormatOf("book." + f.Ext()); ok {
+			return name + "." + f.Ext(), nil
+		}
+	}
+	if ext := extFromContentType(mediaType); ext != "" {
+		return name + "." + ext, nil
+	}
+	return "", apperr.Unsupported("cannot determine supported book format")
+}
+
+func sanitizeFilename(raw string) string {
+	raw = strings.ReplaceAll(raw, `\`, "/")
+	base := path.Base(strings.TrimSpace(raw))
+	var b strings.Builder
+	for _, r := range base {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	clean = strings.Trim(clean, ".")
+	if clean == "" || strings.Contains(clean, "..") {
+		return "book"
+	}
+	return clean
+}
+
+func extFromContentType(mt string) string {
+	switch mt {
+	case "application/epub+zip":
+		return "epub"
+	case "application/pdf":
+		return "pdf"
+	case "text/plain":
+		return "txt"
+	case "text/markdown":
+		return "md"
+	case "application/x-mobipocket-ebook":
+		return "mobi"
+	case "application/vnd.amazon.ebook":
+		return "azw"
+	case "application/vnd.amazon.mobi8-ebook":
+		return "azw3"
+	case "application/vnd.comicbook+zip":
+		return "cbz"
+	case "application/vnd.comicbook-rar":
+		return "cbr"
+	case "application/x-fictionbook+xml":
+		return "fb2"
+	case "application/x-zip-compressed-fb2":
+		return "fbz"
+	default:
+		return ""
+	}
 }
 
 func (s *Server) GetBook(ctx context.Context, r api.GetBookRequestObject) (api.GetBookResponseObject, error) {

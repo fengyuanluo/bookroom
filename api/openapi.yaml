@@ -349,6 +349,13 @@ paths:
                 shelf:
                   type: string
                   description: Optional shelf for the uploading user (ignored for CBR, which has no per-user state).
+                metadata:
+                  type: string
+                  description: Optional JSON-encoded `ImportBookMetadata` string used when ingesting from an external source (preserved over filename fallback on new books; only fills empty unlocked fields on existing books).
+                cover:
+                  type: string
+                  format: binary
+                  description: Optional cover image file used when the book has no embedded cover.
       responses:
         '200':
           description: The file was already in the library.
@@ -364,6 +371,52 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/Unsupported'}
+  /api/v1/books/import:
+    post:
+      tags: [books]
+      operationId: importBook
+      summary: Import a book from an external URL into the shared library
+      description: |
+        Streams an ebook file from an external BookRoom-compatible source through the SSRF-guarded proxy,
+        computes its authoritative partial MD5, and ingests it into the shared library. Concurrent imports of
+        the same `(url, expectedHash)` are coalesced. When `materialize` is true (default), ensures the calling
+        user has a Readest `books` row (reviving tombstones, skipping CBR).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ImportBookRequest'}
+      responses:
+        '200':
+          description: The file was already in the library (matched `partialMD5`).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '201':
+          description: Newly imported into the library.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/Unsupported'}
+        '422':
+          description: Upstream URL rejected by SSRF policy (`/problems/ssrf-blocked`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '502':
+          description: Upstream server unreachable or returned a non-2xx status (`/problems/upstream`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '504':
+          description: Upstream server timed out (`/problems/upstream-timeout`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
   /api/v1/books/{hash}:
     parameters:
       - $ref: '#/components/parameters/BookHash'
@@ -1433,6 +1486,29 @@ paths:
         '200': {$ref: '#/components/responses/Passthrough'}
         '401': {$ref: '#/components/responses/ProxyError'}
         '404': {$ref: '#/components/responses/ProxyError'}
+  /api/search-source/proxy:
+    post:
+      tags: [proxy]
+      operationId: proxySearchSource
+      summary: Forward an allow-listed request to an external BookRoom search source
+      description: |
+        Web CORS proxy for external BookRoom-compatible search sources. Validates paths against a strict
+        allowlist, enforces SSRF checks on every redirect hop, strips credentials on cross-origin redirects,
+        forbids credentialed HTTPS-to-HTTP downgrades, preserves upstream 401 and 206 Partial Content responses
+        with `X-Proxy-Upstream-Status`, and strips `Set-Cookie` and `WWW-Authenticate`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SearchSourceProxyRequest'}
+      responses:
+        '200': {$ref: '#/components/responses/Passthrough'}
+        '400': {$ref: '#/components/responses/ProxyError'}
+        '401': {$ref: '#/components/responses/ProxyError'}
+        '413': {$ref: '#/components/responses/ProxyError'}
+        '500': {$ref: '#/components/responses/ProxyError'}
+        '502': {$ref: '#/components/responses/ProxyError'}
+        '504': {$ref: '#/components/responses/ProxyError'}
 
 components:
   securitySchemes:
@@ -1785,6 +1861,70 @@ components:
         addedAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
         state: {$ref: '#/components/schemas/BookState'}
+        source: {$ref: '#/components/schemas/BookSource'}
+        alternates:
+          type: array
+          items: {$ref: '#/components/schemas/BookAlternate'}
+    BookSource:
+      type: object
+      description: Optional sub-source label returned by an external aggregator search source.
+      properties:
+        id: {type: string}
+        name: {type: string}
+    BookAlternate:
+      type: object
+      description: Optional alternate version/source candidate for a work returned by an external search source.
+      properties:
+        id: {type: string}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        hash: {type: string}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        size: {type: integer, format: int64}
+        title: {type: string}
+        authors:
+          type: array
+          items: {type: string}
+        quality: {type: string}
+        filePath: {type: string}
+        coverPath: {type: string}
+        directDownload: {type: boolean}
+    ImportBookMetadata:
+      type: object
+      description: External metadata supplied with an import or fallback upload.
+      properties:
+        title: {type: string}
+        authors:
+          type: array
+          items: {type: string}
+        series: {type: string}
+        seriesIndex: {type: number}
+        description: {type: string}
+        publisher: {type: string}
+        published: {type: string}
+        language: {type: string}
+        isbn: {type: string}
+        tags:
+          type: array
+          items: {type: string}
+        workType: {$ref: '#/components/schemas/WorkType'}
+        webnovel: {$ref: '#/components/schemas/WebnovelInfo'}
+    ImportBookRequest:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string, minLength: 1}
+        coverUrl: {type: string}
+        headers:
+          type: object
+          additionalProperties: {type: string}
+        filename: {type: string}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        expectedHash: {$ref: '#/components/schemas/BookHash'}
+        shelf: {type: string}
+        readingStatus: {$ref: '#/components/schemas/ReadingStatus'}
+        materialize: {type: boolean, default: true}
+        metadata: {$ref: '#/components/schemas/ImportBookMetadata'}
     WebnovelInfo:
       type: object
       properties:
@@ -2294,7 +2434,7 @@ components:
     # ── replicas ──
     ReplicaKind:
       type: string
-      enum: [bookshelf, dictionary, font, texture, opds_catalog, abs_server, custom_translator, translation_prompt, custom_tts, settings]
+      enum: [bookshelf, dictionary, font, texture, opds_catalog, abs_server, custom_translator, translation_prompt, custom_tts, settings, search_source]
     ReplicaRow:
       type: object
       description: |
@@ -2610,6 +2750,19 @@ components:
           type: object
           additionalProperties: {type: string}
         body: {type: string, nullable: true}
+    SearchSourceProxyRequest:
+      type: object
+      required: [serverUrl, path, method]
+      properties:
+        serverUrl: {type: string}
+        path: {type: string}
+        method: {type: string, enum: [GET, POST]}
+        headers:
+          type: object
+          additionalProperties: {type: string}
+        body:
+          x-go-type: json.RawMessage
+          x-go-type-skip-optional-pointer: true
     ProxyError:
       type: object
       required: [error]

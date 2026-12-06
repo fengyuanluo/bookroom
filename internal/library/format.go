@@ -1,8 +1,14 @@
 package library
 
 import (
+	"archive/zip"
+	"bytes"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
+
+	"bookroom/internal/apperr"
 )
 
 // Format is a book format as Readest names it (`EXTS` in libs/document.ts) plus CBR.
@@ -56,4 +62,71 @@ func (f Format) MIME() string {
 		return m
 	}
 	return "application/octet-stream"
+}
+
+// ValidateBookFile verifies basic magic bytes and archive structure before ingesting a file so that
+// HTML error pages or malformed archives are rejected with 415 Unsupported Media Type.
+func ValidateBookFile(path string, format Format) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	var buf [1024]byte
+	n, err := io.ReadFull(f, buf[:])
+	f.Close()
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	head := buf[:n]
+	if isBinaryFormat(format) && looksLikeHTML(head) {
+		return apperr.Unsupported("file appears to be HTML, not a valid " + string(format))
+	}
+	switch format {
+	case EPUB:
+		zr, err := zip.OpenReader(path)
+		if err != nil {
+			return apperr.Unsupported("invalid EPUB archive")
+		}
+		defer zr.Close()
+		if len(zr.File) > maxZIPEntries {
+			return apperr.Unsupported("EPUB archive has too many entries")
+		}
+		hasContainer := false
+		for _, entry := range zr.File {
+			if entry.Name == "META-INF/container.xml" && !entry.FileInfo().IsDir() {
+				hasContainer = true
+				break
+			}
+		}
+		if !hasContainer {
+			return apperr.Unsupported("invalid EPUB: missing META-INF/container.xml")
+		}
+	case CBZ, FBZ:
+		zr, err := zip.OpenReader(path)
+		if err != nil {
+			return apperr.Unsupported("invalid ZIP archive")
+		}
+		defer zr.Close()
+		if len(zr.File) > maxZIPEntries {
+			return apperr.Unsupported("archive has too many entries")
+		}
+	case PDF:
+		if !bytes.Contains(head, []byte("%PDF-")) {
+			return apperr.Unsupported("invalid PDF: missing %PDF- header")
+		}
+	case CBR:
+		if !bytes.HasPrefix(head, []byte("Rar!\x1a\x07")) {
+			return apperr.Unsupported("invalid CBR: missing RAR header")
+		}
+	}
+	return nil
+}
+
+func isBinaryFormat(format Format) bool {
+	return format != TXT && format != MD
+}
+
+func looksLikeHTML(head []byte) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(string(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")))))
+	return strings.HasPrefix(trimmed, "<!doctype html") || strings.HasPrefix(trimmed, "<html")
 }

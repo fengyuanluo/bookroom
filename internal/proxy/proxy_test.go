@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -241,4 +242,151 @@ func TestProxyHardeningValidationAndHeaders(t *testing.T) {
 	_, isCancel := resp.Body.(*cancelBody)
 	assert.True(t, isCancel, "Hardcover response body must cancel timeout context on Close")
 	resp.Body.Close()
+}
+
+func TestTrustedHostsPortScoping(t *testing.T) {
+	srvAllowed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvAllowed.Close()
+	srvOther := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvOther.Close()
+
+	uAllowed, _ := url.Parse(srvAllowed.URL)
+	p := New(false, []string{uAllowed.Host})
+
+	resp, err := p.do(context.Background(), http.MethodGet, srvAllowed.URL, http.Header{}, nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	_, err = p.do(context.Background(), http.MethodGet, srvOther.URL, http.Header{}, nil)
+	assert.True(t, errors.Is(err, Blocked), "host:port entry must not permit a different port on loopback")
+}
+
+func TestSearchSourceAndFetchHardening(t *testing.T) {
+	// Cross-origin redirect drops credentials; idle timeout & size limit work; https->http downgrade is refused.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("X-Upstream-Authorization"))
+		assert.Empty(t, r.Header.Get("Cookie"))
+		assert.Empty(t, r.Header.Get("X-Custom-Secret"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Set-Cookie", "sid=evil")
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":"expired"}`)
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/v1/books", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	p := New(false, []string{"127.0.0.1"})
+	hdrs := map[string]string{
+		"Authorization":            "Bearer ext-secret",
+		"X-Upstream-Authorization": "Bearer up-secret",
+		"Cookie":                   "a=b",
+		"X-Custom-Secret":          "123",
+	}
+	resp, err := p.SearchSource(context.Background(), SearchSourceRequest{
+		ServerURL: redir.URL,
+		Path:      "/api/v1/books?q=test",
+		Method:    "GET",
+		Headers:   &hdrs,
+	})
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.Status)
+	assert.Equal(t, "401", resp.Header.Get("X-Proxy-Upstream-Status"))
+	assert.Empty(t, resp.Header.Get("Set-Cookie"))
+	assert.Empty(t, resp.Header.Get("Www-Authenticate"))
+	assert.JSONEq(t, `{"error":"expired"}`, string(body))
+
+	// Path validation rejects traversal, encoded slashes/dots, fragments, control chars, and unknown paths.
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/api/v1/books/../users"},
+		{"GET", "/api/v1/books/%2e%2e/users"},
+		{"GET", "/api/v1/books/abc%2ffile"},
+		{"GET", "/api/v1/books/abc\\file"},
+		{"GET", "/api/v1/books/."},
+		{"GET", "/api/v1/books/abc#frag"},
+		{"GET", "/api/v1/books/abc\x00"},
+		{"POST", "/api/v1/books"},
+		{"GET", "/api/v1/users"},
+		{"GET", "/api/v1/books/abc/metadata"},
+	} {
+		_, err := p.SearchSource(context.Background(), SearchSourceRequest{
+			ServerURL: redir.URL, Path: tc.path, Method: tc.method,
+		})
+		assert.Equal(t, http.StatusBadRequest, status(t, err), "%s %s", tc.method, tc.path)
+	}
+
+	// Credentialed https -> http downgrade redirect is forbidden.
+	httpDest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "plain")
+	}))
+	defer httpDest.Close()
+	httpsSrc := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpDest.URL+"/file", http.StatusFound)
+	}))
+	defer httpsSrc.Close()
+	tlsP := New(false, []string{"127.0.0.1"})
+	tlsP.trusted = httpsSrc.Client()
+	tlsP.trusted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	_, err = tlsP.FetchBookStream(context.Background(), FetchRequest{
+		URL:     httpsSrc.URL + "/book.epub",
+		Headers: map[string]string{"Authorization": "Bearer secret"},
+	})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusBadGateway, status(t, err))
+
+	// Idle read timeout triggers ErrUpstreamTimeout.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("part1"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(250 * time.Millisecond)
+	}))
+	defer slow.Close()
+	p.IdleTimeout = 50 * time.Millisecond
+	sResp, err := p.FetchBookStream(context.Background(), FetchRequest{URL: slow.URL + "/slow.txt?token=secret"})
+	require.NoError(t, err)
+	_, err = io.ReadAll(sResp.Body)
+	sResp.Body.Close()
+	assert.True(t, errors.Is(err, ErrUpstreamTimeout), "got %v", err)
+	assert.Equal(t, slow.URL+"/slow.txt", sResp.FinalURL, "FinalURL must strip query")
+
+	// Declared Content-Length exceeding MaxBytes fails immediately with 413.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "0123456789ABCDEF")
+	}))
+	defer big.Close()
+	p.IdleTimeout = time.Second
+	_, err = p.FetchBookStream(context.Background(), FetchRequest{URL: big.URL + "/big.txt", MaxBytes: 8})
+	assert.Equal(t, http.StatusRequestEntityTooLarge, status(t, err))
+
+	// Chunked stream without Content-Length exceeding MaxBytes fails with ErrTooLarge during Read.
+	chunkedBig := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("012345"))
+			f.Flush()
+			_, _ = w.Write([]byte("6789ABCDEF"))
+			f.Flush()
+		}
+	}))
+	defer chunkedBig.Close()
+	bResp, err := p.FetchBookStream(context.Background(), FetchRequest{URL: chunkedBig.URL + "/big.txt", MaxBytes: 8})
+	require.NoError(t, err)
+	_, err = io.ReadAll(bResp.Body)
+	bResp.Body.Close()
+	assert.True(t, errors.Is(err, ErrTooLarge), "got %v", err)
 }

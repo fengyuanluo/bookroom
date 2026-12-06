@@ -74,6 +74,14 @@ type IngestOptions struct {
 	// SkipProjection names a user whose Readest client pushes its own books row for this file, so the server
 	// must not race it with a projected row.
 	SkipProjection string
+	// SeedMetadata provides external metadata (e.g. from a search source). On a newly created book,
+	// non-empty fields take precedence over embedded/filename parsing; on an existing book, only empty
+	// unlocked fields are filled.
+	SeedMetadata *Metadata
+	// SeedCover and SeedCoverExt provide an external cover image used when the file has no embedded cover
+	// (or when filling an existing coverless book if cover is unlocked).
+	SeedCover    []byte
+	SeedCoverExt string
 }
 
 // IngestReader spools r to disk and ingests it. created is false when the hash was already in the library.
@@ -87,6 +95,15 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, op
 	}
 	defer os.Remove(tmp) // no-op after a successful rename into the library
 	return s.ingest(ctx, tmp, true, name, opts)
+}
+
+// IngestSpooledFile ingests an already-spooled temporary file (taking ownership and deleting it if unused).
+func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, opts IngestOptions) (api.Book, bool, error) {
+	defer os.Remove(tmpPath)
+	if _, ok := FormatOf(name); !ok {
+		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
+	}
+	return s.ingest(ctx, tmpPath, true, name, opts)
 }
 
 // Spool copies r into a temporary file, enforcing the upload limit.
@@ -136,15 +153,25 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 	unlock := s.lock(hash)
 	defer unlock()
 
-	if _, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
+	if existingLB, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
+		if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
+			return api.Book{}, false, err
+		}
 		if opts.AddedBy != "" && opts.Shelf != "" && ReadestCanOpen(string(format)) {
-			if err := s.setShelf(ctx, opts.AddedBy, hash, opts.Shelf); err != nil {
+			now := time.Now().UnixMilli()
+			if err := s.st.Tx(ctx, func(q *db.Queries) error {
+				return ensureUserBookTx(ctx, q, &existingLB, opts.AddedBy, opts.Shelf, "", now)
+			}); err != nil {
 				return api.Book{}, false, err
 			}
 		}
 		b, err := s.Get(ctx, opts.AddedBy, hash)
 		return b, false, err
 	} else if !store.IsNotFound(err) {
+		return api.Book{}, false, err
+	}
+
+	if err := ValidateBookFile(src, format); err != nil {
 		return api.Book{}, false, err
 	}
 
@@ -157,13 +184,14 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		Published: m.Published, Language: m.Language, Isbn: m.ISBN, Tags: encodeList(m.Tags),
 		WorkType: string(api.WorkTypeUnknown), LockedFields: "[]", CreatedAt: now, UpdatedAt: now,
 	}
+	applySeedToNewBook(&lb, opts.SeedMetadata)
 	if lb.Title == "" {
 		lb.Title = strings.TrimSuffix(name, filepath.Ext(name))
 	}
 	if m.PageCount != nil {
 		lb.PageCount = new(int64(*m.PageCount))
 	}
-	if lb.Isbn != "" {
+	if lb.Isbn != "" && (lb.WorkType == "" || lb.WorkType == string(api.WorkTypeUnknown)) {
 		lb.WorkType = string(api.WorkTypePublished)
 	}
 	if opts.AddedBy != "" {
@@ -178,8 +206,12 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		os.RemoveAll(filepath.Dir(dest))
 		return api.Book{}, false, err
 	}
-	if len(m.Cover) > 0 && m.CoverExt != "" {
-		if err := s.writeCover(&lb, m.Cover, m.CoverExt); err != nil {
+	coverData, coverExt := m.Cover, m.CoverExt
+	if len(coverData) == 0 || coverExt == "" {
+		coverData, coverExt = opts.SeedCover, opts.SeedCoverExt
+	}
+	if len(coverData) > 0 && coverExt != "" {
+		if err := s.writeCover(&lb, coverData, coverExt); err != nil {
 			os.RemoveAll(filepath.Dir(dest))
 			return api.Book{}, false, err
 		}
@@ -190,12 +222,7 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 			return err
 		}
 		if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection && ReadestCanOpen(lb.Format) {
-			row := projection(&lb, now)
-			row.UserID = opts.AddedBy
-			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
-				return err
-			}
-			if _, err := setGroup(ctx, q, opts.AddedBy, hash, opts.Shelf, now); err != nil {
+			if err := ensureUserBookTx(ctx, q, &lb, opts.AddedBy, opts.Shelf, "", now); err != nil {
 				return err
 			}
 		}
@@ -216,6 +243,56 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 	}
 	b, err := s.Get(ctx, opts.AddedBy, hash)
 	return b, true, err
+}
+
+// applySeedToNewBook overlays non-empty external metadata onto a newly ingested book so external
+// structured metadata (especially for TXT without embedded tags) is not overwritten by filename parsing.
+func applySeedToNewBook(lb *db.LibraryBook, seed *Metadata) {
+	if seed == nil {
+		return
+	}
+	if t := strings.TrimSpace(seed.Title); t != "" {
+		lb.Title = t
+	}
+	if authors := cleanList(seed.Authors); len(authors) > 0 {
+		lb.Authors = encodeList(authors)
+	}
+	if ser := strings.TrimSpace(seed.Series); ser != "" {
+		lb.Series = ser
+	}
+	if seed.SeriesIndex != nil {
+		lb.SeriesIndex = seed.SeriesIndex
+	}
+	if d := strings.TrimSpace(seed.Description); d != "" {
+		lb.Description = d
+	}
+	if pub := strings.TrimSpace(seed.Publisher); pub != "" {
+		lb.Publisher = pub
+	}
+	if pubd := strings.TrimSpace(seed.Published); pubd != "" {
+		lb.Published = pubd
+	}
+	if lang := strings.TrimSpace(seed.Language); lang != "" {
+		lb.Language = lang
+	}
+	if isbn, ok := NormalizeISBN(seed.ISBN); ok {
+		lb.Isbn = isbn
+	}
+	if tags := cleanList(seed.Tags); len(tags) > 0 {
+		lb.Tags = encodeList(tags)
+	}
+	if seed.WorkType != "" && seed.WorkType != api.WorkTypeUnknown {
+		lb.WorkType = string(seed.WorkType)
+	}
+	if seed.Webnovel != nil {
+		if lb.WorkType == "" || lb.WorkType == string(api.WorkTypeUnknown) {
+			lb.WorkType = string(api.WorkTypeWebnovel)
+		}
+		if lb.WorkType == string(api.WorkTypeWebnovel) {
+			b, _ := json.Marshal(seed.Webnovel)
+			lb.Webnovel = new(string(b))
+		}
+	}
 }
 
 // placeFile moves (owned) or links/copies src to dest.
@@ -419,6 +496,8 @@ func (s *Service) row(ctx context.Context, hash string) (db.LibraryBook, error) 
 
 // Delete removes a book from the library and tombstones it in every user's Readest library.
 func (s *Service) Delete(ctx context.Context, hash string) error {
+	unlock := s.lock(hash)
+	defer unlock()
 	lb, err := s.row(ctx, hash)
 	if err != nil {
 		return err

@@ -25,6 +25,7 @@ import (
 	"github.com/gin-gonic/gin"
 	ginmiddleware "github.com/oapi-codegen/gin-middleware"
 	sloggin "github.com/samber/slog-gin"
+	"golang.org/x/sync/singleflight"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -66,6 +67,7 @@ type Server struct {
 	openapiJSON    []byte
 	trustedProxies []netip.Prefix
 	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
+	importGroup    singleflight.Group
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)
@@ -187,7 +189,7 @@ func (s *Server) corsConfig() cors.Config {
 		AllowHeaders: []string{"Authorization", "Content-Type", "Accept", "Range", "apikey", "x-auth-user", "x-auth-key",
 			"x-notion-token", "X-Upstream-Authorization", "X-Request-ID"},
 		ExposeHeaders: []string{"Content-Length", "Content-Range", "Content-Disposition", "ETag", "X-Content-Length",
-			"Retry-After", "RateLimit", "RateLimit-Policy", "X-Request-ID"},
+			"X-Proxy-Upstream-Status", "Retry-After", "RateLimit", "RateLimit-Policy", "X-Request-ID"},
 		MaxAge: 12 * time.Hour,
 	}
 	if slices.Contains(s.Cfg.CORSOrigins, "*") || len(s.Cfg.CORSOrigins) == 0 {

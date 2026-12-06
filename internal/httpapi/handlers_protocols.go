@@ -284,3 +284,19 @@ func (s *Server) ProxyNotion3Post(ctx context.Context, r api.ProxyNotion3PostReq
 func (s *Server) ProxyNotion3Patch(ctx context.Context, r api.ProxyNotion3PatchRequestObject) (api.ProxyNotion3PatchResponseObject, error) {
 	return s.notion(ctx, []string{r.Collection, r.Id, r.Action}, r.Params.XNotionToken, (*map[string]any)(r.Body))
 }
+
+func (s *Server) ProxySearchSource(ctx context.Context, r api.ProxySearchSourceRequestObject) (api.ProxySearchSourceResponseObject, error) {
+	b := r.Body
+	resp, err := s.Proxy.SearchSource(rc(ctx), proxy.SearchSourceRequest{
+		ServerURL: b.ServerUrl,
+		Path:      b.Path,
+		Method:    string(b.Method),
+		Headers:   b.Headers,
+		Body:      b.Body,
+		MaxBytes:  s.Cfg.MaxUpload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return passthrough{resp}, nil
+}

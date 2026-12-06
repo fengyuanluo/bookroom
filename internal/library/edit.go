@@ -125,6 +125,54 @@ func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []ap
 	return s.Get(ctx, userID, hash)
 }
 
+// FillMetadata fills empty, unlocked fields of an existing library book from m.
+func (s *Service) FillMetadata(ctx context.Context, hash string, m *Metadata) error {
+	if m == nil {
+		return nil
+	}
+	unlock := s.lock(hash)
+	defer unlock()
+	return s.fillFromSeed(ctx, hash, m, nil, "")
+}
+
+func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata, cover []byte, coverExt string) error {
+	var fill Metadata
+	if seed != nil {
+		fill = *seed
+		fill.Title = strings.TrimSpace(fill.Title)
+		fill.Authors = cleanList(fill.Authors)
+		fill.Series = strings.TrimSpace(fill.Series)
+		fill.Description = strings.TrimSpace(fill.Description)
+		fill.Publisher = strings.TrimSpace(fill.Publisher)
+		fill.Published = strings.TrimSpace(fill.Published)
+		fill.Language = strings.TrimSpace(fill.Language)
+		fill.Tags = cleanList(fill.Tags)
+		if isbn, ok := NormalizeISBN(fill.ISBN); ok {
+			fill.ISBN = isbn
+		} else {
+			fill.ISBN = ""
+		}
+		if fill.Webnovel != nil && (fill.WorkType == "" || fill.WorkType == api.WorkTypeUnknown) {
+			fill.WorkType = api.WorkTypeWebnovel
+		}
+	}
+	if len(cover) > 0 && coverExt != "" && len(fill.Cover) == 0 {
+		fill.Cover = cover
+		fill.CoverExt = coverExt
+	}
+	var chosen []api.MetadataField
+	for _, f := range AllFields {
+		if fill.has(f) {
+			chosen = append(chosen, f)
+		}
+	}
+	if len(chosen) == 0 && fill.Webnovel == nil {
+		return nil
+	}
+	_, err := s.saveMetadata(ctx, hash, &fill, chosen, applyFill, "")
+	return err
+}
+
 // ApplyMetadata writes scraped metadata. With lock (a user picked the candidate) the chosen fields overwrite
 // and are locked; without lock only empty, unlocked fields are filled. It reports the fields written.
 func (s *Service) ApplyMetadata(ctx context.Context, hash string, m *Metadata, fields []api.MetadataField, lock bool, source string) ([]api.MetadataField, error) {
@@ -176,7 +224,9 @@ func (s *Service) saveMetadata(ctx context.Context, hash string, m *Metadata, fi
 			return err
 		}
 		written = writable(&lb, fields, mode)
-		if len(written) == 0 {
+		extraWebnovel := m.Webnovel != nil && lb.Webnovel == nil && lb.WorkType == string(api.WorkTypeWebnovel) &&
+			(mode == applyLock || !slices.Contains(decodeFields(lb.LockedFields), api.MetadataFieldWorkType))
+		if len(written) == 0 && !extraWebnovel {
 			return nil
 		}
 		coverChanged := false
@@ -191,6 +241,10 @@ func (s *Service) saveMetadata(ctx context.Context, hash string, m *Metadata, fi
 				continue
 			}
 			set(&lb, m, f)
+		}
+		if extraWebnovel && lb.Webnovel == nil {
+			b, _ := json.Marshal(m.Webnovel)
+			lb.Webnovel = new(string(b))
 		}
 		if lb.Isbn != "" && (lb.WorkType == "" || lb.WorkType == string(api.WorkTypeUnknown)) {
 			lb.WorkType = string(api.WorkTypePublished)

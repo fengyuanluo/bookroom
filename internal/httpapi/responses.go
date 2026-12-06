@@ -107,3 +107,4 @@ func (p passthrough) VisitProxyNotion2DeleteResponse(w http.ResponseWriter) erro
 func (p passthrough) VisitProxyNotion3GetResponse(w http.ResponseWriter) error   { return p.write(w) }
 func (p passthrough) VisitProxyNotion3PostResponse(w http.ResponseWriter) error  { return p.write(w) }
 func (p passthrough) VisitProxyNotion3PatchResponse(w http.ResponseWriter) error { return p.write(w) }
+func (p passthrough) VisitProxySearchSourceResponse(w http.ResponseWriter) error { return p.write(w) }

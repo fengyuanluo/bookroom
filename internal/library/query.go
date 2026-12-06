@@ -436,6 +436,95 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 	return s.Get(ctx, userID, hash)
 }
 
+// EnsureUserBook ensures the calling user has an active Readest `books` row for hash when materialize
+// is true and Readest can open the format (CBR is skipped). Missing rows are inserted even with empty
+// shelf/status, tombstones are revived with a strictly increasing clock and refreshed library metadata,
+// and live rows preserve existing shelf/status unless explicitly provided.
+func (s *Service) EnsureUserBook(ctx context.Context, userID, hash, shelf, readingStatus string, materialize bool) (api.Book, error) {
+	unlock := s.lock(hash)
+	defer unlock()
+	lb, err := s.row(ctx, hash)
+	if err != nil {
+		return api.Book{}, err
+	}
+	if !ReadestCanOpen(lb.Format) || !materialize {
+		return s.Get(ctx, userID, hash)
+	}
+	now := time.Now().UnixMilli()
+	if err := s.st.Tx(ctx, func(q *db.Queries) error {
+		return ensureUserBookTx(ctx, q, &lb, userID, shelf, readingStatus, now)
+	}); err != nil {
+		return api.Book{}, err
+	}
+	return s.Get(ctx, userID, hash)
+}
+
+func ensureUserBookTx(ctx context.Context, q *db.Queries, lb *db.LibraryBook, userID, shelf, readingStatus string, now int64) error {
+	wantShelf := NormalizeShelf(shelf)
+	wantStatus := strings.TrimSpace(readingStatus)
+	existing, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: lb.Hash})
+	switch {
+	case store.IsNotFound(err):
+		row := projection(lb, now)
+		row.UserID = userID
+		if err := q.InsertBookIfAbsent(ctx, row); err != nil {
+			return err
+		}
+		if wantShelf != "" {
+			if _, err := setGroup(ctx, q, userID, lb.Hash, wantShelf, now); err != nil {
+				return err
+			}
+		}
+		if wantStatus != "" {
+			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
+				ReadingStatus: &wantStatus, Now: new(now), UserID: userID, BookHash: lb.Hash,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	case err != nil:
+		return err
+	case existing.DeletedAt != nil:
+		reviveAt := max(now, msPtr(existing.UpdatedAt)+1, msPtr(existing.DeletedAt)+1)
+		row := BookRow(lb, userID, reviveAt)
+		row.MetaHash = existing.MetaHash
+		row.SourceTitle = existing.SourceTitle
+		row.Progress = existing.Progress
+		if existing.CreatedAt != nil {
+			row.CreatedAt = existing.CreatedAt
+		}
+		row.UpdatedAt = &reviveAt
+		row.DeletedAt = nil
+		row.SyncedAt = reviveAt
+		if wantShelf != "" {
+			row.GroupID, row.GroupName, row.GroupUpdatedAt = new(GroupID(wantShelf)), new(wantShelf), &reviveAt
+		} else if existing.GroupUpdatedAt != nil || existing.GroupName != nil {
+			row.GroupUpdatedAt = &reviveAt
+		}
+		if wantStatus != "" {
+			row.ReadingStatus, row.ReadingStatusUpdatedAt = new(wantStatus), &reviveAt
+		} else if existing.ReadingStatusUpdatedAt != nil || existing.ReadingStatus != nil {
+			row.ReadingStatusUpdatedAt = &reviveAt
+		}
+		return q.UpsertBook(ctx, upsertParams(&row))
+	default:
+		if wantShelf != "" {
+			if _, err := setGroup(ctx, q, userID, lb.Hash, wantShelf, now); err != nil {
+				return err
+			}
+		}
+		if wantStatus != "" {
+			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
+				ReadingStatus: &wantStatus, Now: new(now), UserID: userID, BookHash: lb.Hash,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
 func msPtr(v *int64) int64 {
 	if v == nil {
 		return 0

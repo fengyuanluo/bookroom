@@ -124,6 +124,9 @@ func parseCBZ(filePath string) (Metadata, error) {
 		return Metadata{}, err
 	}
 	defer zr.Close()
+	if len(zr.File) > maxZIPEntries {
+		return Metadata{}, errors.New("too many zip entries")
+	}
 	var m Metadata
 	type zipPage struct {
 		f   *zip.File
