@@ -27,8 +27,15 @@ import (
 
 func (s *Server) ListBooks(ctx context.Context, r api.ListBooksRequestObject) (api.ListBooksResponseObject, error) {
 	p := r.Params
-	lq := library.ListQuery{Q: deref(p.Q), Shelf: p.Shelf, Recursive: p.Recursive != nil && *p.Recursive, Tag: deref(p.Tag),
-		Cursor: deref(p.Cursor), Desc: p.Order == nil || *p.Order != "asc"}
+	lq := library.ListQuery{
+		Q:         deref(p.Q),
+		Precision: p.Precision,
+		Shelf:     p.Shelf,
+		Recursive: p.Recursive != nil && *p.Recursive,
+		Tag:       deref(p.Tag),
+		Cursor:    deref(p.Cursor),
+		Desc:      p.Order == nil || *p.Order != "asc",
+	}
 	if p.Format != nil {
 		lq.Format = string(*p.Format)
 	}

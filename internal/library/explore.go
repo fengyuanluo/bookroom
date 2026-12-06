@@ -93,13 +93,19 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	// Avoid unbounded in-memory scans on huge libraries; fall back to keyset SQL ordering when broad.
+	// Avoid unbounded in-memory scans on huge libraries; fall back to keyset SQL ordering when broad,
+	// while still scoring/ranking (and precision-filtering) the returned page in memory.
 	if total > maxRelevanceCandidate {
 		if cur.Sort == "relevance" {
 			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 		}
 		lq.Sort = "added"
-		return s.List(ctx, userID, lq)
+		if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
+			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		}
+		key := sortKeys[lq.Sort]
+		keyset := cur.Hash != ""
+		return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, unshelved, total, true)
 	}
 	if cur.Hash != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
 		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
@@ -118,7 +124,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		where = " WHERE " + strings.Join(page.where, " AND ")
 	}
 	query := `SELECT ` + libraryColumns + `, b.group_name, b.reading_status, b.progress, b.updated_at` + userJoin +
-		where + ` ORDER BY l.created_at DESC, l.hash DESC LIMIT ?`
+		where + ` LIMIT ?`
 	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, maxRelevanceCandidate)...)
 	if err != nil {
 		return api.BookPage{}, err
@@ -137,18 +143,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		return api.BookPage{}, err
 	}
 
-	ranked := relevance.Rank(lq.Q, candidates, func(b api.Book) relevance.Candidate {
-		var desc string
-		if b.Description != nil {
-			desc = *b.Description
-		}
-		return relevance.Candidate{
-			Title:       b.Title,
-			Authors:     b.Authors,
-			Description: desc,
-			HasCover:    b.HasCover,
-		}
-	})
+	ranked := scoreFilterAndRankBooks(lq.Q, candidates, lq.precisionEnabled(), true)
 
 	start := min(cur.Offset, len(ranked))
 	end := min(start+lq.Limit, len(ranked))
@@ -161,6 +156,71 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		out.NextCursor = new((cursor{Offset: end, Sort: "relevance", Desc: lq.Desc}).encode())
 	}
 	return out, nil
+}
+
+type scoredBook struct {
+	book   api.Book
+	detail relevance.ScoreBreakdown
+}
+
+func bookRelevanceCandidate(b api.Book) relevance.Candidate {
+	var desc string
+	if b.Series != nil && *b.Series != "" {
+		desc = *b.Series
+	}
+	if b.Description != nil && *b.Description != "" {
+		if desc != "" {
+			desc += "\n" + *b.Description
+		} else {
+			desc = *b.Description
+		}
+	}
+	return relevance.Candidate{
+		Title:       b.Title,
+		Authors:     b.Authors,
+		Description: desc,
+		Tags:        b.Tags,
+		HasCover:    b.HasCover,
+	}
+}
+
+func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortByRelevance bool) []api.Book {
+	if len(books) == 0 || strings.TrimSpace(rawQuery) == "" {
+		return books
+	}
+	scored := make([]scoredBook, 0, len(books))
+	for _, b := range books {
+		detail := relevance.ScoreDetail(rawQuery, bookRelevanceCandidate(b))
+		if precision && detail.Bucket == relevance.BucketNone {
+			continue
+		}
+		score := detail.Score
+		b.Score = &score
+		if detail.Bucket > 0 {
+			tier := int(detail.Bucket)
+			b.MatchTier = &tier
+		}
+		scored = append(scored, scoredBook{book: b, detail: detail})
+	}
+	if sortByRelevance {
+		slices.SortStableFunc(scored, func(a, b scoredBook) int {
+			if c := cmp.Compare(b.detail.Bucket, a.detail.Bucket); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(b.detail.Score, a.detail.Score); c != 0 {
+				return c
+			}
+			if c := b.book.AddedAt.Compare(a.book.AddedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(b.book.Hash, a.book.Hash)
+		})
+	}
+	out := make([]api.Book, len(scored))
+	for i := range scored {
+		out[i] = scored[i].book
+	}
+	return out
 }
 
 // ExploreFacets captures live library counts used to populate explore kinds and filter groups.

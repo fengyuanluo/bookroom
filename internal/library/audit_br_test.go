@@ -94,6 +94,63 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 }
 
+func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
+	svc, st, uid := openTestLib(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		for i := 0; i < 501; i++ {
+			h := fmt.Sprintf("bulk-%04d", i)
+			if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+				Hash: h, Format: "EPUB", Size: 100, FileName: h + ".epub", OriginalFilename: h + ".epub",
+				FilenameMd5: h, Title: fmt.Sprintf("Target Series %04d", i), Authors: `["未知作者"]`,
+				Tags: `[]`, WorkType: "unknown", LockedFields: "[]",
+				CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
+			}); err != nil {
+				return err
+			}
+		}
+		// Exact title older than newest derivative title on the same first page.
+		for _, extra := range []struct {
+			hash, title string
+			ts          int64
+		}{
+			{"bulk-exact", "Target", now + 502},
+			{"bulk-deriv", "Target同人", now + 503},
+		} {
+			if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+				Hash: extra.hash, Format: "EPUB", Size: 100, FileName: extra.hash + ".epub", OriginalFilename: extra.hash + ".epub",
+				FilenameMd5: extra.hash, Title: extra.title, Authors: `["Author"]`,
+				Tags: `[]`, WorkType: "unknown", LockedFields: "[]",
+				CreatedAt: extra.ts, UpdatedAt: extra.ts,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	// >500 fallback page still applies bucketed relevance ranking + derivative demotion within the batch.
+	page, err := svc.List(ctx, uid, ListQuery{Q: "Target", Desc: true, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 10)
+	assert.Equal(t, "bulk-exact", page.Items[0].Hash, "exact match must rank first in >500 fallback batch")
+	assert.Equal(t, "bulk-deriv", page.Items[9].Hash, "demoted derivative must sink below prefix matches in >500 fallback batch")
+	require.NotNil(t, page.NextCursor)
+
+	// >500 junk-author matches are filtered out on the batch when precision is true, preserved when false.
+	junkPrec, err := svc.List(ctx, uid, ListQuery{Q: "未知", Limit: 10})
+	require.NoError(t, err)
+	assert.Empty(t, junkPrec.Items)
+
+	precOff := false
+	junkAll, err := svc.List(ctx, uid, ListQuery{Q: "未知", Precision: &precOff, Limit: 10})
+	require.NoError(t, err)
+	assert.Len(t, junkAll.Items, 10)
+	assert.Equal(t, 501, junkAll.Total)
+}
+
 func TestExploreFacetsExcludesPersonalOnlyStatuses(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()

@@ -84,9 +84,10 @@ func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksReq
 		return nil, apperr.NotFound("unknown explore source")
 	}
 	lq := library.ListQuery{
-		Q:      deref(p.Q),
-		Desc:   p.Order == nil || *p.Order != "asc",
-		Cursor: deref(p.Cursor),
+		Q:         deref(p.Q),
+		Precision: p.Precision,
+		Desc:      p.Order == nil || *p.Order != "asc",
+		Cursor:    deref(p.Cursor),
 	}
 	if err := library.DecodeExploreKindID(deref(p.KindId), &lq, p.Recursive != nil); err != nil {
 		return nil, err

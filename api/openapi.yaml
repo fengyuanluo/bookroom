@@ -304,10 +304,14 @@ paths:
       summary: List and search the library
       description: |
         `q` matches title, authors, series and tags with a substring match (works for one- and two-character Chinese
-        queries). Filters combine with AND. Books removed from a user's Readest shelves remain searchable and
-        browsable in the shared library with an empty `state` (ADR 0014).
+        queries). When `q` is non-empty and `sort` is omitted (or `sort=relevance`), results are ranked with bucketed
+        CJK+Latin relevance scoring and derivative demotion (`<= 500` total matches globally ranked; larger sets ranked
+        per page). When `precision` is true (default when omitted), zero-match items are filtered out. Filters combine
+        with AND. Books removed from a user's Readest shelves remain searchable and browsable in the shared library
+        with an empty `state` (ADR 0014).
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Substring of title, author, series or tag.}
+        - {name: precision, in: query, schema: {type: boolean, default: true}, description: 'When `q` is non-empty and `precision` is true (default), filter out zero-match candidates.'}
         - {name: shelf, in: query, schema: {type: string}, description: 'Exact shelf path, e.g. `小说/仙侠`. Empty string selects books without a shelf.'}
         - {name: recursive, in: query, schema: {type: boolean, default: false}, description: With `shelf`, also include books in sub-shelves.}
         - {name: tag, in: query, schema: {type: string}}
@@ -316,7 +320,8 @@ paths:
         - {name: workType, in: query, schema: {$ref: '#/components/schemas/WorkType'}}
         - name: sort
           in: query
-          schema: {type: string, enum: [added, updated, title, author, lastRead], default: added}
+          description: Defaults to `relevance` when `q` is non-empty, otherwise `added`.
+          schema: {type: string, enum: [added, updated, title, author, lastRead, relevance]}
         - name: order
           in: query
           schema: {type: string, enum: [asc, desc], default: desc}
@@ -784,6 +789,7 @@ paths:
         - {name: sourceId, in: query, schema: {type: string}, description: Optional source identifier (`library` when omitted).}
         - {name: kindId, in: query, schema: {type: string}, description: Explore kind identifier returned by `/api/v1/explore/catalog` or `/kinds`.}
         - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Substring of title, author, series or tag.}
+        - {name: precision, in: query, schema: {type: boolean, default: true}, description: 'When `q` is non-empty and `precision` is true (default), filter out zero-match candidates.'}
         - {name: shelf, in: query, schema: {type: string}, description: 'Exact shelf path, e.g. `小说/仙侠`. Empty string selects books without a shelf.'}
         - {name: recursive, in: query, schema: {type: boolean}, description: With `shelf`, also include books in sub-shelves.}
         - {name: tag, in: query, schema: {type: string}}
@@ -2020,6 +2026,8 @@ components:
         coverPath: {type: string}
         detailPath: {type: string}
         score: {type: number}
+        uniqueSources: {type: integer}
+        matchTier: {type: integer}
     BookSource:
       type: object
       description: Optional sub-source label returned by an external aggregator search source.

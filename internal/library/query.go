@@ -59,6 +59,7 @@ func (s *Service) Get(ctx context.Context, userID, hash string) (api.Book, error
 // ListQuery filters and orders a book listing.
 type ListQuery struct {
 	Q          string
+	Precision  *bool
 	Shelf      *string
 	Recursive  bool
 	Tag        string
@@ -66,11 +67,15 @@ type ListQuery struct {
 	Format     string
 	Status     string
 	WorkType   string
-	Sort       string // added, updated, title, author, lastRead
+	Sort       string // added, updated, title, author, lastRead, relevance
 	Desc       bool
 	Cursor     string
 	Limit      int
 	Impossible bool
+}
+
+func (q ListQuery) precisionEnabled() bool {
+	return q.Precision == nil || *q.Precision
 }
 
 // sortKey is one list order: its SQL expression and, for keyset paging, the row's value of it.
@@ -140,8 +145,12 @@ func (f *filter) and() string {
 // and browsable in the shared library with empty user state (ADR 0014). Pages are keyset-paged on the sort
 // column, so deep pages cost the same as the first.
 func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
+	hasQuery := strings.TrimSpace(lq.Q) != ""
+	if lq.Sort == "" && hasQuery {
+		lq.Sort = "relevance"
+	}
 	if lq.Sort == "relevance" {
-		if strings.TrimSpace(lq.Q) == "" {
+		if !hasQuery {
 			lq.Sort = "added"
 		} else {
 			return s.listRelevance(ctx, userID, lq)
@@ -177,10 +186,13 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	if err != nil {
 		return api.BookPage{}, err
 	}
+	return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, unshelved, total, false)
+}
 
-	dir, cmp := " ASC", ">"
+func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, unshelved bool, total int, rankPage bool) (api.BookPage, error) {
+	dir, cmpOp := " ASC", ">"
 	if lq.Desc {
-		dir, cmp = " DESC", "<"
+		dir, cmpOp = " DESC", "<"
 	}
 	page := filter{args: []any{userID}}
 	page.where = append(page.where, lib.where...)
@@ -193,7 +205,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 			v = *cur.Num
 		}
 		// A row-value comparison is a single range on the (sort column, hash) index.
-		page.add(fmt.Sprintf("(%s, l.hash) %s (?, ?)", key.expr, cmp), v, cur.Hash)
+		page.add(fmt.Sprintf("(%s, l.hash) %s (?, ?)", key.expr, cmpOp), v, cur.Hash)
 	}
 	where := ""
 	if len(page.where) > 0 {
@@ -236,6 +248,15 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 			}
 		}
 		out.NextCursor = new(next.encode())
+	}
+	if strings.TrimSpace(lq.Q) != "" {
+		rawCount := len(out.Items)
+		out.Items = scoreFilterAndRankBooks(lq.Q, out.Items, lq.precisionEnabled(), rankPage)
+		if !more && cur.Offset == 0 && !keyset {
+			out.Total = len(out.Items)
+		} else if dropped := rawCount - len(out.Items); dropped > 0 {
+			out.Total = max(len(out.Items), out.Total-dropped)
+		}
 	}
 	return out, nil
 }
