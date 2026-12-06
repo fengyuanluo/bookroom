@@ -58,17 +58,19 @@ func (s *Service) Get(ctx context.Context, userID, hash string) (api.Book, error
 
 // ListQuery filters and orders a book listing.
 type ListQuery struct {
-	Q         string
-	Shelf     *string
-	Recursive bool
-	Tag       string
-	Format    string
-	Status    string
-	WorkType  string
-	Sort      string // added, updated, title, author, lastRead
-	Desc      bool
-	Cursor    string
-	Limit     int
+	Q          string
+	Shelf      *string
+	Recursive  bool
+	Tag        string
+	Tags       []string
+	Format     string
+	Status     string
+	WorkType   string
+	Sort       string // added, updated, title, author, lastRead
+	Desc       bool
+	Cursor     string
+	Limit      int
+	Impossible bool
 }
 
 // sortKey is one list order: its SQL expression and, for keyset paging, the row's value of it.
@@ -149,7 +151,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	if lq.Limit <= 0 || lq.Limit > 200 {
+	if lq.Limit <= 0 || lq.Limit > 500 {
 		lq.Limit = 50
 	}
 	if _, ok := sortKeys[lq.Sort]; !ok {
@@ -157,8 +159,14 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	}
 	key := sortKeys[lq.Sort]
 	keyset := cur.Hash != ""
-	if keyset && (cur.Sort != lq.Sort || cur.Desc != lq.Desc || key.value == nil) {
+	if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
 		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+	}
+	if keyset && key.value == nil {
+		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+	}
+	if lq.Impossible {
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
 	// Filters on library columns and on the user's row are kept apart: counting by library columns alone
@@ -217,7 +225,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 		return api.BookPage{}, err
 	}
 	if more {
-		next := cursor{Offset: cur.Offset + lq.Limit}
+		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
 		if key.value != nil {
 			next = cursor{Sort: lq.Sort, Desc: lq.Desc, Hash: last.Hash}
 			switch v := key.value(&last).(type) {

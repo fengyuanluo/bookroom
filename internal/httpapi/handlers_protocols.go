@@ -63,23 +63,34 @@ func (s *Server) OpdsRoot(ctx context.Context, _ api.OpdsRootRequestObject) (api
 func (s *Server) OpdsBooks(ctx context.Context, r api.OpdsBooksRequestObject) (api.OpdsBooksResponseObject, error) {
 	q := opds.BookQuery{Tag: deref(r.Params.Tag), Page: page(r.Params.Page)}
 	params := url.Values{}
-	title, id := "Recently added", "books"
+	var titleParts []string
+	idParts := []string{"books"}
 	if r.Params.Sort != nil {
 		q.Sort = string(*r.Params.Sort)
 		params.Set("sort", q.Sort)
+		idParts = append(idParts, "sort:"+q.Sort)
 		if q.Sort == "title" {
-			title, id = "All books by title", "books:title"
+			titleParts = append(titleParts, "All books by title")
+		} else {
+			titleParts = append(titleParts, "Recently added")
 		}
 	}
 	if r.Params.Status != nil {
 		q.Status = string(*r.Params.Status)
 		params.Set("status", q.Status)
-		title, id = "Books: "+q.Status, "books:status:"+q.Status
+		idParts = append(idParts, "status:"+q.Status)
+		titleParts = append(titleParts, "Books: "+q.Status)
 	}
 	if q.Tag != "" {
 		params.Set("tag", q.Tag)
-		title, id = "Tag: "+q.Tag, "books:tag:"+q.Tag
+		idParts = append(idParts, "tag:"+q.Tag)
+		titleParts = append(titleParts, "Tag: "+q.Tag)
 	}
+	title := "Recently added"
+	if len(titleParts) > 0 {
+		title = strings.Join(titleParts, " — ")
+	}
+	id := strings.Join(idParts, ":")
 	self := "/opds/books"
 	if len(params) > 0 {
 		self += "?" + params.Encode()
@@ -162,8 +173,14 @@ func opdsProxyRequest(rawQuery string, p api.ProxyOpdsParams, upstreamAuth strin
 				end = j
 			}
 		}
-		if dec, err := url.QueryUnescape(rawQuery[i+4 : end]); err == nil {
-			req.URL = dec
+		rawURL := rawQuery[i+4 : end]
+		low := strings.ToLower(rawURL)
+		if strings.HasPrefix(low, "http%3a") || strings.HasPrefix(low, "https%3a") {
+			if dec, err := url.QueryUnescape(rawURL); err == nil {
+				req.URL = dec
+			}
+		} else if rawURL != "" {
+			req.URL = rawURL
 		}
 	}
 	if p.Auth != nil {
@@ -183,7 +200,9 @@ func opdsProxyRequest(rawQuery string, p api.ProxyOpdsParams, upstreamAuth strin
 
 func (s *Server) ProxyOpds(ctx context.Context, r api.ProxyOpdsRequestObject) (api.ProxyOpdsResponseObject, error) {
 	c := ginCtx(ctx)
-	resp, err := s.Proxy.OPDS(rc(ctx), opdsProxyRequest(c.Request.URL.RawQuery, r.Params, c.GetHeader("X-Upstream-Authorization")))
+	req := opdsProxyRequest(c.Request.URL.RawQuery, r.Params, c.GetHeader("X-Upstream-Authorization"))
+	req.MaxBytes = s.Cfg.MaxUpload
+	resp, err := s.Proxy.OPDS(rc(ctx), req)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +217,7 @@ func (s *Server) ProxyOpdsHead(ctx context.Context, r api.ProxyOpdsHeadRequestOb
 	}
 	req := opdsProxyRequest(c.Request.URL.RawQuery, p, c.GetHeader("X-Upstream-Authorization"))
 	req.Head = true
+	req.MaxBytes = s.Cfg.MaxUpload
 	resp, err := s.Proxy.OPDS(rc(ctx), req)
 	if err != nil {
 		return nil, err

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -38,6 +40,17 @@ type Storage struct {
 	lib    *library.Service
 	objDir string
 	secret []byte
+	locks  [1024]sync.Mutex
+}
+
+func (s *Storage) lock(userID, key string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(key))
+	mu := &s.locks[h.Sum32()%uint32(len(s.locks))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 // NewStorage builds the storage service.
@@ -273,28 +286,83 @@ func (s *Storage) objectPath(userID, key string) string {
 }
 
 func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.Reader, bookHash *string) error {
-	p := s.objectPath(userID, key)
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
-		return err
-	}
 	tmp, err := s.lib.Spool(body)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if tmp != "" {
+			os.Remove(tmp)
+		}
+	}()
 	st, err := os.Stat(tmp)
-	if err == nil {
-		err = os.Rename(tmp, p)
-	}
 	if err != nil {
+		return err
+	}
+
+	unlock := s.lock(userID, key)
+	defer unlock()
+
+	p := s.objectPath(userID, key)
+	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+		return err
+	}
+	staging := p + ".part"
+	if err := os.Rename(tmp, staging); err != nil {
+		if cerr := copyStagingFile(tmp, staging); cerr != nil {
+			return cerr
+		}
 		os.Remove(tmp)
-		return err
 	}
+	tmp = ""
+	defer func() {
+		if staging != "" {
+			os.Remove(staging)
+		}
+	}()
+
+	_, prevErr := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: userID, FileKey: key})
+	hadExisting := prevErr == nil
 	now := time.Now().UnixMilli()
-	if err := s.st.WQ.ReserveFile(ctx, db.ReserveFileParams{UserID: userID, FileKey: key, BookHash: bookHash,
-		FileSize: st.Size(), CreatedAt: now, UpdatedAt: now}); err != nil {
+	if err := s.st.Tx(ctx, func(q *db.Queries) error {
+		if err := q.ReserveFile(ctx, db.ReserveFileParams{UserID: userID, FileKey: key, BookHash: bookHash,
+			FileSize: st.Size(), CreatedAt: now, UpdatedAt: now}); err != nil {
+			return err
+		}
+		return q.MarkFileStored(ctx, db.MarkFileStoredParams{FileSize: st.Size(), UpdatedAt: now, UserID: userID, FileKey: key})
+	}); err != nil {
 		return err
 	}
-	return s.st.WQ.MarkFileStored(ctx, db.MarkFileStoredParams{FileSize: st.Size(), UpdatedAt: now, UserID: userID, FileKey: key})
+	if err := os.Rename(staging, p); err != nil {
+		if !hadExisting {
+			_ = s.st.WQ.DeleteFile(context.Background(), db.DeleteFileParams{UserID: userID, FileKey: key})
+		}
+		return err
+	}
+	staging = ""
+	return nil
+}
+
+func copyStagingFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	return nil
 }
 
 // Object resolves the target of a signed download.
@@ -538,6 +606,8 @@ func (s *Storage) Delete(ctx context.Context, user auth.User, key string) error 
 	if !strings.HasPrefix(key, user.ID+"/") {
 		return Fail(http.StatusForbidden, "Unauthorized access to the file")
 	}
+	unlock := s.lock(user.ID, key)
+	defer unlock()
 	if _, err := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: user.ID, FileKey: key}); err == nil {
 		if err := s.st.WQ.DeleteFile(ctx, db.DeleteFileParams{UserID: user.ID, FileKey: key}); err != nil {
 			return err

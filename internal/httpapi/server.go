@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -200,12 +201,29 @@ func (s *Server) corsConfig() cors.Config {
 	return c
 }
 
+func canonicalPath(c *gin.Context) string {
+	if fp := c.FullPath(); fp != "" {
+		return fp
+	}
+	return path.Clean("/" + c.Request.URL.Path)
+}
+
+func cleanRequestPath(p string) string {
+	trailing := len(p) > 1 && strings.HasSuffix(p, "/")
+	cleaned := path.Clean("/" + p)
+	if trailing && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
 // limitBody bounds request bodies: uploads up to the configured maximum, everything else to 32 MiB
 // (Readest pushes up to ~8 MB of books in one sync).
 func (s *Server) limitBody(c *gin.Context) {
 	if c.Request.Body != nil {
+		cp := canonicalPath(c)
 		limit := int64(32 << 20)
-		if strings.HasPrefix(c.Request.URL.Path, "/api/storage/objects/") || (c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/v1/books") {
+		if strings.HasPrefix(cp, "/api/storage/objects/") || (c.Request.Method == http.MethodPost && cp == "/api/v1/books") {
 			limit = s.Cfg.MaxUpload + 1<<20
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
@@ -232,10 +250,31 @@ func (s *Server) validator() gin.HandlerFunc {
 		},
 	})
 	return func(c *gin.Context) {
-		p := c.Request.URL.Path
-		if !strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(c.ContentType(), "multipart/") {
+		cp := canonicalPath(c)
+		if !strings.HasPrefix(cp, "/api/v1/") || strings.HasPrefix(c.ContentType(), "multipart/") {
 			c.Next()
 			return
+		}
+		cleaned := cleanRequestPath(c.Request.URL.Path)
+		if cleaned != c.Request.URL.Path {
+			origReq := c.Request
+			reqCopy := *origReq
+			urlCopy := *origReq.URL
+			urlCopy.Path = cleaned
+			if urlCopy.RawPath != "" {
+				cleanRaw := cleanRequestPath(urlCopy.RawPath)
+				if dec, err := url.PathUnescape(cleanRaw); err == nil && dec == cleaned {
+					urlCopy.RawPath = cleanRaw
+				} else {
+					urlCopy.RawPath = ""
+				}
+			}
+			reqCopy.URL = &urlCopy
+			c.Request = &reqCopy
+			defer func() {
+				origReq.Body = reqCopy.Body
+				c.Request = origReq
+			}()
 		}
 		v(c)
 	}
@@ -478,7 +517,7 @@ func validPort(p string) bool {
 func (s *Server) serveWeb(r *gin.Engine) {
 	root := s.Cfg.WebDir
 	r.NoRoute(func(c *gin.Context) {
-		p := c.Request.URL.Path
+		p := canonicalPath(c)
 		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
 			s.renderError(c, apperr.NotFound("no such route"))
 			return

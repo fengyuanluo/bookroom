@@ -15,6 +15,12 @@ const maxCoverBytes = 10 << 20
 // maxZIPEntries caps the central directory size of EPUB/CBZ archives to prevent entry bombs.
 const maxZIPEntries = 100000
 
+// maxRAREntries and maxRARDecompressedBytes bound CBR entry counts and solid-RAR decompression work.
+const (
+	maxRAREntries           = 100000
+	maxRARDecompressedBytes = 128 << 20
+)
+
 // Parse reads the embedded metadata of a book file. It never fails: unreadable files fall back to what the
 // file name says, because a damaged or exotic file is still a book the user wants in the library.
 func Parse(ctx context.Context, filePath string, format Format, originalName string) Metadata {
@@ -28,7 +34,7 @@ func Parse(ctx context.Context, filePath string, format Format, originalName str
 	case CBZ:
 		m, err = parseCBZ(filePath)
 	case CBR:
-		m, err = parseCBR(filePath)
+		m, err = parseCBR(ctx, filePath)
 	}
 	_ = err // a parse failure only means fewer fields; the file-name fallback below still applies
 	if m.Title == "" || len(m.Authors) == 0 {
@@ -52,19 +58,19 @@ func Parse(ctx context.Context, filePath string, format Format, originalName str
 }
 
 var (
-	tagRe       = regexp.MustCompile(`(?s)<[^>]*>`)
+	tagRe       = regexp.MustCompile(`(?s)</?[a-zA-Z!][^>]*>`)
 	blockTagRe  = regexp.MustCompile(`(?i)<\s*(br|/p|/div|/li|/h[1-6])\s*/?>`)
 	blankLineRe = regexp.MustCompile(`\n{3,}`)
 )
 
 // StripHTML turns an HTML fragment (EPUB descriptions, Google Books) into plain text with paragraph breaks.
 func StripHTML(s string) string {
+	s = html.UnescapeString(s)
 	if !strings.Contains(s, "<") {
-		return strings.TrimSpace(html.UnescapeString(s))
+		return strings.TrimSpace(s)
 	}
 	s = blockTagRe.ReplaceAllString(s, "\n")
 	s = tagRe.ReplaceAllString(s, "")
-	s = html.UnescapeString(s)
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
 		lines[i] = strings.TrimSpace(l)

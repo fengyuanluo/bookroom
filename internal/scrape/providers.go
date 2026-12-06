@@ -275,7 +275,7 @@ func (o *OpenLibrary) Get(ctx context.Context, id string) (Candidate, error) {
 	if c.Title == "" {
 		c.Title = w.Title
 	}
-	c.Description, c.Tags = strings.TrimSpace(w.Description.Value), first(w.Subjects, 10)
+	c.Description, c.Tags = stripTags(w.Description.Value), first(w.Subjects, 10)
 	if c.CoverURL == "" && len(w.Covers) > 0 && w.Covers[0] > 0 {
 		c.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", o.Covers, w.Covers[0])
 	}
@@ -381,7 +381,7 @@ type hcCon struct {
 
 func (b *hcBook) candidate() Candidate {
 	c := Candidate{Provider: "hardcover", ProviderID: strconv.Itoa(b.ID)}
-	c.Title, c.Description, c.Published, c.WorkType = b.Title, b.Description, b.ReleaseDate, api.WorkTypePublished
+	c.Title, c.Description, c.Published, c.WorkType = b.Title, stripTags(b.Description), b.ReleaseDate, api.WorkTypePublished
 	if b.Slug != "" {
 		c.SourceURL = "https://hardcover.app/books/" + b.Slug
 	}
@@ -428,7 +428,13 @@ func (h *Hardcover) Search(ctx context.Context, q Query) ([]Candidate, error) {
 		out := make([]Candidate, 0, len(res.Editions))
 		for _, e := range res.Editions {
 			c := e.Book.candidate()
-			c.ISBN = e.ISBN13
+			if norm, ok := library.NormalizeISBN(e.ISBN13); ok {
+				c.ISBN = norm
+				c.ProviderID = strconv.Itoa(e.Book.ID) + ":" + norm
+			} else if e.ISBN13 != "" {
+				c.ISBN = e.ISBN13
+				c.ProviderID = strconv.Itoa(e.Book.ID) + ":" + e.ISBN13
+			}
 			if e.Publisher != nil {
 				c.Publisher = e.Publisher.Name
 			}
@@ -489,18 +495,38 @@ func (h *Hardcover) Search(ctx context.Context, q Query) ([]Candidate, error) {
 }
 
 func (h *Hardcover) Get(ctx context.Context, id string) (Candidate, error) {
-	n, err := strconv.Atoi(id)
+	bookIDStr, isbn, hasISBN := strings.Cut(id, ":")
+	n, err := strconv.Atoi(bookIDStr)
 	if err != nil {
 		return Candidate{}, ErrNotFound
 	}
 	var res struct {
 		Book *hcBook `json:"books_by_pk"`
 	}
-	if err := h.query(ctx, `query ($id: Int!) { books_by_pk(id: $id) { `+hcBookFields+` editions(limit: 1) { isbn_13 publisher { name } } } }`, map[string]any{"id": n}, &res); err != nil {
-		return Candidate{}, err
+	if hasISBN {
+		norm, ok := library.NormalizeISBN(isbn)
+		if !ok {
+			return Candidate{}, ErrNotFound
+		}
+		isbn = norm
+		q := `query ($id: Int!, $isbn: String!) { books_by_pk(id: $id) { ` + hcBookFields + ` editions(where: {isbn_13: {_eq: $isbn}}, limit: 1) { isbn_13 publisher { name } } } }`
+		if err := h.query(ctx, q, map[string]any{"id": n, "isbn": isbn}, &res); err != nil {
+			return Candidate{}, err
+		}
+	} else {
+		if err := h.query(ctx, `query ($id: Int!) { books_by_pk(id: $id) { `+hcBookFields+` editions(limit: 1) { isbn_13 publisher { name } } } }`, map[string]any{"id": n}, &res); err != nil {
+			return Candidate{}, err
+		}
 	}
 	if res.Book == nil {
 		return Candidate{}, ErrNotFound
 	}
-	return res.Book.candidate(), nil
+	c := res.Book.candidate()
+	if hasISBN {
+		c.ProviderID = strconv.Itoa(n) + ":" + isbn
+		if c.ISBN == "" {
+			c.ISBN = isbn
+		}
+	}
+	return c, nil
 }

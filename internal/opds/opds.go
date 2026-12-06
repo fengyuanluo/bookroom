@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"bookroom/internal/api"
+	"bookroom/internal/apperr"
 	"bookroom/internal/library"
 )
 
@@ -21,6 +23,7 @@ const (
 	Acquisition = "application/atom+xml;profile=opds-catalog;kind=acquisition"
 	OpenSearch  = "application/opensearchdescription+xml"
 	pageSize    = 25
+	maxOPDSPage = 1_000_000
 )
 
 type link struct {
@@ -87,11 +90,19 @@ type Catalog struct {
 	Lib *library.Service
 }
 
+func escapeURNID(id string) string {
+	parts := strings.Split(id, ":")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return "urn:bookroom:" + strings.Join(parts, ":")
+}
+
 func newFeed(base, id, title string) *feed {
 	return &feed{
 		Xmlns: "http://www.w3.org/2005/Atom", XmlnsDC: "http://purl.org/dc/terms/",
 		XmlnsOS: "http://a9.com/-/spec/opensearch/1.1/", XmlnsOPDS: "http://opds-spec.org/2010/catalog",
-		ID: "urn:bookroom:" + id, Title: title, Updated: stamp(time.Now()), Author: person{Name: "BookRoom"},
+		ID: escapeURNID(id), Title: title, Updated: stamp(time.Now()), Author: person{Name: "BookRoom"},
 		Links: []link{
 			{Rel: "start", Href: base + "/opds", Type: Navigation, Title: "BookRoom"},
 			{Rel: "search", Href: base + "/opds/opensearch.xml", Type: OpenSearch, Title: "Search"},
@@ -113,7 +124,7 @@ func render(f *feed, contentType string) (Feed, error) {
 }
 
 func navEntry(id, title, href, kind, content string) entry {
-	e := entry{Title: title, ID: "urn:bookroom:" + id, Updated: stamp(time.Now()),
+	e := entry{Title: title, ID: escapeURNID(id), Updated: stamp(time.Now()),
 		Links: []link{{Rel: "subsection", Href: href, Type: kind}}}
 	if content != "" {
 		e.Content = &text{Type: "text", Value: content}
@@ -144,16 +155,19 @@ type BookQuery struct {
 
 // Books renders one page of books; self is the feed path with its query (without page).
 func (c *Catalog) Books(ctx context.Context, base, userID, title, id, self string, q BookQuery) (Feed, error) {
-	f, err := c.booksFeed(ctx, base, userID, title, id, self, base+"/opds", q)
+	f, err := c.booksFeed(ctx, base, userID, title, id, self, base+"/opds", Navigation, q)
 	if err != nil {
 		return Feed{}, err
 	}
 	return render(f, Acquisition)
 }
 
-func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, up string, q BookQuery) (*feed, error) {
+func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, up, upType string, q BookQuery) (*feed, error) {
 	if q.Page < 1 {
 		q.Page = 1
+	}
+	if q.Page > maxOPDSPage || q.Page-1 > (math.MaxInt-1)/pageSize {
+		return nil, apperr.BadRequest("page is out of range")
 	}
 	lq := library.ListQuery{Q: q.Q, Status: q.Status, Tag: q.Tag, Shelf: q.Shelf, Sort: "added", Desc: true, Limit: pageSize}
 	if q.Sort == "title" {
@@ -187,10 +201,10 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 		link{Rel: "self", Href: pageURL(q.Page), Type: Acquisition},
 		link{Rel: "first", Href: pageURL(1), Type: Acquisition},
 		link{Rel: "last", Href: pageURL(last), Type: Acquisition},
-		link{Rel: "up", Href: up, Type: Navigation},
+		link{Rel: "up", Href: up, Type: upType},
 	)
 	if q.Page > 1 {
-		f.Links = append(f.Links, link{Rel: "previous", Href: pageURL(q.Page - 1), Type: Acquisition})
+		f.Links = append(f.Links, link{Rel: "previous", Href: pageURL(min(q.Page-1, last)), Type: Acquisition})
 	}
 	if q.Page < last {
 		f.Links = append(f.Links, link{Rel: "next", Href: pageURL(q.Page + 1), Type: Acquisition})
@@ -280,10 +294,26 @@ func deref(s *string) string {
 
 // Shelf renders a shelf level: sub-shelves as navigation entries, then the books directly on it.
 func (c *Catalog) Shelf(ctx context.Context, base, userID, path string, page int) (Feed, error) {
+	if page < 1 {
+		page = 1
+	}
+	if page > maxOPDSPage || page-1 > (math.MaxInt-1)/pageSize {
+		return Feed{}, apperr.BadRequest("page is out of range")
+	}
 	path = library.NormalizeShelf(path)
 	shelves, err := c.Lib.Shelves(ctx, userID)
 	if err != nil {
 		return Feed{}, err
+	}
+	directCount := make(map[string]int, len(shelves))
+	for _, s := range shelves {
+		directCount[s.Path] = s.Count
+	}
+	shelfFeedKind := func(p string) string {
+		if p != "" && directCount[p] > 0 {
+			return Acquisition
+		}
+		return Navigation
 	}
 	depth, prefix := 0, ""
 	if path != "" {
@@ -293,7 +323,7 @@ func (c *Catalog) Shelf(ctx context.Context, base, userID, path string, page int
 	for _, s := range shelves {
 		if s.Depth == depth && strings.HasPrefix(s.Path, prefix) {
 			subs = append(subs, navEntry("shelf:"+s.Path, s.Name, base+"/opds/shelves?path="+url.QueryEscape(s.Path),
-				Navigation, fmt.Sprintf("%d books", s.TotalCount)))
+				shelfFeedKind(s.Path), fmt.Sprintf("%d books", s.TotalCount)))
 		}
 	}
 	if path == "" {
@@ -304,10 +334,24 @@ func (c *Catalog) Shelf(ctx context.Context, base, userID, path string, page int
 		return render(f, Navigation)
 	}
 	up := base + "/opds/shelves"
+	upType := Navigation
 	if i := strings.LastIndexByte(path, '/'); i > 0 {
-		up = base + "/opds/shelves?path=" + url.QueryEscape(path[:i])
+		parent := path[:i]
+		up = base + "/opds/shelves?path=" + url.QueryEscape(parent)
+		upType = shelfFeedKind(parent)
 	}
-	f, err := c.booksFeed(ctx, base, userID, path, "shelf:"+path, "/opds/shelves?path="+url.QueryEscape(path), up,
+	if directCount[path] == 0 {
+		f := newFeed(base, "shelf:"+path, path)
+		f.Links = append(f.Links,
+			link{Rel: "self", Href: base + "/opds/shelves?path=" + url.QueryEscape(path), Type: Navigation},
+			link{Rel: "up", Href: up, Type: upType},
+		)
+		if page <= 1 {
+			f.Entries = subs
+		}
+		return render(f, Navigation)
+	}
+	f, err := c.booksFeed(ctx, base, userID, path, "shelf:"+path, "/opds/shelves?path="+url.QueryEscape(path), up, upType,
 		BookQuery{Shelf: &path, Page: page})
 	if err != nil {
 		return Feed{}, err

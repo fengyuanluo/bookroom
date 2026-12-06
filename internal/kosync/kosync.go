@@ -60,9 +60,17 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		stamp := nowMs
+		if prev, err := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document}); err == nil {
+			if prev.Timestamp >= stamp {
+				stamp = prev.Timestamp + 1
+			}
+		} else if !store.IsNotFound(err) {
+			return err
+		}
 		if err := q.UpsertKosyncProgress(ctx, db.UpsertKosyncProgressParams{
 			UserID: userID, Document: in.Document, Progress: in.Progress, Percentage: in.Percentage,
-			Device: in.Device, DeviceID: deref(in.DeviceId), Timestamp: nowMs,
+			Device: in.Device, DeviceID: deref(in.DeviceId), Timestamp: stamp,
 		}); err != nil {
 			return err
 		}
@@ -73,7 +81,7 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 		if err != nil || bookHash == "" {
 			return err
 		}
-		return mirror(ctx, q, userID, bookHash, newLink, in.Progress, in.Percentage, nowMs)
+		return mirror(ctx, q, userID, bookHash, newLink, in.Progress, in.Percentage, stamp)
 	})
 	if err != nil {
 		return api.KosyncPutResult{}, err
@@ -103,7 +111,7 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 	if err != nil {
 		return err
 	}
-	if exists && cfg.UpdatedAt != nil && *cfg.UpdatedAt >= now {
+	if exists && cfg.UpdatedAt != nil && *cfg.UpdatedAt > now {
 		return nil
 	}
 	if !exists {

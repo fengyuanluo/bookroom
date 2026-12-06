@@ -109,6 +109,14 @@ func TestIndexesAndIncrementalSyncQueryPlans(t *testing.T) {
 	assert.Contains(t, plan, "library_books_filename_md5", plan)
 	plan = explain(`SELECT hash, title, authors, updated_at FROM library_books WHERE format = 'EPUB' AND title = ? COLLATE NOCASE ORDER BY updated_at DESC`, "Dune")
 	assert.Contains(t, plan, "library_books_title", plan)
+
+	// 00005 covering partial indexes for Explore facets, status counts, and stats active buckets.
+	plan = explain(`SELECT work_type, format, COUNT(*) FROM library_books GROUP BY work_type, format`)
+	assert.Contains(t, plan, "library_books_worktype_format", plan)
+	plan = explain(`SELECT b.reading_status, COUNT(*) FROM books b JOIN library_books l ON l.hash = b.book_hash WHERE b.user_id = ? AND b.deleted_at IS NULL AND b.reading_status IS NOT NULL AND b.reading_status != '' GROUP BY b.reading_status`, "u1")
+	assert.Contains(t, plan, "books_status_live", plan)
+	plan = explain(`SELECT DISTINCT CAST((p.start_time / 900) * 900 AS INTEGER) AS bucket FROM stat_pages p LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash WHERE p.user_id = ?1 AND p.start_time >= 0 AND p.duration >= 0 AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at) ORDER BY bucket ASC`, "u1")
+	assert.Contains(t, plan, "stat_pages_active", plan)
 }
 
 func TestMigration00004PrunesOnlyUntouchedProjections(t *testing.T) {
@@ -189,8 +197,8 @@ func TestMigration00004PrunesOnlyUntouchedProjections(t *testing.T) {
 		return addBook(db.UpsertBookParams{BookHash: "private-only"})
 	}))
 
-	// Re-run migration 00004 SQL directly to simulate upgrading an ADR 0013 database.
-	_, err = st.W.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id = 4`)
+	// Re-run migration 00004 SQL (and idempotent later migrations) to simulate upgrading an ADR 0013 database.
+	_, err = st.W.ExecContext(ctx, `DELETE FROM goose_db_version WHERE version_id >= 4`)
 	require.NoError(t, err)
 	require.NoError(t, st.Close())
 

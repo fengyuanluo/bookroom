@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"math"
+	"strings"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -90,25 +92,54 @@ func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksReq
 		return nil, err
 	}
 	if p.Shelf != nil {
-		lq.Shelf = p.Shelf
-		if p.Recursive == nil {
-			lq.Recursive = false
+		if lq.Shelf == nil {
+			lq.Shelf = p.Shelf
+			lq.Recursive = p.Recursive != nil && *p.Recursive
+		} else {
+			normKind := library.NormalizeShelf(*lq.Shelf)
+			normParam := library.NormalizeShelf(*p.Shelf)
+			if normKind == normParam {
+				if p.Recursive != nil {
+					lq.Recursive = *p.Recursive
+				}
+			} else {
+				recParam := p.Recursive != nil && *p.Recursive
+				merged, mergedRec, ok := intersectShelf(normKind, lq.Recursive, normParam, recParam)
+				if !ok {
+					lq.Impossible = true
+				} else {
+					lq.Shelf = &merged
+					lq.Recursive = mergedRec
+				}
+			}
 		}
 	}
-	if p.Recursive != nil {
+	if p.Recursive != nil && p.Shelf == nil {
 		lq.Recursive = *p.Recursive
 	}
 	if tag := deref(p.Tag); tag != "" {
-		lq.Tag = tag
+		lq.Tags = append(lq.Tags, tag)
 	}
 	if p.Format != nil {
-		lq.Format = string(*p.Format)
+		if lq.Format != "" && lq.Format != string(*p.Format) {
+			lq.Impossible = true
+		} else {
+			lq.Format = string(*p.Format)
+		}
 	}
 	if p.Status != nil {
-		lq.Status = string(*p.Status)
+		if lq.Status != "" && lq.Status != string(*p.Status) {
+			lq.Impossible = true
+		} else {
+			lq.Status = string(*p.Status)
+		}
 	}
 	if p.WorkType != nil {
-		lq.WorkType = string(*p.WorkType)
+		if lq.WorkType != "" && lq.WorkType != string(*p.WorkType) {
+			lq.Impossible = true
+		} else {
+			lq.WorkType = string(*p.WorkType)
+		}
 	}
 	if p.Sort != nil {
 		lq.Sort = string(*p.Sort)
@@ -116,16 +147,37 @@ func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksReq
 	if p.Limit != nil {
 		lq.Limit = *p.Limit
 	}
-	if lq.Cursor == "" && p.Page != nil && *p.Page > 1 {
-		lim := lq.Limit
-		if lim <= 0 || lim > 200 {
-			lim = 50
+	lim := lq.Limit
+	if lim <= 0 || lim > 500 {
+		lim = 50
+	}
+	if p.Page != nil {
+		if *p.Page < 1 || *p.Page > 1_000_000 || (*p.Page-1) > math.MaxInt/lim {
+			return nil, apperr.BadRequest("page is out of range")
 		}
-		lq.Cursor = library.EncodeCursor((*p.Page - 1) * lim)
+		if lq.Cursor == "" && *p.Page > 1 {
+			lq.Cursor = library.EncodeCursor((*p.Page - 1) * lim)
+		}
 	}
 	page, err := s.Lib.List(rc(ctx), currentUser(ctx).ID, lq)
 	if err != nil {
 		return nil, err
 	}
 	return api.ListExploreBooks200JSONResponse(page), nil
+}
+
+func intersectShelf(a string, recA bool, b string, recB bool) (string, bool, bool) {
+	if a == "" || b == "" {
+		return "", false, a == b
+	}
+	if a == b {
+		return a, recA && recB, true
+	}
+	if recA && strings.HasPrefix(b, a+"/") {
+		return b, recB, true
+	}
+	if recB && strings.HasPrefix(a, b+"/") {
+		return a, recA, true
+	}
+	return "", false, false
 }

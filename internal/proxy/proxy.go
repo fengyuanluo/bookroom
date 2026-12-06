@@ -244,13 +244,16 @@ func (p *Proxy) doWithHeaderTimeout(ctx context.Context, cancel context.CancelFu
 		resp, err := p.do(ctx, method, target, header, body)
 		return resp, false, err
 	}
-	var timedOut atomic.Bool
+	var state atomic.Int32 // 0=active, 1=done, 2=timedOut
 	timer := time.AfterFunc(timeout, func() {
-		timedOut.Store(true)
-		cancel()
+		if state.CompareAndSwap(0, 2) {
+			cancel()
+		}
 	})
 	resp, err := p.do(ctx, method, target, header, body)
-	if !timer.Stop() && timedOut.Load() {
+	won := state.CompareAndSwap(0, 1)
+	timer.Stop()
+	if !won {
 		if resp != nil {
 			resp.Body.Close()
 		}
@@ -281,20 +284,27 @@ func failFor(err error) *apperr.Error {
 	if errors.Is(err, Blocked) {
 		return Fail(http.StatusBadRequest, strings.TrimPrefix(err.Error(), Blocked.Error()+": "))
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if isTimeoutErr(err) {
 		return Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
 	}
-	return Fail(http.StatusInternalServerError, "Proxy request failed", err.Error())
+	ae := Fail(http.StatusInternalServerError, "Proxy request failed")
+	ae.Err = sanitizeErr(err)
+	return ae
 }
 
 // ── OPDS ──
 
-const opdsUserAgent = "BookRoom (OPDS proxy; Readest compatible)"
+const (
+	opdsUserAgent           = "BookRoom (OPDS proxy; Readest compatible)"
+	defaultOPDSHeaderTimout = 20 * time.Second
+	maxOPDSXMLBytes         = 32 << 20
+)
 
 // OPDSRequest is the query of /api/opds/proxy.
 type OPDSRequest struct {
 	URL, Auth, Stream, Headers string
 	Head                       bool
+	MaxBytes                   int64
 }
 
 // OPDS fetches a catalog resource, following up to five redirects and re-checking every hop.
@@ -323,7 +333,7 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 	if r.Auth != "" {
 		header.Set("Authorization", r.Auth)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	reqCtx, cancel := context.WithCancel(ctx)
 	method := http.MethodGet
 	if r.Head {
 		method = http.MethodHead
@@ -331,8 +341,9 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 	current := start
 	var resp *http.Response
 	for hop := 0; ; hop++ {
-		resp, err = p.do(ctx, method, current.String(), header, nil)
-		if err != nil {
+		var timedOut bool
+		resp, timedOut, err = p.doWithHeaderTimeout(reqCtx, cancel, method, current.String(), header, nil, defaultOPDSHeaderTimout)
+		if timedOut || err != nil {
 			cancel()
 			return nil, failFor(err)
 		}
@@ -358,7 +369,7 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 		}
 		current = next
 	}
-	out := &Response{Status: resp.StatusCode, Header: isolate(resp.Header), Body: &cancelBody{resp.Body, cancel}}
+	out := &Response{Status: resp.StatusCode, Header: isolate(resp.Header)}
 	// A 401 would make the browser show its own login prompt; Readest answers 403 instead.
 	if resp.StatusCode == http.StatusUnauthorized {
 		out.Status = http.StatusForbidden
@@ -370,24 +381,46 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 		out.Header.Set("Cache-Control", "public, max-age=300")
 	}
 	out.Header.Set("Vary", "Authorization")
+	if r.Head {
+		resp.Body.Close()
+		cancel()
+		out.Body = http.NoBody
+		return out, nil
+	}
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !r.Head && !isFile && strings.Contains(ct, "xml") && resp.StatusCode < 400 {
+	if !isFile && strings.Contains(ct, "xml") && resp.StatusCode < 400 {
+		xmlLimit := int64(maxOPDSXMLBytes)
+		if r.MaxBytes > 0 && r.MaxBytes < xmlLimit {
+			xmlLimit = r.MaxBytes
+		}
+		if resp.ContentLength > xmlLimit {
+			resp.Body.Close()
+			cancel()
+			return nil, Fail(http.StatusRequestEntityTooLarge, "Upstream XML feed exceeds maximum size")
+		}
 		// Many catalogs emit bare '&'; escape them so browser XML parsers accept the feed.
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		idleBody := &idleReadCloser{rc: resp.Body, cancel: cancel, timeout: p.idleTimeout()}
+		data, err := io.ReadAll(io.LimitReader(idleBody, xmlLimit+1))
 		resp.Body.Close()
 		cancel()
 		if err != nil {
 			return nil, failFor(err)
 		}
+		if int64(len(data)) > xmlLimit {
+			return nil, Fail(http.StatusRequestEntityTooLarge, "Upstream XML feed exceeds maximum size")
+		}
 		data = SanitizeXML(data)
 		out.Body = io.NopCloser(bytes.NewReader(data))
 		out.Header.Set("Content-Length", fmt.Sprint(len(data)))
+		return out, nil
 	}
-	if r.Head {
+	if r.MaxBytes > 0 && resp.ContentLength > r.MaxBytes {
 		resp.Body.Close()
 		cancel()
-		out.Body = http.NoBody
+		return nil, Fail(http.StatusRequestEntityTooLarge, "Upstream response exceeds maximum size")
 	}
+	out.Body = wrapUpstreamBody(resp.Body, cancel, p.idleTimeout(), r.MaxBytes)
+	out.Stream = r.Stream == "true"
 	return out, nil
 }
 
@@ -796,19 +829,23 @@ type SearchSourceRequest struct {
 	MaxBytes  int64
 }
 
+const searchSourceIDSeg = `(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})+`
+
 var searchSourceGET = []*regexp.Regexp{
 	regexp.MustCompile(`^/api/v1/books$`),
-	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+$`),
-	regexp.MustCompile(`^/api/v1/books/[A-Za-z0-9._-]+/(cover|file|sources)$`),
+	regexp.MustCompile(`^/api/v1/books/` + searchSourceIDSeg + `$`),
+	regexp.MustCompile(`^/api/v1/books/` + searchSourceIDSeg + `/(cover|file|sources)$`),
 	regexp.MustCompile(`^/api/v1/sources$`),
 	regexp.MustCompile(`^/api/v1/explore/catalog$`),
-	regexp.MustCompile(`^/api/v1/explore/sources/[A-Za-z0-9._-]+/kinds$`),
+	regexp.MustCompile(`^/api/v1/explore/sources/` + searchSourceIDSeg + `/kinds$`),
 	regexp.MustCompile(`^/api/v1/explore/books$`),
 }
 
+var searchSourceDownloadGET = regexp.MustCompile(`^/api/v1/books/` + searchSourceIDSeg + `/(cover|file)$`)
+
 var searchSourcePOST = []*regexp.Regexp{
 	regexp.MustCompile(`^/api/v1/auth/(login|refresh)$`),
-	regexp.MustCompile(`^/api/v1/explore/sources/[A-Za-z0-9._-]+/action$`),
+	regexp.MustCompile(`^/api/v1/explore/sources/` + searchSourceIDSeg + `/action$`),
 }
 
 func validSearchSourcePath(method, raw string) (rawPath, rawQuery string, hasQuery bool, ok bool) {
@@ -817,19 +854,31 @@ func validSearchSourcePath(method, raw string) (rawPath, rawQuery string, hasQue
 	}
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if c < 0x20 || c == 0x7f || c == '#' || c == '\\' {
+		if c <= 0x20 || c == 0x7f || c == '#' || c == '\\' ||
+			c == '"' || c == '<' || c == '>' || c == '`' || c == '{' || c == '}' || c == '|' || c == '^' {
 			return "", "", false, false
 		}
 	}
 	rawPath, rawQuery, hasQuery = strings.Cut(raw, "?")
 	low := strings.ToLower(rawPath)
-	if strings.Contains(low, "..") || strings.Contains(low, "%2f") || strings.Contains(low, "%2e") {
+	if strings.Contains(low, "..") || strings.Contains(low, "%2f") || strings.Contains(low, "%2e") ||
+		strings.Contains(low, "%5c") || strings.Contains(low, "%25") {
 		return "", "", false, false
 	}
-	// Reject a bare "." id segment like /api/v1/books/. or /api/v1/books/./file.
+	// Reject bare or percent-decoded ".", "..", path separators, query/fragment delimiters, and control chars.
 	for _, seg := range strings.Split(rawPath, "/") {
-		if seg == "." {
+		dec, err := url.PathUnescape(seg)
+		if err != nil {
 			return "", "", false, false
+		}
+		if seg == "." || seg == ".." || dec == "." || dec == ".." {
+			return "", "", false, false
+		}
+		for i := 0; i < len(dec); i++ {
+			c := dec[i]
+			if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '#' || c == '?' {
+				return "", "", false, false
+			}
 		}
 	}
 	switch method {
@@ -1074,7 +1123,10 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 		return nil, err
 	}
 	target := *base
-	target.Path = strings.TrimRight(base.Path, "/") + rawPath
+	rawBase := strings.TrimRight(base.EscapedPath(), "/")
+	decPath, _ := url.PathUnescape(rawPath)
+	target.Path = strings.TrimRight(base.Path, "/") + decPath
+	target.RawPath = rawBase + rawPath
 	if hasQuery {
 		target.RawQuery = rawQuery
 	}
@@ -1092,6 +1144,7 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 	}
 	data := bodyBytes(r.Body)
 	hadCreds := hasAuthHeaders(header) || len(hdrMap) > 0 || (r.Method == http.MethodPost && len(data) > 0)
+	isFileOrCoverGET := r.Method == http.MethodGet && searchSourceDownloadGET.MatchString(rawPath)
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	method := r.Method
@@ -1108,13 +1161,19 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 			if timedOut || isTimeoutErr(err) {
 				return nil, Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
 			}
-			return nil, Fail(http.StatusBadGateway, "Failed to reach search source", sanitizeErr(err).Error())
+			ae := Fail(http.StatusBadGateway, "Failed to reach search source")
+			ae.Err = sanitizeErr(err)
+			return nil, ae
 		}
 		loc := resp.Header.Get("Location")
 		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
 			break
 		}
 		resp.Body.Close()
+		if method == http.MethodPost {
+			cancel()
+			return nil, Fail(http.StatusBadGateway, "Redirects are not allowed for POST requests")
+		}
 		if hop >= 5 {
 			cancel()
 			return nil, Fail(http.StatusBadGateway, "Too many redirects")
@@ -1132,6 +1191,24 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 			cancel()
 			return nil, Fail(http.StatusBadGateway, "Refusing https to http downgrade redirect with credentials")
 		}
+		if !isFileOrCoverGET {
+			nextPath := next.EscapedPath()
+			if basePrefix := strings.TrimRight(base.EscapedPath(), "/"); basePrefix != "" && sameOrigin(base, next) {
+				var trimmed bool
+				nextPath, trimmed = strings.CutPrefix(nextPath, basePrefix)
+				if !trimmed {
+					cancel()
+					return nil, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
+				}
+			}
+			if next.RawQuery != "" {
+				nextPath += "?" + next.RawQuery
+			}
+			if _, _, _, ok := validSearchSourcePath(http.MethodGet, nextPath); !ok {
+				cancel()
+				return nil, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
+			}
+		}
 		if !sameOrigin(current, next) {
 			rng := header.Get("Range")
 			accept := header.Get("Accept")
@@ -1143,6 +1220,7 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 				header.Set("Range", rng)
 			}
 			hadCreds = false
+			data = nil
 		}
 		if resp.StatusCode == http.StatusSeeOther || (resp.StatusCode <= 302 && method == http.MethodPost) {
 			method, data = http.MethodGet, nil
@@ -1190,25 +1268,25 @@ func wrapUpstreamBody(rc io.ReadCloser, cancel context.CancelFunc, idleTimeout t
 }
 
 type idleReadCloser struct {
-	rc       io.ReadCloser
-	cancel   context.CancelFunc
-	timeout  time.Duration
-	timedOut atomic.Bool
+	rc      io.ReadCloser
+	cancel  context.CancelFunc
+	timeout time.Duration
 }
 
 func (r *idleReadCloser) Read(p []byte) (int, error) {
-	var timer *time.Timer
-	if r.timeout > 0 {
-		timer = time.AfterFunc(r.timeout, func() {
-			r.timedOut.Store(true)
+	if r.timeout <= 0 {
+		return r.rc.Read(p)
+	}
+	var state atomic.Int32 // 0=active, 1=done, 2=timedOut
+	timer := time.AfterFunc(r.timeout, func() {
+		if state.CompareAndSwap(0, 2) {
 			r.cancel()
-		})
-	}
+		}
+	})
 	n, err := r.rc.Read(p)
-	if timer != nil {
-		timer.Stop()
-	}
-	if err != nil && r.timedOut.Load() {
+	won := state.CompareAndSwap(0, 1)
+	timer.Stop()
+	if !won && err != nil && !errors.Is(err, io.EOF) {
 		return n, ErrUpstreamTimeout
 	}
 	return n, err

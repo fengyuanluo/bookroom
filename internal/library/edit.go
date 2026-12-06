@@ -180,8 +180,10 @@ func (s *Service) ApplyMetadata(ctx context.Context, hash string, m *Metadata, f
 		fields = AllFields
 	}
 	var chosen []api.MetadataField
+	seen := make(map[api.MetadataField]bool, len(fields))
 	for _, f := range fields {
-		if m.has(f) {
+		if !seen[f] && m.has(f) {
+			seen[f] = true
 			chosen = append(chosen, f)
 		}
 	}

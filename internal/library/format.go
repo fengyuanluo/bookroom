@@ -3,11 +3,15 @@ package library
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/nwaples/rardecode/v2"
 
 	"bookroom/internal/apperr"
 )
@@ -130,6 +134,14 @@ func ValidateBookFile(path string, format Format) error {
 	case CBR:
 		if !bytes.HasPrefix(head, []byte("Rar!\x1a\x07")) {
 			return apperr.Unsupported("invalid CBR: missing RAR header")
+		}
+		if err := walkRAR(context.Background(), path, func(*rardecode.FileHeader, io.Reader) error { return nil }); err != nil {
+			if errors.Is(err, errTooManyRAREntries) {
+				return apperr.Unsupported("CBR archive has too many entries")
+			}
+			if errors.Is(err, errRARBudgetExceeded) {
+				return apperr.Unsupported("CBR archive exceeds decompression limit")
+			}
 		}
 	}
 	return nil

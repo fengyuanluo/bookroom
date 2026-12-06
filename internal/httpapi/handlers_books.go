@@ -187,6 +187,10 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 	materialize := req.Materialize == nil || *req.Materialize
 	expectedHash := deref(req.ExpectedHash)
 	seedMeta := importMetadataToLibrary(req.Metadata)
+	var hdrs map[string]string
+	if req.Headers != nil {
+		hdrs = *req.Headers
+	}
 
 	if expectedHash != "" {
 		has, err := s.Lib.HasBook(rc(ctx), expectedHash)
@@ -199,6 +203,13 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 					return nil, err
 				}
 			}
+			if req.CoverUrl != nil && *req.CoverUrl != "" {
+				if _, hasCover, err := s.Lib.Metadata(rc(ctx), expectedHash); err == nil && !hasCover {
+					if data, ext := s.fetchImportCover(rc(ctx), expectedHash, req.Url, *req.CoverUrl, hdrs); len(data) > 0 {
+						_ = s.Lib.FillMetadata(rc(ctx), expectedHash, &library.Metadata{Cover: data, CoverExt: ext})
+					}
+				}
+			}
 			book, err := s.Lib.EnsureUserBook(rc(ctx), u.ID, expectedHash, shelf, status, materialize)
 			if err != nil {
 				return nil, err
@@ -207,11 +218,14 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		}
 	}
 
-	var hdrs map[string]string
-	if req.Headers != nil {
-		hdrs = *req.Headers
-	}
-	sfKey := req.Url + "\x00" + expectedHash + "\x00" + importAuthScope(hdrs)
+	sfKey := strings.Join([]string{
+		req.Url,
+		expectedHash,
+		deref(req.CoverUrl),
+		deref(req.Filename),
+		string(deref(req.Format)),
+		importAuthScope(hdrs),
+	}, "\x00")
 	baseCtx := rc(ctx)
 	v, err, shared := s.importGroup.Do(sfKey, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
@@ -235,7 +249,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 			resp.Header.Get("Content-Disposition"),
 			deref(req.Filename),
 			resp.FinalURL,
-			deref(req.Format),
+			string(deref(req.Format)),
 			mediaType,
 		)
 		if err != nil {
@@ -247,21 +261,36 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		if err != nil {
 			return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
 		}
-		deferWake := req.CoverUrl != nil && *req.CoverUrl != ""
+		cleanTmp := true
+		defer func() {
+			if cleanTmp {
+				os.Remove(tmp)
+			}
+		}()
+
+		var seedCover []byte
+		var seedCoverExt string
+		if req.CoverUrl != nil && *req.CoverUrl != "" {
+			needCover := true
+			if h, _, herr := library.PartialMD5File(tmp); herr == nil {
+				if _, hasCover, merr := s.Lib.Metadata(sfCtx, h); merr == nil && hasCover {
+					needCover = false
+				}
+			}
+			if needCover {
+				seedCover, seedCoverExt = s.fetchImportCover(sfCtx, expectedHash, req.Url, *req.CoverUrl, hdrs)
+			}
+		}
+		cleanTmp = false
 		book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
-			AddedBy:         u.ID,
-			ExpectHash:      expectedHash,
-			SeedMetadata:    seedMeta,
-			DeferScrapeWake: deferWake,
+			AddedBy:      u.ID,
+			ExpectHash:   expectedHash,
+			SeedMetadata: seedMeta,
+			SeedCover:    seedCover,
+			SeedCoverExt: seedCoverExt,
 		})
 		if err != nil {
 			return nil, err
-		}
-		if !book.HasCover && deferWake {
-			s.fetchAndAttachCover(sfCtx, book.Hash, req.Url, *req.CoverUrl, hdrs, created)
-		}
-		if deferWake && created {
-			s.Lib.WakeScrape()
 		}
 		return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
 	})
@@ -293,28 +322,27 @@ func importAuthScope(hdrs map[string]string) string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	canon := make(http.Header, len(hdrs))
+	canon := make(map[string]string, len(hdrs))
 	for _, k := range keys {
-		if ck := http.CanonicalHeaderKey(strings.TrimSpace(k)); ck != "" {
-			canon.Set(ck, strings.TrimSpace(hdrs[k]))
+		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		v := strings.TrimSpace(hdrs[k])
+		if ck != "" && v != "" {
+			canon[ck] = v
 		}
 	}
-	authKeys := [4]string{"Authorization", "Cookie", "X-Api-Key", "X-Upstream-Authorization"}
-	hasAny := false
-	for _, k := range authKeys {
-		if canon.Get(k) != "" {
-			hasAny = true
-			break
-		}
-	}
-	if !hasAny {
+	if len(canon) == 0 {
 		return ""
 	}
+	canonKeys := make([]string, 0, len(canon))
+	for k := range canon {
+		canonKeys = append(canonKeys, k)
+	}
+	sort.Strings(canonKeys)
 	h := sha256.New()
-	for _, k := range authKeys {
+	for _, k := range canonKeys {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
-		h.Write([]byte(canon.Get(k)))
+		h.Write([]byte(canon[k]))
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -353,11 +381,11 @@ func mapImportSpoolError(err error, maxUpload int64) error {
 	return err
 }
 
-func (s *Server) fetchAndAttachCover(ctx context.Context, hash, bookURL, coverURL string, bookHeaders map[string]string, created bool) {
+func (s *Server) fetchImportCover(ctx context.Context, hash, bookURL, coverURL string, bookHeaders map[string]string) ([]byte, string) {
 	bookU, bErr := url.Parse(bookURL)
 	covU, cErr := url.Parse(strings.TrimSpace(coverURL))
 	if cErr != nil || covU.Host == "" {
-		return
+		return nil, ""
 	}
 	var covHeaders map[string]string
 	if bErr == nil && sameImportOrigin(bookU, covU) {
@@ -371,22 +399,18 @@ func (s *Server) fetchAndAttachCover(ctx context.Context, hash, bookURL, coverUR
 	})
 	if err != nil {
 		s.Log.Warn("import cover fetch failed", "hash", hash, "coverUrl", sanitizeLogURL(coverURL), "err", err)
-		return
+		return nil, ""
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImportCoverBytes+1))
 	resp.Body.Close()
 	if err != nil || len(data) == 0 || len(data) > maxImportCoverBytes {
-		return
+		return nil, ""
 	}
 	ext := library.SniffImage(data)
 	if ext == "" {
-		return
+		return nil, ""
 	}
-	if created {
-		_, _ = s.Lib.SetCoverIfMissing(ctx, hash, data)
-		return
-	}
-	_ = s.Lib.FillMetadata(ctx, hash, &library.Metadata{Cover: data, CoverExt: ext})
+	return data, ext
 }
 
 func sameImportOrigin(a, b *url.URL) bool {
@@ -638,6 +662,9 @@ func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataR
 }
 
 func (s *Server) RefreshBookMetadata(ctx context.Context, r api.RefreshBookMetadataRequestObject) (api.RefreshBookMetadataResponseObject, error) {
+	if s.Cfg != nil && !s.Cfg.ScrapeAuto {
+		return nil, apperr.Conflict("automatic metadata scraping is disabled")
+	}
 	job, err := s.Scrape.Enqueue(rc(ctx), r.Hash)
 	if err != nil {
 		return nil, err

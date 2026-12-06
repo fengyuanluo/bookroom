@@ -70,7 +70,7 @@ func (s *Server) renderError(c *gin.Context, err error) {
 		c.JSON(ae.Status, ae.Body)
 		return
 	}
-	switch familyOf(c.Request.URL.Path) {
+	switch familyOf(canonicalPath(c)) {
 	case readestSync:
 		status := ae.Status
 		if status == http.StatusUnauthorized {

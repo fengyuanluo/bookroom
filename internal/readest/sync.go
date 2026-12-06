@@ -236,8 +236,17 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 			}
 		}
 		if req.StatPages != nil {
+			const (
+				maxStatDuration  = 86400 * 365
+				maxStatStartTime = float64(math.MaxInt64 / 2000)
+				maxStatInt       = float64(int64(1) << 53)
+			)
 			for _, p := range *req.StatPages {
-				if p.BookHash == "" {
+				if p.BookHash == "" ||
+					!validStatFloat(p.Page, maxStatInt) ||
+					!validStatFloat(p.StartTime, maxStatStartTime) ||
+					!validStatFloat(p.Duration, maxStatDuration) ||
+					(p.TotalPages != nil && !validStatFloat(*p.TotalPages, maxStatInt)) {
 					continue
 				}
 				row := db.UpsertStatPageParams{
@@ -262,6 +271,10 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 		return nil
 	})
 	return res, err
+}
+
+func validStatFloat(v, maxVal float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxVal
 }
 
 func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.ReadestBookIn, now int64, res *api.ReadestPushResponse) error {

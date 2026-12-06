@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -197,6 +198,9 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 	if _, _, err := s.lib.Metadata(ctx, hash); err != nil {
 		return api.Book{}, err
 	}
+	if until := s.pausedUntil(ctx, p.ID()); time.Now().Before(until) {
+		return api.Book{}, rateLimitedError(&PauseError{Provider: p.ID(), RetryAt: until})
+	}
 	c, err := p.Get(ctx, req.ProviderId)
 	if errors.Is(err, ErrNotFound) {
 		return api.Book{}, apperr.NotFound("the source has no record " + req.ProviderId)
@@ -205,6 +209,7 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 		var qe *PauseError
 		if errors.As(err, &qe) {
 			s.pause(ctx, qe)
+			return api.Book{}, rateLimitedError(qe)
 		}
 		return api.Book{}, apperr.Upstream(p.Name()+" failed", err)
 	}
@@ -258,6 +263,9 @@ func (s *Service) fetchCover(ctx context.Context, u string) ([]byte, string) {
 
 // Enqueue schedules automatic gap filling now.
 func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, error) {
+	if !s.lib.AutoScrape() {
+		return api.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
+	}
 	if ok, err := s.lib.HasBook(ctx, hash); err != nil {
 		return api.ScrapeJob{}, err
 	} else if !ok {
@@ -269,6 +277,13 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, erro
 	}
 	s.Wake()
 	return api.ScrapeJob{Hash: hash, Status: api.Pending, NextRunAt: &now}, nil
+}
+
+func rateLimitedError(qe *PauseError) *apperr.Error {
+	ae := apperr.New(http.StatusTooManyRequests, "rate-limited", qe.Error())
+	secs := max(1, int(math.Ceil(time.Until(qe.RetryAt).Seconds())))
+	ae.Header = http.Header{"Retry-After": {strconv.Itoa(secs)}}
+	return ae
 }
 
 // Wake makes the worker look for due jobs now.
@@ -356,7 +371,7 @@ func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
 		switch {
 		case !webnovel && cur.ISBN != "":
 			q = Query{ISBN: cur.ISBN}
-		case webnovel && cur.ISBN == "" && cur.WorkType != api.WorkTypePublished && cur.Title != "" && len(cur.Authors) > 0:
+		case webnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == api.WorkTypeUnknown || cur.WorkType == api.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
 			q = Query{Title: cur.Title, Author: cur.Authors[0]}
 		default:
 			continue

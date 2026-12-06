@@ -25,8 +25,9 @@ func New(st *store.Store) *Service { return &Service{st: st} }
 
 // Range is an inclusive date range in a time zone.
 type Range struct {
-	From, To time.Time // midnight of the first day and of the day after the last, in Loc
-	Loc      *time.Location
+	From, To         time.Time // start of the first day and start of the day after the last, in Loc
+	FromDate, ToDate time.Time // UTC calendar dates (midnight UTC) for the inclusive bounds
+	Loc              *time.Location
 }
 
 // NewRange resolves optional dates (default: the last 30 days) and an optional IANA zone.
@@ -40,23 +41,54 @@ func NewRange(from, to *openapi_types.Date, tz *string) (Range, error) {
 		loc = l
 	}
 	now := time.Now().In(loc)
-	end := midnight(now, loc).AddDate(0, 0, 1)
+	ey, em, ed := now.Date()
 	if to != nil {
-		end = midnight(to.Time, loc).AddDate(0, 0, 1)
+		ey, em, ed = to.Time.Date()
 	}
-	start := end.AddDate(0, 0, -30)
+	ny, nm, nd := nextCalendarDay(ey, em, ed)
+	end := dayStart(ny, nm, nd, loc)
+
+	sy, sm, sd := time.Date(ny, nm, nd-30, 12, 0, 0, 0, time.UTC).Date()
 	if from != nil {
-		start = midnight(from.Time, loc)
+		sy, sm, sd = from.Time.Date()
 	}
-	if !start.Before(end) {
+	start := dayStart(sy, sm, sd, loc)
+	fromDate := time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC)
+	toDate := time.Date(ey, em, ed, 0, 0, 0, 0, time.UTC)
+	if fromDate.After(toDate) || !start.Before(end) {
 		return Range{}, apperr.BadRequest("from must not be after to")
 	}
-	return Range{From: start, To: end, Loc: loc}, nil
+	if toDate.After(fromDate.AddDate(20, 0, 0)) {
+		return Range{}, apperr.BadRequest("date range must not exceed 20 years")
+	}
+	return Range{From: start, To: end, FromDate: fromDate, ToDate: toDate, Loc: loc}, nil
 }
 
-func midnight(t time.Time, loc *time.Location) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d, 0, 0, 0, 0, loc)
+func nextCalendarDay(y int, m time.Month, d int) (int, time.Month, int) {
+	return time.Date(y, m, d+1, 12, 0, 0, 0, time.UTC).Date()
+}
+
+// dayStart returns the first valid instant of local calendar day (y, m, d) in loc.
+// Zones with midnight spring-forward transitions (e.g. America/Havana) skip 00:00:00, so
+// time.Date(..., 0, 0, 0, loc) slips into D-1; in that case the transition boundEnd is used.
+func dayStart(y int, m time.Month, d int, loc *time.Location) time.Time {
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if ty, tm, td := t.Date(); ty == y && tm == m && td == d {
+		return t
+	}
+	if _, boundEnd := t.ZoneBounds(); !boundEnd.IsZero() {
+		inLoc := boundEnd.In(loc)
+		if ty, tm, td := inLoc.Date(); ty == y && tm == m && td == d {
+			return inLoc
+		}
+	}
+	noon := time.Date(y, m, d, 12, 0, 0, 0, loc)
+	for cur := t; cur.Before(noon); cur = cur.Add(time.Minute) {
+		if ty, tm, td := cur.Date(); ty == y && tm == m && td == d {
+			return cur
+		}
+	}
+	return time.Date(y, m, d, 1, 0, 0, 0, loc)
 }
 
 func utcDate(t time.Time) time.Time {
@@ -76,8 +108,8 @@ func (s *Service) Summary(ctx context.Context, userID string, r Range) (api.Stat
 		return api.StatsSummary{}, err
 	}
 	out := api.StatsSummary{
-		From:         openapi_types.Date{Time: r.From},
-		To:           openapi_types.Date{Time: r.To.AddDate(0, 0, -1)},
+		From:         openapi_types.Date{Time: r.FromDate},
+		To:           openapi_types.Date{Time: r.ToDate},
 		TotalSeconds: agg.TotalSeconds,
 		TotalPages:   agg.TotalPages,
 		BooksRead:    int(agg.BooksRead),
@@ -87,8 +119,10 @@ func (s *Service) Summary(ctx context.Context, userID string, r Range) (api.Stat
 	for _, ts := range buckets {
 		if len(allDays) == 0 || ts >= curDayEnd {
 			t := time.Unix(ts, 0).In(r.Loc)
-			allDays = append(allDays, utcDate(t))
-			curDayEnd = midnight(t, r.Loc).AddDate(0, 0, 1).Unix()
+			y, m, d := t.Date()
+			allDays = append(allDays, time.Date(y, m, d, 0, 0, 0, 0, time.UTC))
+			ny, nm, nd := nextCalendarDay(y, m, d)
+			curDayEnd = dayStart(ny, nm, nd, r.Loc).Unix()
 			if ts >= from && ts < to {
 				out.ReadingDays++
 			}
@@ -158,7 +192,8 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 			}
 			break
 		}
-		dstDayStart := midnight(boundEnd.In(r.Loc), r.Loc)
+		ty, tm, td := boundEnd.In(r.Loc).Date()
+		dstDayStart := dayStart(ty, tm, td, r.Loc)
 		if dstDayStart.Before(cur) {
 			dstDayStart = cur
 		}
@@ -167,9 +202,12 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 				return api.DailyStats{}, err
 			}
 		}
-		dstDayEnd := dstDayStart.AddDate(0, 0, 1)
+		ny, nm, nd := nextCalendarDay(ty, tm, td)
+		dstDayEnd := dayStart(ny, nm, nd, r.Loc)
 		if !dstDayEnd.After(cur) {
-			dstDayEnd = cur.AddDate(0, 0, 1)
+			cy, cm, cd := cur.In(r.Loc).Date()
+			cy, cm, cd = nextCalendarDay(cy, cm, cd)
+			dstDayEnd = dayStart(cy, cm, cd, r.Loc)
 		}
 		segEnd := dstDayEnd
 		if segEnd.After(r.To) {
@@ -183,7 +221,7 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 		}
 		if agg.TotalPages > 0 {
 			out.Items = append(out.Items, api.DailyStat{
-				Date:    openapi_types.Date{Time: utcDate(dstDayStart)},
+				Date:    openapi_types.Date{Time: time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)},
 				Seconds: agg.TotalSeconds,
 				Pages:   agg.TotalPages,
 			})

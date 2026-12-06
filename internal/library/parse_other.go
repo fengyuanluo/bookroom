@@ -118,6 +118,10 @@ func parseComicInfo(r io.Reader) (Metadata, error) {
 	return ci.metadata(), nil
 }
 
+func isRootComicInfo(name string) bool {
+	return strings.EqualFold(path.Clean(strings.TrimLeft(name, "/")), "ComicInfo.xml")
+}
+
 func parseCBZ(filePath string) (Metadata, error) {
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
@@ -128,18 +132,30 @@ func parseCBZ(filePath string) (Metadata, error) {
 		return Metadata{}, errors.New("too many zip entries")
 	}
 	var m Metadata
+	parsedComicInfo := false
+	comicInfoIsRoot := false
 	type zipPage struct {
 		f   *zip.File
 		key string
 	}
 	var pages []zipPage
 	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || hiddenEntry(f.Name) {
+			continue
+		}
 		if strings.EqualFold(path.Base(f.Name), "ComicInfo.xml") {
-			if rc, err := f.Open(); err == nil {
-				m, _ = parseComicInfo(rc)
-				rc.Close()
+			isRoot := isRootComicInfo(f.Name)
+			if !parsedComicInfo || (isRoot && !comicInfoIsRoot) {
+				if rc, err := f.Open(); err == nil {
+					if parsed, perr := parseComicInfo(rc); perr == nil {
+						m = parsed
+						parsedComicInfo = true
+						comicInfoIsRoot = isRoot
+					}
+					rc.Close()
+				}
 			}
-		} else if !f.FileInfo().IsDir() && imageExt(f.Name) != "" && !hiddenEntry(f.Name) {
+		} else if imageExt(f.Name) != "" {
 			pages = append(pages, zipPage{f: f, key: naturalKey(f.Name)})
 		}
 	}
@@ -159,18 +175,30 @@ func parseCBZ(filePath string) (Metadata, error) {
 
 // parseCBR walks the archive twice: RAR is a sequential format, and the cover is the first page by name, not
 // by position.
-func parseCBR(filePath string) (Metadata, error) {
+func parseCBR(ctx context.Context, filePath string) (Metadata, error) {
 	var m Metadata
+	parsedComicInfo := false
+	comicInfoIsRoot := false
 	type rarPage struct {
 		name string
 		key  string
 	}
 	var pages []rarPage
-	err := walkRAR(filePath, func(h *rardecode.FileHeader, r io.Reader) error {
+	err := walkRAR(ctx, filePath, func(h *rardecode.FileHeader, r io.Reader) error {
+		if h.IsDir || hiddenEntry(h.Name) {
+			return nil
+		}
 		switch {
 		case strings.EqualFold(path.Base(h.Name), "ComicInfo.xml"):
-			m, _ = parseComicInfo(r)
-		case !h.IsDir && imageExt(h.Name) != "" && !hiddenEntry(h.Name):
+			isRoot := isRootComicInfo(h.Name)
+			if !parsedComicInfo || (isRoot && !comicInfoIsRoot) {
+				if parsed, perr := parseComicInfo(r); perr == nil {
+					m = parsed
+					parsedComicInfo = true
+					comicInfoIsRoot = isRoot
+				}
+			}
+		case imageExt(h.Name) != "":
 			pages = append(pages, rarPage{name: h.Name, key: naturalKey(h.Name)})
 		}
 		return nil
@@ -186,8 +214,8 @@ func parseCBR(filePath string) (Metadata, error) {
 		m.PageCount = new(len(pages))
 	}
 	errDone := errors.New("done")
-	err = walkRAR(filePath, func(h *rardecode.FileHeader, r io.Reader) error {
-		if h.Name != pages[0].name || h.UnPackedSize > maxCoverBytes {
+	err = walkRAR(ctx, filePath, func(h *rardecode.FileHeader, r io.Reader) error {
+		if h.IsDir || h.Name != pages[0].name || h.UnPackedSize > maxCoverBytes {
 			return nil
 		}
 		if b, err := io.ReadAll(io.LimitReader(r, maxCoverBytes)); err == nil {
@@ -201,13 +229,43 @@ func parseCBR(filePath string) (Metadata, error) {
 	return m, nil
 }
 
-func walkRAR(filePath string, fn func(*rardecode.FileHeader, io.Reader) error) error {
-	rc, err := rardecode.OpenReader(filePath)
+var (
+	errTooManyRAREntries = errors.New("too many rar entries")
+	errRARBudgetExceeded = errors.New("rar decompression budget exceeded")
+)
+
+type rarBudgetReader struct {
+	r         io.Reader
+	remaining *int64
+	read      int64
+}
+
+func (b *rarBudgetReader) Read(p []byte) (int, error) {
+	if *b.remaining <= 0 {
+		return 0, errRARBudgetExceeded
+	}
+	if int64(len(p)) > *b.remaining {
+		p = p[:*b.remaining]
+	}
+	n, err := b.r.Read(p)
+	*b.remaining -= int64(n)
+	b.read += int64(n)
+	return n, err
+}
+
+func walkRAR(ctx context.Context, filePath string, fn func(*rardecode.FileHeader, io.Reader) error) error {
+	rc, err := rardecode.OpenReader(filePath, rardecode.MaxDictionarySize(64<<20))
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
+	entries := 0
+	budget := int64(maxRARDecompressedBytes)
+	var firstEntryUnread int64
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		h, err := rc.Next()
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -215,8 +273,40 @@ func walkRAR(filePath string, fn func(*rardecode.FileHeader, io.Reader) error) e
 		if err != nil {
 			return err
 		}
-		if err := fn(h, rc); err != nil {
+		entries++
+		if entries > maxRAREntries {
+			return errTooManyRAREntries
+		}
+		if entries == 2 && h.Solid && firstEntryUnread > 0 {
+			budget -= firstEntryUnread
+			if budget < 0 {
+				return errRARBudgetExceeded
+			}
+		}
+		br := &rarBudgetReader{r: rc, remaining: &budget}
+		if err := fn(h, br); err != nil {
 			return err
+		}
+		if !h.IsDir && (h.Solid || entries == 1) {
+			if h.UnKnownSize {
+				n, derr := io.CopyN(io.Discard, rc, budget+1)
+				budget -= n
+				if budget < 0 {
+					return errRARBudgetExceeded
+				}
+				if derr != nil && !errors.Is(derr, io.EOF) {
+					return derr
+				}
+			} else if unread := max(int64(0), h.UnPackedSize-br.read); unread > 0 {
+				if unread > budget {
+					return errRARBudgetExceeded
+				}
+				if h.Solid {
+					budget -= unread
+				} else if entries == 1 {
+					firstEntryUnread = unread
+				}
+			}
 		}
 	}
 }

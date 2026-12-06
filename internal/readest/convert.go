@@ -3,6 +3,7 @@ package readest
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"time"
 
@@ -31,9 +32,11 @@ func parseISO(s string) (int64, bool) {
 	return 0, false
 }
 
+const maxConfigFutureSkewMs = 60_000
+
 // truthyMs maps a JavaScript `x ? new Date(x) : null` timestamp: 0 and null are null.
 func truthyMs(v *float64) *int64 {
-	if v == nil || *v == 0 {
+	if v == nil || *v == 0 || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return nil
 	}
 	return new(int64(*v))
@@ -41,10 +44,19 @@ func truthyMs(v *float64) *int64 {
 
 // orNow maps `new Date(x ?? Date.now())`.
 func orNow(v *float64, now int64) *int64 {
-	if v == nil {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return new(now)
 	}
 	return new(int64(*v))
+}
+
+func clampFutureMs(v *float64, now, maxSkew int64) *int64 {
+	ms := orNow(v, now)
+	if *ms > now+maxSkew {
+		clamped := now + maxSkew
+		return &clamped
+	}
+	return ms
 }
 
 // sanitize removes NUL, which Readest strips before Postgres rejects it.
@@ -111,7 +123,7 @@ func configFromWire(in *api.ReadestConfigIn, userID string, now int64) (db.BookC
 	c := db.BookConfig{
 		UserID: userID, BookHash: in.BookHash, MetaHash: in.MetaHash, Location: in.Location, Xpointer: in.Xpointer,
 		Progress: rawJSON(in.Progress), RsvpPosition: rawJSON(in.RsvpPosition), SearchConfig: rawJSON(in.SearchConfig),
-		ViewSettings: rawJSON(in.ViewSettings), TtsPacks: rawJSON(in.TtsPacks), UpdatedAt: orNow(in.UpdatedAt, now),
+		ViewSettings: rawJSON(in.ViewSettings), TtsPacks: rawJSON(in.TtsPacks), UpdatedAt: clampFutureMs(in.UpdatedAt, now, maxConfigFutureSkewMs),
 	}
 	return c, configOmitted{rsvp: len(in.RsvpPosition) == 0, search: len(in.SearchConfig) == 0, view: len(in.ViewSettings) == 0}
 }

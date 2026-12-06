@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
+	"bookroom/internal/apperr"
 	"bookroom/internal/library"
 	"bookroom/internal/store"
 	"bookroom/internal/testutil"
@@ -73,7 +74,7 @@ func TestHardcoverSendsBearerAndParsesEditions(t *testing.T) {
 	cands, err := h.Search(context.Background(), Query{ISBN: "9780765382030"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
-	assert.Equal(t, "7", cands[0].ProviderID)
+	assert.Equal(t, "7:9780765382030", cands[0].ProviderID)
 	assert.Equal(t, "Tor", cands[0].Publisher)
 	assert.Equal(t, []string{"Liu Cixin"}, cands[0].Authors)
 	assert.Equal(t, "https://hardcover.app/books/tbp", cands[0].SourceURL)
@@ -379,4 +380,150 @@ func TestAutoFillContinuesPastNonPauseErrorAndFetchCoverSSRF(t *testing.T) {
 	cov, ext = svc.fetchCover(ctx, coverSrv.URL+"/c.png")
 	assert.Equal(t, "png", ext)
 	assert.NotEmpty(t, cov)
+}
+
+func TestHardcoverGetFiltersByEncodedISBNAndStripsHTML(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/works/"):
+			fmt.Fprint(w, `{"key":"/works/OL1W","title":"T","description":"<p>Line &amp; <b>two</b></p>"}`)
+			return
+		case strings.HasPrefix(r.URL.Path, "/books/"):
+			fmt.Fprint(w, `{"isbn_13":["9780765382030"],"works":[{"key":"/works/OL1W"}]}`)
+			return
+		}
+		var body struct {
+			Query     string
+			Variables map[string]any
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		assert.Contains(t, body.Query, `where: {isbn_13: {_eq: $isbn}}, limit: 1`)
+		assert.Equal(t, "9780765382030", body.Variables["isbn"])
+		fmt.Fprint(w, `{"data":{"books_by_pk":{"id":7,"title":"The Three-Body Problem","description":"<p>A &amp; <em>B</em></p>",
+			"editions":[{"isbn_13":"9780765382030","publisher":{"name":"Matched Edition"}}]}}}`)
+	}))
+	defer srv.Close()
+
+	h := NewHardcover("tok")
+	h.Endpoint = srv.URL
+	c, err := h.Get(context.Background(), "7:9780765382030")
+	require.NoError(t, err)
+	assert.Equal(t, "Matched Edition", c.Publisher)
+	assert.Equal(t, "A & B", c.Description)
+
+	ol := NewOpenLibrary(true, "")
+	ol.Base = srv.URL
+	oc, err := ol.Get(context.Background(), "OL1W")
+	require.NoError(t, err)
+	assert.Equal(t, "Line & two", oc.Description)
+}
+
+func TestPausedProvider429PersistsAndBlocksApply(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	ol := NewOpenLibrary(true, "")
+	ol.Base = srv.URL
+	ctx := context.Background()
+	_, err := ol.Search(ctx, Query{ISBN: "9780765382030"})
+	var qe *PauseError
+	require.ErrorAs(t, err, &qe)
+	assert.Equal(t, int32(1), hits.Load())
+
+	// Second call skips HTTP request completely while provider client pause is active.
+	_, err = ol.Search(ctx, Query{ISBN: "9780765382030"})
+	require.ErrorAs(t, err, &qe)
+	assert.Equal(t, int32(1), hits.Load())
+
+	// Service.Apply persists PauseError and short-circuits subsequent Apply calls with 429 + Retry-After.
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "sc.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, true)
+	require.NoError(t, err)
+	p := testutil.WriteEPUB(t, dir, "p.epub", testutil.EPUB{Title: "P", Author: "A", ISBN: "9780765382030"})
+	b, _, err := lib.IngestFile(ctx, p, library.IngestOptions{})
+	require.NoError(t, err)
+
+	var getCalls atomic.Int32
+	pausedProv := &stubProvider{
+		id: "paused-prov", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) { return nil, nil },
+		get: func(context.Context, string) (Candidate, error) {
+			getCalls.Add(1)
+			return Candidate{}, &PauseError{Provider: "paused-prov", RetryAt: time.Now().Add(time.Minute)}
+		},
+	}
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pausedProv)
+	req := api.ApplyMetadataRequest{Provider: "paused-prov", ProviderId: "1"}
+	_, err = svc.Apply(ctx, "u1", b.Hash, req)
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusTooManyRequests, ae.Status)
+	assert.NotEmpty(t, ae.Header.Get("Retry-After"))
+	assert.Equal(t, int32(1), getCalls.Load())
+
+	_, err = svc.Apply(ctx, "u1", b.Hash, req)
+	ae, ok = apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusTooManyRequests, ae.Status)
+	assert.NotEmpty(t, ae.Header.Get("Retry-After"))
+	assert.Equal(t, int32(1), getCalls.Load(), "paused provider must not be hit again on Apply")
+}
+
+func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "sc.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+	ep := testutil.WriteEPUB(t, dir, "c.epub", testutil.EPUB{Title: "ComicWork", Author: "Artist"})
+	b, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+
+	var webnovelCalls atomic.Int32
+	wn := &stubProvider{
+		id: "wn", workType: api.WorkTypeWebnovel,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			webnovelCalls.Add(1)
+			return []Candidate{{Provider: "wn", ProviderID: "1", Metadata: library.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "wn", ProviderID: "1", Metadata: library.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}, nil
+		},
+	}
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), wn)
+
+	_, err = svc.Enqueue(ctx, b.Hash)
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusConflict, ae.Status)
+
+	_, err = lib.ApplyMetadata(ctx, b.Hash, &library.Metadata{WorkType: api.WorkTypeComic}, []api.MetadataField{api.MetadataFieldWorkType}, true, "")
+	require.NoError(t, err)
+	_, err = svc.autoFill(ctx, b.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), webnovelCalls.Load(), "comic book must not query webnovel provider")
+
+	ep2 := testutil.WriteEPUB(t, dir, "w.epub", testutil.EPUB{Title: "WebWork", Author: "Author"})
+	b2, _, err := lib.IngestFile(ctx, ep2, library.IngestOptions{})
+	require.NoError(t, err)
+	wn.search = func(context.Context, Query) ([]Candidate, error) {
+		webnovelCalls.Add(1)
+		return []Candidate{{Provider: "wn", ProviderID: "2", Metadata: library.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}}, nil
+	}
+	wn.get = func(context.Context, string) (Candidate, error) {
+		return Candidate{Provider: "wn", ProviderID: "2", Metadata: library.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}, nil
+	}
+	_, err = svc.autoFill(ctx, b2.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), webnovelCalls.Load(), "unknown work_type may query webnovel provider")
 }

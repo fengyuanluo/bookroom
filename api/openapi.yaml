@@ -631,7 +631,7 @@ paths:
       tags: [metadata]
       operationId: refreshBookMetadata
       summary: Queue automatic gap filling
-      description: The background scraper fills empty, unlocked fields only on an exact match (ISBN for published books; title and author on xiaoshuohub for web novels).
+      description: The background scraper fills empty, unlocked fields only on an exact match (ISBN for published books; title and author on xiaoshuohub for web novels). Returns `409 Conflict` when automatic scraping is disabled (`BOOKROOM_SCRAPE_AUTO=false`).
       responses:
         '202':
           description: Queued.
@@ -640,6 +640,7 @@ paths:
               schema: {$ref: '#/components/schemas/ScrapeJob'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /api/v1/metadata/providers:
     get:
       tags: [metadata]
@@ -795,7 +796,7 @@ paths:
         - name: order
           in: query
           schema: {type: string, enum: [asc, desc]}
-        - {name: page, in: query, schema: {type: integer, minimum: 1}}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, maximum: 1000000}}
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -1693,7 +1694,7 @@ components:
     Limit:
       name: limit
       in: query
-      schema: {type: integer, minimum: 1, maximum: 200, default: 50}
+      schema: {type: integer, minimum: 1, maximum: 500, default: 50}
     From:
       name: from
       in: query
@@ -1712,7 +1713,7 @@ components:
     OpdsPage:
       name: page
       in: query
-      schema: {type: integer, minimum: 1, default: 1}
+      schema: {type: integer, minimum: 1, maximum: 1000000, default: 1}
     ProxyUrl:
       name: url
       in: query
@@ -1861,7 +1862,7 @@ components:
     WorkType:
       type: string
       description: '`webnovel` (no ISBN, serialized) and `published` (has ISBN) metadata never merge.'
-      enum: [unknown, published, webnovel]
+      enum: [unknown, published, webnovel, comic, document]
     MetadataField:
       type: string
       enum: [title, authors, series, seriesIndex, description, publisher, published, language, isbn, tags, cover, workType]
@@ -2012,6 +2013,13 @@ components:
         alternates:
           type: array
           items: {$ref: '#/components/schemas/BookAlternate'}
+        workKey: {type: string}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        filePath: {type: string}
+        coverPath: {type: string}
+        detailPath: {type: string}
+        score: {type: number}
     BookSource:
       type: object
       description: Optional sub-source label returned by an external aggregator search source.
@@ -2064,6 +2072,9 @@ components:
         latestChapter: {type: string}
         wordCount: {type: integer, format: int64}
         verifiedPartialMd5: {type: string}
+        hasCover: {type: boolean}
+        detailPath: {type: string}
+        score: {type: number}
     ImportBookMetadata:
       type: object
       description: External metadata supplied with an import or fallback upload.
@@ -2119,6 +2130,16 @@ components:
           description: '`[current, total]` pages as reported by Readest.'
           items: {type: number}
         lastReadAt: {type: string, format: date-time}
+    SearchWarning:
+      type: object
+      required: [provider, providerName, code, message]
+      properties:
+        provider: {type: string}
+        providerName: {type: string}
+        code: {type: string}
+        message: {type: string}
+        challengeKind: {type: string}
+        retryAfterSeconds: {type: integer}
     BookPage:
       type: object
       required: [items, total]
@@ -2128,6 +2149,9 @@ components:
           items: {$ref: '#/components/schemas/Book'}
         total: {type: integer, description: Number of matching books.}
         nextCursor: {type: string, description: Absent on the last page.}
+        warnings:
+          type: array
+          items: {$ref: '#/components/schemas/SearchWarning'}
     BookMetadataPatch:
       type: object
       minProperties: 1

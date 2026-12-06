@@ -58,6 +58,9 @@ func (s *Service) TmpDir() string { return s.tmpDir }
 // MaxUpload is the configured maximum upload size in bytes.
 func (s *Service) MaxUpload() int64 { return s.maxUpload }
 
+// AutoScrape reports whether background metadata scraping is enabled.
+func (s *Service) AutoScrape() bool { return s.autoScrape }
+
 func (s *Service) lock(hash string) func() {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(hash))
@@ -364,33 +367,33 @@ func (s *Service) coverPath(lb *db.LibraryBook) string {
 }
 
 type stagedCover struct {
-	tmp   string
-	final string
-	old   string
+	created string
+	old     string
 }
 
 func (c *stagedCover) commit() error {
-	if err := os.Rename(c.tmp, c.final); err != nil {
-		os.Remove(c.tmp)
-		return err
+	if c == nil {
+		return nil
 	}
-	if c.old != "" && c.old != c.final {
+	if c.old != "" && c.old != c.created {
 		os.Remove(c.old)
 	}
 	return nil
 }
 
 func (c *stagedCover) abort() {
-	if c != nil && c.tmp != "" {
-		os.Remove(c.tmp)
+	if c != nil && c.created != "" {
+		os.Remove(c.created)
 	}
 }
 
-// stageCover writes cover bytes to a temporary file alongside the final path and updates lb's cover fields
-// without touching any previous cover file yet; the caller commits it only after the database transaction succeeds.
+// stageCover atomically writes cover bytes to a content-addressed path before the DB transaction commits
+// and updates lb's cover fields; on Tx rollback abort removes only the newly created file, while on Tx
+// commit any superseded old cover file is cleaned up.
 func (s *Service) stageCover(lb *db.LibraryBook, data []byte, ext string) (*stagedCover, error) {
 	sum := sha256.Sum256(data)
-	name := lb.Hash + "." + ext
+	coverHash := hex.EncodeToString(sum[:8])
+	name := lb.Hash + "-" + coverHash + "." + ext
 	p := filepath.Join(s.coverDir, lb.Hash[:2], name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return nil, err
@@ -400,12 +403,20 @@ func (s *Service) stageCover(lb *db.LibraryBook, data []byte, ext string) (*stag
 		os.Remove(tmp)
 		return nil, err
 	}
+	if err := os.Rename(tmp, p); err != nil {
+		os.Remove(tmp)
+		return nil, err
+	}
 	oldPath := ""
 	if lb.CoverFile != "" && lb.CoverFile != name {
 		oldPath = s.coverPath(lb)
 	}
-	lb.CoverFile, lb.CoverHash = name, hex.EncodeToString(sum[:8])
-	return &stagedCover{tmp: tmp, final: p, old: oldPath}, nil
+	created := ""
+	if lb.CoverFile != name {
+		created = p
+	}
+	lb.CoverFile, lb.CoverHash = name, coverHash
+	return &stagedCover{created: created, old: oldPath}, nil
 }
 
 // writeCover stores cover bytes immediately (used during fresh ingest before the row exists) and updates lb's cover fields.

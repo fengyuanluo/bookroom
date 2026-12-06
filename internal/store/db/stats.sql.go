@@ -214,7 +214,7 @@ const statActiveBuckets = `-- name: StatActiveBuckets :many
 SELECT DISTINCT CAST((p.start_time / 900) * 900 AS INTEGER) AS bucket
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
-WHERE p.user_id = ?1 AND p.start_time >= 0
+WHERE p.user_id = ?1 AND p.start_time >= 0 AND p.duration >= 0
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
 ORDER BY bucket ASC
 `
@@ -255,6 +255,7 @@ SELECT
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
 WHERE p.user_id = ?1 AND p.start_time >= ?2 AND p.start_time < ?3
+  AND p.start_time >= 0 AND p.duration >= 0
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
 GROUP BY p.book_hash
 ORDER BY seconds DESC, last_read DESC, p.book_hash ASC
@@ -321,6 +322,7 @@ SELECT
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
 WHERE p.user_id = ?2 AND p.start_time >= ?3 AND p.start_time < ?4
+  AND p.start_time >= 0 AND p.duration >= 0
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
 GROUP BY day_num
 ORDER BY day_num ASC
@@ -421,6 +423,7 @@ SELECT
 FROM stat_pages p
 LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
 WHERE p.user_id = ?1 AND p.start_time >= ?2 AND p.start_time < ?3
+  AND p.start_time >= 0 AND p.duration >= 0
   AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
 `
 

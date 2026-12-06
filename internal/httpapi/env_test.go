@@ -59,7 +59,7 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 	}
 	dir := t.TempDir()
 	cfg := &config.Config{DataDir: dir, JWTSecret: strings.Repeat("s", 40), AccessTTL: time.Hour, RefreshTTL: time.Hour,
-		MaxUpload: 64 << 20, CORSOrigins: []string{"*"}}
+		MaxUpload: 64 << 20, CORSOrigins: []string{"*"}, ScrapeAuto: true}
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(dir, "bookroom.db"))
 	require.NoError(t, err)

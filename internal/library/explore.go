@@ -32,10 +32,22 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 		like := "%" + escapeLike(q) + "%"
 		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\' OR l.tags LIKE ? ESCAPE '\')`, like, like, like, like)
 	}
-	if lq.Tag != "" {
+	var tags []string
+	seenTag := map[string]bool{}
+	addTag := func(t string) {
+		if t != "" && !seenTag[t] {
+			seenTag[t] = true
+			tags = append(tags, t)
+		}
+	}
+	addTag(lq.Tag)
+	for _, t := range lq.Tags {
+		addTag(t)
+	}
+	for _, t := range tags {
 		// instr on the JSON text is a cheap prefilter; json_each makes the match exact.
-		tagJSON, _ := json.Marshal(lq.Tag)
-		lib.add("instr(l.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(l.tags) WHERE value = ?)", string(tagJSON), lq.Tag)
+		tagJSON, _ := json.Marshal(t)
+		lib.add("instr(l.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(l.tags) WHERE value = ?)", string(tagJSON), t)
 	}
 	if lq.Format != "" {
 		lib.add("l.format = ?", lq.Format)
@@ -66,11 +78,14 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	if cur.Hash != "" || (cur.Sort != "" && cur.Sort != "relevance") {
-		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-	}
-	if lq.Limit <= 0 || lq.Limit > 200 {
+	if lq.Limit <= 0 || lq.Limit > 500 {
 		lq.Limit = 50
+	}
+	if lq.Impossible {
+		if cur.Hash != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
+			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		}
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
 	lib, user, unshelved := buildListFilters(lq)
@@ -78,13 +93,19 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	if total == 0 {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
-	}
 	// Avoid unbounded in-memory scans on huge libraries; fall back to keyset SQL ordering when broad.
 	if total > maxRelevanceCandidate {
+		if cur.Sort == "relevance" {
+			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		}
 		lq.Sort = "added"
 		return s.List(ctx, userID, lq)
+	}
+	if cur.Hash != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
+		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+	}
+	if total == 0 {
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
 	page := filter{args: []any{userID}}
@@ -137,7 +158,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	}
 	out := api.BookPage{Items: items, Total: len(ranked)}
 	if end < len(ranked) {
-		out.NextCursor = new((cursor{Offset: end, Sort: "relevance"}).encode())
+		out.NextCursor = new((cursor{Offset: end, Sort: "relevance", Desc: lq.Desc}).encode())
 	}
 	return out, nil
 }
@@ -169,15 +190,15 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 		Statuses:  map[string]int{},
 	}
 
-	libRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_type, COUNT(*) FROM library_books GROUP BY format, work_type`)
+	libRows, err := s.st.R.QueryContext(ctx, `SELECT work_type, format, COUNT(*) FROM library_books GROUP BY work_type, format`)
 	if err != nil {
 		return ExploreFacets{}, err
 	}
 	defer libRows.Close()
 	for libRows.Next() {
-		var f, wt string
+		var wt, f string
 		var cnt int
-		if err := libRows.Scan(&f, &wt, &cnt); err != nil {
+		if err := libRows.Scan(&wt, &f, &cnt); err != nil {
 			return ExploreFacets{}, err
 		}
 		facets.Formats[f] += cnt
@@ -187,9 +208,10 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 		return ExploreFacets{}, err
 	}
 
-	statusRows, err := s.st.R.QueryContext(ctx, `SELECT reading_status, COUNT(*) FROM books
-		WHERE user_id = ? AND deleted_at IS NULL AND reading_status IS NOT NULL AND reading_status != ''
-		GROUP BY reading_status`, userID)
+	statusRows, err := s.st.R.QueryContext(ctx, `SELECT b.reading_status, COUNT(*) FROM books b
+		JOIN library_books l ON l.hash = b.book_hash
+		WHERE b.user_id = ? AND b.deleted_at IS NULL AND b.reading_status IS NOT NULL AND b.reading_status != ''
+		GROUP BY b.reading_status`, userID)
 	if err != nil {
 		return ExploreFacets{}, err
 	}
@@ -441,6 +463,8 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 	workTypeOpts := []api.ExploreFilterOption{
 		{Value: string(api.WorkTypePublished), Label: "Published", Count: optCount(facets.WorkTypes[string(api.WorkTypePublished)])},
 		{Value: string(api.WorkTypeWebnovel), Label: "Webnovel", Count: optCount(facets.WorkTypes[string(api.WorkTypeWebnovel)])},
+		{Value: string(api.WorkTypeComic), Label: "Comic", Count: optCount(facets.WorkTypes[string(api.WorkTypeComic)])},
+		{Value: string(api.WorkTypeDocument), Label: "Document", Count: optCount(facets.WorkTypes[string(api.WorkTypeDocument)])},
 		{Value: string(api.WorkTypeUnknown), Label: "Unknown", Count: optCount(facets.WorkTypes[string(api.WorkTypeUnknown)])},
 	}
 
@@ -499,7 +523,10 @@ func DecodeExploreKindID(kindID string, lq *ListQuery, recursiveSet bool) error 
 		if val == "" {
 			return apperr.BadRequest("empty tag kindId")
 		}
-		lq.Tag = val
+		if lq.Tag == "" {
+			lq.Tag = val
+		}
+		lq.Tags = append(lq.Tags, val)
 	case "format":
 		f := Format(strings.ToUpper(val))
 		if _, ok := formatByExt[f.Ext()]; !ok {

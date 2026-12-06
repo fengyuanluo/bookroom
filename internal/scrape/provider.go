@@ -118,7 +118,13 @@ func (c *client) do(ctx context.Context, req *http.Request) (*http.Response, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		resp.Body.Close()
-		return nil, &PauseError{Provider: c.id, RetryAt: time.Now().Add(retryAfter(resp.Header.Get("Retry-After"), time.Hour))}
+		until := time.Now().Add(retryAfter(resp.Header.Get("Retry-After"), time.Hour))
+		c.mu.Lock()
+		if until.After(c.until) {
+			c.until = until
+		}
+		c.mu.Unlock()
+		return nil, &PauseError{Provider: c.id, RetryAt: until}
 	}
 	if c.quota != nil && resp.StatusCode < 300 {
 		if t := c.quota(resp); !t.IsZero() {

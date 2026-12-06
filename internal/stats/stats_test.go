@@ -157,3 +157,62 @@ func TestStreaks(t *testing.T) {
 	assert.Equal(t, 0, cur)
 	assert.Equal(t, 3, longest)
 }
+
+func TestAmericaHavanaMidnightSpringForwardAndMaxRange(t *testing.T) {
+	st, uid := openStatsStore(t)
+	ctx := context.Background()
+	svc := New(st)
+
+	havana, err := time.LoadLocation("America/Havana")
+	require.NoError(t, err)
+	now := time.Now().UnixMilli()
+	require.NoError(t, st.WQ.UpsertStatBook(ctx, db.UpsertStatBookParams{UserID: uid, BookHash: "b1", Title: "Havana", Authors: "A", UpdatedAt: now}))
+
+	// 2025-03-09 in America/Havana skips 00:00:00..00:59:59 (jumps directly to 01:00:00 CDT).
+	require.NoError(t, st.WQ.UpsertStatPage(ctx, db.UpsertStatPageParams{
+		UserID: uid, BookHash: "b1", Page: 1, StartTime: time.Date(2025, 3, 8, 23, 30, 0, 0, havana).Unix(), Duration: 40, TotalPages: 50, UpdatedAt: now,
+	}))
+	require.NoError(t, st.WQ.UpsertStatPage(ctx, db.UpsertStatPageParams{
+		UserID: uid, BookHash: "b1", Page: 2, StartTime: time.Date(2025, 3, 9, 1, 15, 0, 0, havana).Unix(), Duration: 60, TotalPages: 50, UpdatedAt: now,
+	}))
+	require.NoError(t, st.WQ.UpsertStatPage(ctx, db.UpsertStatPageParams{
+		UserID: uid, BookHash: "b1", Page: 3, StartTime: time.Date(2025, 3, 10, 12, 0, 0, 0, havana).Unix(), Duration: 90, TotalPages: 50, UpdatedAt: now,
+	}))
+	// Negative duration/start_time rows must be excluded from stats SQL queries.
+	require.NoError(t, st.WQ.UpsertStatPage(ctx, db.UpsertStatPageParams{
+		UserID: uid, BookHash: "b1", Page: 4, StartTime: time.Date(2025, 3, 10, 12, 0, 0, 0, havana).Unix(), Duration: -100, TotalPages: 50, UpdatedAt: now,
+	}))
+	require.NoError(t, st.WQ.UpsertStatPage(ctx, db.UpsertStatPageParams{
+		UserID: uid, BookHash: "b1", Page: 5, StartTime: -10, Duration: 100, TotalPages: 50, UpdatedAt: now,
+	}))
+
+	tz := "America/Havana"
+	from := openapi_types.Date{Time: time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC)}
+	to := openapi_types.Date{Time: time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)}
+	rng, err := NewRange(&from, &to, &tz)
+	require.NoError(t, err)
+
+	sum, err := svc.Summary(ctx, uid, rng)
+	require.NoError(t, err)
+	assert.Equal(t, "2025-03-08", sum.From.Format(time.DateOnly))
+	assert.Equal(t, "2025-03-10", sum.To.Format(time.DateOnly))
+	assert.Equal(t, int64(190), sum.TotalSeconds)
+	assert.Equal(t, int64(3), sum.TotalPages)
+	assert.Equal(t, 3, sum.ReadingDays)
+	assert.Equal(t, 3, sum.LongestStreak)
+
+	daily, err := svc.Daily(ctx, uid, rng)
+	require.NoError(t, err)
+	require.Len(t, daily.Items, 3)
+	assert.Equal(t, "2025-03-08", daily.Items[0].Date.Format(time.DateOnly))
+	assert.Equal(t, int64(40), daily.Items[0].Seconds)
+	assert.Equal(t, "2025-03-09", daily.Items[1].Date.Format(time.DateOnly))
+	assert.Equal(t, int64(60), daily.Items[1].Seconds)
+	assert.Equal(t, "2025-03-10", daily.Items[2].Date.Format(time.DateOnly))
+	assert.Equal(t, int64(90), daily.Items[2].Seconds)
+
+	// Ranges > 20 years must be rejected.
+	tooFar := openapi_types.Date{Time: time.Date(2045, 3, 9, 0, 0, 0, 0, time.UTC)}
+	_, err = NewRange(&from, &tooFar, &tz)
+	require.Error(t, err)
+}
