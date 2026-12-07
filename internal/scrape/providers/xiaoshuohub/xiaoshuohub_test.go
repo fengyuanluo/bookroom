@@ -39,19 +39,24 @@ func xshServer(t *testing.T, remaining *int, calls *int) *httptest.Server {
 		case "/v1/works/549460":
 			fmt.Fprint(w, `{"id":549460,"title":"凡人修仙传","author":"忘语","intro":"一个普通山村少年。",
 				"cover":"https://c/x.jpg","genre":{"slug":"xianxia","name":"仙侠"},"category":{"site_name":"起点","names":["仙侠","古典仙侠"]},
-				"tags":["凡人流"],"status":"completed","word_count":7183000,"chapter_count":2451,"latest_chapter":"完本感言",
+				"tags":["凡人流","仙侠"],"status":"completed","word_count":7183000,"chapter_count":2451,"latest_chapter":"完本感言",
 				"latest_update":"2016-01-06T00:00:00Z"}`)
+		case "/v1/works/683164":
+			fmt.Fprint(w, `{"id":683164,"title":"三体","author":"刘慈欣","intro":"地球往事。",
+				"category":{"site_name":"出版","names":["科幻出版","科幻"]},
+				"tags":["科幻","科幻出版"],"word_count":null,"chapter_count":null}`)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 }
 
-func TestXiaoshuohubTokenSearchAndQuota(t *testing.T) {
+func TestXiaoshuohubTokenSearchTagsAndQuota(t *testing.T) {
 	remaining, calls := 500, 0
 	srv := xshServer(t, &remaining, &calls)
 	defer srv.Close()
 	x := New(true, srv.URL, "app", "secret")
+	x.c.SetRateLimit(50)
 	ctx := context.Background()
 	cands, err := x.Search(ctx, scrape.Query{Title: "凡人修仙传", Author: "忘语"})
 	require.NoError(t, err)
@@ -62,21 +67,38 @@ func TestXiaoshuohubTokenSearchAndQuota(t *testing.T) {
 	full, err := x.Get(ctx, "549460")
 	require.NoError(t, err)
 	assert.Equal(t, "一个普通山村少年。", full.Description)
-	assert.Equal(t, []string{"凡人流", "仙侠", "仙侠", "古典仙侠"}, full.Tags)
+	assert.Equal(t, []string{"凡人流", "仙侠", "古典仙侠"}, full.Tags, "tags must be deduplicated preserving order")
 	require.NotNil(t, full.Webnovel)
 	assert.Equal(t, int64(7183000), *full.Webnovel.WordCount)
 	assert.Equal(t, 2451, *full.Webnovel.ChapterCount)
 	assert.Equal(t, api.Completed, *full.Webnovel.Status)
 
-	// Below the low-water mark the answer is still used, but the next call fails fast without spending quota.
-	remaining = 3
-	_, err = x.Get(ctx, "549460")
+	// Published book with null word_count/chapter_count and "出版" category is classified as WorkTypePublished.
+	pub, err := x.Get(ctx, "683164")
 	require.NoError(t, err)
-	before := calls
+	assert.Equal(t, api.WorkTypePublished, pub.WorkType)
+	assert.Nil(t, pub.Webnovel)
+	assert.Equal(t, []string{"科幻", "科幻出版"}, pub.Tags)
+
+	// Below the low-water mark returns *PauseError immediately so Service persists to SQLite, and subsequent calls fail fast.
+	remaining = 3
 	_, err = x.Get(ctx, "549460")
 	var qe *scrape.PauseError
 	require.ErrorAs(t, err, &qe)
-	assert.Equal(t, before, calls, "no request was sent")
+	assert.Equal(t, "xiaoshuohub", qe.Provider)
+	before := calls
+	_, err = x.Get(ctx, "549460")
+	require.ErrorAs(t, err, &qe)
+	assert.Equal(t, before, calls, "no request was sent while paused")
+
+	// ResetPause (ClearPause) lifts the in-memory pause window.
+	remaining = 200
+	x.ResetPause()
+	resumed, err := x.Get(ctx, "549460")
+	require.NoError(t, err)
+	assert.Equal(t, "凡人修仙传", resumed.Title)
+	assert.Equal(t, before+1, calls)
+
 	_, err = x.Get(ctx, "abc")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
 }

@@ -3,9 +3,12 @@ package xiaoshuohub
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,6 +185,38 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 	return h, nil
 }
 
+func (x *Provider) getJSON(ctx context.Context, rawURL string, hdr http.Header, v any) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return scrape.RedactError(err, x.Key, x.Secret)
+	}
+	for k, vs := range hdr {
+		req.Header[k] = append([]string(nil), vs...)
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "application/json")
+	}
+	resp, err := x.c.Do(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if rem, err := strconv.Atoi(resp.Header.Get("Ratelimit-Remaining")); err == nil && rem < xshLowWater {
+		return &scrape.PauseError{
+			Provider:   descriptor.ID,
+			RetryAt:    time.Now().Add(time.Hour),
+			Reason:     fmt.Sprintf("rate-limit low-water mark reached (remaining=%d)", rem),
+			StatusCode: http.StatusTooManyRequests,
+		}
+	}
+
+	if err := json.NewDecoder(io.LimitReader(resp.Body, scrape.MaxBodyBytes)).Decode(v); err != nil {
+		return fmt.Errorf("%s: decode: %w", descriptor.ID, scrape.RedactError(err, x.Key, x.Secret))
+	}
+	return nil
+}
+
 type xshWork struct {
 	ID            int64    `json:"id"`
 	Title         string   `json:"title"`
@@ -191,8 +226,8 @@ type xshWork struct {
 	IntroHTML     string   `json:"intro_html"`
 	Cover         string   `json:"cover"`
 	Status        string   `json:"status"`
-	WordCount     int64    `json:"word_count"`
-	ChapterCount  int      `json:"chapter_count"`
+	WordCount     *int64   `json:"word_count"`
+	ChapterCount  *int     `json:"chapter_count"`
 	LatestChapter string   `json:"latest_chapter"`
 	LatestUpdate  string   `json:"latest_update"`
 	Tags          []string `json:"tags"`
@@ -200,6 +235,17 @@ type xshWork struct {
 	Genre         *struct {
 		Name string `json:"name"`
 	} `json:"genre"`
+}
+
+func dedupTags(raw ...string) []string {
+	var out []string
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (w *xshWork) candidate() scrape.Candidate {
@@ -220,29 +266,48 @@ func (w *xshWork) candidate() scrape.Candidate {
 	if w.Author != "" {
 		c.Authors = []string{w.Author}
 	}
-	c.WorkType, c.Language = api.WorkTypeWebnovel, "zh"
-	c.Tags = append([]string{}, w.Tags...)
+	c.Language = "zh"
+
+	var rawTags []string
+	rawTags = append(rawTags, w.Tags...)
 	if w.Genre != nil && w.Genre.Name != "" {
-		c.Tags = append(c.Tags, w.Genre.Name)
+		rawTags = append(rawTags, w.Genre.Name)
 	}
 	switch cat := w.Category.(type) {
 	case string:
-		c.Tags = append(c.Tags, cat)
+		rawTags = append(rawTags, cat)
 	case map[string]any:
 		if names, ok := cat["names"].([]any); ok {
 			for _, n := range names {
 				if s, ok := n.(string); ok {
-					c.Tags = append(c.Tags, s)
+					rawTags = append(rawTags, s)
 				}
 			}
 		}
 	}
-	info := &api.WebnovelInfo{SourceUrl: new(c.SourceURL)}
-	if w.WordCount > 0 {
-		info.WordCount = new(w.WordCount)
+	c.Tags = dedupTags(rawTags...)
+
+	isPublished := false
+	if w.WordCount == nil && w.ChapterCount == nil {
+		for _, t := range c.Tags {
+			if strings.Contains(t, "出版") {
+				isPublished = true
+				break
+			}
+		}
 	}
-	if w.ChapterCount > 0 {
-		info.ChapterCount = new(w.ChapterCount)
+	if isPublished {
+		c.WorkType = api.WorkTypePublished
+		return c
+	}
+
+	c.WorkType = api.WorkTypeWebnovel
+	info := &api.WebnovelInfo{SourceUrl: new(c.SourceURL)}
+	if w.WordCount != nil && *w.WordCount > 0 {
+		info.WordCount = new(*w.WordCount)
+	}
+	if w.ChapterCount != nil && *w.ChapterCount > 0 {
+		info.ChapterCount = new(*w.ChapterCount)
 	}
 	if w.Status == "ongoing" || w.Status == "completed" {
 		info.Status = new(api.WebnovelInfoStatus(w.Status))
@@ -272,7 +337,7 @@ func (x *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	var res struct {
 		Items []xshWork `json:"items"`
 	}
-	if err := x.c.GetJSON(ctx, x.Base+"/v1/search?"+params.Encode(), h, &res); err != nil {
+	if err := x.getJSON(ctx, x.Base+"/v1/search?"+params.Encode(), h, &res); err != nil {
 		return nil, err
 	}
 	out := make([]scrape.Candidate, 0, len(res.Items))
@@ -291,7 +356,7 @@ func (x *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, err
 	}
 	var w xshWork
-	if err := x.c.GetJSON(ctx, x.Base+"/v1/works/"+id, h, &w); err != nil {
+	if err := x.getJSON(ctx, x.Base+"/v1/works/"+id, h, &w); err != nil {
 		return scrape.Candidate{}, err
 	}
 	return w.candidate(), nil

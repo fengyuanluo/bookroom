@@ -4,8 +4,10 @@ package openlibrary
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -105,6 +107,84 @@ func (o *Provider) Enabled() (bool, string) {
 	return true, ""
 }
 
+var iso6392To1 = map[string]string{
+	"chi": "zh", "zho": "zh",
+	"eng": "en",
+	"jpn": "ja",
+	"deu": "de", "ger": "de",
+	"fre": "fr", "fra": "fr",
+	"rus": "ru",
+	"pol": "pl",
+	"spa": "es",
+	"ita": "it",
+	"por": "pt",
+	"kor": "ko",
+	"ara": "ar",
+	"dut": "nl", "nld": "nl",
+	"swe": "sv",
+	"nor": "no", "nob": "no", "nno": "no",
+	"dan": "da",
+	"fin": "fi",
+	"tur": "tr",
+	"vie": "vi",
+	"tha": "th",
+	"ind": "id",
+	"ukr": "uk",
+	"ces": "cs", "cze": "cs",
+	"hun": "hu",
+	"ron": "ro", "rum": "ro",
+	"ell": "el", "gre": "el",
+	"heb": "he",
+	"hin": "hi",
+	"lat": "la",
+}
+
+func normalizeLanguage(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimPrefix(s, "/languages/")
+	if s == "" {
+		return ""
+	}
+	if mapped, ok := iso6392To1[s]; ok {
+		return mapped
+	}
+	return s
+}
+
+func coverByID(coversBase string, id int) string {
+	return fmt.Sprintf("%s/b/id/%d-L.jpg?default=false", strings.TrimRight(coversBase, "/"), id)
+}
+
+func (o *Provider) coverWithDefaultFalse(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		if !strings.Contains(raw, "default=") {
+			if strings.Contains(raw, "?") {
+				return raw + "&default=false"
+			}
+			return raw + "?default=false"
+		}
+		return raw
+	}
+	host := strings.ToLower(u.Hostname())
+	coversHost := ""
+	if cu, cerr := url.Parse(o.Covers); cerr == nil {
+		coversHost = strings.ToLower(cu.Hostname())
+	}
+	if host == "covers.openlibrary.org" || (coversHost != "" && host == coversHost) {
+		q := u.Query()
+		if q.Get("default") == "" {
+			q.Set("default", "false")
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
+}
+
 type olDoc struct {
 	Key         string   `json:"key"`
 	Title       string   `json:"title"`
@@ -145,24 +225,30 @@ func (o *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 			for _, i := range d.ISBN {
 				if n, ok := library.NormalizeISBN(i); ok && n == q.ISBN {
 					c.ISBN, c.ProviderID = n, "isbn:"+n
+					break
 				}
 			}
+		} else if len(d.ISBN) == 1 {
+			if n, ok := library.NormalizeISBN(d.ISBN[0]); ok {
+				c.ISBN = n
+			}
 		}
-		if len(d.Publisher) > 0 {
-			c.Publisher = d.Publisher[0]
+		// Avoid cross-edition pollution when search.json aggregates multiple publishers/languages.
+		if len(d.Publisher) == 1 {
+			c.Publisher = strings.TrimSpace(d.Publisher[0])
 		}
 		if d.FirstPub > 0 {
 			c.Published = strconv.Itoa(d.FirstPub)
 		}
-		if len(d.Language) > 0 {
-			c.Language = d.Language[0]
+		if len(d.Language) == 1 {
+			c.Language = normalizeLanguage(d.Language[0])
 		}
 		c.Tags = first(d.Subject, 10)
 		if d.PagesMedian > 0 {
 			c.PageCount = new(d.PagesMedian)
 		}
 		if d.CoverI > 0 {
-			c.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", o.Covers, d.CoverI)
+			c.CoverURL = coverByID(o.Covers, d.CoverI)
 		}
 		out = append(out, c)
 	}
@@ -185,75 +271,366 @@ func (t *olText) UnmarshalJSON(b []byte) error {
 	return err
 }
 
+type olLangRef struct {
+	Key string `json:"key"`
+}
+
+type olWorkAuthor struct {
+	Author struct {
+		Key string `json:"key"`
+	} `json:"author"`
+	Type struct {
+		Key string `json:"key"`
+	} `json:"type"`
+	Role string `json:"role"`
+}
+
 type olWork struct {
-	Key         string   `json:"key"`
-	Title       string   `json:"title"`
-	Description olText   `json:"description"`
-	Subjects    []string `json:"subjects"`
-	Covers      []int    `json:"covers"`
-	Authors     []struct {
-		Author struct {
-			Key string `json:"key"`
-		} `json:"author"`
+	Key         string         `json:"key"`
+	Title       string         `json:"title"`
+	Description olText         `json:"description"`
+	Subjects    []string       `json:"subjects"`
+	Covers      []int          `json:"covers"`
+	Authors     []olWorkAuthor `json:"authors"`
+}
+
+type olEdition struct {
+	Title       string      `json:"title"`
+	Subtitle    string      `json:"subtitle"`
+	Description olText      `json:"description"`
+	Publishers  []string    `json:"publishers"`
+	PublishDate string      `json:"publish_date"`
+	Pages       int         `json:"number_of_pages"`
+	Covers      []int       `json:"covers"`
+	ISBN13      []string    `json:"isbn_13"`
+	ISBN10      []string    `json:"isbn_10"`
+	Languages   []olLangRef `json:"languages"`
+	Works       []struct {
+		Key string `json:"key"`
+	} `json:"works"`
+}
+
+type olBookData struct {
+	URL           string `json:"url"`
+	Title         string `json:"title"`
+	Subtitle      string `json:"subtitle"`
+	NumberOfPages int    `json:"number_of_pages"`
+	PublishDate   string `json:"publish_date"`
+	Authors       []struct {
+		Name string `json:"name"`
 	} `json:"authors"`
+	Publishers []struct {
+		Name string `json:"name"`
+	} `json:"publishers"`
+	Subjects []struct {
+		Name string `json:"name"`
+	} `json:"subjects"`
+	Cover struct {
+		Small  string `json:"small"`
+		Medium string `json:"medium"`
+		Large  string `json:"large"`
+	} `json:"cover"`
+	Notes olText `json:"notes"`
+}
+
+func mergeTitleSubtitle(title, subtitle string) string {
+	t := strings.TrimSpace(title)
+	s := strings.TrimSpace(subtitle)
+	if s == "" {
+		return t
+	}
+	if t == "" {
+		return s
+	}
+	if strings.Contains(strings.ToLower(t), strings.ToLower(s)) {
+		return t
+	}
+	return t + ": " + s
+}
+
+func isSecondaryAuthorRole(a olWorkAuthor) bool {
+	combined := strings.ToLower(strings.TrimSpace(a.Role + " " + a.Type.Key))
+	if combined == "" {
+		return false
+	}
+	for _, nonAuthor := range []string{
+		"translator", "illustrator", "narrator", "editor",
+		"foreword", "afterword", "introduction", "cover",
+		"adapter", "compiler",
+	} {
+		if strings.Contains(combined, nonAuthor) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterWorkAuthorKeys(authors []olWorkAuthor) []string {
+	var primary, all []string
+	for _, a := range authors {
+		if a.Author.Key == "" {
+			continue
+		}
+		if !slices.Contains(all, a.Author.Key) {
+			all = append(all, a.Author.Key)
+		}
+		if !isSecondaryAuthorRole(a) && !slices.Contains(primary, a.Author.Key) {
+			primary = append(primary, a.Author.Key)
+		}
+	}
+	if len(primary) > 0 {
+		return first(primary, 3)
+	}
+	return first(all, 3)
+}
+
+func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
+	if c.Title == "" && ed.Title != "" {
+		c.Title = mergeTitleSubtitle(ed.Title, ed.Subtitle)
+	}
+	if c.Description == "" && ed.Description.Value != "" {
+		c.Description = library.StripHTML(ed.Description.Value)
+	}
+	if c.Publisher == "" && len(ed.Publishers) > 0 {
+		c.Publisher = strings.TrimSpace(ed.Publishers[0])
+	}
+	if c.Published == "" && ed.PublishDate != "" {
+		c.Published = ed.PublishDate
+	}
+	if c.PageCount == nil && ed.Pages > 0 {
+		c.PageCount = new(ed.Pages)
+	}
+	if c.Language == "" {
+		for _, l := range ed.Languages {
+			if norm := normalizeLanguage(l.Key); norm != "" {
+				c.Language = norm
+				break
+			}
+		}
+	}
+	if c.ISBN == "" {
+		for _, raw := range ed.ISBN13 {
+			if n, ok := library.NormalizeISBN(raw); ok {
+				c.ISBN = n
+				break
+			}
+		}
+	}
+	if c.ISBN == "" {
+		for _, raw := range ed.ISBN10 {
+			if n, ok := library.NormalizeISBN(raw); ok {
+				c.ISBN = n
+				break
+			}
+		}
+	}
+	if c.CoverURL == "" {
+		for _, cid := range ed.Covers {
+			if cid > 0 {
+				c.CoverURL = coverByID(o.Covers, cid)
+				break
+			}
+		}
+	}
+}
+
+func editionScore(ed olEdition) int {
+	score := 0
+	for _, raw := range ed.ISBN13 {
+		if _, ok := library.NormalizeISBN(raw); ok {
+			score += 4
+			break
+		}
+	}
+	if score == 0 {
+		for _, raw := range ed.ISBN10 {
+			if _, ok := library.NormalizeISBN(raw); ok {
+				score += 3
+				break
+			}
+		}
+	}
+	if len(ed.Publishers) > 0 && strings.TrimSpace(ed.Publishers[0]) != "" {
+		score += 2
+	}
+	if len(ed.Languages) > 0 && normalizeLanguage(ed.Languages[0].Key) != "" {
+		score += 2
+	}
+	if ed.PublishDate != "" {
+		score++
+	}
+	if ed.Pages > 0 {
+		score++
+	}
+	if len(ed.Covers) > 0 && ed.Covers[0] > 0 {
+		score++
+	}
+	return score
+}
+
+func (o *Provider) applyBookData(c *scrape.Candidate, d olBookData) {
+	if c.Title == "" && d.Title != "" {
+		c.Title = mergeTitleSubtitle(d.Title, d.Subtitle)
+	}
+	if c.SourceURL == "" && d.URL != "" {
+		c.SourceURL = d.URL
+	}
+	if len(c.Authors) == 0 {
+		for _, a := range d.Authors {
+			if name := strings.TrimSpace(a.Name); name != "" && !slices.Contains(c.Authors, name) {
+				c.Authors = append(c.Authors, name)
+			}
+		}
+	}
+	if c.Publisher == "" && len(d.Publishers) > 0 {
+		c.Publisher = strings.TrimSpace(d.Publishers[0].Name)
+	}
+	if c.Published == "" && d.PublishDate != "" {
+		c.Published = d.PublishDate
+	}
+	if c.PageCount == nil && d.NumberOfPages > 0 {
+		c.PageCount = new(d.NumberOfPages)
+	}
+	if len(c.Tags) == 0 && len(d.Subjects) > 0 {
+		for _, s := range d.Subjects {
+			if name := strings.TrimSpace(s.Name); name != "" && !slices.Contains(c.Tags, name) {
+				c.Tags = append(c.Tags, name)
+				if len(c.Tags) == 10 {
+					break
+				}
+			}
+		}
+	}
+	if c.CoverURL == "" {
+		for _, u := range []string{d.Cover.Large, d.Cover.Medium, d.Cover.Small} {
+			if u != "" {
+				c.CoverURL = o.coverWithDefaultFalse(u)
+				break
+			}
+		}
+	}
+	if c.Description == "" && d.Notes.Value != "" {
+		c.Description = library.StripHTML(d.Notes.Value)
+	}
+}
+
+func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candidate) error {
+	var w olWork
+	if err := o.c.GetJSON(ctx, o.Base+"/works/"+url.PathEscape(workID)+".json", nil, &w); err != nil {
+		return err
+	}
+	if c.SourceURL == "" {
+		c.SourceURL = o.Base + "/works/" + workID
+	}
+	if c.Title == "" {
+		c.Title = w.Title
+	}
+	if c.Description == "" && w.Description.Value != "" {
+		c.Description = library.StripHTML(w.Description.Value)
+	}
+	if len(c.Tags) == 0 && len(w.Subjects) > 0 {
+		c.Tags = first(w.Subjects, 10)
+	}
+	if c.CoverURL == "" {
+		for _, cid := range w.Covers {
+			if cid > 0 {
+				c.CoverURL = coverByID(o.Covers, cid)
+				break
+			}
+		}
+	}
+	if len(c.Authors) == 0 {
+		for _, key := range filterWorkAuthorKeys(w.Authors) {
+			var author struct {
+				Name string `json:"name"`
+			}
+			if err := o.c.GetJSON(ctx, o.Base+key+".json", nil, &author); err == nil && author.Name != "" {
+				c.Authors = append(c.Authors, author.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // Get accepts a work id (OL123W) or "isbn:<isbn13>" for a specific edition.
 func (o *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: id}
 	c.WorkType = api.WorkTypePublished
-	workID := id
 	if isbn, ok := strings.CutPrefix(id, "isbn:"); ok {
-		var ed struct {
-			Title       string   `json:"title"`
-			Publishers  []string `json:"publishers"`
-			PublishDate string   `json:"publish_date"`
-			Pages       int      `json:"number_of_pages"`
-			Covers      []int    `json:"covers"`
-			Works       []struct {
-				Key string `json:"key"`
-			} `json:"works"`
+		c.ISBN = isbn
+		hasBookData := false
+		var bookMap map[string]olBookData
+		bibKey := "ISBN:" + isbn
+		apiURL := fmt.Sprintf("%s/api/books?bibkeys=%s&format=json&jscmd=data", o.Base, url.QueryEscape(bibKey))
+		if err := o.c.GetJSON(ctx, apiURL, nil, &bookMap); err != nil {
+			if !errors.Is(err, scrape.ErrNotFound) {
+				return c, err
+			}
+		} else if bd, exists := bookMap[bibKey]; exists {
+			hasBookData = true
+			o.applyBookData(&c, bd)
 		}
-		if err := o.c.GetJSON(ctx, o.Base+"/isbn/"+url.PathEscape(isbn)+".json", nil, &ed); err != nil {
-			return c, err
-		}
-		c.Title, c.ISBN, c.Published = ed.Title, isbn, ed.PublishDate
-		if len(ed.Publishers) > 0 {
-			c.Publisher = ed.Publishers[0]
-		}
-		if ed.Pages > 0 {
-			c.PageCount = new(ed.Pages)
-		}
-		if len(ed.Covers) > 0 && ed.Covers[0] > 0 {
-			c.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", o.Covers, ed.Covers[0])
-		}
-		if len(ed.Works) == 0 {
+
+		needEdition := !hasBookData || c.Language == "" || c.Description == "" || len(c.Authors) == 0 || c.Title == ""
+		if !needEdition {
+			if c.SourceURL == "" {
+				c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+			}
 			return c, nil
 		}
-		workID = strings.TrimPrefix(ed.Works[0].Key, "/works/")
+
+		var ed olEdition
+		err := o.c.GetJSON(ctx, o.Base+"/isbn/"+url.PathEscape(isbn)+".json", nil, &ed)
+		if err != nil {
+			if hasBookData && errors.Is(err, scrape.ErrNotFound) {
+				if c.SourceURL == "" {
+					c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+				}
+				return c, nil
+			}
+			return c, err
+		}
+		o.applyEdition(&c, &ed)
+
+		if len(ed.Works) > 0 && (c.Description == "" || len(c.Tags) == 0 || len(c.Authors) == 0 || c.CoverURL == "" || c.Title == "") {
+			workID := strings.TrimPrefix(ed.Works[0].Key, "/works/")
+			if err := o.fetchWork(ctx, workID, &c); err != nil {
+				if !hasBookData || !errors.Is(err, scrape.ErrNotFound) {
+					return c, err
+				}
+			}
+		}
+		if c.SourceURL == "" {
+			c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+		}
+		return c, nil
 	}
-	var w olWork
-	if err := o.c.GetJSON(ctx, o.Base+"/works/"+url.PathEscape(workID)+".json", nil, &w); err != nil {
+
+	workID := strings.TrimPrefix(id, "/works/")
+	if err := o.fetchWork(ctx, workID, &c); err != nil {
 		return c, err
 	}
-	c.SourceURL = o.Base + "/works/" + workID
-	if c.Title == "" {
-		c.Title = w.Title
+	var eds struct {
+		Entries []olEdition `json:"entries"`
 	}
-	c.Description, c.Tags = library.StripHTML(w.Description.Value), first(w.Subjects, 10)
-	if c.CoverURL == "" && len(w.Covers) > 0 && w.Covers[0] > 0 {
-		c.CoverURL = fmt.Sprintf("%s/b/id/%d-L.jpg", o.Covers, w.Covers[0])
+	edURL := fmt.Sprintf("%s/works/%s/editions.json?limit=5", o.Base, url.PathEscape(workID))
+	if err := o.c.GetJSON(ctx, edURL, nil, &eds); err != nil {
+		var pe *scrape.PauseError
+		if errors.As(err, &pe) {
+			return c, err
+		}
+		return c, nil
 	}
-	for i, a := range w.Authors {
-		if i == 3 {
-			break
+	bestIdx := -1
+	bestScore := -1
+	for i := range eds.Entries {
+		if sc := editionScore(eds.Entries[i]); sc > bestScore {
+			bestScore = sc
+			bestIdx = i
 		}
-		var author struct {
-			Name string `json:"name"`
-		}
-		if err := o.c.GetJSON(ctx, o.Base+a.Author.Key+".json", nil, &author); err == nil && author.Name != "" {
-			c.Authors = append(c.Authors, author.Name)
-		}
+	}
+	if bestIdx >= 0 {
+		o.applyEdition(&c, &eds.Entries[bestIdx])
 	}
 	return c, nil
 }

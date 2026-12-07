@@ -3,7 +3,9 @@ package googlebooks
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -94,6 +96,35 @@ func (g *Provider) Enabled() (bool, string) {
 	return true, ""
 }
 
+func (g *Provider) headers() http.Header {
+	if g.Key == "" {
+		return nil
+	}
+	return http.Header{"X-Goog-Api-Key": {g.Key}}
+}
+
+func (g *Provider) classifyErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	err = scrape.RedactError(err, g.Key)
+	var ue *scrape.UpstreamError
+	if errors.As(err, &ue) && ue.StatusCode == http.StatusBadRequest {
+		lower := strings.ToLower(ue.Message)
+		if strings.Contains(lower, "api key not valid") ||
+			strings.Contains(lower, "api_key_invalid") ||
+			strings.Contains(lower, "invalid api key") {
+			return &scrape.AuthError{
+				Provider:   descriptor.ID,
+				StatusCode: ue.StatusCode,
+				Message:    ue.Message,
+				Err:        ue,
+			}
+		}
+	}
+	return err
+}
+
 type googleVolume struct {
 	ID         string `json:"id"`
 	VolumeInfo struct {
@@ -115,57 +146,116 @@ type googleVolume struct {
 	} `json:"volumeInfo"`
 }
 
-func (v *googleVolume) candidate() scrape.Candidate {
+func (v *googleVolume) candidate(preferredISBN string) scrape.Candidate {
 	vi := &v.VolumeInfo
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: v.ID, SourceURL: vi.InfoLink}
-	c.Title, c.Authors, c.Publisher, c.Published = vi.Title, vi.Authors, vi.Publisher, vi.PublishedDate
+
+	title := strings.TrimSpace(vi.Title)
+	if sub := strings.TrimSpace(vi.Subtitle); sub != "" {
+		if title == "" {
+			title = sub
+		} else if !strings.Contains(strings.ToLower(title), strings.ToLower(sub)) {
+			title = title + ": " + sub
+		}
+	}
+	c.Title = title
+	c.Authors, c.Publisher, c.Published = vi.Authors, vi.Publisher, vi.PublishedDate
 	c.Description, c.Language, c.Tags, c.WorkType = library.StripHTML(vi.Description), vi.Language, vi.Categories, api.WorkTypePublished
 	if vi.PageCount > 0 {
 		c.PageCount = new(vi.PageCount)
 	}
 	for _, id := range vi.IndustryIdentifiers {
-		if isbn, ok := library.NormalizeISBN(id.Identifier); ok && (c.ISBN == "" || id.Type == "ISBN_13") {
+		isbn, ok := library.NormalizeISBN(id.Identifier)
+		if !ok {
+			continue
+		}
+		if preferredISBN != "" && isbn == preferredISBN {
+			c.ISBN = isbn
+			break
+		}
+		if c.ISBN == "" || id.Type == "ISBN_13" {
 			c.ISBN = isbn
 		}
 	}
 	for _, size := range []string{"extraLarge", "large", "medium", "small", "thumbnail", "smallThumbnail"} {
 		if u := vi.ImageLinks[size]; u != "" {
-			c.CoverURL = strings.Replace(u, "http://", "https://", 1)
+			c.CoverURL = cleanCoverURL(u)
 			break
 		}
 	}
 	return c
 }
 
-func (g *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candidate, error) {
-	query := ""
-	if q.ISBN != "" {
-		query = "isbn:" + q.ISBN
-	} else {
-		query = fmt.Sprintf("intitle:%q", q.Title)
-		if q.Author != "" {
-			query += fmt.Sprintf(" inauthor:%q", q.Author)
-		}
+func cleanCoverURL(raw string) string {
+	if raw == "" {
+		return ""
 	}
+	if strings.HasPrefix(raw, "http://") {
+		raw = "https://" + strings.TrimPrefix(raw, "http://")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.ReplaceAll(raw, "&edge=curl", "")
+	}
+	q := u.Query()
+	if q.Get("edge") == "curl" {
+		q.Del("edge")
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+func buildTextQuery(title, author string) string {
+	var parts []string
+	if t := strings.TrimSpace(title); t != "" {
+		parts = append(parts, "intitle:"+t)
+	}
+	if a := strings.TrimSpace(author); a != "" {
+		parts = append(parts, "inauthor:"+a)
+	}
+	return strings.Join(parts, " ")
+}
+
+func (g *Provider) searchVolumes(ctx context.Context, query, preferredISBN string) ([]scrape.Candidate, error) {
 	var res struct {
 		Items []googleVolume `json:"items"`
 	}
-	u := fmt.Sprintf("%s/volumes?q=%s&maxResults=5&key=%s", g.Base, url.QueryEscape(query), url.QueryEscape(g.Key))
-	if err := g.c.GetJSON(ctx, u, nil, &res); err != nil {
-		return nil, err
+	u := fmt.Sprintf("%s/volumes?q=%s&maxResults=5", g.Base, url.QueryEscape(query))
+	if err := g.c.GetJSON(ctx, u, g.headers(), &res); err != nil {
+		return nil, g.classifyErr(err)
 	}
 	out := make([]scrape.Candidate, 0, len(res.Items))
 	for i := range res.Items {
-		out = append(out, res.Items[i].candidate())
+		out = append(out, res.Items[i].candidate(preferredISBN))
 	}
 	return out, nil
 }
 
+func (g *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candidate, error) {
+	if q.ISBN != "" {
+		cands, err := g.searchVolumes(ctx, "isbn:"+q.ISBN, q.ISBN)
+		if err != nil {
+			return nil, err
+		}
+		if len(cands) == 0 {
+			if fallback := buildTextQuery(q.Title, q.Author); fallback != "" {
+				return g.searchVolumes(ctx, fallback, q.ISBN)
+			}
+		}
+		return cands, nil
+	}
+	textQuery := buildTextQuery(q.Title, q.Author)
+	if textQuery == "" {
+		return nil, nil
+	}
+	return g.searchVolumes(ctx, textQuery, "")
+}
+
 func (g *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	var v googleVolume
-	u := fmt.Sprintf("%s/volumes/%s?key=%s", g.Base, url.PathEscape(id), url.QueryEscape(g.Key))
-	if err := g.c.GetJSON(ctx, u, nil, &v); err != nil {
-		return scrape.Candidate{}, err
+	u := fmt.Sprintf("%s/volumes/%s", g.Base, url.PathEscape(id))
+	if err := g.c.GetJSON(ctx, u, g.headers(), &v); err != nil {
+		return scrape.Candidate{}, g.classifyErr(err)
 	}
-	return v.candidate(), nil
+	return v.candidate(""), nil
 }
