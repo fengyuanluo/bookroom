@@ -36,6 +36,7 @@ import (
 	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
+	_ "bookroom/internal/scrape/all"
 	"bookroom/internal/stats"
 	"bookroom/internal/store"
 )
@@ -146,13 +147,12 @@ func open(ctx context.Context) (*app, error) {
 		cfg: cfg, log: log, store: st, lib: lib, storage: storage,
 		auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil),
 	}
-	a.scrape = scrape.New(st, lib, cfg.ScrapeInterval, log,
-		scrape.NewGoogle(cfg.GoogleBooksKey),
-		scrape.NewOpenLibrary(cfg.OpenLibraryEnable, cfg.OpenLibraryUA),
-		scrape.NewHardcover(cfg.HardcoverToken),
-		scrape.NewDouban(cfg.DoubanEnable),
-		scrape.NewXiaoshuohub(cfg.XSHEnable, cfg.XSHBaseURL, cfg.XSHAppKey, cfg.XSHAppSecret),
-	)
+	sc, err := scrape.BuildFromRegistry(st, lib, cfg.ScrapeInterval, log, cfg)
+	if err != nil {
+		st.Close()
+		return nil, err
+	}
+	a.scrape = sc
 	lib.OnScrapeQueued = a.scrape.Wake
 	return a, nil
 }

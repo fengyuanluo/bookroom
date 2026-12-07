@@ -1,11 +1,16 @@
 package scrape
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -13,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -25,21 +31,278 @@ import (
 	"bookroom/internal/store/db"
 )
 
-// Service runs searches, applies candidates and drives the background gap filler.
-type Service struct {
-	st        *store.Store
-	lib       *library.Service
-	providers []Provider
-	interval  time.Duration
-	http      *http.Client
-	wake      chan struct{}
-	log       *slog.Logger
+const (
+	searchConcurrency = 6
+	perProviderSearch = 8 * time.Second
+	perProviderTest   = 15 * time.Second
+	maxAttempts       = 5
+)
+
+type providerEntry struct {
+	desc              Descriptor
+	factory           Factory
+	envFn             func(string) string
+	provider          Provider
+	enabledOverride   *bool
+	priorityOverride  *int
+	rateLimitOverride *float64
+	settings          map[string]string
+	lastError         string
+	fallbackPriority  int
 }
 
-// New builds the service; providers are queried in the given order.
+func (e *providerEntry) effectivePriority() int {
+	if e.priorityOverride != nil {
+		return *e.priorityOverride
+	}
+	if e.desc.DefaultPriority > 0 {
+		return e.desc.DefaultPriority
+	}
+	return e.fallbackPriority
+}
+
+func (e *providerEntry) effectiveRateLimit() float64 {
+	if e.rateLimitOverride != nil && *e.rateLimitOverride > 0 {
+		return *e.rateLimitOverride
+	}
+	if e.desc.DefaultRateLimit > 0 {
+		return e.desc.DefaultRateLimit
+	}
+	return 1
+}
+
+func (e *providerEntry) secrets() []string {
+	var out []string
+	if e.envFn != nil {
+		for _, envName := range e.desc.AuthEnvVars {
+			if v := e.envFn(envName); v != "" {
+				out = append(out, v)
+			}
+		}
+		for _, f := range e.desc.SettingsSchema {
+			if f.Secret && f.EnvVar != "" {
+				if v := e.envFn(f.EnvVar); v != "" && !slices.Contains(out, v) {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (e *providerEntry) isConfigured() bool {
+	if !e.desc.RequiresAuth {
+		return true
+	}
+	if len(e.desc.AuthEnvVars) == 0 {
+		if e.provider != nil {
+			ok, _ := e.provider.Enabled()
+			return ok
+		}
+		return false
+	}
+	for _, envName := range e.desc.AuthEnvVars {
+		if e.envFn == nil || e.envFn(envName) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *providerEntry) effectiveEnabled() (bool, string) {
+	if e.enabledOverride != nil {
+		if !*e.enabledOverride {
+			return false, "disabled by administrator"
+		}
+		if e.desc.RequiresAuth && !e.isConfigured() {
+			return false, missingCredentialsReason(e.desc)
+		}
+		if e.provider != nil {
+			return e.provider.Enabled()
+		}
+		return true, ""
+	}
+	if e.provider != nil {
+		return e.provider.Enabled()
+	}
+	return e.desc.DefaultEnabled, ""
+}
+
+func (e *providerEntry) supportsWorkType(wt api.WorkType) bool {
+	if wt == "" || wt == api.WorkTypeUnknown {
+		return true
+	}
+	if len(e.desc.WorkTypes) > 0 {
+		return slices.Contains(e.desc.WorkTypes, wt)
+	}
+	if e.provider != nil {
+		return e.provider.WorkType() == wt
+	}
+	return e.desc.WorkType == wt
+}
+
+func (e *providerEntry) isWebnovelOnly() bool {
+	if len(e.desc.WorkTypes) > 0 {
+		return len(e.desc.WorkTypes) == 1 && e.desc.WorkTypes[0] == api.WorkTypeWebnovel
+	}
+	if e.provider != nil {
+		return e.provider.WorkType() == api.WorkTypeWebnovel
+	}
+	return e.desc.WorkType == api.WorkTypeWebnovel
+}
+
+func (e *providerEntry) rebuild() error {
+	rc := RuntimeConfig{
+		Env:      e.envFn,
+		Enabled:  e.enabledOverride,
+		Settings: maps.Clone(e.settings),
+	}
+	if e.rateLimitOverride != nil {
+		rc.RateLimit = *e.rateLimitOverride
+	}
+	if e.factory != nil {
+		p, err := e.factory(rc)
+		if err != nil {
+			return err
+		}
+		e.provider = p
+		return nil
+	}
+	if cfg, ok := e.provider.(Configurable); ok {
+		return cfg.Configure(rc)
+	}
+	return nil
+}
+
+func missingCredentialsReason(desc Descriptor) string {
+	if len(desc.AuthEnvVars) == 0 {
+		return "missing required credentials"
+	}
+	return "set " + strings.Join(desc.AuthEnvVars, ", ")
+}
+
+// Service runs searches, applies candidates, manages runtime provider configuration, and drives the background gap filler.
+type Service struct {
+	st       *store.Store
+	lib      *library.Service
+	mu       sync.RWMutex
+	entries  []*providerEntry
+	envFn    func(string) string
+	interval time.Duration
+	http     *http.Client
+	wake     chan struct{}
+	log      *slog.Logger
+}
+
+// New builds the service from an explicit slice of providers (intended for tests and custom embedding).
 func New(st *store.Store, lib *library.Service, interval time.Duration, log *slog.Logger, providers ...Provider) *Service {
-	return &Service{st: st, lib: lib, providers: providers, interval: interval, log: log,
-		http: newCoverClient(), wake: make(chan struct{}, 1)}
+	if log == nil {
+		log = slog.Default()
+	}
+	envFn := EnvLookupFunc(nil)
+	states := map[string]db.ProviderState{}
+	if st != nil {
+		if rows, err := st.Q.ListProviderStates(context.Background()); err == nil {
+			for _, r := range rows {
+				states[r.Provider] = r
+			}
+		}
+	}
+
+	entries := make([]*providerEntry, 0, len(providers))
+	for i, p := range providers {
+		if p == nil {
+			continue
+		}
+		var desc Descriptor
+		if d, ok := p.(Describable); ok {
+			desc = normalizeDescriptor(d.Descriptor())
+		} else {
+			ok, _ := p.Enabled()
+			desc = normalizeDescriptor(Descriptor{
+				ID:               p.ID(),
+				Name:             p.Name(),
+				WorkType:         p.WorkType(),
+				WorkTypes:        []api.WorkType{p.WorkType()},
+				DefaultPriority:  (i + 1) * 10,
+				DefaultEnabled:   ok,
+				DefaultRateLimit: 1,
+				RiskLevel:        RiskCommunity,
+			})
+		}
+		entry := &providerEntry{
+			desc:             desc,
+			envFn:            envFn,
+			provider:         p,
+			fallbackPriority: (i + 1) * 10,
+		}
+		if stRow, ok := states[p.ID()]; ok {
+			applyDBRowToEntry(entry, stRow)
+			if cfg, ok := p.(Configurable); ok {
+				_ = cfg.Configure(RuntimeConfig{
+					Env:       envFn,
+					Enabled:   entry.enabledOverride,
+					RateLimit: entry.effectiveRateLimit(),
+					Settings:  maps.Clone(entry.settings),
+				})
+			}
+		}
+		entries = append(entries, entry)
+	}
+	s := &Service{
+		st:       st,
+		lib:      lib,
+		entries:  entries,
+		envFn:    envFn,
+		interval: interval,
+		http:     newCoverClient(),
+		wake:     make(chan struct{}, 1),
+		log:      log,
+	}
+	s.sortEntriesLocked()
+	return s
+}
+
+func (s *Service) sortEntriesLocked() {
+	slices.SortStableFunc(s.entries, func(a, b *providerEntry) int {
+		if c := cmp.Compare(a.effectivePriority(), b.effectivePriority()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.desc.ID, b.desc.ID)
+	})
+}
+
+func (s *Service) snapshotEntries() []*providerEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*providerEntry, len(s.entries))
+	for i, e := range s.entries {
+		cp := *e
+		cp.settings = maps.Clone(e.settings)
+		out[i] = &cp
+	}
+	return out
+}
+
+func (s *Service) findEntryLocked(id string) (*providerEntry, bool) {
+	for _, e := range s.entries {
+		if e.desc.ID == id {
+			return e, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Service) snapshotEntry(id string) (*providerEntry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.findEntryLocked(id)
+	if !ok {
+		return nil, false
+	}
+	cp := *e
+	cp.settings = maps.Clone(e.settings)
+	return &cp, true
 }
 
 // SetCoverHTTPClient overrides the HTTP client used to download candidate covers (intended for tests).
@@ -68,6 +331,11 @@ func newCoverClient() *http.Client {
 			if !validCoverURL(req.URL) {
 				return errors.New("scrape: invalid cover redirect URL")
 			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
+				req.Header.Del("Referer")
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
 			return nil
 		},
 	}
@@ -77,49 +345,683 @@ func validCoverURL(u *url.URL) bool {
 	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
 }
 
-func (s *Service) provider(id string) Provider {
-	for _, p := range s.providers {
-		if p.ID() == id {
-			return p
-		}
-	}
-	return nil
-}
-
 func (s *Service) pausedUntil(ctx context.Context, id string) time.Time {
+	if s.st == nil {
+		return time.Time{}
+	}
 	st, err := s.st.Q.GetProviderState(ctx, id)
-	if err != nil {
+	if err != nil || st.PausedUntil <= 0 {
 		return time.Time{}
 	}
 	return time.UnixMilli(st.PausedUntil)
 }
 
-func (s *Service) pause(ctx context.Context, q *PauseError) {
+func (s *Service) pause(ctx context.Context, q *PauseError, secrets ...string) {
+	if s.st == nil || q == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
 	if err := s.st.WQ.SetProviderPausedUntil(ctx, db.SetProviderPausedUntilParams{
-		Provider: q.Provider, PausedUntil: q.RetryAt.UnixMilli(), UpdatedAt: time.Now().UnixMilli(),
+		Provider: q.Provider, PausedUntil: q.RetryAt.UnixMilli(), UpdatedAt: now,
 	}); err != nil {
 		s.log.Warn("scrape: persist pause", "provider", q.Provider, "err", err)
 	}
+	s.recordError(ctx, q.Provider, q, secrets...)
 }
 
-// Providers lists every source with its state.
+func (s *Service) recordError(ctx context.Context, id string, err error, secrets ...string) {
+	if s.st == nil || err == nil {
+		return
+	}
+	msg := RedactString(err.Error(), secrets...)
+	if len(msg) > 512 {
+		msg = msg[:512] + "..."
+	}
+	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
+		Provider: id, LastError: msg, UpdatedAt: time.Now().UnixMilli(),
+	}); dbErr != nil {
+		s.log.Warn("scrape: persist last_error", "provider", id, "err", dbErr)
+	}
+	s.mu.Lock()
+	if e, ok := s.findEntryLocked(id); ok {
+		e.lastError = msg
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) clearError(ctx context.Context, id string) {
+	if s.st == nil {
+		return
+	}
+	s.mu.RLock()
+	e, ok := s.findEntryLocked(id)
+	hadErr := ok && e.lastError != ""
+	s.mu.RUnlock()
+	if !hadErr {
+		return
+	}
+	_ = s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
+		Provider: id, LastError: "", UpdatedAt: time.Now().UnixMilli(),
+	})
+	s.mu.Lock()
+	if e, ok := s.findEntryLocked(id); ok {
+		e.lastError = ""
+	}
+	s.mu.Unlock()
+}
+
+// Providers lists every source sorted by effective priority ASC, ID ASC with full descriptor and runtime state.
 func (s *Service) Providers(ctx context.Context) []api.MetadataProvider {
-	out := make([]api.MetadataProvider, 0, len(s.providers))
-	for _, p := range s.providers {
-		ok, reason := p.Enabled()
-		mp := api.MetadataProvider{Id: p.ID(), Name: p.Name(), WorkType: p.WorkType(), Enabled: ok}
-		if reason != "" {
-			mp.Reason = &reason
-		}
-		if until := s.pausedUntil(ctx, p.ID()); time.Now().Before(until) {
-			mp.PausedUntil = &until
-		}
-		out = append(out, mp)
+	states := s.loadStatesMap(ctx)
+	entries := s.snapshotEntries()
+	out := make([]api.MetadataProvider, 0, len(entries))
+	for _, e := range entries {
+		row, hasRow := states[e.desc.ID]
+		out = append(out, e.toAPI(row, hasRow))
 	}
 	return out
 }
 
-// Search queries every usable source (or one) and returns scored candidates.
+func (s *Service) loadStatesMap(ctx context.Context) map[string]db.ProviderState {
+	states := map[string]db.ProviderState{}
+	if s.st == nil {
+		return states
+	}
+	rows, err := s.st.Q.ListProviderStates(ctx)
+	if err != nil {
+		return states
+	}
+	for _, r := range rows {
+		states[r.Provider] = r
+	}
+	return states
+}
+
+func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataProvider {
+	ok, reason := e.effectiveEnabled()
+	prio := e.effectivePriority()
+	defPrio := e.desc.DefaultPriority
+	defEnabled := e.desc.DefaultEnabled
+	reqAuth := e.desc.RequiresAuth
+	configured := e.isConfigured()
+	rl := e.effectiveRateLimit()
+	defRL := e.desc.DefaultRateLimit
+	risk := api.MetadataProviderRiskLevel(e.desc.RiskLevel)
+
+	wtCopy := slices.Clone(e.desc.WorkTypes)
+	if wtCopy == nil {
+		wtCopy = []api.WorkType{}
+	}
+	langCopy := slices.Clone(e.desc.Languages)
+	if langCopy == nil {
+		langCopy = []string{}
+	}
+	authCopy := slices.Clone(e.desc.AuthEnvVars)
+	if authCopy == nil {
+		authCopy = []string{}
+	}
+	caps := api.ProviderCapabilities{
+		Isbn:        e.desc.Capabilities.ISBN,
+		TitleAuthor: e.desc.Capabilities.TitleAuthor,
+		Cover:       e.desc.Capabilities.Cover,
+		Series:      e.desc.Capabilities.Series,
+		Webnovel:    e.desc.Capabilities.Webnovel,
+	}
+	schema := make([]api.ProviderSettingField, 0, len(e.desc.SettingsSchema))
+	for _, f := range e.desc.SettingsSchema {
+		sf := api.ProviderSettingField{
+			Key:    f.Key,
+			Label:  f.Label,
+			Type:   f.Type,
+			Secret: f.Secret,
+		}
+		if f.Description != "" {
+			sf.Description = new(f.Description)
+		}
+		if f.EnvVar != "" {
+			sf.EnvVar = new(f.EnvVar)
+		}
+		if f.DefaultValue != "" && !f.Secret {
+			sf.DefaultValue = new(f.DefaultValue)
+		}
+		schema = append(schema, sf)
+	}
+	settingsOut := filterSecretSettings(e.desc, e.settings)
+	if settingsOut == nil {
+		settingsOut = map[string]string{}
+	}
+
+	mp := api.MetadataProvider{
+		Id:               e.desc.ID,
+		Name:             e.desc.Name,
+		WorkType:         e.desc.WorkType,
+		Enabled:          ok,
+		Description:      opt(e.desc.Description),
+		WorkTypes:        &wtCopy,
+		Languages:        &langCopy,
+		Priority:         &prio,
+		DefaultPriority:  &defPrio,
+		DefaultEnabled:   &defEnabled,
+		EnabledOverride:  e.enabledOverride,
+		RequiresAuth:     &reqAuth,
+		Configured:       &configured,
+		AuthEnvVars:      &authCopy,
+		RateLimit:        &rl,
+		DefaultRateLimit: &defRL,
+		RiskLevel:        &risk,
+		Capabilities:     &caps,
+		SourceProject:    opt(e.desc.SourceProject),
+		DocsUrl:          opt(e.desc.DocsURL),
+		SettingsSchema:   &schema,
+		Settings:         &settingsOut,
+	}
+	if reason != "" {
+		mp.Reason = &reason
+	}
+	lastErr := e.lastError
+	if hasRow {
+		if row.PausedUntil > 0 {
+			until := time.UnixMilli(row.PausedUntil)
+			if time.Now().Before(until) {
+				mp.PausedUntil = &until
+			}
+		}
+		if row.LastError != "" {
+			lastErr = row.LastError
+		}
+	}
+	if lastErr != "" {
+		mp.LastError = new(RedactString(lastErr, e.secrets()...))
+	}
+	return mp
+}
+
+func isOmitted(raw json.RawMessage) bool {
+	return len(bytes.TrimSpace(raw)) == 0
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+// UpdateProvider validates and persists runtime configuration overrides for provider id,
+// rebuilding its active instance without storing secrets in SQLite.
+func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateMetadataProviderRequest) (api.MetadataProvider, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.findEntryLocked(id)
+	if !ok {
+		return api.MetadataProvider{}, apperr.NotFound("unknown provider " + id)
+	}
+
+	nextEnabled := entry.enabledOverride
+	if !isOmitted(req.Enabled) {
+		if isJSONNull(req.Enabled) {
+			nextEnabled = nil
+		} else {
+			var b bool
+			if err := json.Unmarshal(req.Enabled, &b); err != nil {
+				return api.MetadataProvider{}, apperr.BadRequest("enabled must be a boolean or null")
+			}
+			nextEnabled = &b
+		}
+	}
+
+	nextPriority := entry.priorityOverride
+	if !isOmitted(req.Priority) {
+		if isJSONNull(req.Priority) {
+			nextPriority = nil
+		} else {
+			var p int
+			if err := json.Unmarshal(req.Priority, &p); err != nil || p < 1 || p > 10000 {
+				return api.MetadataProvider{}, apperr.BadRequest("priority must be an integer between 1 and 10000")
+			}
+			nextPriority = &p
+		}
+	}
+
+	nextRate := entry.rateLimitOverride
+	if !isOmitted(req.RateLimit) {
+		if isJSONNull(req.RateLimit) {
+			nextRate = nil
+		} else {
+			var rl float64
+			if err := json.Unmarshal(req.RateLimit, &rl); err != nil || math.IsNaN(rl) || math.IsInf(rl, 0) || rl <= 0 || rl > 50 {
+				return api.MetadataProvider{}, apperr.BadRequest("rateLimit must be > 0 and <= 50")
+			}
+			nextRate = &rl
+		}
+	}
+
+	nextSettings := maps.Clone(entry.settings)
+	if !isOmitted(req.Settings) {
+		if isJSONNull(req.Settings) {
+			nextSettings = nil
+		} else {
+			var patch map[string]*string
+			if err := json.Unmarshal(req.Settings, &patch); err != nil || patch == nil {
+				return api.MetadataProvider{}, apperr.BadRequest("settings must be an object of string or null values")
+			}
+			schemaByKey := map[string]SettingField{}
+			for _, f := range entry.desc.SettingsSchema {
+				schemaByKey[f.Key] = f
+			}
+			if nextSettings == nil {
+				nextSettings = map[string]string{}
+			}
+			for k, val := range patch {
+				field, inSchema := schemaByKey[k]
+				if (inSchema && field.Secret) || looksLikeSecretKey(k) {
+					envHint := ""
+					if inSchema && field.EnvVar != "" {
+						envHint = field.EnvVar
+					} else if len(entry.desc.AuthEnvVars) > 0 {
+						envHint = strings.Join(entry.desc.AuthEnvVars, ", ")
+					}
+					if envHint != "" {
+						return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite; set %s in the environment", k, envHint))
+					}
+					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite", k))
+				}
+				if !inSchema {
+					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("unknown setting %q for provider %s", k, id))
+				}
+				if val == nil || *val == "" {
+					delete(nextSettings, k)
+					continue
+				}
+				if strings.EqualFold(k, "baseUrl") {
+					parsed, err := url.Parse(*val)
+					if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+						return api.MetadataProvider{}, apperr.BadRequest("baseUrl must be a valid http or https URL")
+					}
+				}
+				nextSettings[k] = *val
+			}
+			if len(nextSettings) == 0 {
+				nextSettings = nil
+			}
+		}
+	}
+
+	if nextEnabled != nil && *nextEnabled && entry.desc.RequiresAuth && !entry.isConfigured() {
+		return api.MetadataProvider{}, apperr.Conflict(fmt.Sprintf("%s requires credentials (%s) before it can be enabled", id, strings.Join(entry.desc.AuthEnvVars, ", ")))
+	}
+
+	settingsJSON := "{}"
+	if len(nextSettings) > 0 {
+		b, err := json.Marshal(nextSettings)
+		if err != nil {
+			return api.MetadataProvider{}, err
+		}
+		settingsJSON = string(b)
+	}
+
+	var dbEnabled *int64
+	if nextEnabled != nil {
+		var v int64
+		if *nextEnabled {
+			v = 1
+		}
+		dbEnabled = &v
+	}
+	var dbPriority *int64
+	if nextPriority != nil {
+		v := int64(*nextPriority)
+		dbPriority = &v
+	}
+
+	if s.st != nil {
+		if err := s.st.WQ.UpsertProviderConfig(ctx, db.UpsertProviderConfigParams{
+			Provider:     id,
+			Enabled:      dbEnabled,
+			Priority:     dbPriority,
+			RateLimit:    nextRate,
+			SettingsJson: settingsJSON,
+			UpdatedAt:    time.Now().UnixMilli(),
+		}); err != nil {
+			return api.MetadataProvider{}, err
+		}
+	}
+
+	entry.enabledOverride = nextEnabled
+	entry.priorityOverride = nextPriority
+	entry.rateLimitOverride = nextRate
+	entry.settings = nextSettings
+	if err := entry.rebuild(); err != nil {
+		return api.MetadataProvider{}, err
+	}
+	s.sortEntriesLocked()
+
+	var row db.ProviderState
+	var hasRow bool
+	if s.st != nil {
+		if r, err := s.st.Q.GetProviderState(ctx, id); err == nil {
+			row, hasRow = r, true
+		}
+	}
+	return entry.toAPI(row, hasRow), nil
+}
+
+// ReorderProviders sets sequential priorities (10, 20, ...) for the given provider IDs.
+func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]api.MetadataProvider, error) {
+	if len(ids) == 0 {
+		return nil, apperr.BadRequest("providerIds must not be empty")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			return nil, apperr.BadRequest("duplicate or empty provider id: " + id)
+		}
+		if _, ok := s.findEntryLocked(id); !ok {
+			return nil, apperr.BadRequest("unknown provider " + id)
+		}
+		seen[id] = true
+	}
+
+	now := time.Now().UnixMilli()
+	if s.st != nil {
+		if err := s.st.Tx(ctx, func(q *db.Queries) error {
+			for i, id := range ids {
+				p := int64((i + 1) * 10)
+				if err := q.UpdateProviderPriority(ctx, db.UpdateProviderPriorityParams{
+					Provider: id, Priority: &p, UpdatedAt: now,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	for i, id := range ids {
+		if e, ok := s.findEntryLocked(id); ok {
+			p := (i + 1) * 10
+			e.priorityOverride = &p
+		}
+	}
+	s.sortEntriesLocked()
+
+	states := s.loadStatesMap(ctx)
+	out := make([]api.MetadataProvider, 0, len(s.entries))
+	for _, e := range s.entries {
+		row, hasRow := states[e.desc.ID]
+		out = append(out, e.toAPI(row, hasRow))
+	}
+	return out, nil
+}
+
+// ClearPause clears any persisted and in-memory pause/cooldown state for provider id.
+func (s *Service) ClearPause(ctx context.Context, id string) (api.MetadataProvider, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.findEntryLocked(id)
+	if !ok {
+		return api.MetadataProvider{}, apperr.NotFound("unknown provider " + id)
+	}
+	if s.st != nil {
+		if err := s.st.WQ.ClearProviderPause(ctx, db.ClearProviderPauseParams{
+			UpdatedAt: time.Now().UnixMilli(),
+			Provider:  id,
+		}); err != nil {
+			return api.MetadataProvider{}, err
+		}
+	}
+	if pr, ok := entry.provider.(PauseResetter); ok {
+		pr.ResetPause()
+	}
+	entry.lastError = ""
+
+	var row db.ProviderState
+	var hasRow bool
+	if s.st != nil {
+		if r, err := s.st.Q.GetProviderState(ctx, id); err == nil {
+			row, hasRow = r, true
+		}
+	}
+	return entry.toAPI(row, hasRow), nil
+}
+
+// TestProvider runs a non-mutating diagnostic probe against provider id (without writing library or state).
+func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetadataProviderRequest) (api.TestMetadataProviderResponse, error) {
+	entry, ok := s.snapshotEntry(id)
+	if !ok {
+		return api.TestMetadataProviderResponse{}, apperr.NotFound("unknown provider " + id)
+	}
+
+	var q Query
+	if req.Isbn != nil && *req.Isbn != "" {
+		isbn, valid := library.NormalizeISBN(*req.Isbn)
+		if !valid {
+			return api.TestMetadataProviderResponse{}, apperr.BadRequest("invalid ISBN")
+		}
+		q.ISBN = isbn
+	}
+	if req.Title != nil {
+		q.Title = *req.Title
+	}
+	if req.Author != nil {
+		q.Author = *req.Author
+	}
+	if q.ISBN == "" && q.Title == "" && q.Author == "" {
+		q = entry.desc.SampleQuery
+		if q.ISBN == "" && q.Title == "" && q.Author == "" {
+			if entry.isWebnovelOnly() {
+				q = Query{Title: "凡人修仙传", Author: "忘语"}
+			} else {
+				q = Query{Title: "Dune", Author: "Frank Herbert"}
+			}
+		}
+	}
+	if entry.isWebnovelOnly() {
+		q.ISBN = ""
+	}
+
+	secrets := entry.secrets()
+	if entry.desc.RequiresAuth && !entry.isConfigured() {
+		hint := "Set " + strings.Join(entry.desc.AuthEnvVars, ", ") + " in the server environment."
+		return api.TestMetadataProviderResponse{
+			ProviderId: id,
+			Ok:         false,
+			Diagnosis: api.ProviderDiagnosis{
+				Category: api.MissingCredentials,
+				Message:  missingCredentialsReason(entry.desc),
+				Hint:     &hint,
+			},
+		}, nil
+	}
+	if enabled, reason := entry.effectiveEnabled(); !enabled {
+		hint := "Enable the provider via PATCH /api/v1/metadata/providers/" + id
+		return api.TestMetadataProviderResponse{
+			ProviderId: id,
+			Ok:         false,
+			Diagnosis: api.ProviderDiagnosis{
+				Category: api.Disabled,
+				Message:  cmp.Or(reason, "provider is disabled"),
+				Hint:     &hint,
+			},
+		}, nil
+	}
+
+	testCtx, cancel := context.WithTimeout(ctx, perProviderTest)
+	defer cancel()
+
+	start := time.Now()
+	cands, err := entry.provider.Search(testCtx, q)
+	if err != nil {
+		return api.TestMetadataProviderResponse{
+			ProviderId: id,
+			Ok:         false,
+			DurationMs: time.Since(start).Milliseconds(),
+			Diagnosis:  classifyDiagnosis(err, secrets...),
+		}, nil
+	}
+	if len(cands) == 0 {
+		return api.TestMetadataProviderResponse{
+			ProviderId:     id,
+			Ok:             false,
+			DurationMs:     time.Since(start).Milliseconds(),
+			CandidateCount: 0,
+			Diagnosis: api.ProviderDiagnosis{
+				Category: api.NoResults,
+				Message:  "provider returned 0 candidates for the probe query",
+			},
+		}, nil
+	}
+
+	top := cands[0]
+	fetchDetail := req.FetchDetail == nil || *req.FetchDetail
+	if fetchDetail && top.ProviderID != "" {
+		full, gerr := entry.provider.Get(testCtx, top.ProviderID)
+		if gerr != nil {
+			diag := classifyDiagnosis(gerr, secrets...)
+			hint := "Search returned candidates, but Get(" + top.ProviderID + ") failed"
+			diag.Hint = &hint
+			return api.TestMetadataProviderResponse{
+				ProviderId:     id,
+				Ok:             false,
+				DurationMs:     time.Since(start).Milliseconds(),
+				CandidateCount: len(cands),
+				Diagnosis:      diag,
+			}, nil
+		}
+		if full.Publisher == "" && top.Publisher != "" {
+			full.Publisher = top.Publisher
+		}
+		if full.ISBN == "" && top.ISBN != "" {
+			full.ISBN = top.ISBN
+		}
+		top = full
+	}
+
+	top.Score = scoreWithRank(&top, q, 0, 1)
+	if top.Provider == "" {
+		top.Provider = id
+	}
+	apiTop := toAPI(&top)
+
+	var coverProbe *api.CoverProbeResult
+	if req.ProbeCover != nil && *req.ProbeCover && top.CoverURL != "" {
+		coverProbe = s.probeCover(testCtx, entry.provider, top.CoverURL, secrets...)
+	}
+
+	return api.TestMetadataProviderResponse{
+		ProviderId:     id,
+		Ok:             true,
+		DurationMs:     time.Since(start).Milliseconds(),
+		CandidateCount: len(cands),
+		TopCandidate:   &apiTop,
+		CoverProbe:     coverProbe,
+		Diagnosis: api.ProviderDiagnosis{
+			Category: api.Ok,
+			Message:  fmt.Sprintf("returned %d candidate(s)", len(cands)),
+		},
+	}, nil
+}
+
+func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
+	msg := RedactString(err.Error(), secrets...)
+	var ae *AuthError
+	if errors.As(err, &ae) {
+		diag := api.ProviderDiagnosis{Category: api.AuthFailed, Message: msg}
+		if ae.StatusCode > 0 {
+			diag.HttpStatus = new(ae.StatusCode)
+		}
+		diag.Hint = new("Verify the configured API key/token environment variable.")
+		return diag
+	}
+	var abe *AntiBotError
+	if errors.As(err, &abe) {
+		diag := api.ProviderDiagnosis{Category: api.AntibotChallenge, Message: msg}
+		if abe.StatusCode > 0 {
+			diag.HttpStatus = new(abe.StatusCode)
+		}
+		diag.Hint = new("Upstream returned an anti-bot or CAPTCHA challenge; keep this source disabled or lower its rate limit.")
+		return diag
+	}
+	var pe *PauseError
+	if errors.As(err, &pe) {
+		if strings.HasPrefix(pe.Reason, "unreachable") {
+			return api.ProviderDiagnosis{Category: api.NetworkError, Message: msg}
+		}
+		diag := api.ProviderDiagnosis{Category: api.RateLimited, Message: msg}
+		if pe.StatusCode > 0 {
+			diag.HttpStatus = new(pe.StatusCode)
+		}
+		return diag
+	}
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		diag := api.ProviderDiagnosis{Category: api.UpstreamHttpError, Message: msg}
+		if ue.StatusCode > 0 {
+			diag.HttpStatus = new(ue.StatusCode)
+		}
+		return diag
+	}
+	if errors.Is(err, ErrNotFound) {
+		return api.ProviderDiagnosis{Category: api.NoResults, Message: msg}
+	}
+	var synJSON *json.SyntaxError
+	var synXML *xml.SyntaxError
+	if errors.As(err, &synJSON) || errors.As(err, &synXML) || strings.Contains(strings.ToLower(msg), "decode") {
+		return api.ProviderDiagnosis{Category: api.DecodeError, Message: msg}
+	}
+	return api.ProviderDiagnosis{Category: api.NetworkError, Message: msg}
+}
+
+func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, secrets ...string) *api.CoverProbeResult {
+	res := &api.CoverProbeResult{Url: rawURL, Ok: false}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !validCoverURL(parsed) {
+		res.Error = new("invalid cover URL")
+		return res
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		res.Error = new(RedactString(err.Error(), secrets...))
+		return res
+	}
+	req.Header.Set("User-Agent", "BookRoom")
+	applyCoverHeaders(req, p, parsed)
+
+	resp, err := s.http.Do(req)
+	if err != nil {
+		res.Error = new(RedactString(err.Error(), secrets...))
+		return res
+	}
+	defer resp.Body.Close()
+	res.Status = new(resp.StatusCode)
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		res.ContentType = new(ct)
+	}
+	if resp.StatusCode != http.StatusOK {
+		res.Error = new(fmt.Sprintf("HTTP %d", resp.StatusCode))
+		return res
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		res.Error = new(RedactString(err.Error(), secrets...))
+		return res
+	}
+	n := len(b)
+	res.Bytes = &n
+	ext := library.SniffImage(b)
+	if ext == "" || len(b) < 1024 {
+		res.Error = new("response is not a valid cover image")
+		return res
+	}
+	res.Ok = true
+	return res
+}
+
+// Search queries every usable source (or one) concurrently and returns scored candidates.
 func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery) (api.CandidateList, error) {
 	cur, _, err := s.lib.Metadata(ctx, hash)
 	if err != nil {
@@ -129,9 +1031,16 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 	if len(cur.Authors) > 0 {
 		q.Author = cur.Authors[0]
 	}
-	if mq.Title != nil || mq.Author != nil || mq.Isbn != nil {
-		q = Query{Title: deref(mq.Title), Author: deref(mq.Author)}
-		if mq.Isbn != nil && *mq.Isbn != "" {
+	if mq.Title != nil {
+		q.Title = *mq.Title
+	}
+	if mq.Author != nil {
+		q.Author = *mq.Author
+	}
+	if mq.Isbn != nil {
+		if *mq.Isbn == "" {
+			q.ISBN = ""
+		} else {
 			isbn, ok := library.NormalizeISBN(*mq.Isbn)
 			if !ok {
 				return api.CandidateList{}, apperr.BadRequest("invalid ISBN")
@@ -139,99 +1048,209 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 			q.ISBN = isbn
 		}
 	}
+
+	targetWorkType := cur.WorkType
+	if mq.WorkType != nil && *mq.WorkType != "" {
+		targetWorkType = *mq.WorkType
+	}
+	filterProvider := ""
+	if mq.Provider != nil {
+		filterProvider = *mq.Provider
+	}
+
+	entries := s.snapshotEntries()
+	type activeTask struct {
+		entry *providerEntry
+		rank  int
+		query Query
+	}
+	var tasks []activeTask
 	res := api.CandidateList{Candidates: []api.MetadataCandidate{}, Errors: []api.ProviderError{}}
-	var cands []Candidate
-	for _, p := range s.providers {
-		if mq.Provider != nil && *mq.Provider != "" && p.ID() != *mq.Provider {
+
+	for _, e := range entries {
+		if filterProvider != "" && e.desc.ID != filterProvider {
 			continue
 		}
-		if ok, _ := p.Enabled(); !ok {
+		if ok, _ := e.effectiveEnabled(); !ok {
 			continue
 		}
-		if until := s.pausedUntil(ctx, p.ID()); time.Now().Before(until) {
-			res.Errors = append(res.Errors, api.ProviderError{Provider: p.ID(), Message: "paused until the quota window rolls over or the source answers again", RetryAt: &until})
+		if filterProvider == "" && targetWorkType != "" && targetWorkType != api.WorkTypeUnknown {
+			if targetWorkType == api.WorkTypeWebnovel && !e.supportsWorkType(api.WorkTypeWebnovel) {
+				continue
+			}
+			if targetWorkType != api.WorkTypeWebnovel && e.isWebnovelOnly() {
+				continue
+			}
+		}
+		if until := s.pausedUntil(ctx, e.desc.ID); time.Now().Before(until) {
+			res.Errors = append(res.Errors, api.ProviderError{
+				Provider: e.desc.ID,
+				Message:  "paused until the quota window rolls over or the source answers again",
+				RetryAt:  &until,
+			})
 			continue
 		}
 		pq := q
-		if p.WorkType() == api.WorkTypeWebnovel {
-			pq.ISBN = "" // web-novel sources have no ISBNs
+		if e.isWebnovelOnly() || (targetWorkType == api.WorkTypeWebnovel && e.supportsWorkType(api.WorkTypeWebnovel)) {
+			pq.ISBN = "" // web-novel queries have no ISBNs
 		}
 		if pq.ISBN == "" && pq.Title == "" {
 			continue
 		}
-		found, err := p.Search(ctx, pq)
-		if err != nil {
-			res.Errors = append(res.Errors, providerError(ctx, s, p.ID(), err))
-			continue
-		}
-		for i := range found {
-			found[i].Score = score(&found[i], pq, p.ID())
-		}
-		cands = append(cands, found...)
+		tasks = append(tasks, activeTask{entry: e, query: pq})
 	}
-	slices.SortStableFunc(cands, func(a, b Candidate) int { return cmp.Compare(b.Score, a.Score) })
-	for i := range cands {
-		res.Candidates = append(res.Candidates, toAPI(&cands[i]))
+
+	totalTasks := len(tasks)
+	for i := range tasks {
+		tasks[i].rank = i
+	}
+
+	type scoredCandidate struct {
+		cand     Candidate
+		priority int
+		id       string
+	}
+	var (
+		mu     sync.Mutex
+		scored []scoredCandidate
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, searchConcurrency)
+	)
+
+	for _, t := range tasks {
+		wg.Add(1)
+		go func(task activeTask) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			pCtx, cancel := context.WithTimeout(ctx, perProviderSearch)
+			defer cancel()
+
+			found, err := task.entry.provider.Search(pCtx, task.query)
+			secrets := task.entry.secrets()
+			if err != nil {
+				err = RedactError(err, secrets...)
+				pe := providerError(ctx, s, task.entry.desc.ID, err, secrets...)
+				mu.Lock()
+				res.Errors = append(res.Errors, pe)
+				mu.Unlock()
+				return
+			}
+			s.clearError(ctx, task.entry.desc.ID)
+
+			prio := task.entry.effectivePriority()
+			mu.Lock()
+			for i := range found {
+				if found[i].Provider == "" {
+					found[i].Provider = task.entry.desc.ID
+				}
+				found[i].Score = scoreWithRank(&found[i], task.query, task.rank, totalTasks)
+				scored = append(scored, scoredCandidate{cand: found[i], priority: prio, id: task.entry.desc.ID})
+			}
+			mu.Unlock()
+		}(t)
+	}
+	wg.Wait()
+
+	slices.SortStableFunc(scored, func(a, b scoredCandidate) int {
+		if c := cmp.Compare(b.cand.Score, a.cand.Score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.priority, b.priority); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	for i := range scored {
+		res.Candidates = append(res.Candidates, toAPI(&scored[i].cand))
 	}
 	return res, nil
 }
 
-func providerError(ctx context.Context, s *Service, id string, err error) api.ProviderError {
+func providerError(ctx context.Context, s *Service, id string, err error, secrets ...string) api.ProviderError {
+	err = RedactError(err, secrets...)
 	pe := api.ProviderError{Provider: id, Message: err.Error()}
 	var qe *PauseError
 	if errors.As(err, &qe) {
-		s.pause(ctx, qe)
+		s.pause(ctx, qe, secrets...)
 		pe.RetryAt = &qe.RetryAt
+	} else {
+		s.recordError(ctx, id, err, secrets...)
 	}
 	return pe
 }
 
 // Apply fetches a candidate, downloads its cover and writes the chosen fields, locked.
 func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyMetadataRequest) (api.Book, error) {
-	p := s.provider(req.Provider)
-	if p == nil {
+	entry, ok := s.snapshotEntry(req.Provider)
+	if !ok {
 		return api.Book{}, apperr.BadRequest("unknown provider " + req.Provider)
 	}
-	if ok, reason := p.Enabled(); !ok {
-		return api.Book{}, apperr.BadRequest(p.ID() + " is disabled: " + reason)
+	if ok, reason := entry.effectiveEnabled(); !ok {
+		return api.Book{}, apperr.BadRequest(entry.desc.ID + " is disabled: " + reason)
 	}
 	if _, _, err := s.lib.Metadata(ctx, hash); err != nil {
 		return api.Book{}, err
 	}
-	if until := s.pausedUntil(ctx, p.ID()); time.Now().Before(until) {
-		return api.Book{}, rateLimitedError(&PauseError{Provider: p.ID(), RetryAt: until})
+	if until := s.pausedUntil(ctx, entry.desc.ID); time.Now().Before(until) {
+		return api.Book{}, rateLimitedError(&PauseError{Provider: entry.desc.ID, RetryAt: until})
 	}
-	c, err := p.Get(ctx, req.ProviderId)
+	c, err := entry.provider.Get(ctx, req.ProviderId)
+	secrets := entry.secrets()
 	if errors.Is(err, ErrNotFound) {
 		return api.Book{}, apperr.NotFound("the source has no record " + req.ProviderId)
 	}
 	if err != nil {
+		err = RedactError(err, secrets...)
 		var qe *PauseError
 		if errors.As(err, &qe) {
-			s.pause(ctx, qe)
+			s.pause(ctx, qe, secrets...)
 			return api.Book{}, rateLimitedError(qe)
 		}
-		return api.Book{}, apperr.Upstream(p.Name()+" failed", err)
+		s.recordError(ctx, entry.desc.ID, err, secrets...)
+		return api.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
 	}
+	s.clearError(ctx, entry.desc.ID)
+
 	var fields []api.MetadataField
 	if req.Fields != nil {
 		fields = *req.Fields
 	}
 	wantCover := len(fields) == 0 || slices.Contains(fields, api.MetadataFieldCover)
 	if wantCover && c.CoverURL != "" {
-		c.Cover, c.CoverExt = s.fetchCover(ctx, c.CoverURL)
+		c.Cover, c.CoverExt = s.fetchCover(ctx, entry.provider, c.CoverURL)
 	}
 	if c.WorkType == "" {
-		c.WorkType = p.WorkType()
+		c.WorkType = entry.provider.WorkType()
 	}
-	if _, err := s.lib.ApplyMetadata(ctx, hash, &c.Metadata, fields, true, p.ID()+":"+c.ProviderID); err != nil {
+	if _, err := s.lib.ApplyMetadata(ctx, hash, &c.Metadata, fields, true, entry.desc.ID+":"+c.ProviderID); err != nil {
 		return api.Book{}, err
 	}
 	return s.lib.Get(ctx, userID, hash)
 }
 
-// fetchCover downloads a cover image (≤10 MiB); failures just mean no cover.
-func (s *Service) fetchCover(ctx context.Context, u string) ([]byte, string) {
+func applyCoverHeaders(req *http.Request, p Provider, u *url.URL) {
+	if p == nil || u == nil {
+		return
+	}
+	chp, ok := p.(CoverHeaderProvider)
+	if !ok {
+		return
+	}
+	for k, vs := range chp.CoverHeaders(u) {
+		if len(vs) > 0 {
+			req.Header[k] = append([]string(nil), vs...)
+		}
+	}
+}
+
+// fetchCover downloads a cover image (<=10 MiB); failures just mean no cover.
+func (s *Service) fetchCover(ctx context.Context, p Provider, u string) ([]byte, string) {
 	parsed, err := url.Parse(u)
 	if err != nil || !validCoverURL(parsed) {
 		return nil, ""
@@ -241,6 +1260,8 @@ func (s *Service) fetchCover(ctx context.Context, u string) ([]byte, string) {
 		return nil, ""
 	}
 	req.Header.Set("User-Agent", "BookRoom")
+	applyCoverHeaders(req, p, parsed)
+
 	resp, err := s.http.Do(req)
 	if err != nil {
 		return nil, ""
@@ -315,8 +1336,6 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-const maxAttempts = 5
-
 func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	status, err := s.autoFill(ctx, job.WorkID)
 	now := time.Now()
@@ -344,8 +1363,13 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	}
 }
 
-// autoFill fills empty, unlocked fields from the first exact match: the same ISBN from a published-book
-// source, or the same title and author from a web-novel source. Sources are never mixed.
+func hasCoreGaps(cur library.Metadata, hasCover bool) bool {
+	return cur.Description == "" || cur.Publisher == "" || cur.Language == "" || len(cur.Authors) == 0 || !hasCover
+}
+
+// autoFill cascades through enabled sources in priority order, filling empty, unlocked fields
+// from exact matches (ISBN for published/non-webnovel books; title+author for web novels).
+// Webnovel and published sources are never mixed.
 func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	cur, hasCover, err := s.lib.WorkMetadata(ctx, workID)
 	if ae, ok := apperr.As(err); ok && ae.Status == http.StatusNotFound {
@@ -354,45 +1378,80 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var paused *PauseError // the earliest pause among relevant sources; the job waits for it
+
+	var paused *PauseError
 	var lastErr error
+	matched := false
+	attemptedHealthy := 0
 	wait := func(pe *PauseError) {
 		if paused == nil || pe.RetryAt.Before(paused.RetryAt) {
 			paused = pe
 		}
 	}
-	for _, p := range s.providers {
-		if ok, _ := p.Enabled(); !ok {
+
+	entries := s.snapshotEntries()
+	for _, e := range entries {
+		if ok, _ := e.effectiveEnabled(); !ok {
 			continue
 		}
 		var q Query
-		webnovel := p.WorkType() == api.WorkTypeWebnovel
+		var webnovel bool
+		canPublished := !e.isWebnovelOnly()
+		canWebnovel := e.supportsWorkType(api.WorkTypeWebnovel)
+
 		switch {
-		case !webnovel && cur.ISBN != "":
+		case canPublished && cur.ISBN != "" && cur.WorkType != api.WorkTypeWebnovel:
+			if cur.WorkType != "" && cur.WorkType != api.WorkTypeUnknown && !e.supportsWorkType(cur.WorkType) && !e.supportsWorkType(api.WorkTypePublished) {
+				continue
+			}
 			q = Query{ISBN: cur.ISBN}
-		case webnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == api.WorkTypeUnknown || cur.WorkType == api.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
+			webnovel = false
+		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == api.WorkTypeUnknown || cur.WorkType == api.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
 			q = Query{Title: cur.Title, Author: cur.Authors[0]}
+			webnovel = true
 		default:
 			continue
 		}
-		if until := s.pausedUntil(ctx, p.ID()); time.Now().Before(until) {
-			wait(&PauseError{Provider: p.ID(), RetryAt: until})
+
+		if until := s.pausedUntil(ctx, e.desc.ID); time.Now().Before(until) {
+			wait(&PauseError{Provider: e.desc.ID, RetryAt: until})
 			continue
 		}
-		done, err := s.fillFrom(ctx, p, workID, q, webnovel, hasCover)
+
+		done, err := s.fillFrom(ctx, e, workID, q, webnovel, hasCover)
+		secrets := e.secrets()
 		var pe *PauseError
 		switch {
 		case errors.As(err, &pe):
-			s.pause(ctx, pe)
+			pe = RedactError(pe, secrets...).(*PauseError)
+			s.pause(ctx, pe, secrets...)
 			wait(pe)
 		case err != nil:
-			s.log.Warn("scrape: provider failed, trying next", "provider", p.ID(), "work_id", workID, "err", err)
+			attemptedHealthy++
+			err = RedactError(err, secrets...)
+			s.recordError(ctx, e.desc.ID, err, secrets...)
+			s.log.Warn("scrape: provider failed, trying next", "provider", e.desc.ID, "work_id", workID, "err", err)
 			lastErr = err
 		case done:
-			return string(api.Done), nil
+			attemptedHealthy++
+			matched = true
+			s.clearError(ctx, e.desc.ID)
+			if updated, cov, werr := s.lib.WorkMetadata(ctx, workID); werr == nil {
+				cur, hasCover = updated, cov
+			}
+			if !hasCoreGaps(cur, hasCover) {
+				return string(api.Done), nil
+			}
+		default:
+			attemptedHealthy++
+			s.clearError(ctx, e.desc.ID)
 		}
 	}
-	if paused != nil {
+
+	if matched {
+		return string(api.Done), nil
+	}
+	if paused != nil && attemptedHealthy == 0 {
 		return "", paused
 	}
 	if lastErr != nil {
@@ -402,8 +1461,8 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 }
 
 // fillFrom asks one source and applies its first exact match; done reports whether something matched.
-func (s *Service) fillFrom(ctx context.Context, p Provider, workID string, q Query, webnovel, hasCover bool) (bool, error) {
-	cands, err := p.Search(ctx, q)
+func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
+	cands, err := e.provider.Search(ctx, q)
 	if err != nil {
 		return false, err
 	}
@@ -411,7 +1470,7 @@ func (s *Service) fillFrom(ctx context.Context, p Provider, workID string, q Que
 		if !exactMatch(&cands[i], q, webnovel) {
 			continue
 		}
-		full, err := p.Get(ctx, cands[i].ProviderID)
+		full, err := e.provider.Get(ctx, cands[i].ProviderID)
 		if err != nil {
 			return false, err
 		}
@@ -422,12 +1481,12 @@ func (s *Service) fillFrom(ctx context.Context, p Provider, workID string, q Que
 			full.Publisher = cands[i].Publisher
 		}
 		if !hasCover && full.CoverURL != "" {
-			full.Cover, full.CoverExt = s.fetchCover(ctx, full.CoverURL)
+			full.Cover, full.CoverExt = s.fetchCover(ctx, e.provider, full.CoverURL)
 		}
 		if full.WorkType == "" {
-			full.WorkType = p.WorkType()
+			full.WorkType = e.provider.WorkType()
 		}
-		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, p.ID()+":"+full.ProviderID); err != nil {
+		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, e.desc.ID+":"+full.ProviderID); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -442,29 +1501,28 @@ func exactMatch(c *Candidate, q Query, webnovel bool) bool {
 	if normalize(c.Title) != normalize(q.Title) {
 		return false
 	}
+	qAuth := store.NormWorkAuthor(q.Author)
+	if qAuth == "" {
+		qAuth = normalize(q.Author)
+	}
 	for _, a := range c.Authors {
-		if normalize(a) == normalize(q.Author) {
+		cAuth := store.NormWorkAuthor(a)
+		if cAuth == "" {
+			cAuth = normalize(a)
+		}
+		if cAuth != "" && cAuth == qAuth {
 			return true
 		}
 	}
 	return false
 }
 
-// normalize folds case, width-insensitive punctuation and spaces for comparisons.
+// normalize applies NFKC folding, lowercasing, and keeps letters and numbers.
 func normalize(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if r >= 0xFF01 && r <= 0xFF5E { // full-width ASCII
-			r -= 0xFEE0
-		}
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return store.FoldAlnumNFKC(s)
 }
 
-// similarity is the Dice coefficient of character bigrams (1 for equal normalized strings).
+// similarity is the Dice coefficient of character bigrams with containment support for short CJK titles.
 func similarity(a, b string) float64 {
 	a, b = normalize(a), normalize(b)
 	if a == "" || b == "" {
@@ -473,18 +1531,18 @@ func similarity(a, b string) float64 {
 	if a == b {
 		return 1
 	}
-	grams := func(s string) map[string]int {
-		r := []rune(s)
+	ra, rb := []rune(a), []rune(b)
+	grams := func(r []rune) map[string]int {
 		m := map[string]int{}
 		if len(r) == 1 {
-			m[s]++
+			m[string(r)]++
 		}
 		for i := 0; i+1 < len(r); i++ {
 			m[string(r[i:i+2])]++
 		}
 		return m
 	}
-	ga, gb := grams(a), grams(b)
+	ga, gb := grams(ra), grams(rb)
 	inter, total := 0, 0
 	for g, n := range ga {
 		inter += min(n, gb[g])
@@ -493,13 +1551,33 @@ func similarity(a, b string) float64 {
 	for _, n := range gb {
 		total += n
 	}
-	return 2 * float64(inter) / float64(total)
+	dice := 2 * float64(inter) / float64(total)
+
+	minLen, maxLen := min(len(ra), len(rb)), max(len(ra), len(rb))
+	if strings.Contains(a, b) || strings.Contains(b, a) {
+		ratio := float64(minLen) / float64(maxLen)
+		if minLen >= 2 {
+			dice = max(dice, 0.5+0.4*ratio)
+		} else if minLen == 1 && (unicode.Is(unicode.Han, ra[0]) || unicode.Is(unicode.Han, rb[0])) {
+			dice = max(dice, 0.35+0.45*ratio)
+		}
+	}
+	return dice
 }
 
-var providerBonus = map[string]float64{"googlebooks": 10, "openlibrary": 5, "hardcover": 5, "douban": 5, "xiaoshuohub": 15}
+func authorSimilarity(a, b string) float64 {
+	na := store.NormWorkAuthor(a)
+	if na == "" {
+		na = normalize(a)
+	}
+	nb := store.NormWorkAuthor(b)
+	if nb == "" {
+		nb = normalize(b)
+	}
+	return similarity(na, nb)
+}
 
-// score ranks a candidate 0–100: ISBN agreement dominates, then title and author similarity.
-func score(c *Candidate, q Query, provider string) int {
+func scoreWithRank(c *Candidate, q Query, rank, total int) int {
 	s := 30.0
 	if q.ISBN != "" {
 		if c.ISBN == q.ISBN {
@@ -509,15 +1587,23 @@ func score(c *Candidate, q Query, provider string) int {
 		}
 	}
 	s += 25 * similarity(c.Title, q.Title)
-	best := 0.0
-	for _, a := range c.Authors {
-		best = math.Max(best, similarity(a, q.Author))
+	if q.Author == "" {
+		s += 15
+	} else {
+		best := 0.0
+		for _, a := range c.Authors {
+			best = math.Max(best, authorSimilarity(a, q.Author))
+		}
+		s += 15 * best
 	}
-	s += 15 * best
 	if c.CoverURL != "" {
 		s += 10
 	}
-	s += providerBonus[provider]
+	if total <= 1 {
+		s += 10
+	} else if rank >= 0 && rank < total {
+		s += 10 * float64(total-1-rank) / float64(total-1)
+	}
 	return int(math.Round(math.Max(0, math.Min(100, s))))
 }
 
@@ -546,11 +1632,4 @@ func opt(s string) *string {
 		return nil
 	}
 	return &s
-}
-
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
 }

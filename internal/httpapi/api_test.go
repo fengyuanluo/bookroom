@@ -20,6 +20,8 @@ import (
 	"bookroom/internal/library"
 	"bookroom/internal/proxy"
 	"bookroom/internal/scrape"
+	"bookroom/internal/scrape/providers/googlebooks"
+	"bookroom/internal/scrape/providers/openlibrary"
 	"bookroom/internal/testutil"
 )
 
@@ -715,9 +717,9 @@ func TestMetadataSearchApplyAndAutoFill(t *testing.T) {
 	const isbn = "9780765382030"
 	fake := fakeOpenLibrary(t, isbn)
 	defer fake.Close()
-	ol := scrape.NewOpenLibrary(true, "test@example.com") // a contact raises the limit to 3 req/s
+	ol := openlibrary.New(true, "test@example.com") // a contact raises the limit to 3 req/s
 	ol.Base, ol.Covers = fake.URL, fake.URL
-	e := newEnv(t, envOptions{providers: []scrape.Provider{scrape.NewGoogle(""), ol}})
+	e := newEnv(t, envOptions{providers: []scrape.Provider{googlebooks.New(""), ol}})
 
 	p := testutil.WriteEPUB(t, t.TempDir(), "tbp.epub", testutil.EPUB{Title: "The Three-Body Problem", Author: "Liu Cixin", ISBN: isbn})
 	var b book

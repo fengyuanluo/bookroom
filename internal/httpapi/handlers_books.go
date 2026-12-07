@@ -804,41 +804,6 @@ func (s *Server) SetMetadataLocks(ctx context.Context, r api.SetMetadataLocksReq
 	return api.SetMetadataLocks200JSONResponse(b), nil
 }
 
-func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadataRequestObject) (api.SearchBookMetadataResponseObject, error) {
-	var q api.MetadataQuery
-	if r.Body != nil {
-		q = *r.Body
-	}
-	res, err := s.Scrape.Search(rc(ctx), r.Hash, q)
-	if err != nil {
-		return nil, err
-	}
-	return api.SearchBookMetadata200JSONResponse(res), nil
-}
-
-func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataRequestObject) (api.ApplyBookMetadataResponseObject, error) {
-	b, err := s.Scrape.Apply(rc(ctx), currentUser(ctx).ID, r.Hash, *r.Body)
-	if err != nil {
-		return nil, err
-	}
-	return api.ApplyBookMetadata200JSONResponse(b), nil
-}
-
-func (s *Server) RefreshBookMetadata(ctx context.Context, r api.RefreshBookMetadataRequestObject) (api.RefreshBookMetadataResponseObject, error) {
-	if s.Cfg != nil && !s.Cfg.ScrapeAuto {
-		return nil, apperr.Conflict("automatic metadata scraping is disabled")
-	}
-	job, err := s.Scrape.Enqueue(rc(ctx), r.Hash)
-	if err != nil {
-		return nil, err
-	}
-	return api.RefreshBookMetadata202JSONResponse(job), nil
-}
-
-func (s *Server) ListMetadataProviders(ctx context.Context, _ api.ListMetadataProvidersRequestObject) (api.ListMetadataProvidersResponseObject, error) {
-	return api.ListMetadataProviders200JSONResponse{Items: s.Scrape.Providers(rc(ctx))}, nil
-}
-
 func (s *Server) ListShelves(ctx context.Context, _ api.ListShelvesRequestObject) (api.ListShelvesResponseObject, error) {
 	items, err := s.Lib.Shelves(rc(ctx), currentUser(ctx).ID)
 	if err != nil {

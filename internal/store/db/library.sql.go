@@ -284,17 +284,6 @@ func (q *Queries) GetLibraryBooksWithWorkByHashes(ctx context.Context, hashes []
 	return items, nil
 }
 
-const getProviderState = `-- name: GetProviderState :one
-SELECT provider, paused_until, updated_at FROM provider_state WHERE provider = ?
-`
-
-func (q *Queries) GetProviderState(ctx context.Context, provider string) (ProviderState, error) {
-	row := q.db.QueryRowContext(ctx, getProviderState, provider)
-	var i ProviderState
-	err := row.Scan(&i.Provider, &i.PausedUntil, &i.UpdatedAt)
-	return i, err
-}
-
 const getScrapeJob = `-- name: GetScrapeJob :one
 SELECT work_id, status, attempts, next_run_at, last_error, updated_at FROM scrape_jobs WHERE work_id = ?
 `
@@ -881,22 +870,6 @@ func (q *Queries) NextDueScrapeJob(ctx context.Context, nextRunAt int64) (Scrape
 		&i.UpdatedAt,
 	)
 	return i, err
-}
-
-const setProviderPausedUntil = `-- name: SetProviderPausedUntil :exec
-INSERT INTO provider_state (provider, paused_until, updated_at) VALUES (?, ?, ?)
-ON CONFLICT (provider) DO UPDATE SET paused_until = excluded.paused_until, updated_at = excluded.updated_at
-`
-
-type SetProviderPausedUntilParams struct {
-	Provider    string
-	PausedUntil int64
-	UpdatedAt   int64
-}
-
-func (q *Queries) SetProviderPausedUntil(ctx context.Context, arg SetProviderPausedUntilParams) error {
-	_, err := q.db.ExecContext(ctx, setProviderPausedUntil, arg.Provider, arg.PausedUntil, arg.UpdatedAt)
-	return err
 }
 
 const updateScrapeJob = `-- name: UpdateScrapeJob :exec

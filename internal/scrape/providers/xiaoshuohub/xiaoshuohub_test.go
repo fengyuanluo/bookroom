@@ -1,0 +1,102 @@
+package xiaoshuohub
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"bookroom/internal/api"
+	"bookroom/internal/scrape"
+)
+
+func xshServer(t *testing.T, remaining *int, calls *int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authorization/token":
+			user, pass, ok := r.BasicAuth()
+			assert.True(t, ok && user == "app" && pass == "secret")
+			body, _ := io.ReadAll(r.Body)
+			assert.Equal(t, "grant_type=client_credentials", string(body))
+			fmt.Fprint(w, `{"access_token":"T","token_type":"bearer","expires_in":172800}`)
+			return
+		}
+		*calls++
+		assert.Equal(t, "Bearer T", r.Header.Get("Authorization"))
+		w.Header().Set("Ratelimit-Remaining", fmt.Sprint(*remaining))
+		switch r.URL.Path {
+		case "/v1/search":
+			assert.Equal(t, "凡人修仙传", r.URL.Query().Get("q"))
+			fmt.Fprint(w, `{"total":1,"page":1,"pages":1,"items":[{"id":549460,"title":"凡人修仙传",
+				"title_html":"<mark>凡人修仙传</mark>","author":"忘语","category":"古典仙侠","status":"completed",
+				"word_count":7183000,"intro_html":"已改编影视…","cover":"https://c/x.jpg"}]}`)
+		case "/v1/works/549460":
+			fmt.Fprint(w, `{"id":549460,"title":"凡人修仙传","author":"忘语","intro":"一个普通山村少年。",
+				"cover":"https://c/x.jpg","genre":{"slug":"xianxia","name":"仙侠"},"category":{"site_name":"起点","names":["仙侠","古典仙侠"]},
+				"tags":["凡人流"],"status":"completed","word_count":7183000,"chapter_count":2451,"latest_chapter":"完本感言",
+				"latest_update":"2016-01-06T00:00:00Z"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func TestXiaoshuohubTokenSearchAndQuota(t *testing.T) {
+	remaining, calls := 500, 0
+	srv := xshServer(t, &remaining, &calls)
+	defer srv.Close()
+	x := New(true, srv.URL, "app", "secret")
+	ctx := context.Background()
+	cands, err := x.Search(ctx, scrape.Query{Title: "凡人修仙传", Author: "忘语"})
+	require.NoError(t, err)
+	require.Len(t, cands, 1)
+	assert.Equal(t, api.WorkTypeWebnovel, cands[0].WorkType)
+	assert.Equal(t, "已改编影视…", cands[0].Description)
+
+	full, err := x.Get(ctx, "549460")
+	require.NoError(t, err)
+	assert.Equal(t, "一个普通山村少年。", full.Description)
+	assert.Equal(t, []string{"凡人流", "仙侠", "仙侠", "古典仙侠"}, full.Tags)
+	require.NotNil(t, full.Webnovel)
+	assert.Equal(t, int64(7183000), *full.Webnovel.WordCount)
+	assert.Equal(t, 2451, *full.Webnovel.ChapterCount)
+	assert.Equal(t, api.Completed, *full.Webnovel.Status)
+
+	// Below the low-water mark the answer is still used, but the next call fails fast without spending quota.
+	remaining = 3
+	_, err = x.Get(ctx, "549460")
+	require.NoError(t, err)
+	before := calls
+	_, err = x.Get(ctx, "549460")
+	var qe *scrape.PauseError
+	require.ErrorAs(t, err, &qe)
+	assert.Equal(t, before, calls, "no request was sent")
+	_, err = x.Get(ctx, "abc")
+	assert.ErrorIs(t, err, scrape.ErrNotFound)
+}
+
+func TestXiaoshuohubRejectsEmptyToken(t *testing.T) {
+	var tokenCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/authorization/token" {
+			tokenCalls.Add(1)
+			fmt.Fprint(w, `{"access_token":"","expires_in":3600}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	x := New(true, srv.URL, "app", "secret")
+	_, err := x.Search(context.Background(), scrape.Query{Title: "T"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "empty access_token")
+	assert.Empty(t, x.token)
+	assert.True(t, x.expires.IsZero())
+	assert.Equal(t, int32(1), tokenCalls.Load())
+}

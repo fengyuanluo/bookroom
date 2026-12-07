@@ -122,9 +122,14 @@ type LibraryBook struct {
 }
 
 type ProviderState struct {
-	Provider    string
-	PausedUntil int64
-	UpdatedAt   int64
+	Provider     string
+	PausedUntil  int64
+	UpdatedAt    int64
+	Enabled      *int64
+	Priority     *int64
+	RateLimit    *float64
+	SettingsJson string
+	LastError    string
 }
 
 type RefreshToken struct {

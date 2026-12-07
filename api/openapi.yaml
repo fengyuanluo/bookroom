@@ -765,6 +765,93 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ProviderList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/metadata/providers/order:
+    put:
+      tags: [metadata]
+      operationId: reorderMetadataProviders
+      summary: Reorder metadata providers by priority
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReorderMetadataProvidersRequest'}
+      responses:
+        '200':
+          description: Reordered sources in query order.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProviderList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/metadata/providers/{providerId}:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    patch:
+      tags: [metadata]
+      operationId: updateMetadataProvider
+      summary: Update runtime configuration of a metadata source
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/UpdateMetadataProviderRequest'}
+      responses:
+        '200':
+          description: Updated metadata source.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MetadataProvider'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+  /api/v1/metadata/providers/{providerId}/pause:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    delete:
+      tags: [metadata]
+      operationId: clearMetadataProviderPause
+      summary: Clear cooldown pause state of a metadata source
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Updated metadata source with pause cleared.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MetadataProvider'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/metadata/providers/{providerId}/test:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    post:
+      tags: [metadata]
+      operationId: testMetadataProvider
+      summary: Run an isolated live probe against a metadata source
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TestMetadataProviderRequest'}
+      responses:
+        '200':
+          description: Probe result and structured diagnosis.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TestMetadataProviderResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
 
   # ───────────────────────── works ─────────────────────────
   /api/v1/works/duplicates:
@@ -1921,6 +2008,12 @@ components:
       required: true
       description: Identifier of a sub-source (e.g. `library`).
       schema: {type: string, minLength: 1}
+    ProviderId:
+      name: providerId
+      in: path
+      required: true
+      description: Identifier of a metadata source (e.g. `openlibrary`).
+      schema: {type: string, minLength: 1}
     BookHash:
       name: hash
       in: path
@@ -2557,6 +2650,7 @@ components:
         title: {type: string}
         author: {type: string}
         isbn: {type: string}
+        workType: {$ref: '#/components/schemas/WorkType'}
     MetadataCandidate:
       type: object
       required: [provider, providerId, workType, title, authors, tags, score]
@@ -2617,6 +2711,26 @@ components:
         workId: {$ref: '#/components/schemas/WorkId'}
         status: {type: string, enum: [pending, done, no_match, failed]}
         nextRunAt: {type: string, format: date-time}
+    ProviderCapabilities:
+      type: object
+      required: [isbn, titleAuthor, cover, series, webnovel]
+      properties:
+        isbn: {type: boolean}
+        titleAuthor: {type: boolean}
+        cover: {type: boolean}
+        series: {type: boolean}
+        webnovel: {type: boolean}
+    ProviderSettingField:
+      type: object
+      required: [key, label, type, secret]
+      properties:
+        key: {type: string}
+        label: {type: string}
+        type: {type: string}
+        description: {type: string}
+        secret: {type: boolean}
+        envVar: {type: string}
+        defaultValue: {type: string}
     MetadataProvider:
       type: object
       required: [id, name, workType, enabled]
@@ -2627,6 +2741,38 @@ components:
         enabled: {type: boolean}
         reason: {type: string, description: Why the source is disabled.}
         pausedUntil: {type: string, format: date-time}
+        description: {type: string}
+        workTypes:
+          type: array
+          items: {$ref: '#/components/schemas/WorkType'}
+        languages:
+          type: array
+          items: {type: string}
+        priority: {type: integer}
+        defaultPriority: {type: integer}
+        defaultEnabled: {type: boolean}
+        enabledOverride: {type: boolean, nullable: true}
+        requiresAuth: {type: boolean}
+        configured: {type: boolean}
+        authEnvVars:
+          type: array
+          items: {type: string}
+        rateLimit: {type: number}
+        defaultRateLimit: {type: number}
+        riskLevel:
+          type: string
+          enum: [official, community, scraping]
+        capabilities: {$ref: '#/components/schemas/ProviderCapabilities'}
+        sourceProject: {type: string}
+        docsUrl: {type: string}
+        settingsSchema:
+          type: array
+          items: {$ref: '#/components/schemas/ProviderSettingField'}
+        settings:
+          type: object
+          additionalProperties: {type: string}
+          description: Non-secret runtime settings.
+        lastError: {type: string}
     ProviderList:
       type: object
       required: [items]
@@ -2634,6 +2780,89 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/MetadataProvider'}
+    ReorderMetadataProvidersRequest:
+      type: object
+      required: [providerIds]
+      properties:
+        providerIds:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+    UpdateMetadataProviderRequest:
+      type: object
+      minProperties: 1
+      description: Absent fields stay; `null` clears the stored override back to default.
+      properties:
+        enabled:
+          type: boolean
+          nullable: true
+          x-go-type: json.RawMessage
+          x-go-type-skip-optional-pointer: true
+        priority:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 10000
+          x-go-type: json.RawMessage
+          x-go-type-skip-optional-pointer: true
+        rateLimit:
+          type: number
+          nullable: true
+          minimum: 0
+          exclusiveMinimum: true
+          maximum: 50
+          x-go-type: json.RawMessage
+          x-go-type-skip-optional-pointer: true
+        settings:
+          type: object
+          nullable: true
+          description: Non-secret runtime settings; `null` clears stored settings, and a `null` value deletes a key.
+          additionalProperties:
+            type: string
+            nullable: true
+          x-go-type: json.RawMessage
+          x-go-type-skip-optional-pointer: true
+    TestMetadataProviderRequest:
+      type: object
+      properties:
+        isbn: {type: string}
+        title: {type: string}
+        author: {type: string}
+        fetchDetail: {type: boolean}
+        probeCover: {type: boolean}
+    CoverProbeResult:
+      type: object
+      required: [url, ok]
+      properties:
+        url: {type: string}
+        ok: {type: boolean}
+        status: {type: integer}
+        contentType: {type: string}
+        bytes: {type: integer}
+        error: {type: string}
+    ProviderDiagnosis:
+      type: object
+      required: [category, message]
+      properties:
+        category:
+          type: string
+          enum: [ok, no_results, missing_credentials, auth_failed, rate_limited, antibot_challenge, network_error, decode_error, upstream_http_error, disabled]
+        httpStatus: {type: integer}
+        message: {type: string}
+        hint: {type: string}
+    TestMetadataProviderResponse:
+      type: object
+      required: [providerId, ok, durationMs, candidateCount, diagnosis]
+      properties:
+        providerId: {type: string}
+        ok: {type: boolean}
+        durationMs: {type: integer, format: int64}
+        candidateCount: {type: integer}
+        topCandidate: {$ref: '#/components/schemas/MetadataCandidate'}
+        coverProbe: {$ref: '#/components/schemas/CoverProbeResult'}
+        diagnosis: {$ref: '#/components/schemas/ProviderDiagnosis'}
 
     # ── shelves ──
     Shelf:

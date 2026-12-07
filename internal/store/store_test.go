@@ -383,7 +383,7 @@ func TestMigration00006StrictProgressAndDownRollbackSafety(t *testing.T) {
 	require.NoError(t, err)
 
 	// Upgrade to v7.
-	_, err = prov.Up(ctx)
+	_, err = prov.UpTo(ctx, 7)
 	require.NoError(t, err)
 
 	var prog1, prog2 string
@@ -410,7 +410,7 @@ func TestMigration00006StrictProgressAndDownRollbackSafety(t *testing.T) {
 	assert.Equal(t, "pending", sjStatus)
 
 	// Re-upgrade back to v7!
-	_, err = prov.Up(ctx)
+	_, err = prov.UpTo(ctx, 7)
 	require.NoError(t, err)
 	ver, err = prov.GetDBVersion(ctx)
 	require.NoError(t, err)
@@ -431,4 +431,123 @@ func TestMigration00006StrictProgressAndDownRollbackSafety(t *testing.T) {
 	var workCount int
 	require.NoError(t, rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM works WHERE id = ?`, "wk_"+hDirtyB).Scan(&workCount))
 	assert.Equal(t, 1, workCount, "aborted 00006 Down must leave works table intact")
+}
+
+func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prov.db")
+
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)")
+	require.NoError(t, err)
+	prov, err := store.NewMigrationProvider(rawDB)
+	require.NoError(t, err)
+
+	_, err = prov.UpTo(ctx, 7)
+	require.NoError(t, err)
+
+	now := time.Now().UnixMilli()
+	_, err = rawDB.ExecContext(ctx, `INSERT INTO provider_state (provider, paused_until, updated_at) VALUES ('openlibrary', ?, ?)`, now+60_000, now)
+	require.NoError(t, err)
+
+	// Upgrade to v8 (00008_provider_configs.sql).
+	_, err = prov.Up(ctx)
+	require.NoError(t, err)
+	ver, err := prov.GetDBVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(8), ver)
+	require.NoError(t, rawDB.Close())
+
+	st, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+
+	ps, err := st.Q.GetProviderState(ctx, "openlibrary")
+	require.NoError(t, err)
+	assert.Nil(t, ps.Enabled)
+	assert.Nil(t, ps.Priority)
+	assert.Nil(t, ps.RateLimit)
+	assert.Equal(t, "{}", ps.SettingsJson)
+	assert.Equal(t, "", ps.LastError)
+	assert.Equal(t, now+60_000, ps.PausedUntil)
+
+	en := int64(1)
+	prio := int64(25)
+	rl := 3.5
+	require.NoError(t, st.WQ.UpsertProviderConfig(ctx, db.UpsertProviderConfigParams{
+		Provider:     "openlibrary",
+		Enabled:      &en,
+		Priority:     &prio,
+		RateLimit:    &rl,
+		SettingsJson: `{"contact":"ops@example.com"}`,
+		UpdatedAt:    now + 100,
+	}))
+	// SetProviderPausedUntil must NOT overwrite config columns.
+	require.NoError(t, st.WQ.SetProviderPausedUntil(ctx, db.SetProviderPausedUntilParams{
+		Provider:    "openlibrary",
+		PausedUntil: now + 120_000,
+		UpdatedAt:   now + 200,
+	}))
+	require.NoError(t, st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
+		Provider:  "openlibrary",
+		LastError: "HTTP 429",
+		UpdatedAt: now + 300,
+	}))
+	ps, err = st.Q.GetProviderState(ctx, "openlibrary")
+	require.NoError(t, err)
+	require.NotNil(t, ps.Enabled)
+	assert.Equal(t, int64(1), *ps.Enabled)
+	require.NotNil(t, ps.Priority)
+	assert.Equal(t, int64(25), *ps.Priority)
+	require.NotNil(t, ps.RateLimit)
+	assert.InDelta(t, 3.5, *ps.RateLimit, 1e-9)
+	assert.Equal(t, `{"contact":"ops@example.com"}`, ps.SettingsJson)
+	assert.Equal(t, "HTTP 429", ps.LastError)
+	assert.Equal(t, now+120_000, ps.PausedUntil)
+
+	// UpdateProviderPriority inserts or updates only priority.
+	p2 := int64(10)
+	require.NoError(t, st.WQ.UpdateProviderPriority(ctx, db.UpdateProviderPriorityParams{
+		Provider:  "googlebooks",
+		Priority:  &p2,
+		UpdatedAt: now + 400,
+	}))
+	all, err := st.Q.ListProviderStates(ctx)
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+	assert.Equal(t, "googlebooks", all[0].Provider)
+	assert.Equal(t, "openlibrary", all[1].Provider)
+
+	// ClearProviderPause clears paused_until and last_error while keeping config.
+	require.NoError(t, st.WQ.ClearProviderPause(ctx, db.ClearProviderPauseParams{
+		UpdatedAt: now + 500,
+		Provider:  "openlibrary",
+	}))
+	ps, err = st.Q.GetProviderState(ctx, "openlibrary")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), ps.PausedUntil)
+	assert.Equal(t, "", ps.LastError)
+	require.NotNil(t, ps.Enabled)
+	assert.Equal(t, int64(1), *ps.Enabled)
+	require.NoError(t, st.Close())
+
+	// DownTo(7) cleanly drops new columns while preserving legacy rows, and Up restores v8.
+	rawDB2, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)")
+	require.NoError(t, err)
+	defer rawDB2.Close()
+	prov2, err := store.NewMigrationProvider(rawDB2)
+	require.NoError(t, err)
+	_, err = prov2.DownTo(ctx, 7)
+	require.NoError(t, err)
+	ver, err = prov2.GetDBVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), ver)
+
+	var paused int64
+	require.NoError(t, rawDB2.QueryRowContext(ctx, `SELECT paused_until FROM provider_state WHERE provider = 'googlebooks'`).Scan(&paused))
+	assert.Equal(t, int64(0), paused)
+
+	_, err = prov2.Up(ctx)
+	require.NoError(t, err)
+	ver, err = prov2.GetDBVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(8), ver)
 }

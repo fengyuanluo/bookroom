@@ -140,10 +140,3 @@ SELECT * FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY
 
 -- name: UpdateScrapeJob :exec
 UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?;
-
--- name: GetProviderState :one
-SELECT * FROM provider_state WHERE provider = ?;
-
--- name: SetProviderPausedUntil :exec
-INSERT INTO provider_state (provider, paused_until, updated_at) VALUES (?, ?, ?)
-ON CONFLICT (provider) DO UPDATE SET paused_until = excluded.paused_until, updated_at = excluded.updated_at;
