@@ -223,7 +223,7 @@ func (s *Server) limitBody(c *gin.Context) {
 	if c.Request.Body != nil {
 		cp := canonicalPath(c)
 		limit := int64(32 << 20)
-		if strings.HasPrefix(cp, "/api/storage/objects/") || (c.Request.Method == http.MethodPost && cp == "/api/v1/books") {
+		if strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp) {
 			limit = s.Cfg.MaxUpload + 1<<20
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
@@ -231,8 +231,22 @@ func (s *Server) limitBody(c *gin.Context) {
 	c.Next()
 }
 
+func isBookUpload(method, cp string) bool {
+	return method == http.MethodPost && cp == "/api/v1/books"
+}
+
+func isPutBookCover(method, cp string) bool {
+	if method != http.MethodPut {
+		return false
+	}
+	if cp == "/api/v1/books/:hash/cover" {
+		return true
+	}
+	return strings.HasPrefix(cp, "/api/v1/books/") && strings.HasSuffix(cp, "/cover") && strings.Count(cp, "/") == 5
+}
+
 // validator checks native API requests against the spec (types, enums, lengths, patterns), so agents get
-// precise 400s. Multipart uploads are excluded: validation would buffer the whole file.
+// precise 400s. Multipart uploads and binary cover uploads are excluded: validation would buffer the whole body.
 func (s *Server) validator() gin.HandlerFunc {
 	v := ginmiddleware.OapiRequestValidatorWithOptions(s.spec, &ginmiddleware.Options{
 		SilenceServersWarning: true,
@@ -251,7 +265,7 @@ func (s *Server) validator() gin.HandlerFunc {
 	})
 	return func(c *gin.Context) {
 		cp := canonicalPath(c)
-		if !strings.HasPrefix(cp, "/api/v1/") || strings.HasPrefix(c.ContentType(), "multipart/") {
+		if !strings.HasPrefix(cp, "/api/v1/") || isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
 			return
 		}

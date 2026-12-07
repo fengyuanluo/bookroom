@@ -2,9 +2,11 @@ package library
 
 import (
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/hex"
 	"io"
 	"os"
+	"strings"
 )
 
 // PartialMD5 is the book identity KOReader (util.partialMD5), Readest (utils/md5.ts) and BookRoom share:
@@ -58,4 +60,16 @@ func IsHash(s string) bool {
 		}
 	}
 	return true
+}
+
+// IsWorkID reports whether s matches `^wk_[0-9a-f]{32}$`.
+func IsWorkID(s string) bool {
+	return len(s) == 35 && strings.HasPrefix(s, "wk_") && IsHash(s[3:])
+}
+
+// NewWorkID generates a fresh runtime work identifier (`wk_` + 32 lowercase random hex chars).
+func NewWorkID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return "wk_" + hex.EncodeToString(b[:])
 }

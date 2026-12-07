@@ -78,12 +78,17 @@ func (s *Store) Optimize(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) migrate(ctx context.Context) error {
+// NewMigrationProvider constructs the goose migration provider with all embedded SQL and Go migrations registered.
+func NewMigrationProvider(dbConn *sql.DB) (*goose.Provider, error) {
 	sub, err := fs.Sub(migrations, "migrations")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	p, err := goose.NewProvider(goose.DialectSQLite3, s.W, sub)
+	return goose.NewProvider(goose.DialectSQLite3, dbConn, sub, goose.WithGoMigrations(migration00007))
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	p, err := NewMigrationProvider(s.W)
 	if err != nil {
 		return fmt.Errorf("store: migrations: %w", err)
 	}

@@ -109,28 +109,13 @@ type KosyncProgress struct {
 
 type LibraryBook struct {
 	Hash             string
+	WorkID           string
 	Format           string
 	Size             int64
 	FileName         string
 	OriginalFilename string
 	FilenameMd5      string
-	Title            string
-	Authors          string
-	Series           string
-	SeriesIndex      *float64
-	Description      string
-	Publisher        string
-	Published        string
-	Language         string
-	Isbn             string
-	Tags             string
 	PageCount        *int64
-	WorkType         string
-	Webnovel         *string
-	CoverFile        string
-	CoverHash        string
-	LockedFields     string
-	MetadataSource   string
 	AddedBy          *string
 	CreatedAt        int64
 	UpdatedAt        int64
@@ -172,7 +157,7 @@ type ReplicaKey struct {
 }
 
 type ScrapeJob struct {
-	Hash      string
+	WorkID    string
 	Status    string
 	Attempts  int64
 	NextRunAt int64
@@ -211,6 +196,19 @@ type User struct {
 	UpdatedAt    int64
 }
 
+type UserWorkState struct {
+	UserID                 string
+	WorkID                 string
+	GroupName              string
+	GroupUpdatedAt         int64
+	ReadingStatus          string
+	ReadingStatusUpdatedAt int64
+	Progress               *string
+	ProgressBookHash       *string
+	LastReadAt             *int64
+	UpdatedAt              int64
+}
+
 type Vocabulary struct {
 	UserID      string
 	ID          string
@@ -224,4 +222,30 @@ type Vocabulary struct {
 	ModifiedAt  int64
 	DeletedAt   *int64
 	UpdatedAt   int64
+}
+
+type Work struct {
+	ID             string
+	PrimaryHash    string
+	PinnedHash     *string
+	Title          string
+	Authors        string
+	NormTitle      string
+	NormAuthor     string
+	Series         string
+	SeriesIndex    *float64
+	Description    string
+	Publisher      string
+	Published      string
+	Language       string
+	Isbn           string
+	Tags           string
+	WorkType       string
+	Webnovel       *string
+	CoverFile      string
+	CoverHash      string
+	LockedFields   string
+	MetadataSource string
+	CreatedAt      int64
+	UpdatedAt      int64
 }

@@ -1,5 +1,6 @@
-// Package library owns the shared book collection: ingesting files, their metadata, covers, and per-user
-// shelf/status state materialized into Readest `books` rows on demand (ADR 0014).
+// Package library owns the shared book collection: multi-format works, physical book files, covers,
+// conservative auto-grouping, and per-user shelf/status/progress state materialized into Readest `books`
+// rows on demand (ADR 0014, ADR 0018).
 package library
 
 import (
@@ -8,11 +9,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +35,7 @@ type Service struct {
 	maxUpload  int64
 	autoScrape bool
 
-	locks [1024]sync.Mutex // hash-sharded locks serializing concurrent ingests/edits of the same book
+	locks [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
 	OnScrapeQueued func()
@@ -61,12 +64,44 @@ func (s *Service) MaxUpload() int64 { return s.maxUpload }
 // AutoScrape reports whether background metadata scraping is enabled.
 func (s *Service) AutoScrape() bool { return s.autoScrape }
 
-func (s *Service) lock(hash string) func() {
+var errRetryLock = errors.New("library: retry lock")
+
+func (s *Service) lockIndex(key string) uint32 {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(hash))
-	mu := &s.locks[h.Sum32()%uint32(len(s.locks))]
+	_, _ = h.Write([]byte(key))
+	return h.Sum32() % uint32(len(s.locks))
+}
+
+func (s *Service) lock(key string) func() {
+	mu := &s.locks[s.lockIndex(key)]
 	mu.Lock()
 	return mu.Unlock
+}
+
+// lockMany acquires the hash-sharded mutexes for all non-empty keys in canonical ascending shard-index
+// order (deduplicating colliding shards) so multi-entity operations (DeleteWork, MergeWorks, MoveFile,
+// and work-scoped cover mutations) never deadlock or race on disk cleanup.
+func (s *Service) lockMany(keys ...string) func() {
+	idxs := make([]uint32, 0, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		idxs = append(idxs, s.lockIndex(k))
+	}
+	if len(idxs) == 0 {
+		return func() {}
+	}
+	slices.Sort(idxs)
+	idxs = slices.Compact(idxs)
+	for _, idx := range idxs {
+		s.locks[idx].Lock()
+	}
+	return func() {
+		for i := len(idxs) - 1; i >= 0; i-- {
+			s.locks[idxs[i]].Unlock()
+		}
+	}
 }
 
 // IngestOptions tunes one ingest.
@@ -74,15 +109,18 @@ type IngestOptions struct {
 	AddedBy    string // user id of the uploader; "" for server-side imports
 	Shelf      string // shelf to put the book on for AddedBy
 	ExpectHash string // when set, the file must hash to this value (Readest storage uploads)
+	// WorkID explicitly attaches a newly ingested file to an existing work (admin-only).
+	// Returns 404 when WorkID does not exist, and 409 when the file hash already belongs to another work.
+	WorkID string
 	// SkipProjection names a user whose Readest client pushes its own books row for this file, so the server
 	// must not race it with a projected row.
 	SkipProjection string
-	// SeedMetadata provides external metadata (e.g. from a search source). On a newly created book,
-	// non-empty fields take precedence over embedded/filename parsing; on an existing book, only empty
+	// SeedMetadata provides external metadata (e.g. from a search source). On a newly created work,
+	// non-empty fields take precedence over embedded/filename parsing; on an existing work, only empty
 	// unlocked fields are filled.
 	SeedMetadata *Metadata
 	// SeedCover and SeedCoverExt provide an external cover image used when the file has no embedded cover
-	// (or when filling an existing coverless book if cover is unlocked).
+	// (or when filling an existing coverless work if cover is unlocked).
 	SeedCover    []byte
 	SeedCoverExt string
 	// DeferScrapeWake skips waking the scrape worker at the end of ingest so callers attaching an
@@ -107,7 +145,8 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, op
 		return api.Book{}, false, err
 	}
 	defer os.Remove(tmp) // no-op after a successful rename into the library
-	return s.ingest(ctx, tmp, true, name, opts)
+	b, created, _, err := s.ingest(ctx, tmp, true, name, opts)
+	return b, created, err
 }
 
 // IngestSpooledFile ingests an already-spooled temporary file (taking ownership and deleting it if unused).
@@ -116,7 +155,8 @@ func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, o
 	if _, ok := FormatOf(name); !ok {
 		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
-	return s.ingest(ctx, tmpPath, true, name, opts)
+	b, created, _, err := s.ingest(ctx, tmpPath, true, name, opts)
+	return b, created, err
 }
 
 // Spool copies r into a temporary file, enforcing the upload limit.
@@ -142,180 +182,538 @@ func (s *Service) Spool(r io.Reader) (string, error) {
 // IngestFile imports a file that stays where it is: it is hard-linked into the library when possible and
 // copied otherwise.
 func (s *Service) IngestFile(ctx context.Context, path string, opts IngestOptions) (api.Book, bool, error) {
+	b, created, _, err := s.IngestFileDetailed(ctx, path, opts)
+	return b, created, err
+}
+
+// IngestFileDetailed imports path like IngestFile and additionally reports whether a brand-new work was created
+// (as opposed to attaching the new file to an existing work).
+func (s *Service) IngestFileDetailed(ctx context.Context, path string, opts IngestOptions) (book api.Book, createdFile bool, createdWork bool, err error) {
 	if _, ok := FormatOf(path); !ok {
-		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(path))
+		return api.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(path))
 	}
 	return s.ingest(ctx, path, false, filepath.Base(path), opts)
 }
 
-func (s *Service) ingest(ctx context.Context, src string, owned bool, name string, opts IngestOptions) (api.Book, bool, error) {
+func (s *Service) ingest(ctx context.Context, src string, owned bool, name string, opts IngestOptions) (api.Book, bool, bool, error) {
+	if opts.WorkID != "" && !IsWorkID(opts.WorkID) {
+		return api.Book{}, false, false, apperr.BadRequest("invalid workId")
+	}
 	format, ok := FormatOf(name)
 	if !ok {
-		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
+		return api.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
+	if opts.WorkID != "" {
+		hasW, err := s.HasWork(ctx, opts.WorkID)
+		if err != nil {
+			return api.Book{}, false, false, err
+		}
+		if !hasW {
+			return api.Book{}, false, false, apperr.NotFound("no such work")
+		}
+	}
+
 	hash, size, err := PartialMD5File(src)
 	if err != nil {
-		return api.Book{}, false, err
+		return api.Book{}, false, false, err
 	}
 	if size == 0 {
-		return api.Book{}, false, apperr.BadRequest("empty file")
+		return api.Book{}, false, false, apperr.BadRequest("empty file")
 	}
 	if opts.ExpectHash != "" && opts.ExpectHash != hash {
-		return api.Book{}, false, apperr.BadRequest("file content does not match bookHash")
+		return api.Book{}, false, false, apperr.BadRequest("file content does not match bookHash")
 	}
-	unlock := s.lock(hash)
-	defer unlock()
-
-	if existingLB, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
-		if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
-			return api.Book{}, false, err
+	if existingRow, err := s.st.Q.GetLibraryBookWithWork(ctx, hash); err == nil {
+		if opts.WorkID != "" && existingRow.LibraryBook.WorkID != opts.WorkID {
+			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
 		}
-		if opts.AddedBy != "" && opts.Shelf != "" && ReadestCanOpen(string(format)) {
-			now := time.Now().UnixMilli()
-			if err := s.st.Tx(ctx, func(q *db.Queries) error {
-				return ensureUserBookTx(ctx, q, &existingLB, opts.AddedBy, opts.Shelf, "", now)
-			}); err != nil {
-				return api.Book{}, false, err
-			}
-		}
-		b, err := s.Get(ctx, opts.AddedBy, hash)
-		return b, false, err
+		return s.completeExistingIngest(ctx, hash, opts)
 	} else if !store.IsNotFound(err) {
-		return api.Book{}, false, err
+		return api.Book{}, false, false, err
 	}
 
 	if err := ValidateBookFile(src, format); err != nil {
-		return api.Book{}, false, err
+		return api.Book{}, false, false, err
 	}
 
 	m := Parse(ctx, src, format, name)
 	now := time.Now().UnixMilli()
 	lb := db.LibraryBook{
-		Hash: hash, Format: string(format), Size: size, FileName: hash + "." + format.Ext(),
-		OriginalFilename: name, FilenameMd5: md5Hex(name), Title: m.Title, Authors: encodeList(m.Authors),
-		Series: m.Series, SeriesIndex: m.SeriesIndex, Description: m.Description, Publisher: m.Publisher,
-		Published: m.Published, Language: m.Language, Isbn: m.ISBN, Tags: encodeList(m.Tags),
-		WorkType: string(api.WorkTypeUnknown), LockedFields: "[]", CreatedAt: now, UpdatedAt: now,
-	}
-	applySeedToNewBook(&lb, opts.SeedMetadata)
-	if lb.Title == "" {
-		lb.Title = strings.TrimSuffix(name, filepath.Ext(name))
+		Hash:             hash,
+		Format:           string(format),
+		Size:             size,
+		FileName:         hash + "." + format.Ext(),
+		OriginalFilename: name,
+		FilenameMd5:      md5Hex(name),
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}
 	if m.PageCount != nil {
 		lb.PageCount = new(int64(*m.PageCount))
-	}
-	if lb.Isbn != "" && (lb.WorkType == "" || lb.WorkType == string(api.WorkTypeUnknown)) {
-		lb.WorkType = string(api.WorkTypePublished)
 	}
 	if opts.AddedBy != "" {
 		lb.AddedBy = new(opts.AddedBy)
 	}
 
-	dest := s.bookPath(&lb)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-		return api.Book{}, false, err
+	// Build candidate metadata for work creation / empty-unlocked-field fill.
+	candWork := db.Work{
+		Title:        m.Title,
+		Authors:      encodeList(m.Authors),
+		Series:       m.Series,
+		SeriesIndex:  m.SeriesIndex,
+		Description:  m.Description,
+		Publisher:    m.Publisher,
+		Published:    m.Published,
+		Language:     m.Language,
+		Isbn:         m.ISBN,
+		Tags:         encodeList(m.Tags),
+		WorkType:     string(api.WorkTypeUnknown),
+		LockedFields: "[]",
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
-	if err := placeFile(src, dest, owned); err != nil {
-		os.RemoveAll(filepath.Dir(dest))
-		return api.Book{}, false, err
+	applySeedToNewWork(&candWork, opts.SeedMetadata)
+	if candWork.Title == "" {
+		candWork.Title = strings.TrimSuffix(name, filepath.Ext(name))
 	}
+	if candWork.Isbn != "" && (candWork.WorkType == "" || candWork.WorkType == string(api.WorkTypeUnknown)) {
+		candWork.WorkType = string(api.WorkTypePublished)
+	}
+	refreshWorkNorms(&candWork)
+
 	coverData, coverExt := m.Cover, m.CoverExt
 	if len(coverData) == 0 || coverExt == "" {
 		coverData, coverExt = opts.SeedCover, opts.SeedCoverExt
 	}
-	if len(coverData) > 0 && coverExt != "" {
-		if err := s.writeCover(&lb, coverData, coverExt); err != nil {
-			os.RemoveAll(filepath.Dir(dest))
-			return api.Book{}, false, err
+
+	newWorkID := NewWorkID()
+	lockKeys := []string{hash, newWorkID, opts.WorkID}
+	lockKeys = append(lockKeys, s.precollectAutoGroupWorkIDs(ctx, &candWork)...)
+	lockedWorkIDs := make(map[string]bool, len(lockKeys))
+	for _, k := range lockKeys {
+		if IsWorkID(k) {
+			lockedWorkIDs[k] = true
 		}
 	}
 
-	err = s.st.Tx(ctx, func(q *db.Queries) error {
-		if err := q.InsertLibraryBook(ctx, insertParams(&lb)); err != nil {
-			return err
+	unlock := s.lockMany(lockKeys...)
+	unlocked := false
+	releaseLocks := func() {
+		if !unlocked {
+			unlocked = true
+			unlock()
 		}
-		if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection && ReadestCanOpen(lb.Format) {
-			if err := ensureUserBookTx(ctx, q, &lb, opts.AddedBy, opts.Shelf, "", now); err != nil {
+	}
+	defer releaseLocks()
+
+	// Re-check under the hash lock BEFORE touching disk so concurrent in-process uploads of the same hash
+	// never overwrite or delete an already-committed physical file.
+	if existingLB, err := s.st.WQ.GetLibraryBook(ctx, hash); err == nil {
+		releaseLocks()
+		if opts.WorkID != "" && existingLB.WorkID != opts.WorkID {
+			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
+		}
+		return s.completeExistingIngest(ctx, hash, opts)
+	} else if !store.IsNotFound(err) {
+		return api.Book{}, false, false, err
+	}
+
+	dest := s.bookPath(&lb)
+	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+		return api.Book{}, false, false, err
+	}
+	if err := placeFile(src, dest, owned); err != nil {
+		os.RemoveAll(filepath.Dir(dest))
+		return api.Book{}, false, false, err
+	}
+
+	var staged *stagedCover
+	var queuedScrape bool
+	var createdNewWork bool
+	var alreadyExisted bool
+
+	for {
+		var extraWorkID string
+		staged = nil
+		queuedScrape = false
+		createdNewWork = false
+		alreadyExisted = false
+
+		err = s.st.Tx(ctx, func(q *db.Queries) error {
+			// Re-check inside Tx to eliminate any TOCTOU on explicit WorkID or external-process concurrent insert.
+			if existingLB, err := q.GetLibraryBook(ctx, hash); err == nil {
+				alreadyExisted = true
+				if opts.WorkID != "" && existingLB.WorkID != opts.WorkID {
+					return apperr.Conflict("file already belongs to another work")
+				}
+				return nil
+			} else if !store.IsNotFound(err) {
+				return err
+			}
+
+			var targetWork *db.Work
+			var existingFiles []db.LibraryBook
+			if opts.WorkID != "" {
+				w, err := q.GetWork(ctx, opts.WorkID)
+				if store.IsNotFound(err) {
+					return apperr.NotFound("no such work")
+				}
+				if err != nil {
+					return err
+				}
+				files, err := q.ListLibraryBooksByWork(ctx, w.ID)
+				if err != nil {
+					return err
+				}
+				targetWork = &w
+				existingFiles = files
+			} else {
+				matchedW, matchedFiles, err := findAutoGroupWorkTx(ctx, q, ingestCandidate{
+					format:           lb.Format,
+					originalFilename: lb.OriginalFilename,
+					title:            candWork.Title,
+					normTitle:        candWork.NormTitle,
+					normAuthor:       candWork.NormAuthor,
+					series:           candWork.Series,
+					seriesIndex:      candWork.SeriesIndex,
+					isbn:             candWork.Isbn,
+					workType:         candWork.WorkType,
+				})
+				if err != nil {
+					return err
+				}
+				targetWork = matchedW
+				existingFiles = matchedFiles
+			}
+
+			if targetWork != nil && !lockedWorkIDs[targetWork.ID] {
+				extraWorkID = targetWork.ID
+				return errRetryLock
+			}
+
+			var allWorkFiles []db.LibraryBook
+			if targetWork == nil {
+				createdNewWork = true
+				w := candWork
+				w.ID = newWorkID
+				w.PrimaryHash = lb.Hash
+				w.PinnedHash = nil
+				if len(coverData) > 0 && coverExt != "" {
+					sc, err := s.stageCover(&w, coverData, coverExt)
+					if err != nil {
+						return err
+					}
+					staged = sc
+				}
+				if err := q.InsertWork(ctx, insertWorkParams(&w)); err != nil {
+					return err
+				}
+				lb.WorkID = w.ID
+				if err := q.InsertLibraryBook(ctx, insertBookParams(&lb)); err != nil {
+					return err
+				}
+				targetWork = &w
+				allWorkFiles = []db.LibraryBook{lb}
+				if s.autoScrape {
+					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: w.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
+						return err
+					}
+					queuedScrape = true
+				}
+			} else {
+				createdNewWork = false
+				lb.WorkID = targetWork.ID
+				if err := q.InsertLibraryBook(ctx, insertBookParams(&lb)); err != nil {
+					return err
+				}
+				allFiles := append(existingFiles, lb)
+				allWorkFiles = allFiles
+				newPrimary, validPin := PickBestWorkFile(allFiles, targetWork.PinnedHash)
+				primaryChanged := newPrimary != targetWork.PrimaryHash || !ptrStrEq(validPin, targetWork.PinnedHash)
+				targetWork.PrimaryHash = newPrimary
+				targetWork.PinnedHash = validPin
+
+				// Fill empty unlocked fields on targetWork from the newly attached file (and stageCover ONLY if adopted).
+				fillMeta := workToMetadata(&candWork, coverData, coverExt)
+				written := writable(targetWork, AllFields, applyFill)
+				extraWebnovel := fillMeta.Webnovel != nil && targetWork.Webnovel == nil &&
+					targetWork.WorkType == string(api.WorkTypeWebnovel)
+				metaChanged := len(written) > 0 || extraWebnovel
+				coverMode := int64(0)
+				if metaChanged {
+					for _, f := range written {
+						if f == api.MetadataFieldCover {
+							sc, err := s.stageCover(targetWork, fillMeta.Cover, fillMeta.CoverExt)
+							if err != nil {
+								return err
+							}
+							staged = sc
+							coverMode = 1
+							continue
+						}
+						set(targetWork, &fillMeta, f)
+					}
+					if extraWebnovel && targetWork.Webnovel == nil {
+						b, _ := json.Marshal(fillMeta.Webnovel)
+						targetWork.Webnovel = new(string(b))
+					}
+					if targetWork.Isbn != "" && (targetWork.WorkType == "" || targetWork.WorkType == string(api.WorkTypeUnknown)) {
+						targetWork.WorkType = string(api.WorkTypePublished)
+					}
+					refreshWorkNorms(targetWork)
+					targetWork.UpdatedAt = now
+					if err := q.UpdateWorkMetadata(ctx, updateWorkParams(targetWork)); err != nil {
+						return err
+					}
+				} else if primaryChanged {
+					if err := q.UpdateWorkPrimary(ctx, db.UpdateWorkPrimaryParams{
+						PrimaryHash: targetWork.PrimaryHash,
+						PinnedHash:  targetWork.PinnedHash,
+						UpdatedAt:   targetWork.UpdatedAt,
+						ID:          targetWork.ID,
+					}); err != nil {
+						return err
+					}
+				}
+				if metaChanged {
+					if err := propagateWork(ctx, q, targetWork, "", "", now, coverMode); err != nil {
+						return err
+					}
+				}
+				if s.autoScrape && hasEmptyUnlockedFields(targetWork) && metaChanged {
+					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: targetWork.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
+						return err
+					}
+					queuedScrape = true
+				}
+			}
+
+			if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection {
+				if err := ingestShelfProjectionTx(ctx, q, targetWork, &lb, allWorkFiles, opts.AddedBy, opts.Shelf, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errRetryLock) && extraWorkID != "" {
+			releaseLocks()
+			lockKeys = append(lockKeys, extraWorkID)
+			lockedWorkIDs[extraWorkID] = true
+			unlock = s.lockMany(lockKeys...)
+			unlocked = false
+			continue
+		}
+		break
+	}
+	if err != nil {
+		staged.abort()
+		if !alreadyExisted {
+			os.RemoveAll(filepath.Dir(dest))
+		}
+		return api.Book{}, false, false, err
+	}
+	if alreadyExisted {
+		releaseLocks()
+		return s.completeExistingIngest(ctx, hash, opts)
+	}
+	if err := staged.commit(); err != nil {
+		return api.Book{}, false, false, err
+	}
+	releaseLocks()
+	if queuedScrape && !opts.DeferScrapeWake {
+		s.WakeScrape()
+	}
+	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
+	return b, true, createdNewWork, err
+}
+
+func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.Work) []string {
+	var ids []string
+	if candWork.Isbn != "" && candWork.WorkType != string(api.WorkTypeWebnovel) {
+		if ws, err := s.st.Q.GetWorksByISBN(ctx, candWork.Isbn); err == nil {
+			for i := range ws {
+				ids = append(ids, ws[i].ID)
+			}
+		}
+	}
+	if candWork.NormTitle != "" && candWork.NormAuthor != "" {
+		if ws, err := s.st.Q.GetWorksByNormTitleAuthor(ctx, db.GetWorksByNormTitleAuthorParams{
+			NormTitle:  candWork.NormTitle,
+			NormAuthor: candWork.NormAuthor,
+		}); err == nil {
+			for i := range ws {
+				ids = append(ids, ws[i].ID)
+			}
+		}
+	}
+	return ids
+}
+
+func (s *Service) completeExistingIngest(ctx context.Context, hash string, opts IngestOptions) (api.Book, bool, bool, error) {
+	if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
+		return api.Book{}, false, false, err
+	}
+	if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection {
+		now := time.Now().UnixMilli()
+		if err := s.st.Tx(ctx, func(q *db.Queries) error {
+			latest, err := q.GetLibraryBookWithWork(ctx, hash)
+			if err != nil {
+				return err
+			}
+			allFiles, err := q.ListLibraryBooksByWork(ctx, latest.Work.ID)
+			if err != nil {
+				return err
+			}
+			return ingestShelfProjectionTx(ctx, q, &latest.Work, &latest.LibraryBook, allFiles, opts.AddedBy, opts.Shelf, now)
+		}); err != nil {
+			return api.Book{}, false, false, err
+		}
+	}
+	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
+	return b, false, false, err
+}
+
+// ingestShelfProjectionTx applies `opts.Shelf` during `IngestFile`/`IngestReader`.
+//   - When the user already has a live Readest `books` row on this work, it updates the existing live row(s)
+//     rather than materializing duplicate Readest shelf cards for secondary formats;
+//   - When `lb.Format` is `CBR` on a mixed work with a Readest-openable sibling file (e.g. PDF/EPUB), it
+//     materializes the best Readest-openable sibling onto the requested shelf (pure-CBR works stay unmaterialized).
+func ingestShelfProjectionTx(ctx context.Context, q *db.Queries, w *db.Work, lb *db.LibraryBook, allWorkFiles []db.LibraryBook, userID, shelf string, now int64) error {
+	wantShelf := NormalizeShelf(shelf)
+	if wantShelf == "" {
+		return nil
+	}
+	liveRows, err := q.LiveUserWorkFiles(ctx, db.LiveUserWorkFilesParams{
+		UserID:  userID,
+		WorkIds: []string{w.ID},
+	})
+	if err != nil {
+		return err
+	}
+	if len(liveRows) > 0 {
+		clock := maxGroupClock(now, liveRows)
+		for i := range liveRows {
+			b := &liveRows[i].Book
+			if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
+				GroupID:   new(GroupID(wantShelf)),
+				GroupName: new(wantShelf),
+				Clock:     &clock,
+				SyncedAt:  now,
+				UserID:    userID,
+				BookHash:  b.BookHash,
+			}); err != nil {
 				return err
 			}
 		}
-		if s.autoScrape {
-			return q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{Hash: hash, NextRunAt: now, UpdatedAt: now})
-		}
-		return nil
-	})
-	if err != nil {
-		os.RemoveAll(filepath.Dir(dest))
-		if lb.CoverFile != "" {
-			os.Remove(s.coverPath(&lb))
-		}
-		return api.Book{}, false, err
+		return SyncWorkStateTx(ctx, q, userID, w.ID, now)
 	}
-	if !opts.DeferScrapeWake {
-		s.WakeScrape()
+	targetLB := lb
+	if !ReadestCanOpen(lb.Format) {
+		targetLB = PickBestReadestFile(allWorkFiles, w.PinnedHash)
+		if targetLB == nil {
+			return nil
+		}
 	}
-	b, err := s.Get(ctx, opts.AddedBy, hash)
-	return b, true, err
+	var uwsPtr *db.UserWorkState
+	if uws, uerr := q.GetUserWorkState(ctx, db.GetUserWorkStateParams{UserID: userID, WorkID: w.ID}); uerr == nil {
+		uwsPtr = &uws
+	} else if !store.IsNotFound(uerr) {
+		return uerr
+	}
+	return materializeUserWorkBookTx(ctx, q, w, targetLB, liveRows, uwsPtr, userID, stateMutation{
+		shelfSet:     true,
+		wantShelf:    wantShelf,
+		convergeWork: true,
+	}, now)
 }
 
-// applySeedToNewBook overlays non-empty external metadata onto a newly ingested book so external
+func workToMetadata(w *db.Work, cover []byte, coverExt string) Metadata {
+	m := Metadata{
+		Title:       w.Title,
+		Authors:     decodeList(w.Authors),
+		Series:      w.Series,
+		SeriesIndex: w.SeriesIndex,
+		Description: w.Description,
+		Publisher:   w.Publisher,
+		Published:   w.Published,
+		Language:    w.Language,
+		ISBN:        w.Isbn,
+		Tags:        decodeList(w.Tags),
+		WorkType:    api.WorkType(w.WorkType),
+		Cover:       cover,
+		CoverExt:    coverExt,
+	}
+	if w.Webnovel != nil {
+		var wn api.WebnovelInfo
+		if json.Unmarshal([]byte(*w.Webnovel), &wn) == nil {
+			m.Webnovel = &wn
+		}
+	}
+	return m
+}
+
+// applySeedToNewWork overlays non-empty external metadata onto a newly constructed work so external
 // structured metadata (especially for TXT without embedded tags) is not overwritten by filename parsing.
-func applySeedToNewBook(lb *db.LibraryBook, seed *Metadata) {
+func applySeedToNewWork(w *db.Work, seed *Metadata) {
 	if seed == nil {
 		return
 	}
 	if t := strings.TrimSpace(seed.Title); t != "" {
-		lb.Title = t
+		w.Title = t
 	}
 	if authors := cleanList(seed.Authors); len(authors) > 0 {
-		lb.Authors = encodeList(authors)
+		w.Authors = encodeList(authors)
 	}
 	if ser := strings.TrimSpace(seed.Series); ser != "" {
-		lb.Series = ser
+		w.Series = ser
 	}
 	if seed.SeriesIndex != nil {
-		lb.SeriesIndex = seed.SeriesIndex
+		w.SeriesIndex = seed.SeriesIndex
 	}
 	if d := strings.TrimSpace(seed.Description); d != "" {
-		lb.Description = d
+		w.Description = d
 	}
 	if pub := strings.TrimSpace(seed.Publisher); pub != "" {
-		lb.Publisher = pub
+		w.Publisher = pub
 	}
 	if pubd := strings.TrimSpace(seed.Published); pubd != "" {
-		lb.Published = pubd
+		w.Published = pubd
 	}
 	if lang := strings.TrimSpace(seed.Language); lang != "" {
-		lb.Language = lang
+		w.Language = lang
 	}
 	if isbn, ok := NormalizeISBN(seed.ISBN); ok {
-		lb.Isbn = isbn
+		w.Isbn = isbn
 	}
 	if tags := cleanList(seed.Tags); len(tags) > 0 {
-		lb.Tags = encodeList(tags)
+		w.Tags = encodeList(tags)
 	}
 	if seed.WorkType != "" && seed.WorkType != api.WorkTypeUnknown {
-		lb.WorkType = string(seed.WorkType)
+		w.WorkType = string(seed.WorkType)
 	}
 	if seed.Webnovel != nil {
-		if lb.WorkType == "" || lb.WorkType == string(api.WorkTypeUnknown) {
-			lb.WorkType = string(api.WorkTypeWebnovel)
+		if w.WorkType == "" || w.WorkType == string(api.WorkTypeUnknown) {
+			w.WorkType = string(api.WorkTypeWebnovel)
 		}
-		if lb.WorkType == string(api.WorkTypeWebnovel) {
+		if w.WorkType == string(api.WorkTypeWebnovel) {
 			b, _ := json.Marshal(seed.Webnovel)
-			lb.Webnovel = new(string(b))
+			w.Webnovel = new(string(b))
 		}
 	}
 }
 
 // placeFile moves (owned) or links/copies src to dest.
+// Symbolic links are never hard-linked (os.Link on Linux links the symlink inode itself, leaving a broken
+// relative link inside library/<h[:2]>/<h>/); instead copyFile opens src and copies the target's real bytes.
 func placeFile(src, dest string, owned bool) error {
 	if owned {
 		if err := os.Rename(src, dest); err == nil {
 			return nil
 		}
-	} else if err := os.Link(src, dest); err == nil {
-		return nil
+	} else if fi, err := os.Lstat(src); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+		if err := os.Link(src, dest); err == nil {
+			return nil
+		}
 	}
 	return copyFile(src, dest)
 }
@@ -347,14 +745,22 @@ func copyFile(src, dest string) error {
 	return nil
 }
 
-func insertParams(lb *db.LibraryBook) db.InsertLibraryBookParams {
+func insertWorkParams(w *db.Work) db.InsertWorkParams {
+	return db.InsertWorkParams{
+		ID: w.ID, PrimaryHash: w.PrimaryHash, PinnedHash: w.PinnedHash, Title: w.Title, Authors: w.Authors,
+		NormTitle: w.NormTitle, NormAuthor: w.NormAuthor, Series: w.Series, SeriesIndex: w.SeriesIndex,
+		Description: w.Description, Publisher: w.Publisher, Published: w.Published, Language: w.Language,
+		Isbn: w.Isbn, Tags: w.Tags, WorkType: w.WorkType, Webnovel: w.Webnovel, CoverFile: w.CoverFile,
+		CoverHash: w.CoverHash, LockedFields: w.LockedFields, MetadataSource: w.MetadataSource,
+		CreatedAt: w.CreatedAt, UpdatedAt: w.UpdatedAt,
+	}
+}
+
+func insertBookParams(lb *db.LibraryBook) db.InsertLibraryBookParams {
 	return db.InsertLibraryBookParams{
-		Hash: lb.Hash, Format: lb.Format, Size: lb.Size, FileName: lb.FileName, OriginalFilename: lb.OriginalFilename,
-		FilenameMd5: lb.FilenameMd5, Title: lb.Title, Authors: lb.Authors, Series: lb.Series, SeriesIndex: lb.SeriesIndex,
-		Description: lb.Description, Publisher: lb.Publisher, Published: lb.Published, Language: lb.Language,
-		Isbn: lb.Isbn, Tags: lb.Tags, PageCount: lb.PageCount, WorkType: lb.WorkType, Webnovel: lb.Webnovel,
-		CoverFile: lb.CoverFile, CoverHash: lb.CoverHash, LockedFields: lb.LockedFields,
-		MetadataSource: lb.MetadataSource, AddedBy: lb.AddedBy, CreatedAt: lb.CreatedAt, UpdatedAt: lb.UpdatedAt,
+		Hash: lb.Hash, WorkID: lb.WorkID, Format: lb.Format, Size: lb.Size, FileName: lb.FileName,
+		OriginalFilename: lb.OriginalFilename, FilenameMd5: lb.FilenameMd5, PageCount: lb.PageCount,
+		AddedBy: lb.AddedBy, CreatedAt: lb.CreatedAt, UpdatedAt: lb.UpdatedAt,
 	}
 }
 
@@ -362,8 +768,14 @@ func (s *Service) bookPath(lb *db.LibraryBook) string {
 	return filepath.Join(s.libDir, lb.Hash[:2], lb.Hash, lb.FileName)
 }
 
-func (s *Service) coverPath(lb *db.LibraryBook) string {
-	return filepath.Join(s.coverDir, lb.Hash[:2], lb.CoverFile)
+// workCoverPath resolves a cover filename into its 256-way hex-sharded directory (`covers/<coverFile[:2]>/<coverFile>`).
+// Because stageCover strips the `wk_` prefix from work IDs (`<32hex>-<coverHash16>.<ext>`), both migrated
+// covers (`<bookHash>-<coverHash16>.<ext>`) and runtime covers shard uniformly across 256 directories.
+func (s *Service) workCoverPath(coverFile string) string {
+	if len(coverFile) < 2 {
+		return filepath.Join(s.coverDir, coverFile)
+	}
+	return filepath.Join(s.coverDir, coverFile[:2], coverFile)
 }
 
 type stagedCover struct {
@@ -387,14 +799,15 @@ func (c *stagedCover) abort() {
 	}
 }
 
-// stageCover atomically writes cover bytes to a content-addressed path before the DB transaction commits
-// and updates lb's cover fields; on Tx rollback abort removes only the newly created file, while on Tx
-// commit any superseded old cover file is cleaned up.
-func (s *Service) stageCover(lb *db.LibraryBook, data []byte, ext string) (*stagedCover, error) {
+// stageCover atomically writes cover bytes to a content-addressed path (`<workHex>-<coverHash16>.<ext>`)
+// inside the DB transaction and updates w's cover fields; on Tx rollback abort removes only the newly created
+// file, while on Tx commit any superseded old cover file is cleaned up.
+func (s *Service) stageCover(w *db.Work, data []byte, ext string) (*stagedCover, error) {
 	sum := sha256.Sum256(data)
 	coverHash := hex.EncodeToString(sum[:8])
-	name := lb.Hash + "-" + coverHash + "." + ext
-	p := filepath.Join(s.coverDir, lb.Hash[:2], name)
+	workHex := strings.TrimPrefix(w.ID, "wk_")
+	name := workHex + "-" + coverHash + "." + ext
+	p := s.workCoverPath(name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return nil, err
 	}
@@ -408,27 +821,18 @@ func (s *Service) stageCover(lb *db.LibraryBook, data []byte, ext string) (*stag
 		return nil, err
 	}
 	oldPath := ""
-	if lb.CoverFile != "" && lb.CoverFile != name {
-		oldPath = s.coverPath(lb)
+	if w.CoverFile != "" && w.CoverFile != name {
+		oldPath = s.workCoverPath(w.CoverFile)
 	}
 	created := ""
-	if lb.CoverFile != name {
+	if w.CoverFile != name {
 		created = p
 	}
-	lb.CoverFile, lb.CoverHash = name, coverHash
+	w.CoverFile, w.CoverHash = name, coverHash
 	return &stagedCover{created: created, old: oldPath}, nil
 }
 
-// writeCover stores cover bytes immediately (used during fresh ingest before the row exists) and updates lb's cover fields.
-func (s *Service) writeCover(lb *db.LibraryBook, data []byte, ext string) error {
-	st, err := s.stageCover(lb, data, ext)
-	if err != nil {
-		return err
-	}
-	return st.commit()
-}
-
-// File locates a book file for download.
+// File locates a book file or cover for download.
 type File struct {
 	Path     string
 	Name     string // download file name
@@ -437,7 +841,7 @@ type File struct {
 	Modified time.Time
 }
 
-// BookFile returns the stored file of a book.
+// BookFile returns the stored physical file of a book hash.
 func (s *Service) BookFile(ctx context.Context, hash string) (File, error) {
 	lb, err := s.row(ctx, hash)
 	if err != nil {
@@ -447,8 +851,13 @@ func (s *Service) BookFile(ctx context.Context, hash string) (File, error) {
 	if name == "" {
 		name = lb.FileName
 	}
-	return File{Path: s.bookPath(&lb), Name: name, MIME: Format(lb.Format).MIME(), Size: lb.Size,
-		Modified: time.UnixMilli(lb.CreatedAt)}, nil
+	return File{
+		Path:     s.bookPath(&lb),
+		Name:     name,
+		MIME:     Format(lb.Format).MIME(),
+		Size:     lb.Size,
+		Modified: time.UnixMilli(lb.CreatedAt),
+	}, nil
 }
 
 // coverMIME maps a cover file name to its image MIME type.
@@ -467,17 +876,26 @@ func coverMIME(coverFile string) string {
 	return "image/jpeg"
 }
 
-// CoverFile returns the stored cover of a book.
+// CoverFile returns the stored cover of the work owning hash.
 func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, error) {
-	lb, err := s.row(ctx, hash)
+	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
+	if store.IsNotFound(err) {
+		return File{}, "", apperr.NotFound("no such book")
+	}
 	if err != nil {
 		return File{}, "", err
 	}
-	if lb.CoverFile == "" {
+	w := row.Work
+	if w.CoverFile == "" {
 		return File{}, "", apperr.NotFound("book has no cover")
 	}
-	ext := strings.TrimPrefix(filepath.Ext(lb.CoverFile), ".")
-	return File{Path: s.coverPath(&lb), Name: "cover." + ext, MIME: coverMIME(lb.CoverFile), Modified: time.UnixMilli(lb.UpdatedAt)}, lb.CoverHash, nil
+	ext := strings.TrimPrefix(filepath.Ext(w.CoverFile), ".")
+	return File{
+		Path:     s.workCoverPath(w.CoverFile),
+		Name:     "cover." + ext,
+		MIME:     coverMIME(w.CoverFile),
+		Modified: time.UnixMilli(w.UpdatedAt),
+	}, w.CoverHash, nil
 }
 
 // CoverMIMEs resolves cover image MIME types for a batch of book hashes (used by OPDS feeds).
@@ -485,13 +903,13 @@ func (s *Service) CoverMIMEs(ctx context.Context, hashes []string) (map[string]s
 	out := make(map[string]string, len(hashes))
 	const batch = 500
 	for start := 0; start < len(hashes); start += batch {
-		rows, err := s.st.Q.GetLibraryBooksByHashes(ctx, hashes[start:min(start+batch, len(hashes))])
+		rows, err := s.st.Q.GetLibraryBooksWithWorkByHashes(ctx, hashes[start:min(start+batch, len(hashes))])
 		if err != nil {
 			return nil, err
 		}
-		for _, lb := range rows {
-			if lb.CoverFile != "" {
-				out[lb.Hash] = coverMIME(lb.CoverFile)
+		for _, r := range rows {
+			if r.Work.CoverFile != "" {
+				out[r.LibraryBook.Hash] = coverMIME(r.Work.CoverFile)
 			}
 		}
 	}
@@ -507,6 +925,27 @@ func (s *Service) HasBook(ctx context.Context, hash string) (bool, error) {
 	return err == nil, err
 }
 
+// HasWork reports whether workID exists in works.
+func (s *Service) HasWork(ctx context.Context, workID string) (bool, error) {
+	if !IsWorkID(workID) {
+		return false, nil
+	}
+	_, err := s.st.Q.GetWork(ctx, workID)
+	if store.IsNotFound(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// WorkIDForHash returns the workID owning hash, or 404 NotFound when hash is not in the library.
+func (s *Service) WorkIDForHash(ctx context.Context, hash string) (string, error) {
+	lb, err := s.row(ctx, hash)
+	if err != nil {
+		return "", err
+	}
+	return lb.WorkID, nil
+}
+
 func (s *Service) row(ctx context.Context, hash string) (db.LibraryBook, error) {
 	lb, err := s.st.Q.GetLibraryBook(ctx, hash)
 	if store.IsNotFound(err) {
@@ -515,101 +954,536 @@ func (s *Service) row(ctx context.Context, hash string) (db.LibraryBook, error) 
 	return lb, err
 }
 
-// Delete removes a book from the library and tombstones it in every user's Readest library.
+// Delete removes a single physical file (`hash`) from the library:
+//   - If sibling files remain in its work, the work's primary_hash is recomputed (clearing pinned_hash if it
+//     pointed to `hash`), users whose only live Readest `books` row was `hash` have their shelf/status
+//     materialized onto the surviving representative file, `kosync_links` for `hash` are deleted, `books` rows
+//     for `hash` are tombstoned, and `SyncWorkStateTx` converges every affected user's work state;
+//   - If `hash` was the last file of its work, the work row (and cover) are also removed;
+//   - All disk deletions execute strictly AFTER the DB transaction commits.
 func (s *Service) Delete(ctx context.Context, hash string) error {
-	unlock := s.lock(hash)
-	defer unlock()
-	lb, err := s.row(ctx, hash)
-	if err != nil {
-		return err
-	}
-	err = s.st.Tx(ctx, func(q *db.Queries) error {
-		if _, err := q.DeleteLibraryBook(ctx, hash); err != nil {
+	for {
+		var preWorkID string
+		if lb0, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
+			preWorkID = lb0.WorkID
+		} else if !store.IsNotFound(err) {
 			return err
 		}
-		return q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: new(time.Now().UnixMilli()), BookHash: hash})
-	})
-	if err != nil {
-		return err
+
+		unlock := s.lockMany(hash, preWorkID)
+		var removedBook db.LibraryBook
+		var coverToRemove string
+
+		err := s.st.Tx(ctx, func(q *db.Queries) error {
+			pair, err := q.GetLibraryBookWithWork(ctx, hash)
+			if store.IsNotFound(err) {
+				return apperr.NotFound("no such book")
+			}
+			if err != nil {
+				return err
+			}
+			if pair.Work.ID != preWorkID {
+				return errRetryLock
+			}
+			lb, w := pair.LibraryBook, pair.Work
+			removedBook = lb
+			now := time.Now().UnixMilli()
+
+			allFiles, err := q.ListLibraryBooksByWork(ctx, w.ID)
+			if err != nil {
+				return err
+			}
+			surviving := make([]db.LibraryBook, 0, len(allFiles))
+			for i := range allFiles {
+				if allFiles[i].Hash != hash {
+					surviving = append(surviving, allFiles[i])
+				}
+			}
+
+			if len(surviving) > 0 {
+				affectedUsers, err := collectWorkAffectedUsersTx(ctx, q, w.ID)
+				if err != nil {
+					return err
+				}
+				if w.PinnedHash != nil && *w.PinnedHash == hash {
+					w.PinnedHash = nil
+				}
+				w.PrimaryHash, w.PinnedHash = PickBestWorkFile(surviving, w.PinnedHash)
+				if err := q.UpdateWorkPrimary(ctx, db.UpdateWorkPrimaryParams{
+					PrimaryHash: w.PrimaryHash,
+					PinnedHash:  w.PinnedHash,
+					UpdatedAt:   now,
+					ID:          w.ID,
+				}); err != nil {
+					return err
+				}
+				if err := preserveOrphanedWorkShelvesTx(ctx, q, &w, surviving, hash, now); err != nil {
+					return err
+				}
+				if err := q.DeleteKosyncLinksByBookHash(ctx, hash); err != nil {
+					return err
+				}
+				if err := q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: &now, BookHash: hash}); err != nil {
+					return err
+				}
+				if _, err := q.DeleteLibraryBook(ctx, hash); err != nil {
+					return err
+				}
+				for _, uid := range affectedUsers {
+					if err := SyncWorkStateTx(ctx, q, uid, w.ID, now); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			if w.CoverFile != "" {
+				coverToRemove = s.workCoverPath(w.CoverFile)
+			}
+			if err := q.DeleteKosyncLinksByBookHash(ctx, hash); err != nil {
+				return err
+			}
+			if err := q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: &now, BookHash: hash}); err != nil {
+				return err
+			}
+			if _, err := q.DeleteLibraryBook(ctx, hash); err != nil {
+				return err
+			}
+			_, err = q.DeleteWork(ctx, w.ID)
+			return err
+		})
+		if errors.Is(err, errRetryLock) {
+			unlock()
+			continue
+		}
+		if err != nil {
+			unlock()
+			return err
+		}
+		os.RemoveAll(filepath.Dir(s.bookPath(&removedBook)))
+		if coverToRemove != "" {
+			os.Remove(coverToRemove)
+		}
+		unlock()
+		return nil
 	}
-	os.RemoveAll(filepath.Dir(s.bookPath(&lb)))
-	if lb.CoverFile != "" {
-		os.Remove(s.coverPath(&lb))
-	}
-	return nil
 }
 
-// SetCoverIfMissing adopts a cover image (e.g. the one a Readest client rendered for a PDF) when the book
-// has none. It reports whether the cover was taken.
-func (s *Service) SetCoverIfMissing(ctx context.Context, hash string, data []byte) (bool, error) {
-	ext := SniffImage(data)
-	if ext == "" || len(data) > maxCoverBytes {
-		return false, nil
+// DeleteWork deletes an entire work, all of its physical files and cover, clears `kosync_links`, and
+// tombstones all Readest `books` rows of its files. Locks `workID` + every member file `hash` in canonical
+// shard order across the transaction and disk removal, retrying if a file was concurrently attached.
+func (s *Service) DeleteWork(ctx context.Context, workID string) error {
+	if !IsWorkID(workID) {
+		return apperr.NotFound("no such work")
 	}
-	unlock := s.lock(hash)
-	defer unlock()
-	written, err := s.saveMetadata(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []api.MetadataField{api.MetadataFieldCover}, applyFillIfEmpty, "")
+	for {
+		preFiles, err := s.st.Q.ListLibraryBooksByWork(ctx, workID)
+		if err != nil {
+			return err
+		}
+		keys := make([]string, 0, 1+len(preFiles))
+		keys = append(keys, workID)
+		lockedHashes := make(map[string]bool, len(preFiles))
+		for i := range preFiles {
+			keys = append(keys, preFiles[i].Hash)
+			lockedHashes[preFiles[i].Hash] = true
+		}
+
+		unlock := s.lockMany(keys...)
+		var filesToRemove []db.LibraryBook
+		var coverToRemove string
+
+		err = s.st.Tx(ctx, func(q *db.Queries) error {
+			w, err := q.GetWork(ctx, workID)
+			if store.IsNotFound(err) {
+				return apperr.NotFound("no such work")
+			}
+			if err != nil {
+				return err
+			}
+			files, err := q.ListLibraryBooksByWork(ctx, workID)
+			if err != nil {
+				return err
+			}
+			for i := range files {
+				if !lockedHashes[files[i].Hash] {
+					return errRetryLock
+				}
+			}
+			filesToRemove = files
+			if w.CoverFile != "" {
+				coverToRemove = s.workCoverPath(w.CoverFile)
+			}
+			now := time.Now().UnixMilli()
+			if len(files) > 0 {
+				if err := q.DeleteKosyncLinksByWork(ctx, workID); err != nil {
+					return err
+				}
+				if err := q.TombstoneWorkBooks(ctx, db.TombstoneWorkBooksParams{Now: &now, WorkID: workID}); err != nil {
+					return err
+				}
+				if _, err := q.DeleteLibraryBooksByWork(ctx, workID); err != nil {
+					return err
+				}
+			}
+			_, err = q.DeleteWork(ctx, workID)
+			return err
+		})
+		if errors.Is(err, errRetryLock) {
+			unlock()
+			continue
+		}
+		if err != nil {
+			unlock()
+			return err
+		}
+		for i := range filesToRemove {
+			os.RemoveAll(filepath.Dir(s.bookPath(&filesToRemove[i])))
+		}
+		if coverToRemove != "" {
+			os.Remove(coverToRemove)
+		}
+		unlock()
+		return nil
+	}
+}
+
+// SetWorkPrimaryFile pins or unpins (when pinnedHash == nil or empty) the primary file of workID,
+// returning the updated work view (projected with its representative primary file).
+func (s *Service) SetWorkPrimaryFile(ctx context.Context, userID, workID string, pinnedHash *string) (api.Book, error) {
+	if !IsWorkID(workID) {
+		return api.Book{}, apperr.NotFound("no such work")
+	}
+	wantPin := ""
+	if pinnedHash != nil {
+		wantPin = strings.TrimSpace(*pinnedHash)
+		if wantPin != "" && !IsHash(wantPin) {
+			return api.Book{}, apperr.BadRequest("invalid file hash")
+		}
+	}
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		w, err := q.GetWork(ctx, workID)
+		if store.IsNotFound(err) {
+			return apperr.NotFound("no such work")
+		}
+		if err != nil {
+			return err
+		}
+		files, err := q.ListLibraryBooksByWork(ctx, workID)
+		if err != nil {
+			return err
+		}
+		var pinPtr *string
+		if wantPin != "" {
+			belongs := false
+			for i := range files {
+				if files[i].Hash == wantPin {
+					belongs = true
+					break
+				}
+			}
+			if !belongs {
+				return apperr.NotFound("file does not belong to this work")
+			}
+			pinPtr = &wantPin
+		}
+		primary, validPin := PickBestWorkFile(files, pinPtr)
+		now := time.Now().UnixMilli()
+		return q.UpdateWorkPrimary(ctx, db.UpdateWorkPrimaryParams{
+			PrimaryHash: primary,
+			PinnedHash:  validPin,
+			UpdatedAt:   now,
+			ID:          w.ID,
+		})
+	})
 	if err != nil {
-		return false, err
+		return api.Book{}, err
 	}
-	return len(written) > 0, nil
+	return s.GetWork(ctx, userID, workID)
+}
+
+// MoveFile splits hash into a fresh independent work (when targetWorkID == nil or empty) or moves hash into
+// targetWorkID ([R1-7], Red-Team #7). Returns the updated single-file Book view (`resp.Hash == hash`).
+func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkID *string) (api.Book, error) {
+	destID := ""
+	if targetWorkID != nil {
+		destID = strings.TrimSpace(*targetWorkID)
+		if destID != "" && !IsWorkID(destID) {
+			return api.Book{}, apperr.BadRequest("invalid targetWorkId")
+		}
+	}
+
+	pair0, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
+	if store.IsNotFound(err) {
+		return api.Book{}, apperr.NotFound("no such book")
+	}
+	if err != nil {
+		return api.Book{}, err
+	}
+	if destID != "" && destID == pair0.Work.ID {
+		return s.GetByHash(ctx, userID, hash)
+	}
+
+	// When splitting into a new work, re-parse embedded metadata & cover outside the write transaction.
+	var reparsed Metadata
+	newWorkID := ""
+	if destID == "" {
+		reparsed = Parse(ctx, s.bookPath(&pair0.LibraryBook), Format(pair0.LibraryBook.Format), pair0.LibraryBook.OriginalFilename)
+		newWorkID = NewWorkID()
+	}
+
+	for {
+		var preWorkAID string
+		if lbCur, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
+			preWorkAID = lbCur.WorkID
+		} else if store.IsNotFound(err) {
+			return api.Book{}, apperr.NotFound("no such book")
+		} else if err != nil {
+			return api.Book{}, err
+		}
+		if destID != "" && destID == preWorkAID {
+			return s.GetByHash(ctx, userID, hash)
+		}
+
+		unlock := s.lockMany(hash, preWorkAID, destID, newWorkID)
+		var staged *stagedCover
+		var oldWorkACover string
+		var queuedScrape bool
+
+		err = s.st.Tx(ctx, func(q *db.Queries) error {
+			pair, err := q.GetLibraryBookWithWork(ctx, hash)
+			if store.IsNotFound(err) {
+				return apperr.NotFound("no such book")
+			}
+			if err != nil {
+				return err
+			}
+			if pair.Work.ID != preWorkAID {
+				return errRetryLock
+			}
+			lb, workA := pair.LibraryBook, pair.Work
+			if destID != "" && destID == workA.ID {
+				return nil
+			}
+
+			filesA, err := q.ListLibraryBooksByWork(ctx, workA.ID)
+			if err != nil {
+				return err
+			}
+			survivingA := make([]db.LibraryBook, 0, len(filesA))
+			for i := range filesA {
+				if filesA[i].Hash != hash {
+					survivingA = append(survivingA, filesA[i])
+				}
+			}
+
+			if destID == "" && len(survivingA) == 0 {
+				return apperr.Conflict("cannot split the only file of a work")
+			}
+
+			var workB db.Work
+			if destID != "" {
+				workB, err = q.GetWork(ctx, destID)
+				if store.IsNotFound(err) {
+					return apperr.NotFound("no such target work")
+				}
+				if err != nil {
+					return err
+				}
+			}
+
+			now := time.Now().UnixMilli()
+			affectedUsers, err := collectWorkAffectedUsersTx(ctx, q, workA.ID, destID)
+			if err != nil {
+				return err
+			}
+
+			// Step A: Protect workA shelves & recompute workA primary_hash when files survive in workA.
+			if len(survivingA) > 0 {
+				if err := preserveOrphanedWorkShelvesTx(ctx, q, &workA, survivingA, hash, now); err != nil {
+					return err
+				}
+				if workA.PinnedHash != nil && *workA.PinnedHash == hash {
+					workA.PinnedHash = nil
+				}
+				workA.PrimaryHash, workA.PinnedHash = PickBestWorkFile(survivingA, workA.PinnedHash)
+				if err := q.UpdateWorkPrimary(ctx, db.UpdateWorkPrimaryParams{
+					PrimaryHash: workA.PrimaryHash,
+					PinnedHash:  workA.PinnedHash,
+					UpdatedAt:   now,
+					ID:          workA.ID,
+				}); err != nil {
+					return err
+				}
+			}
+
+			// Step B1: Split into a fresh independent workC.
+			if destID == "" {
+				title := strings.TrimSpace(reparsed.Title)
+				if title == "" {
+					title = workA.Title
+				}
+				if title == "" {
+					title = filenameStem(lb.OriginalFilename)
+				}
+				workC := db.Work{
+					ID:           newWorkID,
+					PrimaryHash:  lb.Hash,
+					PinnedHash:   nil,
+					Title:        title,
+					Authors:      encodeList(reparsed.Authors),
+					Series:       reparsed.Series,
+					SeriesIndex:  reparsed.SeriesIndex,
+					Description:  reparsed.Description,
+					Publisher:    reparsed.Publisher,
+					Published:    reparsed.Published,
+					Language:     reparsed.Language,
+					Isbn:         reparsed.ISBN,
+					Tags:         encodeList(reparsed.Tags),
+					WorkType:     string(api.WorkTypeUnknown),
+					LockedFields: "[]",
+					CreatedAt:    now,
+					UpdatedAt:    now,
+				}
+				if workC.Isbn != "" {
+					workC.WorkType = string(api.WorkTypePublished)
+				}
+				refreshWorkNorms(&workC)
+				if len(reparsed.Cover) > 0 && reparsed.CoverExt != "" {
+					sc, err := s.stageCover(&workC, reparsed.Cover, reparsed.CoverExt)
+					if err != nil {
+						return err
+					}
+					staged = sc
+				}
+				if err := q.InsertWork(ctx, insertWorkParams(&workC)); err != nil {
+					return err
+				}
+				if err := q.MoveLibraryBookWork(ctx, db.MoveLibraryBookWorkParams{
+					WorkID:    workC.ID,
+					UpdatedAt: now,
+					Hash:      lb.Hash,
+				}); err != nil {
+					return err
+				}
+				coverMode := int64(-1)
+				if workC.CoverHash != "" {
+					coverMode = 1
+				}
+				if err := propagateWork(ctx, q, &workC, "", "", now, coverMode); err != nil {
+					return err
+				}
+				if s.autoScrape {
+					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+						WorkID:    workC.ID,
+						NextRunAt: now,
+						UpdatedAt: now,
+					}); err != nil {
+						return err
+					}
+					queuedScrape = true
+				}
+				for _, uid := range affectedUsers {
+					if err := SyncWorkStatesTx(ctx, q, uid, []string{workA.ID, workC.ID}, now); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			// Step B2: Move into existing workB.
+			if err := q.MoveLibraryBookWork(ctx, db.MoveLibraryBookWorkParams{
+				WorkID:    workB.ID,
+				UpdatedAt: now,
+				Hash:      lb.Hash,
+			}); err != nil {
+				return err
+			}
+			filesB, err := q.ListLibraryBooksByWork(ctx, workB.ID)
+			if err != nil {
+				return err
+			}
+			workB.PrimaryHash, workB.PinnedHash = PickBestWorkFile(filesB, workB.PinnedHash)
+			workB.UpdatedAt = now
+			if len(survivingA) == 0 {
+				// Sole file moved out of workA: complement empty unlocked fields of workB from workA before deleting workA.
+				adoptedCover := mergeWorkFieldsFromSource(&workB, &workA)
+				if workA.CoverFile != "" && !adoptedCover && workA.CoverFile != workB.CoverFile {
+					oldWorkACover = s.workCoverPath(workA.CoverFile)
+				}
+				if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&workB)); err != nil {
+					return err
+				}
+				if _, err := q.DeleteWork(ctx, workA.ID); err != nil {
+					return err
+				}
+			} else {
+				if err := q.UpdateWorkPrimary(ctx, db.UpdateWorkPrimaryParams{
+					PrimaryHash: workB.PrimaryHash,
+					PinnedHash:  workB.PinnedHash,
+					UpdatedAt:   now,
+					ID:          workB.ID,
+				}); err != nil {
+					return err
+				}
+			}
+			coverMode := int64(-1)
+			if workB.CoverHash != "" {
+				coverMode = 1
+			}
+			if err := propagateWork(ctx, q, &workB, "", "", now, coverMode); err != nil {
+				return err
+			}
+			if s.autoScrape && hasEmptyUnlockedFields(&workB) {
+				if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+					WorkID:    workB.ID,
+					NextRunAt: now,
+					UpdatedAt: now,
+				}); err != nil {
+					return err
+				}
+				queuedScrape = true
+			}
+			syncTargets := []string{workB.ID}
+			if len(survivingA) > 0 {
+				syncTargets = append(syncTargets, workA.ID)
+			}
+			for _, uid := range affectedUsers {
+				if err := SyncWorkStatesTx(ctx, q, uid, syncTargets, now); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errRetryLock) {
+			staged.abort()
+			unlock()
+			continue
+		}
+		if err != nil {
+			staged.abort()
+			unlock()
+			return api.Book{}, err
+		}
+		if err := staged.commit(); err != nil {
+			unlock()
+			return api.Book{}, err
+		}
+		if oldWorkACover != "" {
+			os.Remove(oldWorkACover)
+		}
+		unlock()
+		if queuedScrape {
+			s.WakeScrape()
+		}
+		return s.GetByHash(ctx, userID, hash)
+	}
 }
 
 // ReadestCanOpen reports whether Readest reads the format. CBR is the only library format it cannot open
-// (no RAR support in foliate-js), so CBR books stay out of Readest libraries and have no per-user state;
+// (no RAR support in foliate-js), so CBR books stay out of Readest libraries and have no per-user `books` row;
 // KOReader and other OPDS readers get them from the catalog (docs/adr/0012-cbr-outside-readest.md).
 func ReadestCanOpen(format string) bool { return format != string(CBR) }
-
-// BookRow builds the authoritative Readest `books` row for a library book materialized into a user's
-// personal shelves or reading list (ADR 0014): marked uploaded so Readest offers on-demand download, with
-// library metadata and cover clocks aligned to library_books.updated_at.
-func BookRow(lb *db.LibraryBook, userID string, now int64) db.Book {
-	b := db.Book{
-		UserID: userID, BookHash: lb.Hash, Format: lb.Format, Title: lb.Title,
-		OriginalFilename: new(lb.OriginalFilename), Author: strings.Join(decodeList(lb.Authors), ", "),
-		Tags: new(lb.Tags), PageCount: lb.PageCount, Metadata: new(readestMetadata(lb)),
-		MetadataUpdatedAt: new(lb.UpdatedAt), CreatedAt: new(lb.CreatedAt), UpdatedAt: new(lb.CreatedAt),
-		UploadedAt: new(lb.CreatedAt), SyncedAt: now,
-	}
-	if lb.CoverHash != "" {
-		b.CoverHash, b.CoverUpdatedAt = new(lb.CoverHash), new(lb.UpdatedAt)
-	}
-	return b
-}
-
-// projection is the InsertBookIfAbsentParams form of BookRow.
-func projection(lb *db.LibraryBook, now int64) db.InsertBookIfAbsentParams {
-	b := BookRow(lb, "", now)
-	return db.InsertBookIfAbsentParams{
-		BookHash: b.BookHash, Format: b.Format, Title: b.Title, OriginalFilename: b.OriginalFilename,
-		Author: b.Author, Tags: b.Tags, CoverHash: b.CoverHash, CoverUpdatedAt: b.CoverUpdatedAt,
-		PageCount: b.PageCount, Metadata: b.Metadata, MetadataUpdatedAt: b.MetadataUpdatedAt,
-		CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
-	}
-}
-
-// readestMetadata renders the library fields as Readest's BookMetadata JSON.
-func readestMetadata(lb *db.LibraryBook) string {
-	m := map[string]any{"title": lb.Title, "author": strings.Join(decodeList(lb.Authors), ", "), "language": lb.Language}
-	put := func(k, v string) {
-		if v != "" {
-			m[k] = v
-		}
-	}
-	put("publisher", lb.Publisher)
-	put("published", lb.Published)
-	put("description", lb.Description)
-	put("isbn", lb.Isbn)
-	put("identifier", lb.Isbn)
-	put("series", lb.Series)
-	if lb.SeriesIndex != nil && lb.Series != "" {
-		m["seriesIndex"] = *lb.SeriesIndex
-	}
-	if tags := decodeList(lb.Tags); len(tags) > 0 {
-		m["subject"] = tags
-	}
-	return marshalJSON(m)
-}
 
 func marshalJSON(v any) string {
 	var sb strings.Builder

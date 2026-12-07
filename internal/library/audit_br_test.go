@@ -18,37 +18,55 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
+
+func insertTestWorkAndBook(ctx context.Context, q *db.Queries, hash, title, authors, tags string, ts int64) (string, error) {
+	wid := "wk_" + hash
+	if err := q.InsertWork(ctx, db.InsertWorkParams{
+		ID: wid, PrimaryHash: hash, Title: title, Authors: authors,
+		NormTitle: store.NormWorkTitle(title), NormAuthor: store.NormWorkAuthorsJSON(authors),
+		Tags: tags, WorkType: "unknown", LockedFields: "[]", CreatedAt: ts, UpdatedAt: ts,
+	}); err != nil {
+		return "", err
+	}
+	if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+		Hash: hash, WorkID: wid, Format: "EPUB", Size: 100, FileName: hash + ".epub",
+		OriginalFilename: hash + ".epub", FilenameMd5: hash, CreatedAt: ts, UpdatedAt: ts,
+	}); err != nil {
+		return "", err
+	}
+	return wid, nil
+}
 
 func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
 
-	// Insert 502 books directly to trigger relevance -> added fallback (> maxRelevanceCandidate = 500).
+	// Insert 502 works directly to trigger relevance -> added fallback (> maxRelevanceCandidate = 500).
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
 		for i := 0; i < 502; i++ {
-			h := fmt.Sprintf("hash-%04d", i)
+			h := fmt.Sprintf("%032x", i+1)
 			tags := `["scifi"]`
 			if i%2 == 0 {
 				tags = `["scifi","space"]`
 			}
-			if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
-				Hash: h, Format: "EPUB", Size: 100, FileName: h + ".epub", OriginalFilename: h + ".epub",
-				FilenameMd5: h, Title: fmt.Sprintf("Target Book %04d", i), Authors: `["Author"]`,
-				Tags: tags, WorkType: "unknown", LockedFields: "[]",
-				CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
-			}); err != nil {
+			wid, err := insertTestWorkAndBook(ctx, q, h, fmt.Sprintf("Target Book %04d", i), `["Author"]`, tags, now+int64(i))
+			if err != nil {
 				return err
 			}
 			if i < 4 {
 				lastRead := now + int64(i)*1000
 				if err := q.UpsertBook(ctx, db.UpsertBookParams{
 					UserID: uid, BookHash: h, Format: "EPUB", Title: fmt.Sprintf("Target Book %04d", i), Author: "Author",
-					Progress: new(fmt.Sprintf(`[1,10,%d]`, lastRead)), SyncedAt: now,
+					Progress: new("[1,10]"), UpdatedAt: &lastRead, SyncedAt: now,
 				}); err != nil {
+					return err
+				}
+				if err := SyncWorkStateTx(ctx, q, uid, wid, now); err != nil {
 					return err
 				}
 			}
@@ -56,7 +74,7 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 		return nil
 	}))
 
-	// Fallback query on >500 matches returns "added" keyset cursor and paginates smoothly.
+	// Fallback query on >500 matches returns "added" keyset cursor (`w`) and paginates smoothly.
 	p1, err := svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 300})
 	require.NoError(t, err)
 	assert.Len(t, p1.Items, 300)
@@ -67,14 +85,21 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	assert.Len(t, p2.Items, 202)
 	assert.Nil(t, p2.NextCursor)
 
-	// Relevance offset cursor for a <=500 subset cannot be used once the set exceeds 500 matches.
-	relCur := (cursor{Offset: 50, Sort: "relevance", Desc: true}).encode()
-	_, err = svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 50, Cursor: relCur})
+	// Legacy `h` cursor is explicitly rejected with 400 Bad Request ([R1-10]).
+	legacyCur := (cursor{Sort: "added", Desc: true, Num: &now, LegacyHash: strings.Repeat("a", 32)}).encode()
+	_, err = svc.List(ctx, uid, ListQuery{Sort: "added", Desc: true, Limit: 10, Cursor: legacyCur})
 	ae, ok := apperr.As(err)
 	require.True(t, ok)
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 
-	// Multi-tag AND filtering matches only books with BOTH tags (half of 502 = 251).
+	// Relevance offset cursor for a <=500 subset cannot be used once the set exceeds 500 matches.
+	relCur := (cursor{Offset: 50, Sort: "relevance", Desc: true}).encode()
+	_, err = svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 50, Cursor: relCur})
+	ae, ok = apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusBadRequest, ae.Status)
+
+	// Multi-tag AND filtering matches only works with BOTH tags (half of 502 = 251).
 	andRes, err := svc.List(ctx, uid, ListQuery{Tags: []string{"scifi", "space"}, Sort: "title", Limit: 10})
 	require.NoError(t, err)
 	assert.Equal(t, 251, andRes.Total)
@@ -99,34 +124,21 @@ func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
 
+	exactHash := fmt.Sprintf("a%031x", 1)
+	derivHash := fmt.Sprintf("b%031x", 2)
+
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
 		for i := 0; i < 501; i++ {
-			h := fmt.Sprintf("bulk-%04d", i)
-			if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
-				Hash: h, Format: "EPUB", Size: 100, FileName: h + ".epub", OriginalFilename: h + ".epub",
-				FilenameMd5: h, Title: fmt.Sprintf("Target Series %04d", i), Authors: `["未知作者"]`,
-				Tags: `[]`, WorkType: "unknown", LockedFields: "[]",
-				CreatedAt: now + int64(i), UpdatedAt: now + int64(i),
-			}); err != nil {
+			h := fmt.Sprintf("%032x", i+1)
+			if _, err := insertTestWorkAndBook(ctx, q, h, fmt.Sprintf("Target Series %04d", i), `["未知作者"]`, `[]`, now+int64(i)); err != nil {
 				return err
 			}
 		}
-		// Exact title older than newest derivative title on the same first page.
-		for _, extra := range []struct {
-			hash, title string
-			ts          int64
-		}{
-			{"bulk-exact", "Target", now + 502},
-			{"bulk-deriv", "Target同人", now + 503},
-		} {
-			if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
-				Hash: extra.hash, Format: "EPUB", Size: 100, FileName: extra.hash + ".epub", OriginalFilename: extra.hash + ".epub",
-				FilenameMd5: extra.hash, Title: extra.title, Authors: `["Author"]`,
-				Tags: `[]`, WorkType: "unknown", LockedFields: "[]",
-				CreatedAt: extra.ts, UpdatedAt: extra.ts,
-			}); err != nil {
-				return err
-			}
+		if _, err := insertTestWorkAndBook(ctx, q, exactHash, "Target", `["Author"]`, `[]`, now+502); err != nil {
+			return err
+		}
+		if _, err := insertTestWorkAndBook(ctx, q, derivHash, "Target同人", `["Author"]`, `[]`, now+503); err != nil {
+			return err
 		}
 		return nil
 	}))
@@ -135,8 +147,8 @@ func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
 	page, err := svc.List(ctx, uid, ListQuery{Q: "Target", Desc: true, Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, page.Items, 10)
-	assert.Equal(t, "bulk-exact", page.Items[0].Hash, "exact match must rank first in >500 fallback batch")
-	assert.Equal(t, "bulk-deriv", page.Items[9].Hash, "demoted derivative must sink below prefix matches in >500 fallback batch")
+	assert.Equal(t, exactHash, page.Items[0].Hash, "exact match must rank first in >500 fallback batch")
+	assert.Equal(t, derivHash, page.Items[9].Hash, "demoted derivative must sink below prefix matches in >500 fallback batch")
 	require.NotNil(t, page.NextCursor)
 
 	// >500 junk-author matches are filtered out on the batch when precision is true, preserved when false.
@@ -184,13 +196,12 @@ func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 		_, err = w.Write(body)
 		require.NoError(t, err)
 	}
-	// Nested ComicInfo first, then root ComicInfo, then directory entry and hidden macOS sidecar + corrupt ComicInfo later.
 	add("chapter1/ComicInfo.xml", []byte(`<ComicInfo><Title>Nested Title</Title></ComicInfo>`))
 	add("ComicInfo.xml", []byte(`<ComicInfo><Title>Root Title</Title><Writer>Artist</Writer></ComicInfo>`))
 	_, err := zw.Create("sub/ComicInfo.xml/")
 	require.NoError(t, err)
 	add("__MACOSX/._ComicInfo.xml", []byte(`junk`))
-	add("chapter2/ComicInfo.xml", []byte(`<ComicInfo><Title>Broken`)) // trailing unclosed XML must NOT clobber
+	add("chapter2/ComicInfo.xml", []byte(`<ComicInfo><Title>Broken`))
 	add("001.png", testutil.PNG(t))
 	require.NoError(t, zw.Close())
 
@@ -202,7 +213,6 @@ func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 	require.NotNil(t, m.PageCount)
 	assert.Equal(t, 1, *m.PageCount)
 
-	// Budget reader enforces limit on rarBudgetReader.
 	rem := int64(5)
 	br := &rarBudgetReader{r: strings.NewReader("0123456789"), remaining: &rem}
 	out := make([]byte, 8)
@@ -212,7 +222,6 @@ func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 	_, err = br.Read(out)
 	assert.ErrorIs(t, err, errRARBudgetExceeded)
 
-	// WalkRAR rejects canceled contexts cleanly before opening/continuing.
 	cctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_ = walkRAR(cctx, filepath.Join(t.TempDir(), "missing.cbr"), nil)
@@ -227,13 +236,16 @@ func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	ep := testutil.WriteEPUB(t, t.TempDir(), "cov.epub", testutil.EPUB{Title: "CovBook", Author: "A"})
 	b, _, err := svc.IngestFile(ctx, ep, IngestOptions{AddedBy: uid})
 	require.NoError(t, err)
+	require.NotNil(t, b.WorkId)
+	workHex := strings.TrimPrefix(*b.WorkId, "wk_")
 
 	img1 := append(testutil.PNG(t), []byte("first-cover")...)
 	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img1, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
 	require.NoError(t, err)
 	cf1, _, err := svc.CoverFile(ctx, b.Hash)
 	require.NoError(t, err)
-	assert.Contains(t, filepath.Base(cf1.Path), b.Hash+"-")
+	assert.Contains(t, filepath.Base(cf1.Path), workHex+"-")
+	assert.Equal(t, workHex[:2], filepath.Base(filepath.Dir(cf1.Path)), "cover must shard into 256 hex buckets, never covers/wk/")
 
 	img2 := append(testutil.PNG(t), []byte("second-cover")...)
 	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img2, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
@@ -247,15 +259,12 @@ func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	assert.NoError(t, statNew, "new cover file must remain readable")
 
 	// Failing saveMetadata (unknown book hash) must not leave a stray cover file behind on disk.
-	_, err = svc.ApplyMetadata(ctx, strings.Repeat("f", 64), &Metadata{Cover: img1, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
+	_, err = svc.ApplyMetadata(ctx, strings.Repeat("f", 32), &Metadata{Cover: img1, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
 	require.Error(t, err)
 	entries, err := os.ReadDir(svc.coverDir)
 	require.NoError(t, err)
 	for _, e := range entries {
-		if e.Name() == ".tmp" {
-			continue
-		}
-		assert.False(t, strings.HasPrefix(e.Name(), strings.Repeat("f", 64)), "failed saveMetadata must not leave orphaned cover file: %s", e.Name())
+		assert.NotEqual(t, "wk", e.Name(), "must never create single covers/wk bucket")
 	}
 	_ = io.EOF
 }

@@ -3,6 +3,7 @@ package library
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwaples/rardecode/v2"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/store/db"
 )
 
 // Format is a book format as Readest names it (`EXTS` in libs/document.ts) plus CBR.
@@ -38,10 +40,165 @@ var formatByExt = map[string]Format{
 	"fb2": FB2, "fbz": FBZ, "txt": TXT, "md": MD,
 }
 
+// formatPriorityRank defines the authoritative primary-file format preference order:
+// EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR.
+var formatPriorityRank = map[Format]int{
+	EPUB: 0,
+	AZW3: 1,
+	MOBI: 2,
+	AZW:  3,
+	FB2:  4,
+	FBZ:  5,
+	CBZ:  6,
+	PDF:  7,
+	TXT:  8,
+	MD:   9,
+	CBR:  10,
+}
+
 var supportedFormats = []Format{EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD}
 
 // SupportedFormats returns all supported book formats in canonical display order.
 func SupportedFormats() []Format { return slices.Clone(supportedFormats) }
+
+// FormatPriority returns the priority rank of format f (smaller is higher priority).
+func FormatPriority(f Format) int {
+	if r, ok := formatPriorityRank[Format(strings.ToUpper(string(f)))]; ok {
+		return r
+	}
+	return 100
+}
+
+// CompareFormats orders formats by primary-edition preference (`EPUB > AZW3 > MOBI > AZW > ... > TXT > MD > CBR`).
+func CompareFormats(a, b Format) int {
+	return cmp.Compare(FormatPriority(a), FormatPriority(b))
+}
+
+// CompareFormatPaths compares two file paths by their book format priority, breaking ties lexicographically.
+// Used by `cmd/bookroom import` so higher-priority formats (such as EPUB) create works before TXT/PDF siblings.
+func CompareFormatPaths(pathA, pathB string) int {
+	fa, okA := FormatOf(pathA)
+	fb, okB := FormatOf(pathB)
+	if okA && okB {
+		if c := CompareFormats(fa, fb); c != 0 {
+			return c
+		}
+	} else if okA != okB {
+		if okA {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(pathA, pathB)
+}
+
+// CompareLibraryFiles orders two physical files of a work by format priority, then created_at DESC, then hash ASC.
+func CompareLibraryFiles(a, b db.LibraryBook) int {
+	if c := CompareFormats(Format(a.Format), Format(b.Format)); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(b.CreatedAt, a.CreatedAt); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Hash, b.Hash)
+}
+
+// SortWorkFiles returns a copy of files ordered with primaryHash first, followed by CompareLibraryFiles.
+func SortWorkFiles(files []db.LibraryBook, primaryHash string) []db.LibraryBook {
+	out := slices.Clone(files)
+	slices.SortFunc(out, func(a, b db.LibraryBook) int {
+		ap := a.Hash == primaryHash
+		bp := b.Hash == primaryHash
+		if ap != bp {
+			if ap {
+				return -1
+			}
+			return 1
+		}
+		return CompareLibraryFiles(a, b)
+	})
+	return out
+}
+
+// PickBestWorkFile computes the effective primary_hash and validated pinned_hash across a work's files.
+func PickBestWorkFile(files []db.LibraryBook, pinnedHash *string) (primaryHash string, validPin *string) {
+	if len(files) == 0 {
+		return "", nil
+	}
+	if pinnedHash != nil && *pinnedHash != "" {
+		for i := range files {
+			if files[i].Hash == *pinnedHash {
+				p := *pinnedHash
+				return p, &p
+			}
+		}
+	}
+	best := files[0]
+	for i := 1; i < len(files); i++ {
+		if CompareLibraryFiles(files[i], best) < 0 {
+			best = files[i]
+		}
+	}
+	return best.Hash, nil
+}
+
+// PickBestReadestFile returns the highest-priority file in files that Readest can open (excluding CBR),
+// honoring pinnedHash when the pinned file is Readest-openable. Returns nil when all files are CBR.
+func PickBestReadestFile(files []db.LibraryBook, pinnedHash *string) *db.LibraryBook {
+	if pinnedHash != nil && *pinnedHash != "" {
+		for i := range files {
+			if files[i].Hash == *pinnedHash && ReadestCanOpen(files[i].Format) {
+				cp := files[i]
+				return &cp
+			}
+		}
+	}
+	var best *db.LibraryBook
+	for i := range files {
+		if !ReadestCanOpen(files[i].Format) {
+			continue
+		}
+		if best == nil || CompareLibraryFiles(files[i], *best) < 0 {
+			cp := files[i]
+			best = &cp
+		}
+	}
+	return best
+}
+
+// PickRepresentativeFile chooses the file projected onto top-level Book fields for collection and work routes.
+// When formatFilter is non-empty, it picks the best matching file of that format (preferring primaryHash if it
+// already has that format); otherwise it picks primaryHash.
+func PickRepresentativeFile(files []db.LibraryBook, primaryHash, formatFilter string) db.LibraryBook {
+	if len(files) == 0 {
+		return db.LibraryBook{Hash: primaryHash}
+	}
+	if formatFilter != "" {
+		for i := range files {
+			if files[i].Hash == primaryHash && strings.EqualFold(files[i].Format, formatFilter) {
+				return files[i]
+			}
+		}
+		var best *db.LibraryBook
+		for i := range files {
+			if strings.EqualFold(files[i].Format, formatFilter) {
+				if best == nil || CompareLibraryFiles(files[i], *best) < 0 {
+					best = &files[i]
+				}
+			}
+		}
+		if best != nil {
+			return *best
+		}
+	}
+	for i := range files {
+		if files[i].Hash == primaryHash {
+			return files[i]
+		}
+	}
+	sorted := SortWorkFiles(files, primaryHash)
+	return sorted[0]
+}
 
 var mimeByFormat = map[Format]string{
 	EPUB: "application/epub+zip",

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -66,6 +67,7 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 		tmpPath  string
 		filename string
 		shelf    string
+		workID   string
 		seedMeta *library.Metadata
 		cover    []byte
 		coverExt string
@@ -91,6 +93,28 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 				return nil, apperr.BadRequest("invalid shelf field")
 			}
 			shelf = strings.TrimSpace(string(b))
+		case "workId":
+			b, err := io.ReadAll(io.LimitReader(part, 256))
+			part.Close()
+			if err != nil {
+				return nil, apperr.BadRequest("invalid workId field")
+			}
+			if w := strings.TrimSpace(string(b)); w != "" {
+				if !library.IsWorkID(w) {
+					return nil, apperr.BadRequest("invalid workId")
+				}
+				if !u.IsAdmin {
+					return nil, apperr.Forbidden("admin only")
+				}
+				hasWork, err := s.Lib.HasWork(rc(ctx), w)
+				if err != nil {
+					return nil, err
+				}
+				if !hasWork {
+					return nil, apperr.NotFound("no such work")
+				}
+				workID = w
+			}
 		case "metadata":
 			b, err := io.ReadAll(io.LimitReader(part, 1<<20+1))
 			part.Close()
@@ -105,7 +129,11 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 				if err := json.Unmarshal(b, &im); err != nil {
 					return nil, apperr.BadRequest("invalid metadata JSON")
 				}
-				seedMeta = importMetadataToLibrary(&im)
+				m, err := validateAndConvertImportMetadata(&im)
+				if err != nil {
+					return nil, err
+				}
+				seedMeta = m
 			}
 		case "cover":
 			b, err := io.ReadAll(io.LimitReader(part, maxImportCoverBytes+1))
@@ -128,11 +156,12 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 				part.Close()
 				return nil, apperr.BadRequest("send one file per request")
 			}
-			name := part.FileName()
-			if name == "" {
+			rawName := part.FileName()
+			if strings.TrimSpace(rawName) == "" {
 				part.Close()
 				return nil, apperr.BadRequest("the file part needs a filename")
 			}
+			name := sanitizeFilename(rawName)
 			if _, ok := library.FormatOf(name); !ok {
 				part.Close()
 				return nil, apperr.Unsupported("unsupported file type: " + path.Ext(name))
@@ -152,6 +181,8 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 	}
 	book, created, err := s.Lib.IngestSpooledFile(rc(ctx), tmpPath, filename, library.IngestOptions{
 		AddedBy:      u.ID,
+		Shelf:        shelf,
+		WorkID:       workID,
 		SeedMetadata: seedMeta,
 		SeedCover:    cover,
 		SeedCoverExt: coverExt,
@@ -159,13 +190,6 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 	tmpPath = "" // ownership transferred to IngestSpooledFile
 	if err != nil {
 		return nil, err
-	}
-	if shelf != "" && library.ReadestCanOpen(string(book.Format)) {
-		b, err := s.Lib.SetState(rc(ctx), u.ID, book.Hash, &shelf, true, nil, false)
-		if err != nil {
-			return nil, err
-		}
-		book = b
 	}
 	if created {
 		return api.UploadBook201JSONResponse(book), nil
@@ -191,9 +215,32 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 			return nil, apperr.BadRequest("readingStatus must be unread, reading, finished or abandoned")
 		}
 	}
+	var workID string
+	if req.WorkId != nil && *req.WorkId != "" {
+		workID = strings.TrimSpace(*req.WorkId)
+		if !library.IsWorkID(workID) {
+			return nil, apperr.BadRequest("invalid workId")
+		}
+		if !u.IsAdmin {
+			return nil, apperr.Forbidden("admin only")
+		}
+		hasWork, err := s.Lib.HasWork(rc(ctx), workID)
+		if err != nil {
+			return nil, err
+		}
+		if !hasWork {
+			return nil, apperr.NotFound("no such work")
+		}
+	}
 	materialize := req.Materialize == nil || *req.Materialize
-	expectedHash := deref(req.ExpectedHash)
-	seedMeta := importMetadataToLibrary(req.Metadata)
+	expectedHash := strings.TrimSpace(deref(req.ExpectedHash))
+	if expectedHash != "" && !library.IsHash(expectedHash) {
+		return nil, apperr.BadRequest("invalid expectedHash")
+	}
+	seedMeta, err := validateAndConvertImportMetadata(req.Metadata)
+	if err != nil {
+		return nil, err
+	}
 	var hdrs map[string]string
 	if req.Headers != nil {
 		hdrs = *req.Headers
@@ -205,6 +252,15 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 			return nil, err
 		}
 		if has {
+			if workID != "" {
+				existingWorkID, err := s.Lib.WorkIDForHash(rc(ctx), expectedHash)
+				if err != nil {
+					return nil, err
+				}
+				if existingWorkID != workID {
+					return nil, apperr.Conflict("file already belongs to another work")
+				}
+			}
 			if seedMeta != nil {
 				if err := s.Lib.FillMetadata(rc(ctx), expectedHash, seedMeta); err != nil {
 					return nil, err
@@ -228,13 +284,17 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 	sfKey := strings.Join([]string{
 		req.Url,
 		expectedHash,
+		workID,
 		deref(req.CoverUrl),
 		deref(req.Filename),
 		string(deref(req.Format)),
 		importAuthScope(hdrs),
+		importSeedMetaDigest(seedMeta),
 	}, "\x00")
 	baseCtx := rc(ctx)
+	isLeader := false
 	v, err, shared := s.importGroup.Do(sfKey, func() (any, error) {
+		isLeader = true
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
 		defer cancel()
 
@@ -292,6 +352,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
 			AddedBy:      u.ID,
 			ExpectHash:   expectedHash,
+			WorkID:       workID,
 			SeedMetadata: seedMeta,
 			SeedCover:    seedCover,
 			SeedCoverExt: seedCoverExt,
@@ -305,7 +366,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		return nil, err
 	}
 	res := v.(importResult)
-	if shared && seedMeta != nil {
+	if shared && !isLeader && seedMeta != nil {
 		if err := s.Lib.FillMetadata(rc(ctx), res.hash, seedMeta); err != nil {
 			return nil, err
 		}
@@ -450,9 +511,30 @@ func sanitizeLogURL(raw string) string {
 	return u.String()
 }
 
-func importMetadataToLibrary(im *api.ImportBookMetadata) *library.Metadata {
+func validateAndConvertImportMetadata(im *api.ImportBookMetadata) (*library.Metadata, error) {
 	if im == nil {
-		return nil
+		return nil, nil
+	}
+	if im.WorkType != nil && *im.WorkType != "" && !im.WorkType.Valid() {
+		return nil, apperr.BadRequest("invalid workType")
+	}
+	var wn *api.WebnovelInfo
+	if im.Webnovel != nil {
+		cp := *im.Webnovel
+		if cp.Status != nil {
+			if *cp.Status == "" {
+				cp.Status = nil
+			} else if !cp.Status.Valid() {
+				return nil, apperr.BadRequest("invalid webnovel.status")
+			}
+		}
+		if cp.WordCount != nil && *cp.WordCount < 0 {
+			return nil, apperr.BadRequest("webnovel.wordCount must be >= 0")
+		}
+		if cp.ChapterCount != nil && *cp.ChapterCount < 0 {
+			return nil, apperr.BadRequest("webnovel.chapterCount must be >= 0")
+		}
+		wn = &cp
 	}
 	m := &library.Metadata{
 		Title:       deref(im.Title),
@@ -463,7 +545,7 @@ func importMetadataToLibrary(im *api.ImportBookMetadata) *library.Metadata {
 		Published:   deref(im.Published),
 		Language:    deref(im.Language),
 		ISBN:        deref(im.Isbn),
-		Webnovel:    im.Webnovel,
+		Webnovel:    wn,
 	}
 	if im.Authors != nil {
 		m.Authors = *im.Authors
@@ -471,10 +553,62 @@ func importMetadataToLibrary(im *api.ImportBookMetadata) *library.Metadata {
 	if im.Tags != nil {
 		m.Tags = *im.Tags
 	}
-	if im.WorkType != nil {
+	if im.WorkType != nil && *im.WorkType != "" {
 		m.WorkType = *im.WorkType
 	}
-	return m
+	return m, nil
+}
+
+func importSeedMetaDigest(m *library.Metadata) string {
+	if m == nil {
+		return ""
+	}
+	type canonMeta struct {
+		Title       string            `json:"t,omitempty"`
+		Authors     []string          `json:"a,omitempty"`
+		Series      string            `json:"s,omitempty"`
+		SeriesIndex *float64          `json:"si,omitempty"`
+		Description string            `json:"d,omitempty"`
+		Publisher   string            `json:"p,omitempty"`
+		Published   string            `json:"pd,omitempty"`
+		Language    string            `json:"l,omitempty"`
+		ISBN        string            `json:"i,omitempty"`
+		Tags        []string          `json:"tg,omitempty"`
+		WorkType    api.WorkType      `json:"wt,omitempty"`
+		Webnovel    *api.WebnovelInfo `json:"wn,omitempty"`
+	}
+	cleanSlice := func(in []string) []string {
+		var out []string
+		for _, s := range in {
+			if v := strings.TrimSpace(s); v != "" {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	cm := canonMeta{
+		Title:       strings.TrimSpace(m.Title),
+		Authors:     cleanSlice(m.Authors),
+		Series:      strings.TrimSpace(m.Series),
+		SeriesIndex: m.SeriesIndex,
+		Description: strings.TrimSpace(m.Description),
+		Publisher:   strings.TrimSpace(m.Publisher),
+		Published:   strings.TrimSpace(m.Published),
+		Language:    strings.TrimSpace(m.Language),
+		ISBN:        strings.TrimSpace(m.ISBN),
+		Tags:        cleanSlice(m.Tags),
+		WorkType:    m.WorkType,
+		Webnovel:    m.Webnovel,
+	}
+	if cm.WorkType == api.WorkTypeUnknown {
+		cm.WorkType = ""
+	}
+	b, err := json.Marshal(cm)
+	if err != nil || string(b) == "{}" {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat, mediaType string) (string, error) {
@@ -516,6 +650,8 @@ func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat,
 	return "", apperr.Unsupported("cannot determine supported book format")
 }
 
+const maxSanitizedFilenameBytes = 240
+
 func sanitizeFilename(raw string) string {
 	raw = strings.ReplaceAll(raw, `\`, "/")
 	base := path.Base(strings.TrimSpace(raw))
@@ -530,6 +666,26 @@ func sanitizeFilename(raw string) string {
 	clean = strings.Trim(clean, ".")
 	if clean == "" || strings.Contains(clean, "..") {
 		return "book"
+	}
+	if len(clean) > maxSanitizedFilenameBytes {
+		ext := path.Ext(clean)
+		if len(ext) > 16 {
+			ext = ""
+		}
+		stem := strings.TrimSuffix(clean, ext)
+		budget := maxSanitizedFilenameBytes - len(ext)
+		var tb strings.Builder
+		for _, r := range stem {
+			if tb.Len()+utf8.RuneLen(r) > budget {
+				break
+			}
+			tb.WriteRune(r)
+		}
+		truncStem := strings.Trim(strings.TrimSpace(tb.String()), ".")
+		if truncStem == "" {
+			truncStem = "book"
+		}
+		clean = truncStem + ext
 	}
 	return clean
 }

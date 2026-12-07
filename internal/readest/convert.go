@@ -118,12 +118,68 @@ func bookFromWire(in *api.ReadestBookIn, userID string, now int64) db.Book {
 	return b
 }
 
+func deletedAtFromExtra(extra map[string]any, now int64) *int64 {
+	if len(extra) == 0 {
+		return nil
+	}
+	raw, ok := extra["deletedAt"]
+	if !ok {
+		raw, ok = extra["deleted_at"]
+	}
+	if !ok || raw == nil {
+		return nil
+	}
+	var msVal int64
+	switch v := raw.(type) {
+	case float64:
+		p := truthyMs(&v)
+		if p == nil {
+			return nil
+		}
+		msVal = *p
+	case int64:
+		if v == 0 {
+			return nil
+		}
+		msVal = v
+	case int:
+		if v == 0 {
+			return nil
+		}
+		msVal = int64(v)
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return nil
+		}
+		p := truthyMs(&f)
+		if p == nil {
+			return nil
+		}
+		msVal = *p
+	case string:
+		t, ok := parseISO(v)
+		if !ok || t == 0 {
+			return nil
+		}
+		msVal = t
+	default:
+		return nil
+	}
+	if msVal > now+maxConfigFutureSkewMs {
+		msVal = now + maxConfigFutureSkewMs
+	}
+	return &msVal
+}
+
 // configFromWire is transformBookConfigToDB, plus which opaque members were omitted.
 func configFromWire(in *api.ReadestConfigIn, userID string, now int64) (db.BookConfig, configOmitted) {
 	c := db.BookConfig{
 		UserID: userID, BookHash: in.BookHash, MetaHash: in.MetaHash, Location: in.Location, Xpointer: in.Xpointer,
 		Progress: rawJSON(in.Progress), RsvpPosition: rawJSON(in.RsvpPosition), SearchConfig: rawJSON(in.SearchConfig),
-		ViewSettings: rawJSON(in.ViewSettings), TtsPacks: rawJSON(in.TtsPacks), UpdatedAt: clampFutureMs(in.UpdatedAt, now, maxConfigFutureSkewMs),
+		ViewSettings: rawJSON(in.ViewSettings), TtsPacks: rawJSON(in.TtsPacks),
+		UpdatedAt: clampFutureMs(in.UpdatedAt, now, maxConfigFutureSkewMs),
+		DeletedAt: deletedAtFromExtra(in.AdditionalProperties, now),
 	}
 	return c, configOmitted{rsvp: len(in.RsvpPosition) == 0, search: len(in.SearchConfig) == 0, view: len(in.ViewSettings) == 0}
 }

@@ -17,10 +17,12 @@ Readest 兼容端点保持 Readest 自己的线格式（snake_case、ISO 时间�
 
 ## 原生 API 约定
 
-- **书的身份**：`hash`，文件内容的 partialMD5，32 位小写十六进制，与 Readest、KOReader 计算的值相同。同一作品的 EPUB 和 PDF 是两本书。
-- **书单**：`state.shelf` 是 `/` 分隔的路径；一本书在每个用户那里至多属于一个书单。书单之外的维度用 `tags`。
-- **分页**：列表返回 `nextCursor`，原样作为下一次的 `cursor`；没有 `nextCursor` 即最后一页。游标与排序方式绑定，换排序要从头开始。`total` 是匹配总数。
-- **锁定**：任何手工写入的元数据字段（`PATCH /api/v1/books/{hash}` 或应用候选）自动锁定，后台刮削不再改它；`PUT …/metadata/locks` 可解锁。
+- **书与作品的身份**：单文件身份为 `hash`（文件内容 `partialMD5`，32 位小写十六进制，与 Readest、KOReader 计算值相同）；作品身份为 `workId`（`wk_` 加 32 位小写十六进制），聚合同一作品的一个或多个文件（`files` 数组），共享书名、作者、封面等元数据以及用户的书单与阅读状态。
+- **顶层文件投影**：单文件寻址路由（`/api/v1/books/{hash}*`、`POST /api/v1/books`、`POST /api/v1/books/import`）返回的 `Book` 顶层文件字段（`hash`、`format`、`size`、`pageCount`、`originalFilename`、`addedAt`）固定投影 `{hash}` 自身；集合路由（`GET /api/v1/books`、`GET /api/v1/explore/books`）与作品路由（`/api/v1/works/*`）顶层投影代表文件（指定 `format=<FMT>` 时取作品内最优 `<FMT>` 文件，否则取生效主版本），`addedAt` 为作品创建时间。主库从不填充 `availableFormats`（该字段仅用于外部在线源动态打包）。
+- **删除边界**：`DELETE /api/v1/books/{hash}` 仅删除单个物理文件（删光最后一个文件时自动清理空作品）；删除整部作品及全部物理文件用 `DELETE /api/v1/works/{workId}`。
+- **书单与计数**：`state.shelf` 是 `/` 分隔的路径；一部作品在每个用户那里至多属于一个书单，书单之外的维度用 `tags`。`BookPage.total`、书单计数、标签计数、发现分面计数与 `POST /api/v1/shelves/rename` 的 `moved` 统一计作品数。
+- **分页**：列表返回 `nextCursor`，原样作为下一次的 `cursor`；没有 `nextCursor` 即最后一页。游标与排序方式绑定，换排序要从头开始。`total` 是匹配作品总数。
+- **锁定**：任何手工写入的元数据字段（`PATCH /api/v1/books/{hash}`、替换/删除封面或应用候选）自动锁定，后台刮削不再改它；`PUT …/metadata/locks` 可解锁。
 - **校验**：请求先按规格校验（类型、枚举、长度、模式、必填），失败返回 400，`detail` 指出字段。
 - **时间**：JSON 里是 RFC 3339 UTC。
 
@@ -78,6 +80,14 @@ curl -s -X POST localhost:8080/api/v1/books/$HASH/metadata/search -H "$H" -H 'co
 curl -s -X POST localhost:8080/api/v1/books/$HASH/metadata/apply -H "$H" -H 'content-type: application/json' \
   -d '{"provider":"openlibrary","providerId":"isbn:9780765382030","fields":["description","cover"]}'
 
+# 多格式作品管理（管理员）：上传自定义封面、指定主版本、单文件拆分/迁移、扫描与合并重复作品
+curl -s -X PUT localhost:8080/api/v1/books/$HASH/cover -H "$H" -H 'content-type: image/jpeg' --data-binary @cover.jpg
+curl -s -X PUT localhost:8080/api/v1/works/$WORK_ID/primary -H "$H" -H 'content-type: application/json' -d "{\"hash\":\"$HASH\"}"
+curl -s -X POST localhost:8080/api/v1/books/$HASH/move -H "$H" -H 'content-type: application/json' -d '{"targetWorkId":null}'
+curl -s 'localhost:8080/api/v1/works/duplicates?limit=20' -H "$H"
+curl -s -X POST localhost:8080/api/v1/works/merge -H "$H" -H 'content-type: application/json' \
+  -d "{\"merges\":[{\"targetWorkId\":\"$TARGET_WORK_ID\",\"sourceWorkIds\":[\"$SOURCE_WORK_ID\"]}]}"
+
 # 阅读时长：本月汇总、按天、按书
 curl -s 'localhost:8080/api/v1/stats/summary?from=2026-11-01&tz=Asia/Shanghai' -H "$H"
 curl -s 'localhost:8080/api/v1/stats/daily?tz=Asia/Shanghai' -H "$H"
@@ -133,12 +143,26 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 |---|---|---|---|---|
 | GET | `/api/v1/books` | `listBooks` | bearerAuth | List and search the library |
 | POST | `/api/v1/books` | `uploadBook` | bearerAuth | Ingest a book file |
-| GET | `/api/v1/books/{hash}` | `getBook` | bearerAuth | One book with the current user's state |
+| POST | `/api/v1/books/import` | `importBook` | bearerAuth | Import a book from an external URL into the shared library |
+| GET | `/api/v1/books/{hash}` | `getBook` | bearerAuth | One book file with its work metadata and the current user's state |
 | PATCH | `/api/v1/books/{hash}` | `updateBookMetadata` | bearerAuth[admin] | Edit library metadata |
-| DELETE | `/api/v1/books/{hash}` | `deleteBook` | bearerAuth[admin] | Remove a book from the library |
+| DELETE | `/api/v1/books/{hash}` | `deleteBook` | bearerAuth[admin] | Remove a single book file from the library |
 | GET | `/api/v1/books/{hash}/file` | `downloadBook` | bearerAuth | Download the book file |
 | GET | `/api/v1/books/{hash}/cover` | `getBookCover` | bearerAuth | The cover image |
-| PUT | `/api/v1/books/{hash}/state` | `updateBookState` | bearerAuth | Set the current user's shelf or reading status of a book |
+| PUT | `/api/v1/books/{hash}/cover` | `putBookCover` | bearerAuth[admin] | Replace the cover image of the book's work |
+| DELETE | `/api/v1/books/{hash}/cover` | `deleteBookCover` | bearerAuth[admin] | Remove the cover image of the book's work |
+| POST | `/api/v1/books/{hash}/move` | `moveBook` | bearerAuth[admin] | Split a book file into a new work or move it into another work |
+| PUT | `/api/v1/books/{hash}/state` | `updateBookState` | bearerAuth | Set the current user's shelf or reading status of a book's work |
+
+### works
+
+| 方法 | 路径 | operationId | 鉴权 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/v1/works/duplicates` | `listDuplicateWorks` | bearerAuth[admin] | Scan the library for candidate duplicate work groups |
+| POST | `/api/v1/works/merge` | `mergeWorks` | bearerAuth[admin] | Merge one or more groups of works into target works |
+| GET | `/api/v1/works/{workId}` | `getWork` | bearerAuth | One work with all of its files and the current user's state |
+| DELETE | `/api/v1/works/{workId}` | `deleteWork` | bearerAuth[admin] | Remove an entire work and all of its files from the library |
+| PUT | `/api/v1/works/{workId}/primary` | `setWorkPrimaryFile` | bearerAuth[admin] | Pin or reset the primary file of a work |
 
 ### shelves
 
@@ -146,7 +170,22 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 |---|---|---|---|---|
 | GET | `/api/v1/shelves` | `listShelves` | bearerAuth | The current user's shelf tree, flattened |
 | POST | `/api/v1/shelves/rename` | `renameShelf` | bearerAuth | Rename or move a shelf with all sub-shelves |
-| GET | `/api/v1/tags` | `listTags` | bearerAuth | Library tags with book counts |
+| GET | `/api/v1/tags` | `listTags` | bearerAuth | Library tags with work counts |
+
+### sources
+
+| 方法 | 路径 | operationId | 鉴权 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/v1/sources` | `listSources` | bearerAuth | List available search and explore sub-sources |
+
+### explore
+
+| 方法 | 路径 | operationId | 鉴权 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/v1/explore/catalog` | `getExploreCatalog` | bearerAuth | Get the unified explore catalog and faceted filters |
+| GET | `/api/v1/explore/sources/{sourceId}/kinds` | `getExploreKinds` | bearerAuth | Get explore kinds for a source |
+| POST | `/api/v1/explore/sources/{sourceId}/action` | `runExploreAction` | bearerAuth | Run an interactive explore action for a source |
+| GET | `/api/v1/explore/books` | `listExploreBooks` | bearerAuth | List works using the unified explore query contract |
 
 ### metadata
 
@@ -189,8 +228,8 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | POST | `/api/storage/download` | `storageDownloadUrls` | bearerAuth | Get signed download URLs for many files |
 | GET | `/api/storage/list` | `storageList` | bearerAuth | List the user's files |
 | DELETE | `/api/storage/delete` | `storageDelete` | bearerAuth | Delete one file |
-| PUT | `/api/storage/objects/{token}` | `storagePutObject` | — | Upload target of a signed URL |
 | GET | `/api/storage/objects/{token}` | `storageGetObject` | — | Download target of a signed URL |
+| PUT | `/api/storage/objects/{token}` | `storagePutObject` | — | Upload target of a signed URL |
 
 ### gotrue
 
@@ -215,7 +254,7 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | 方法 | 路径 | operationId | 鉴权 | 说明 |
 |---|---|---|---|---|
 | GET | `/opds` | `opdsRoot` | basicAuth | Root navigation feed |
-| GET | `/opds/books` | `opdsBooks` | basicAuth | Acquisition feed of library books |
+| GET | `/opds/books` | `opdsBooks` | basicAuth | Acquisition feed of library works |
 | GET | `/opds/shelves` | `opdsShelf` | basicAuth | One shelf level |
 | GET | `/opds/tags` | `opdsTags` | basicAuth | Navigation feed of tags |
 | GET | `/opds/search` | `opdsSearch` | basicAuth | Search results as an acquisition feed |
@@ -240,3 +279,4 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | GET | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Get` | bearerAuth | Notion `GET /blocks/{id}/children` |
 | POST | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Post` | bearerAuth | Notion `POST /data_sources/{id}/query` |
 | PATCH | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Patch` | bearerAuth | Notion `PATCH /blocks/{id}/children` |
+| POST | `/api/search-source/proxy` | `proxySearchSource` | bearerAuth | Forward an allow-listed request to an external BookRoom search source |

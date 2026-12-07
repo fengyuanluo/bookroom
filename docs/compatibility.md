@@ -19,7 +19,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 
 有意的差异：
 
-- **书文件进共享书库，同步按书单按需物化。** `Readest/Books/<哈希>/<名>.<书的扩展名>` 上传完成时服务端校验内容的 partialMD5 与路径里的哈希一致，然后入库成为共享书（ADR 0014）；下载这类键直接指向书库文件，任何用户都能下载书库里的书。`/api/sync` 只同步用户已加入书单、已设阅读状态或主动打开/上传的书，不再把整座大书库全量下发；查找与浏览全库走 `GET /api/v1/books`。删除这类键等于从书库删书，仅管理员可做。`cover.png` 若书库里的书还没有封面就被采用为书库封面（Readest 为 PDF 渲染的封面就是这样来的）。
+- **书文件进共享书库并按作品归组，同步按书单单代表物化。** `Readest/Books/<哈希>/<名>.<书的扩展名>` 上传完成时服务端校验内容的 partialMD5 与路径里的哈希一致，然后入库并按保守规则挂入作品（ADR 0014、ADR 0018）；下载这类键直接指向书库文件，任何用户都能下载书库里的书。`/api/sync` 只同步用户已加入书单、已设阅读状态或主动打开/上传的书文件；同一作品下若用户打开了多个格式文件，服务端通过 `SyncWorkStateTx` 在该作品的全部活 `books` 行间保持书单与阅读状态一致，而阅读进度、批注与统计按具体文件隔离。查找与浏览全库走按作品聚合的 `GET /api/v1/books`。删除这类存储键等于从书库删除该物理文件，仅管理员可做。`cover.png` 若所属作品还没有封面则采用为作品封面（Readest 为 PDF 渲染的封面即由此入库）。
 - **不计配额。** `usage` 为实际占用，`quota` 固定为 2⁵⁰。
 - **`temp`/`media` 上传** 存在用户私有区，返回 72 小时有效的签名下载地址，而不是公共 CDN。
 - **没有统计冷归档。** 所有翻页事件都在库里，响应格式不变。
@@ -27,7 +27,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 - **鉴权失败** 与 Readest 一样返回 403 `{"error":"Not authenticated"}`（副本接口为 401 `code: AUTH`）。
 - **GoTrue 登出 `scope`**：访问令牌为无状态 JWT，未与单个刷新令牌绑定，因此 `POST /auth/v1/logout` 兼容接收 `scope=global|local|others` 但始终吊销该用户的全部刷新令牌；单会话登出请使用 `POST /api/v1/auth/logout`。
 - **未实现：** CrossPoint 设备码绑定（`/api/crosspoint/*`，改用原生 KOSync + 设备密钥）、分享链接、邮件投递、Readest Voice、翻译配额路由、支付（ADR 0009 中删除的功能）。
-- **CBR 不出现在 Readest 书库里**（ADR 0012）。
+- **CBR 不出现在 Readest 书记录里**（ADR 0012）：纯 CBR 作品不可在 Readest 内设书单或状态（返回 `409`）；若同一作品同时包含 CBR 与 Readest 支持的格式（如 PDF、EPUB），则通过可读格式文件物化与同步书单状态。
 
 ### 接入 Readest fork
 
@@ -57,7 +57,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 - 服务器：`<书库地址>/kosync`。
 - 用户名：任意（建议填 BookRoom 用户名）；密码：在 BookRoom 生成的**设备密钥**。KOReader 发送的是密码的 MD5，服务端只存它的 SHA-256。
 - 文档识别：推荐 Binary（partialMD5）模式，直接对上书库的书哈希；Filename 模式也能用，服务端按原始文件名的 MD5 关联到书库里的书。
-- 与 Readest 互通：EPUB 的 XPointer 会写进该用户的 Readest 书配置；`GET` 返回 KOSync 与 Readest 两边较新的位置（来自 Readest 时 `device` 为 `Readest`）。PDF、CBZ 的页码只在 KOSync 内部同步。
+- 与 Readest 互通：EPUB 的 XPointer 会写进该用户的 Readest 书配置并同步更新作品阅读进度（按书名匹配遇到同作品多个 EPUB 文件时优先命中主版本）；`GET` 返回 KOSync 与 Readest 两边较新的位置（来自 Readest 时 `device` 为 `Readest`）。PDF、CBZ 的页码只在 KOSync 内部同步。
 - 兼容细节：未知文档返回 `200 {}`；`timestamp` 为服务端秒；`progress` 原样以字符串存取；不要求 `Accept` 头；`document` 不能含 `:`、`/` 和空白。
 - CrossPoint：把校验方式改为 Binary；它的 OPDS 客户端只认 EPUB。
 
@@ -65,6 +65,6 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 
 - 地址：`<书库地址>/opds`，HTTP Basic，用户名 + 账号密码或设备密钥（推荐设备密钥，便于单独吊销）。
 - 根目录：最近添加、按书名、在读、书单（逐级导航，书单内先列子书单再列书）、标签、OpenSearch 搜索。
-- 每页 25 条，带 `first/last/previous/next` 与 `opensearch:totalResults`。
-- 获取链接 `http://opds-spec.org/acquisition` 指向原文件（支持 Range），封面同时给出 `image` 与 `image/thumbnail`。
+- 每页 25 部作品，带 `first/last/previous/next` 与 `opensearch:totalResults`（作品总数），条目 `<id>` 固定为 `urn:bookroom:work:{workId}`。
+- 同一作品按 `files` 顺序（主版本排第一）输出多条获取链接 `http://opds-spec.org/acquisition`，指向各自原文件（支持 Range）并附带字节大小 `length` 与格式 `title`（同作品存在多个同格式文件时附加原始文件名区分）；封面同时给出 `image` 与 `image/thumbnail`。
 - TXT 以 `text/plain` 提供；未实现 OPDS 2.0 与 OPDS-PSE（ADR 0001）。

@@ -9,6 +9,24 @@ import (
 	"context"
 )
 
+const deleteKosyncLinksByBookHash = `-- name: DeleteKosyncLinksByBookHash :exec
+DELETE FROM kosync_links WHERE book_hash = ?
+`
+
+func (q *Queries) DeleteKosyncLinksByBookHash(ctx context.Context, bookHash string) error {
+	_, err := q.db.ExecContext(ctx, deleteKosyncLinksByBookHash, bookHash)
+	return err
+}
+
+const deleteKosyncLinksByWork = `-- name: DeleteKosyncLinksByWork :exec
+DELETE FROM kosync_links WHERE book_hash IN (SELECT hash FROM library_books WHERE work_id = ?)
+`
+
+func (q *Queries) DeleteKosyncLinksByWork(ctx context.Context, workID string) error {
+	_, err := q.db.ExecContext(ctx, deleteKosyncLinksByWork, workID)
+	return err
+}
+
 const getKosyncLink = `-- name: GetKosyncLink :one
 SELECT book_hash FROM kosync_links WHERE user_id = ? AND document = ?
 `
@@ -50,13 +68,16 @@ func (q *Queries) GetKosyncProgress(ctx context.Context, arg GetKosyncProgressPa
 }
 
 const libraryBooksByTitle = `-- name: LibraryBooksByTitle :many
-SELECT hash, title, authors, updated_at FROM library_books
-WHERE format = 'EPUB' AND title = ?1 COLLATE NOCASE
-ORDER BY updated_at DESC
+SELECT l.hash, l.work_id, w.title, w.authors, w.updated_at
+FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.format = 'EPUB' AND w.title = ?1 COLLATE NOCASE
+ORDER BY CASE WHEN l.hash = w.primary_hash THEN 1 ELSE 0 END DESC, l.created_at DESC, l.hash ASC
 `
 
 type LibraryBooksByTitleRow struct {
 	Hash      string
+	WorkID    string
 	Title     string
 	Authors   string
 	UpdatedAt int64
@@ -73,6 +94,7 @@ func (q *Queries) LibraryBooksByTitle(ctx context.Context, title string) ([]Libr
 		var i LibraryBooksByTitleRow
 		if err := rows.Scan(
 			&i.Hash,
+			&i.WorkID,
 			&i.Title,
 			&i.Authors,
 			&i.UpdatedAt,
@@ -91,9 +113,10 @@ func (q *Queries) LibraryBooksByTitle(ctx context.Context, title string) ([]Libr
 }
 
 const libraryHashesByFilenameMD5 = `-- name: LibraryHashesByFilenameMD5 :many
-SELECT hash FROM library_books
-WHERE filename_md5 = ?
-ORDER BY created_at DESC
+SELECT l.hash FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.filename_md5 = ?
+ORDER BY CASE WHEN l.hash = w.primary_hash THEN 1 ELSE 0 END DESC, l.created_at DESC
 `
 
 func (q *Queries) LibraryHashesByFilenameMD5(ctx context.Context, filenameMd5 string) ([]string, error) {
@@ -201,14 +224,24 @@ func (q *Queries) UserBookHashesByFilenameMD5(ctx context.Context, arg UserBookH
 }
 
 const userBooksByTitle = `-- name: UserBooksByTitle :many
-SELECT b1.book_hash, b1.title, b1.source_title, b1.author, b1.updated_at FROM books b1
+SELECT b1.book_hash,
+       COALESCE((SELECT l.work_id FROM library_books l WHERE l.hash = b1.book_hash), '') AS work_id,
+       b1.title, b1.source_title, b1.author, b1.updated_at,
+       COALESCE((SELECT CASE WHEN w.primary_hash = b1.book_hash THEN 1 ELSE 0 END FROM library_books l JOIN works w ON w.id = l.work_id WHERE l.hash = b1.book_hash), 0) AS is_primary,
+       COALESCE((SELECT l.created_at FROM library_books l WHERE l.hash = b1.book_hash), 0) AS lib_created_at
+FROM books b1
 WHERE b1.user_id = ?1 AND b1.deleted_at IS NULL AND b1.format = 'EPUB'
   AND lower(b1.title) = lower(?2)
 UNION
-SELECT b2.book_hash, b2.title, b2.source_title, b2.author, b2.updated_at FROM books b2
+SELECT b2.book_hash,
+       COALESCE((SELECT l.work_id FROM library_books l WHERE l.hash = b2.book_hash), '') AS work_id,
+       b2.title, b2.source_title, b2.author, b2.updated_at,
+       COALESCE((SELECT CASE WHEN w.primary_hash = b2.book_hash THEN 1 ELSE 0 END FROM library_books l JOIN works w ON w.id = l.work_id WHERE l.hash = b2.book_hash), 0) AS is_primary,
+       COALESCE((SELECT l.created_at FROM library_books l WHERE l.hash = b2.book_hash), 0) AS lib_created_at
+FROM books b2
 WHERE b2.user_id = ?1 AND b2.deleted_at IS NULL AND b2.format = 'EPUB'
   AND b2.source_title IS NOT NULL AND lower(b2.source_title) = lower(?2)
-ORDER BY updated_at DESC
+ORDER BY is_primary DESC, updated_at DESC, lib_created_at DESC
 `
 
 type UserBooksByTitleParams struct {
@@ -217,11 +250,14 @@ type UserBooksByTitleParams struct {
 }
 
 type UserBooksByTitleRow struct {
-	BookHash    string
-	Title       string
-	SourceTitle *string
-	Author      string
-	UpdatedAt   *int64
+	BookHash     string
+	WorkID       interface{}
+	Title        string
+	SourceTitle  *string
+	Author       string
+	UpdatedAt    *int64
+	IsPrimary    interface{}
+	LibCreatedAt interface{}
 }
 
 func (q *Queries) UserBooksByTitle(ctx context.Context, arg UserBooksByTitleParams) ([]UserBooksByTitleRow, error) {
@@ -235,10 +271,13 @@ func (q *Queries) UserBooksByTitle(ctx context.Context, arg UserBooksByTitlePara
 		var i UserBooksByTitleRow
 		if err := rows.Scan(
 			&i.BookHash,
+			&i.WorkID,
 			&i.Title,
 			&i.SourceTitle,
 			&i.Author,
 			&i.UpdatedAt,
+			&i.IsPrimary,
+			&i.LibCreatedAt,
 		); err != nil {
 			return nil, err
 		}

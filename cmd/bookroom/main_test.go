@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +16,26 @@ import (
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	var buf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&buf, r)
+		close(done)
+	}()
+	runErr := fn()
+	_ = w.Close()
+	os.Stdout = orig
+	<-done
+	_ = r.Close()
+	return buf.String(), runErr
+}
 
 func TestImportAndUserCommands(t *testing.T) {
 	data := t.TempDir()
@@ -29,9 +51,20 @@ func TestImportAndUserCommands(t *testing.T) {
 	testutil.WriteFile(t, filepath.Join(inbox, "sub"), "《书》作者.txt", []byte("正文"))
 	testutil.WriteFile(t, inbox, "notes.docx", []byte("ignored"))
 	testutil.WriteFile(t, inbox, ".hidden.epub", []byte("ignored"))
-	require.NoError(t, run([]string{"import", "-user", "reader", "-shelf", "收件箱", inbox}))
-	require.NoError(t, run([]string{"import", inbox}), "a second import only finds existing books")
+	out1, err := captureStdout(t, func() error {
+		return run([]string{"import", "-user", "reader", "-shelf", "收件箱", inbox})
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out1, "imported 2 files (2 new works, 0 attached to existing works), already present 0, failed 0")
+
+	out2, err := captureStdout(t, func() error {
+		return run([]string{"import", inbox})
+	})
+	require.NoError(t, err, "a second import only finds existing books")
+	assert.Contains(t, out2, "imported 0 files (0 new works, 0 attached to existing works), already present 2, failed 0")
+
 	require.Error(t, run([]string{"import", "-shelf", "x", inbox}), "-shelf needs -user")
+	require.Error(t, run([]string{"import", filepath.Join(inbox, "no-such-path")}), "non-existent path fails")
 
 	st, err := store.Open(context.Background(), filepath.Join(data, "bookroom.db"))
 	require.NoError(t, err)
@@ -61,4 +94,149 @@ func TestImportAndUserCommands(t *testing.T) {
 	copyStore.Close()
 	require.Error(t, run([]string{"backup", snap}), "an existing target is refused")
 	require.Error(t, run([]string{"bogus"}))
+}
+
+func TestImportCommandFormatPriorityOrderAndWorkGrouping(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("BOOKROOM_DATA_DIR", data)
+	t.Setenv("BOOKROOM_SCRAPE_AUTO", "false")
+	t.Setenv("BOOKROOM_PASSWORD", "readerpass1")
+	require.NoError(t, run([]string{"user", "add", "-admin", "reader"}))
+
+	// Alphabetically `00_santi.txt` and `01_santi.pdf` walk BEFORE `99_santi.epub`,
+	// so pre-sorting by CompareFormatPaths is what guarantees EPUB creates the work first
+	// and is the sole Readest shelf representative materialized for `-user reader -shelf 科幻`.
+	inbox := t.TempDir()
+	txtPath := testutil.WriteFile(t, inbox, "00_《三体》作者：刘慈欣.txt", []byte("第一章 科学边界\n\n叶文洁看着落日。\n"))
+	pdfPath := testutil.WriteFile(t, inbox, "01_《三体》作者：刘慈欣.pdf", []byte("%PDF-1.7\n1 0 obj<<>>endobj\n"))
+	epubPath := testutil.WriteEPUB(t, inbox, "99_santi.epub", testutil.EPUB{
+		Title: "三体", Author: "刘慈欣", ISBN: "9787536692930", Cover: true,
+	})
+
+	epubHash, _, err := library.PartialMD5File(epubPath)
+	require.NoError(t, err)
+	pdfHash, _, err := library.PartialMD5File(pdfPath)
+	require.NoError(t, err)
+	txtHash, _, err := library.PartialMD5File(txtPath)
+	require.NoError(t, err)
+
+	out, err := captureStdout(t, func() error {
+		return run([]string{"import", "-user", "reader", "-shelf", "科幻", inbox})
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out, "imported 3 files (1 new works, 2 attached to existing works), already present 0, failed 0")
+	// Verify EPUB was printed/ingested before PDF and TXT.
+	epubIdx := bytes.Index([]byte(out), []byte(epubHash))
+	pdfIdx := bytes.Index([]byte(out), []byte(pdfHash))
+	txtIdx := bytes.Index([]byte(out), []byte(txtHash))
+	require.True(t, epubIdx >= 0 && pdfIdx > epubIdx && txtIdx > pdfIdx, "expected EPUB -> PDF -> TXT order in output:\n%s", out)
+
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(data, "bookroom.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	u, err := st.Q.GetUserByLogin(ctx, "reader")
+	require.NoError(t, err)
+
+	pair, err := st.Q.GetLibraryBookWithWork(ctx, epubHash)
+	require.NoError(t, err)
+	assert.Equal(t, epubHash, pair.Work.PrimaryHash)
+
+	files, err := st.Q.ListLibraryBooksByWork(ctx, pair.Work.ID)
+	require.NoError(t, err)
+	require.Len(t, files, 3)
+
+	// Only the primary EPUB is materialized into Readest `books` on shelf "科幻"; secondary PDF/TXT are not duplicated.
+	epubRow, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: u.ID, BookHash: epubHash})
+	require.NoError(t, err)
+	require.NotNil(t, epubRow.GroupName)
+	assert.Equal(t, "科幻", *epubRow.GroupName)
+
+	_, err = st.Q.GetBook(ctx, db.GetBookParams{UserID: u.ID, BookHash: pdfHash})
+	assert.True(t, store.IsNotFound(err), "secondary PDF must not materialize a duplicate Readest shelf card")
+	_, err = st.Q.GetBook(ctx, db.GetBookParams{UserID: u.ID, BookHash: txtHash})
+	assert.True(t, store.IsNotFound(err), "secondary TXT must not materialize a duplicate Readest shelf card")
+}
+
+func TestImportHiddenDirsDotRootSymlinksAndFailureExit(t *testing.T) {
+	data := t.TempDir()
+	t.Setenv("BOOKROOM_DATA_DIR", data)
+	t.Setenv("BOOKROOM_SCRAPE_AUTO", "false")
+
+	// 1 & 2. Hidden subdirectories (`.git/README.md`, `.Trash/ghost.epub`) are skipped via SkipDir,
+	//        AND `bookroom import .` in the current working directory works cleanly!
+	workDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, ".git"), 0o755))
+	testutil.WriteFile(t, filepath.Join(workDir, ".git"), "README.md", []byte("# Git internal readme that must NOT be imported"))
+	require.NoError(t, os.MkdirAll(filepath.Join(workDir, ".Trash"), 0o755))
+	testutil.WriteEPUB(t, filepath.Join(workDir, ".Trash"), "trashed.epub", testutil.EPUB{Title: "垃圾桶书", Author: "误入"})
+	dotBook := testutil.WriteEPUB(t, workDir, "visible.epub", testutil.EPUB{Title: "当前目录可见书", Author: "正常作者"})
+	dotHash, _, err := library.PartialMD5File(dotBook)
+	require.NoError(t, err)
+
+	t.Chdir(workDir)
+	outDot, err := captureStdout(t, func() error {
+		return run([]string{"import", "."})
+	})
+	require.NoError(t, err)
+	assert.Contains(t, outDot, "imported 1 files (1 new works, 0 attached to existing works), already present 0, failed 0")
+
+	// 3. Relative file symlink `sub/link.epub -> ../real.epub` AND top-level directory symlink `sym_inbox -> sub`
+	//    copy dereferenced bytes into the library so the stored file is readable and NOT a broken symlink!
+	outerDir := t.TempDir()
+	realPath := testutil.WriteEPUB(t, outerDir, "real.epub", testutil.EPUB{
+		Title: "软链真身", Author: "软链作者", Salt: "symlink-target",
+	})
+	realBytes, err := os.ReadFile(realPath)
+	require.NoError(t, err)
+	realHash, _, err := library.PartialMD5File(realPath)
+	require.NoError(t, err)
+
+	subDir := filepath.Join(outerDir, "sub")
+	require.NoError(t, os.MkdirAll(subDir, 0o755))
+	require.NoError(t, os.Symlink(filepath.Join("..", "real.epub"), filepath.Join(subDir, "link.epub")))
+
+	symDirRoot := filepath.Join(t.TempDir(), "sym_inbox")
+	require.NoError(t, os.Symlink(subDir, symDirRoot))
+
+	outSym, err := captureStdout(t, func() error {
+		return run([]string{"import", symDirRoot})
+	})
+	require.NoError(t, err)
+	assert.Contains(t, outSym, "imported 1 files (1 new works, 0 attached to existing works), already present 0, failed 0")
+
+	storedPath := filepath.Join(data, "library", realHash[:2], realHash, realHash+".epub")
+	lst, err := os.Lstat(storedPath)
+	require.NoError(t, err)
+	assert.Zero(t, lst.Mode()&os.ModeSymlink, "library file must be a regular file, never a symlink")
+	storedBytes, err := os.ReadFile(storedPath)
+	require.NoError(t, err)
+	assert.Equal(t, realBytes, storedBytes, "library file imported from relative symlink must be readable and match target bytes")
+
+	// 4. Corrupt file causing `failed > 0` prints summary and returns non-nil error so CLI exits non-zero!
+	badDir := t.TempDir()
+	testutil.WriteFile(t, badDir, "corrupt.epub", []byte("not-a-valid-zip-or-epub"))
+	testutil.WriteEPUB(t, badDir, "good.epub", testutil.EPUB{Title: "同批好书", Author: "好作者", Salt: "good-batch"})
+	outFail, err := captureStdout(t, func() error {
+		return run([]string{"import", badDir})
+	})
+	require.Error(t, err, "import with failed > 0 must return a non-nil error")
+	assert.Contains(t, err.Error(), "1 file(s) failed to import")
+	assert.Contains(t, outFail, "imported 1 files (1 new works, 0 attached to existing works), already present 0, failed 1")
+
+	// Verify total library books count is 3 (`visible.epub`, `link.epub`, `good.epub`) — zero `.git/README.md` or `.Trash` leaks!
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(data, "bookroom.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	allBooks, err := st.Q.ListLibraryBooks(ctx)
+	require.NoError(t, err)
+	require.Len(t, allBooks, 3)
+	var hashes []string
+	for _, b := range allBooks {
+		hashes = append(hashes, b.Hash)
+	}
+	assert.Contains(t, hashes, dotHash)
+	assert.Contains(t, hashes, realHash)
 }

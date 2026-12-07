@@ -4,6 +4,24 @@ SELECT * FROM books WHERE user_id = ? AND book_hash IN (sqlc.slice(hashes));
 -- name: GetBook :one
 SELECT * FROM books WHERE user_id = ? AND book_hash = ?;
 
+-- name: LiveUserWorkFiles :many
+SELECT sqlc.embed(b), l.work_id, c.progress AS cfg_progress, c.updated_at AS cfg_updated_at, c.deleted_at AS cfg_deleted_at
+FROM books b
+JOIN library_books l ON l.hash = b.book_hash
+LEFT JOIN book_configs c ON c.user_id = b.user_id AND c.book_hash = b.book_hash
+WHERE b.user_id = sqlc.arg(user_id) AND b.deleted_at IS NULL AND l.format != 'CBR'
+  AND l.work_id IN (sqlc.slice(work_ids));
+
+-- name: SyncSiblingBookState :exec
+UPDATE books SET
+  group_id = sqlc.narg(group_id),
+  group_name = sqlc.narg(group_name),
+  group_updated_at = sqlc.narg(group_updated_at),
+  reading_status = sqlc.narg(reading_status),
+  reading_status_updated_at = sqlc.narg(reading_status_updated_at),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash) AND deleted_at IS NULL;
+
 -- name: UpsertBook :exec
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name,
@@ -19,14 +37,7 @@ ON CONFLICT (user_id, book_hash) DO UPDATE SET
   cover_updated_at = excluded.cover_updated_at, page_count = excluded.page_count, metadata = excluded.metadata,
   metadata_updated_at = excluded.metadata_updated_at, created_at = excluded.created_at,
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, uploaded_at = excluded.uploaded_at,
-  synced_at = excluded.synced_at;
-
--- name: InsertBookIfAbsent :exec
-INSERT INTO books (
-  user_id, book_hash, format, title, original_filename, author, tags, cover_hash, cover_updated_at, page_count,
-  metadata, metadata_updated_at, created_at, updated_at, uploaded_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (user_id, book_hash) DO NOTHING;
+  synced_at = MAX(excluded.synced_at, books.synced_at + 1);
 
 -- name: PullBooks :many
 SELECT * FROM books
@@ -47,31 +58,60 @@ WHERE user_id = sqlc.arg(user_id) AND synced_at = sqlc.arg(synced_at)
   AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta));
 
 -- name: SetBookProgressIfOlder :exec
-UPDATE books SET progress = sqlc.arg(progress), updated_at = sqlc.arg(updated_at), synced_at = sqlc.arg(synced_at)
-WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash)
-  AND (updated_at IS NULL OR updated_at < sqlc.arg(updated_at) OR (updated_at = sqlc.arg(updated_at) AND progress IS NULL));
+UPDATE books SET
+  progress = sqlc.arg(progress),
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(sqlc.narg(updated_at), 0)),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash) AND deleted_at IS NULL;
 
--- name: PropagateLibraryMetadata :exec
-UPDATE books SET title = sqlc.arg(title), author = sqlc.arg(author), tags = sqlc.arg(tags),
-  metadata = sqlc.arg(metadata), metadata_updated_at = sqlc.arg(now),
-  cover_hash = CASE WHEN sqlc.arg(update_cover) != 0 THEN sqlc.arg(cover_hash) ELSE cover_hash END,
-  cover_updated_at = CASE WHEN sqlc.arg(update_cover) != 0 THEN sqlc.arg(cover_updated_at) ELSE cover_updated_at END,
-  page_count = COALESCE(page_count, sqlc.arg(page_count)),
-  synced_at = sqlc.arg(now)
-WHERE book_hash = sqlc.arg(book_hash) AND user_id != sqlc.arg(except_user);
+-- name: PropagateWorkMetadata :exec
+UPDATE books SET
+  title = sqlc.arg(title),
+  author = sqlc.arg(author),
+  tags = sqlc.narg(tags),
+  metadata = sqlc.narg(metadata),
+  metadata_updated_at = sqlc.narg(now),
+  cover_hash = CASE
+    WHEN CAST(sqlc.arg(cover_mode) AS INTEGER) = 1 THEN sqlc.narg(cover_hash)
+    WHEN CAST(sqlc.arg(cover_mode) AS INTEGER) = -1 THEN NULL
+    ELSE cover_hash
+  END,
+  cover_updated_at = CASE
+    WHEN CAST(sqlc.arg(cover_mode) AS INTEGER) = 1 THEN sqlc.narg(cover_updated_at)
+    WHEN CAST(sqlc.arg(cover_mode) AS INTEGER) = -1 THEN sqlc.narg(now)
+    ELSE cover_updated_at
+  END,
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE book_hash IN (SELECT hash FROM library_books WHERE work_id = sqlc.arg(work_id))
+  AND NOT (user_id = sqlc.arg(except_user) AND book_hash = sqlc.arg(except_hash));
 
 -- name: TombstoneLibraryBook :exec
-UPDATE books SET deleted_at = sqlc.arg(now), updated_at = sqlc.arg(now), synced_at = sqlc.arg(now)
+UPDATE books SET
+  deleted_at = sqlc.arg(now),
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(sqlc.arg(now), 0)),
+  synced_at = MAX(COALESCE(sqlc.arg(now), 0), books.synced_at + 1)
 WHERE book_hash = sqlc.arg(book_hash) AND deleted_at IS NULL;
 
+-- name: TombstoneWorkBooks :exec
+UPDATE books SET
+  deleted_at = sqlc.arg(now),
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(sqlc.arg(now), 0)),
+  synced_at = MAX(COALESCE(sqlc.arg(now), 0), books.synced_at + 1)
+WHERE book_hash IN (SELECT hash FROM library_books WHERE work_id = sqlc.arg(work_id)) AND deleted_at IS NULL;
+
 -- name: SetBookGroup :execrows
-UPDATE books SET group_id = sqlc.arg(group_id), group_name = sqlc.arg(group_name), group_updated_at = sqlc.arg(now),
-  synced_at = sqlc.arg(now)
+UPDATE books SET
+  group_id = sqlc.narg(group_id),
+  group_name = sqlc.narg(group_name),
+  group_updated_at = sqlc.narg(clock),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash);
 
 -- name: SetBookReadingStatus :execrows
-UPDATE books SET reading_status = sqlc.arg(reading_status), reading_status_updated_at = sqlc.arg(now),
-  synced_at = sqlc.arg(now)
+UPDATE books SET
+  reading_status = sqlc.narg(reading_status),
+  reading_status_updated_at = sqlc.narg(clock),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash);
 
 -- name: DistinctUserShelves :many
@@ -79,8 +119,10 @@ SELECT DISTINCT group_name FROM books
 WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND group_name IS NOT NULL AND group_name != '';
 
 -- name: BooksByGroupNames :many
-SELECT book_hash, group_name FROM books
-WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND group_name IN (sqlc.slice(names));
+SELECT b.book_hash, b.group_name, b.group_updated_at, COALESCE(l.work_id, '') AS work_id
+FROM books b
+LEFT JOIN library_books l ON l.hash = b.book_hash
+WHERE b.user_id = sqlc.arg(user_id) AND b.deleted_at IS NULL AND b.group_name IN (sqlc.slice(names));
 
 -- name: GetConfigsByHashes :many
 SELECT * FROM book_configs WHERE user_id = ? AND book_hash IN (sqlc.slice(hashes));

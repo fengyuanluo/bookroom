@@ -508,6 +508,7 @@ func TestFetchBookStreamHeaderTimeoutAndStatusPropagation(t *testing.T) {
 func TestSearchSourceExplorePathValidation(t *testing.T) {
 	allowed := []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/sources"},
+		{http.MethodGet, "/api/v1/works/wk_0123456789abcdef0123456789abcdef"},
 		{http.MethodGet, "/api/v1/explore/catalog"},
 		{http.MethodGet, "/api/v1/explore/sources/library/kinds"},
 		{http.MethodGet, "/api/v1/explore/sources/leg_src.v1-beta/kinds?refresh=true"},
@@ -528,6 +529,15 @@ func TestSearchSourceExplorePathValidation(t *testing.T) {
 
 	rejected := []struct{ method, path string }{
 		{http.MethodPost, "/api/v1/sources"},
+		{http.MethodGet, "/api/v1/works/duplicates"},
+		{http.MethodGet, "/api/v1/works/duplicates?limit=50"},
+		{http.MethodPost, "/api/v1/works/merge"},
+		{http.MethodDelete, "/api/v1/works/wk_0123456789abcdef0123456789abcdef"},
+		{http.MethodPost, "/api/v1/works/wk_0123456789abcdef0123456789abcdef"},
+		{http.MethodPut, "/api/v1/works/wk_0123456789abcdef0123456789abcdef"},
+		{http.MethodPut, "/api/v1/works/wk_0123456789abcdef0123456789abcdef/primary"},
+		{http.MethodGet, "/api/v1/works/wk_0123456789ABCDEF0123456789ABCDEF"},
+		{http.MethodGet, "/api/v1/works/wk_short"},
 		{http.MethodPost, "/api/v1/explore/catalog"},
 		{http.MethodPost, "/api/v1/explore/books"},
 		{http.MethodPost, "/api/v1/explore/sources/library/kinds"},

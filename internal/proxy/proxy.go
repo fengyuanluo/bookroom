@@ -835,6 +835,7 @@ var searchSourceGET = []*regexp.Regexp{
 	regexp.MustCompile(`^/api/v1/books$`),
 	regexp.MustCompile(`^/api/v1/books/` + searchSourceIDSeg + `$`),
 	regexp.MustCompile(`^/api/v1/books/` + searchSourceIDSeg + `/(cover|file|sources)$`),
+	regexp.MustCompile(`^/api/v1/works/wk_[0-9a-f]{32}$`),
 	regexp.MustCompile(`^/api/v1/sources$`),
 	regexp.MustCompile(`^/api/v1/explore/catalog$`),
 	regexp.MustCompile(`^/api/v1/explore/sources/` + searchSourceIDSeg + `/kinds$`),

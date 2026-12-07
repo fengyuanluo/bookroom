@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -257,40 +258,78 @@ func (a *app) importCmd(ctx context.Context, args []string) error {
 	} else if *shelf != "" {
 		return errors.New("import: -shelf needs -user")
 	}
-	var added, existing, failed int
+	var files []string
 	for _, root := range fset.Args() {
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		targetInfo, err := os.Stat(root)
+		if err != nil {
+			return err
+		}
+		walkRoot := filepath.Clean(root)
+		if lstat, lerr := os.Lstat(root); lerr == nil && lstat.Mode()&fs.ModeSymlink != 0 && targetInfo.IsDir() {
+			resolved, rerr := filepath.EvalSymlinks(root)
+			if rerr != nil {
+				return rerr
+			}
+			walkRoot = filepath.Clean(resolved)
+		}
+		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			if path != walkRoot && strings.HasPrefix(d.Name(), ".") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
 				return nil
 			}
 			if _, ok := library.FormatOf(path); !ok {
 				return nil
 			}
-			b, created, err := a.lib.IngestFile(ctx, path, opts)
-			switch {
-			case err != nil:
-				failed++
-				fmt.Fprintf(os.Stderr, "FAIL  %s: %v\n", path, err)
-			case created:
-				added++
-				fmt.Printf("ADD   %s  %s\n", b.Hash, path)
-			default:
-				existing++
-			}
+			files = append(files, path)
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 	}
-	fmt.Printf("imported %d, already present %d, failed %d\n", added, existing, failed)
-	return a.store.Optimize(ctx)
+	slices.SortStableFunc(files, library.CompareFormatPaths)
+	var added, newWorks, attachedWorks, existing, failed int
+	for _, path := range files {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		b, createdFile, createdWork, err := a.lib.IngestFileDetailed(ctx, path, opts)
+		switch {
+		case err != nil:
+			failed++
+			fmt.Fprintf(os.Stderr, "FAIL  %s: %v\n", path, err)
+		case createdFile:
+			added++
+			if createdWork {
+				newWorks++
+			} else {
+				attachedWorks++
+			}
+			fmt.Printf("ADD   %s  %s\n", b.Hash, path)
+		default:
+			existing++
+		}
+	}
+	fmt.Printf("imported %d files (%d new works, %d attached to existing works), already present %d, failed %d\n",
+		added, newWorks, attachedWorks, existing, failed)
+	if err := a.store.Optimize(ctx); err != nil {
+		return err
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d file(s) failed to import", failed)
+	}
+	return nil
 }
 
 func readPassword() (string, error) {

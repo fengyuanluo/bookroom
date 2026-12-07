@@ -78,8 +78,10 @@ func (q *Queries) BooksAtSyncedAt(ctx context.Context, arg BooksAtSyncedAtParams
 }
 
 const booksByGroupNames = `-- name: BooksByGroupNames :many
-SELECT book_hash, group_name FROM books
-WHERE user_id = ?1 AND deleted_at IS NULL AND group_name IN (/*SLICE:names*/?)
+SELECT b.book_hash, b.group_name, b.group_updated_at, COALESCE(l.work_id, '') AS work_id
+FROM books b
+LEFT JOIN library_books l ON l.hash = b.book_hash
+WHERE b.user_id = ?1 AND b.deleted_at IS NULL AND b.group_name IN (/*SLICE:names*/?)
 `
 
 type BooksByGroupNamesParams struct {
@@ -88,8 +90,10 @@ type BooksByGroupNamesParams struct {
 }
 
 type BooksByGroupNamesRow struct {
-	BookHash  string
-	GroupName *string
+	BookHash       string
+	GroupName      *string
+	GroupUpdatedAt *int64
+	WorkID         string
 }
 
 func (q *Queries) BooksByGroupNames(ctx context.Context, arg BooksByGroupNamesParams) ([]BooksByGroupNamesRow, error) {
@@ -112,7 +116,12 @@ func (q *Queries) BooksByGroupNames(ctx context.Context, arg BooksByGroupNamesPa
 	items := []BooksByGroupNamesRow{}
 	for rows.Next() {
 		var i BooksByGroupNamesRow
-		if err := rows.Scan(&i.BookHash, &i.GroupName); err != nil {
+		if err := rows.Scan(
+			&i.BookHash,
+			&i.GroupName,
+			&i.GroupUpdatedAt,
+			&i.WorkID,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -415,92 +424,143 @@ func (q *Queries) GetNotesByIDs(ctx context.Context, arg GetNotesByIDsParams) ([
 	return items, nil
 }
 
-const insertBookIfAbsent = `-- name: InsertBookIfAbsent :exec
-INSERT INTO books (
-  user_id, book_hash, format, title, original_filename, author, tags, cover_hash, cover_updated_at, page_count,
-  metadata, metadata_updated_at, created_at, updated_at, uploaded_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (user_id, book_hash) DO NOTHING
+const liveUserWorkFiles = `-- name: LiveUserWorkFiles :many
+SELECT b.user_id, b.book_hash, b.meta_hash, b.format, b.title, b.source_title, b.original_filename, b.author, b.group_id, b.group_name, b.group_updated_at, b.tags, b.progress, b.reading_status, b.reading_status_updated_at, b.cover_hash, b.cover_updated_at, b.page_count, b.metadata, b.metadata_updated_at, b.created_at, b.updated_at, b.deleted_at, b.uploaded_at, b.synced_at, l.work_id, c.progress AS cfg_progress, c.updated_at AS cfg_updated_at, c.deleted_at AS cfg_deleted_at
+FROM books b
+JOIN library_books l ON l.hash = b.book_hash
+LEFT JOIN book_configs c ON c.user_id = b.user_id AND c.book_hash = b.book_hash
+WHERE b.user_id = ?1 AND b.deleted_at IS NULL AND l.format != 'CBR'
+  AND l.work_id IN (/*SLICE:work_ids*/?)
 `
 
-type InsertBookIfAbsentParams struct {
-	UserID            string
-	BookHash          string
-	Format            string
-	Title             string
-	OriginalFilename  *string
-	Author            string
-	Tags              *string
-	CoverHash         *string
-	CoverUpdatedAt    *int64
-	PageCount         *int64
-	Metadata          *string
-	MetadataUpdatedAt *int64
-	CreatedAt         *int64
-	UpdatedAt         *int64
-	UploadedAt        *int64
-	SyncedAt          int64
+type LiveUserWorkFilesParams struct {
+	UserID  string
+	WorkIds []string
 }
 
-func (q *Queries) InsertBookIfAbsent(ctx context.Context, arg InsertBookIfAbsentParams) error {
-	_, err := q.db.ExecContext(ctx, insertBookIfAbsent,
-		arg.UserID,
-		arg.BookHash,
-		arg.Format,
-		arg.Title,
-		arg.OriginalFilename,
-		arg.Author,
-		arg.Tags,
-		arg.CoverHash,
-		arg.CoverUpdatedAt,
-		arg.PageCount,
-		arg.Metadata,
-		arg.MetadataUpdatedAt,
-		arg.CreatedAt,
-		arg.UpdatedAt,
-		arg.UploadedAt,
-		arg.SyncedAt,
-	)
-	return err
+type LiveUserWorkFilesRow struct {
+	Book         Book
+	WorkID       string
+	CfgProgress  *string
+	CfgUpdatedAt *int64
+	CfgDeletedAt *int64
 }
 
-const propagateLibraryMetadata = `-- name: PropagateLibraryMetadata :exec
-UPDATE books SET title = ?1, author = ?2, tags = ?3,
-  metadata = ?4, metadata_updated_at = ?5,
-  cover_hash = CASE WHEN ?6 != 0 THEN ?7 ELSE cover_hash END,
-  cover_updated_at = CASE WHEN ?6 != 0 THEN ?8 ELSE cover_updated_at END,
-  page_count = COALESCE(page_count, ?9),
-  synced_at = ?5
-WHERE book_hash = ?10 AND user_id != ?11
+func (q *Queries) LiveUserWorkFiles(ctx context.Context, arg LiveUserWorkFilesParams) ([]LiveUserWorkFilesRow, error) {
+	query := liveUserWorkFiles
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.UserID)
+	if len(arg.WorkIds) > 0 {
+		for _, v := range arg.WorkIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(arg.WorkIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LiveUserWorkFilesRow{}
+	for rows.Next() {
+		var i LiveUserWorkFilesRow
+		if err := rows.Scan(
+			&i.Book.UserID,
+			&i.Book.BookHash,
+			&i.Book.MetaHash,
+			&i.Book.Format,
+			&i.Book.Title,
+			&i.Book.SourceTitle,
+			&i.Book.OriginalFilename,
+			&i.Book.Author,
+			&i.Book.GroupID,
+			&i.Book.GroupName,
+			&i.Book.GroupUpdatedAt,
+			&i.Book.Tags,
+			&i.Book.Progress,
+			&i.Book.ReadingStatus,
+			&i.Book.ReadingStatusUpdatedAt,
+			&i.Book.CoverHash,
+			&i.Book.CoverUpdatedAt,
+			&i.Book.PageCount,
+			&i.Book.Metadata,
+			&i.Book.MetadataUpdatedAt,
+			&i.Book.CreatedAt,
+			&i.Book.UpdatedAt,
+			&i.Book.DeletedAt,
+			&i.Book.UploadedAt,
+			&i.Book.SyncedAt,
+			&i.WorkID,
+			&i.CfgProgress,
+			&i.CfgUpdatedAt,
+			&i.CfgDeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const propagateWorkMetadata = `-- name: PropagateWorkMetadata :exec
+UPDATE books SET
+  title = ?1,
+  author = ?2,
+  tags = ?3,
+  metadata = ?4,
+  metadata_updated_at = ?5,
+  cover_hash = CASE
+    WHEN CAST(?6 AS INTEGER) = 1 THEN ?7
+    WHEN CAST(?6 AS INTEGER) = -1 THEN NULL
+    ELSE cover_hash
+  END,
+  cover_updated_at = CASE
+    WHEN CAST(?6 AS INTEGER) = 1 THEN ?8
+    WHEN CAST(?6 AS INTEGER) = -1 THEN ?5
+    ELSE cover_updated_at
+  END,
+  synced_at = MAX(CAST(?9 AS INTEGER), books.synced_at + 1)
+WHERE book_hash IN (SELECT hash FROM library_books WHERE work_id = ?10)
+  AND NOT (user_id = ?11 AND book_hash = ?12)
 `
 
-type PropagateLibraryMetadataParams struct {
+type PropagateWorkMetadataParams struct {
 	Title          string
 	Author         string
 	Tags           *string
 	Metadata       *string
 	Now            *int64
-	UpdateCover    interface{}
+	CoverMode      int64
 	CoverHash      *string
 	CoverUpdatedAt *int64
-	PageCount      *int64
-	BookHash       string
+	SyncedAt       int64
+	WorkID         string
 	ExceptUser     string
+	ExceptHash     string
 }
 
-func (q *Queries) PropagateLibraryMetadata(ctx context.Context, arg PropagateLibraryMetadataParams) error {
-	_, err := q.db.ExecContext(ctx, propagateLibraryMetadata,
+func (q *Queries) PropagateWorkMetadata(ctx context.Context, arg PropagateWorkMetadataParams) error {
+	_, err := q.db.ExecContext(ctx, propagateWorkMetadata,
 		arg.Title,
 		arg.Author,
 		arg.Tags,
 		arg.Metadata,
 		arg.Now,
-		arg.UpdateCover,
+		arg.CoverMode,
 		arg.CoverHash,
 		arg.CoverUpdatedAt,
-		arg.PageCount,
-		arg.BookHash,
+		arg.SyncedAt,
+		arg.WorkID,
 		arg.ExceptUser,
+		arg.ExceptHash,
 	)
 	return err
 }
@@ -771,15 +831,19 @@ func (q *Queries) PullNotes(ctx context.Context, arg PullNotesParams) ([]BookNot
 }
 
 const setBookGroup = `-- name: SetBookGroup :execrows
-UPDATE books SET group_id = ?1, group_name = ?2, group_updated_at = ?3,
-  synced_at = ?3
-WHERE user_id = ?4 AND book_hash = ?5
+UPDATE books SET
+  group_id = ?1,
+  group_name = ?2,
+  group_updated_at = ?3,
+  synced_at = MAX(CAST(?4 AS INTEGER), books.synced_at + 1)
+WHERE user_id = ?5 AND book_hash = ?6
 `
 
 type SetBookGroupParams struct {
 	GroupID   *string
 	GroupName *string
-	Now       *int64
+	Clock     *int64
+	SyncedAt  int64
 	UserID    string
 	BookHash  string
 }
@@ -788,7 +852,8 @@ func (q *Queries) SetBookGroup(ctx context.Context, arg SetBookGroupParams) (int
 	result, err := q.db.ExecContext(ctx, setBookGroup,
 		arg.GroupID,
 		arg.GroupName,
-		arg.Now,
+		arg.Clock,
+		arg.SyncedAt,
 		arg.UserID,
 		arg.BookHash,
 	)
@@ -799,14 +864,16 @@ func (q *Queries) SetBookGroup(ctx context.Context, arg SetBookGroupParams) (int
 }
 
 const setBookProgressIfOlder = `-- name: SetBookProgressIfOlder :exec
-UPDATE books SET progress = ?1, updated_at = ?2, synced_at = ?3
-WHERE user_id = ?4 AND book_hash = ?5
-  AND (updated_at IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND progress IS NULL))
+UPDATE books SET
+  progress = ?1,
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(?2, 0)),
+  synced_at = MAX(CAST(?3 AS INTEGER), books.synced_at + 1)
+WHERE user_id = ?4 AND book_hash = ?5 AND deleted_at IS NULL
 `
 
 type SetBookProgressIfOlderParams struct {
 	Progress  *string
-	UpdatedAt *int64
+	UpdatedAt interface{}
 	SyncedAt  int64
 	UserID    string
 	BookHash  string
@@ -824,14 +891,17 @@ func (q *Queries) SetBookProgressIfOlder(ctx context.Context, arg SetBookProgres
 }
 
 const setBookReadingStatus = `-- name: SetBookReadingStatus :execrows
-UPDATE books SET reading_status = ?1, reading_status_updated_at = ?2,
-  synced_at = ?2
-WHERE user_id = ?3 AND book_hash = ?4
+UPDATE books SET
+  reading_status = ?1,
+  reading_status_updated_at = ?2,
+  synced_at = MAX(CAST(?3 AS INTEGER), books.synced_at + 1)
+WHERE user_id = ?4 AND book_hash = ?5
 `
 
 type SetBookReadingStatusParams struct {
 	ReadingStatus *string
-	Now           *int64
+	Clock         *int64
+	SyncedAt      int64
 	UserID        string
 	BookHash      string
 }
@@ -839,7 +909,8 @@ type SetBookReadingStatusParams struct {
 func (q *Queries) SetBookReadingStatus(ctx context.Context, arg SetBookReadingStatusParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setBookReadingStatus,
 		arg.ReadingStatus,
-		arg.Now,
+		arg.Clock,
+		arg.SyncedAt,
 		arg.UserID,
 		arg.BookHash,
 	)
@@ -849,8 +920,47 @@ func (q *Queries) SetBookReadingStatus(ctx context.Context, arg SetBookReadingSt
 	return result.RowsAffected()
 }
 
+const syncSiblingBookState = `-- name: SyncSiblingBookState :exec
+UPDATE books SET
+  group_id = ?1,
+  group_name = ?2,
+  group_updated_at = ?3,
+  reading_status = ?4,
+  reading_status_updated_at = ?5,
+  synced_at = MAX(CAST(?6 AS INTEGER), books.synced_at + 1)
+WHERE user_id = ?7 AND book_hash = ?8 AND deleted_at IS NULL
+`
+
+type SyncSiblingBookStateParams struct {
+	GroupID                *string
+	GroupName              *string
+	GroupUpdatedAt         *int64
+	ReadingStatus          *string
+	ReadingStatusUpdatedAt *int64
+	SyncedAt               int64
+	UserID                 string
+	BookHash               string
+}
+
+func (q *Queries) SyncSiblingBookState(ctx context.Context, arg SyncSiblingBookStateParams) error {
+	_, err := q.db.ExecContext(ctx, syncSiblingBookState,
+		arg.GroupID,
+		arg.GroupName,
+		arg.GroupUpdatedAt,
+		arg.ReadingStatus,
+		arg.ReadingStatusUpdatedAt,
+		arg.SyncedAt,
+		arg.UserID,
+		arg.BookHash,
+	)
+	return err
+}
+
 const tombstoneLibraryBook = `-- name: TombstoneLibraryBook :exec
-UPDATE books SET deleted_at = ?1, updated_at = ?1, synced_at = ?1
+UPDATE books SET
+  deleted_at = ?1,
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(?1, 0)),
+  synced_at = MAX(COALESCE(?1, 0), books.synced_at + 1)
 WHERE book_hash = ?2 AND deleted_at IS NULL
 `
 
@@ -861,6 +971,24 @@ type TombstoneLibraryBookParams struct {
 
 func (q *Queries) TombstoneLibraryBook(ctx context.Context, arg TombstoneLibraryBookParams) error {
 	_, err := q.db.ExecContext(ctx, tombstoneLibraryBook, arg.Now, arg.BookHash)
+	return err
+}
+
+const tombstoneWorkBooks = `-- name: TombstoneWorkBooks :exec
+UPDATE books SET
+  deleted_at = ?1,
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(?1, 0)),
+  synced_at = MAX(COALESCE(?1, 0), books.synced_at + 1)
+WHERE book_hash IN (SELECT hash FROM library_books WHERE work_id = ?2) AND deleted_at IS NULL
+`
+
+type TombstoneWorkBooksParams struct {
+	Now    *int64
+	WorkID string
+}
+
+func (q *Queries) TombstoneWorkBooks(ctx context.Context, arg TombstoneWorkBooksParams) error {
+	_, err := q.db.ExecContext(ctx, tombstoneWorkBooks, arg.Now, arg.WorkID)
 	return err
 }
 
@@ -879,7 +1007,7 @@ ON CONFLICT (user_id, book_hash) DO UPDATE SET
   cover_updated_at = excluded.cover_updated_at, page_count = excluded.page_count, metadata = excluded.metadata,
   metadata_updated_at = excluded.metadata_updated_at, created_at = excluded.created_at,
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, uploaded_at = excluded.uploaded_at,
-  synced_at = excluded.synced_at
+  synced_at = MAX(excluded.synced_at, books.synced_at + 1)
 `
 
 type UpsertBookParams struct {

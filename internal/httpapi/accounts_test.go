@@ -274,11 +274,11 @@ func TestUnreachableSourcePausesInsteadOfGivingUp(t *testing.T) {
 	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《乙》作者：某.txt", []byte("二"))), 201, &b2)
 	ctx := context.Background()
 	require.Eventually(t, func() bool {
-		job, err := e.deps.Store.Q.GetScrapeJob(ctx, b2.Hash)
+		job, err := e.deps.Store.Q.GetScrapeJob(ctx, b2.WorkId)
 		return err == nil && job.NextRunAt > time.Now().Add(5*time.Minute).UnixMilli()
 	}, 5*time.Second, 20*time.Millisecond)
-	for _, h := range []string{b1.Hash, b2.Hash} {
-		job, err := e.deps.Store.Q.GetScrapeJob(ctx, h)
+	for _, wid := range []string{b1.WorkId, b2.WorkId} {
+		job, err := e.deps.Store.Q.GetScrapeJob(ctx, wid)
 		require.NoError(t, err)
 		assert.Equal(t, "pending", job.Status)
 		assert.Zero(t, job.Attempts, "a pause does not burn retry attempts")

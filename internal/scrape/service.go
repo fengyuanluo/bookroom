@@ -266,17 +266,16 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, erro
 	if !s.lib.AutoScrape() {
 		return api.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
 	}
-	if ok, err := s.lib.HasBook(ctx, hash); err != nil {
+	workID, err := s.lib.WorkIDForHash(ctx, hash)
+	if err != nil {
 		return api.ScrapeJob{}, err
-	} else if !ok {
-		return api.ScrapeJob{}, apperr.NotFound("no such book")
 	}
 	now := time.Now()
-	if err := s.st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{Hash: hash, NextRunAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}); err != nil {
+	if err := s.st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: workID, NextRunAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}); err != nil {
 		return api.ScrapeJob{}, err
 	}
 	s.Wake()
-	return api.ScrapeJob{Hash: hash, Status: api.Pending, NextRunAt: &now}, nil
+	return api.ScrapeJob{Hash: hash, WorkId: &workID, Status: api.Pending, NextRunAt: &now}, nil
 }
 
 func rateLimitedError(qe *PauseError) *apperr.Error {
@@ -319,9 +318,9 @@ func (s *Service) Run(ctx context.Context) {
 const maxAttempts = 5
 
 func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
-	status, err := s.autoFill(ctx, job.Hash)
+	status, err := s.autoFill(ctx, job.WorkID)
 	now := time.Now()
-	upd := db.UpdateScrapeJobParams{Hash: job.Hash, Status: status, Attempts: job.Attempts, NextRunAt: job.NextRunAt, UpdatedAt: now.UnixMilli()}
+	upd := db.UpdateScrapeJobParams{WorkID: job.WorkID, Status: status, Attempts: job.Attempts, NextRunAt: job.NextRunAt, UpdatedAt: now.UnixMilli()}
 	var qe *PauseError
 	switch {
 	case errors.As(err, &qe):
@@ -338,17 +337,17 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 		}
 	}
 	if err := s.st.WQ.UpdateScrapeJob(ctx, upd); err != nil && ctx.Err() == nil {
-		s.log.Error("scrape: update job", "hash", job.Hash, "err", err)
+		s.log.Error("scrape: update job", "work_id", job.WorkID, "err", err)
 	}
 	if err != nil && qe == nil {
-		s.log.Warn("scrape: auto fill", "hash", job.Hash, "err", err)
+		s.log.Warn("scrape: auto fill", "work_id", job.WorkID, "err", err)
 	}
 }
 
 // autoFill fills empty, unlocked fields from the first exact match: the same ISBN from a published-book
 // source, or the same title and author from a web-novel source. Sources are never mixed.
-func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
-	cur, hasCover, err := s.lib.Metadata(ctx, hash)
+func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
+	cur, hasCover, err := s.lib.WorkMetadata(ctx, workID)
 	if ae, ok := apperr.As(err); ok && ae.Status == http.StatusNotFound {
 		return string(api.Done), nil // deleted meanwhile
 	}
@@ -380,14 +379,14 @@ func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
 			wait(&PauseError{Provider: p.ID(), RetryAt: until})
 			continue
 		}
-		done, err := s.fillFrom(ctx, p, hash, q, webnovel, hasCover)
+		done, err := s.fillFrom(ctx, p, workID, q, webnovel, hasCover)
 		var pe *PauseError
 		switch {
 		case errors.As(err, &pe):
 			s.pause(ctx, pe)
 			wait(pe)
 		case err != nil:
-			s.log.Warn("scrape: provider failed, trying next", "provider", p.ID(), "hash", hash, "err", err)
+			s.log.Warn("scrape: provider failed, trying next", "provider", p.ID(), "work_id", workID, "err", err)
 			lastErr = err
 		case done:
 			return string(api.Done), nil
@@ -403,7 +402,7 @@ func (s *Service) autoFill(ctx context.Context, hash string) (string, error) {
 }
 
 // fillFrom asks one source and applies its first exact match; done reports whether something matched.
-func (s *Service) fillFrom(ctx context.Context, p Provider, hash string, q Query, webnovel, hasCover bool) (bool, error) {
+func (s *Service) fillFrom(ctx context.Context, p Provider, workID string, q Query, webnovel, hasCover bool) (bool, error) {
 	cands, err := p.Search(ctx, q)
 	if err != nil {
 		return false, err
@@ -428,7 +427,7 @@ func (s *Service) fillFrom(ctx context.Context, p Provider, hash string, q Query
 		if full.WorkType == "" {
 			full.WorkType = p.WorkType()
 		}
-		if _, err := s.lib.ApplyMetadata(ctx, hash, &full.Metadata, nil, false, p.ID()+":"+full.ProviderID); err != nil {
+		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, p.ID()+":"+full.ProviderID); err != nil {
 			return false, err
 		}
 		return true, nil

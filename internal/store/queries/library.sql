@@ -1,43 +1,145 @@
+-- name: InsertWork :exec
+INSERT INTO works (
+  id, primary_hash, pinned_hash, title, authors, norm_title, norm_author,
+  series, series_index, description, publisher, published, language, isbn,
+  tags, work_type, webnovel, cover_file, cover_hash, locked_fields,
+  metadata_source, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: GetWork :one
+SELECT * FROM works WHERE id = ?;
+
+-- name: GetWorksByIDs :many
+SELECT * FROM works WHERE id IN (sqlc.slice(ids));
+
+-- name: GetWorksByISBN :many
+SELECT * FROM works
+WHERE isbn = ? AND isbn != ''
+ORDER BY created_at ASC, id ASC;
+
+-- name: GetWorksByNormTitleAuthor :many
+SELECT * FROM works
+WHERE norm_title = ? AND norm_author = ? AND norm_title != '' AND norm_author != ''
+ORDER BY created_at ASC, id ASC;
+
+-- name: UpdateWorkMetadata :exec
+UPDATE works SET
+  primary_hash = ?, pinned_hash = ?,
+  title = ?, authors = ?, norm_title = ?, norm_author = ?,
+  series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
+  language = ?, isbn = ?, tags = ?, work_type = ?, webnovel = ?,
+  cover_file = ?, cover_hash = ?, locked_fields = ?, metadata_source = ?,
+  updated_at = ?
+WHERE id = ?;
+
+-- name: UpdateWorkPrimary :exec
+UPDATE works SET
+  primary_hash = ?, pinned_hash = ?, updated_at = ?
+WHERE id = ?;
+
+-- name: DeleteWork :execrows
+DELETE FROM works WHERE id = ?;
+
 -- name: InsertLibraryBook :exec
 INSERT INTO library_books (
-  hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index,
-  description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file,
-  cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  hash, work_id, format, size, file_name, original_filename, filename_md5,
+  page_count, added_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetLibraryBook :one
 SELECT * FROM library_books WHERE hash = ?;
 
+-- name: GetLibraryBookWithWork :one
+SELECT sqlc.embed(l), sqlc.embed(w)
+FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.hash = ?;
+
 -- name: ListLibraryBooks :many
 SELECT * FROM library_books ORDER BY created_at;
+
+-- name: ListLibraryBooksByWork :many
+SELECT * FROM library_books
+WHERE work_id = ?
+ORDER BY created_at DESC, hash ASC;
+
+-- name: ListLibraryBooksByWorks :many
+SELECT * FROM library_books
+WHERE work_id IN (sqlc.slice(work_ids))
+ORDER BY work_id ASC, created_at DESC, hash ASC;
 
 -- name: GetLibraryBooksByHashes :many
 SELECT * FROM library_books WHERE hash IN (sqlc.slice(hashes));
 
--- name: UpdateLibraryMetadata :exec
-UPDATE library_books SET
-  title = ?, authors = ?, series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
-  language = ?, isbn = ?, tags = ?, page_count = ?, work_type = ?, webnovel = ?, cover_file = ?, cover_hash = ?,
-  locked_fields = ?, metadata_source = ?, updated_at = ?
-WHERE hash = ?;
+-- name: GetLibraryBooksWithWorkByHashes :many
+SELECT sqlc.embed(l), sqlc.embed(w)
+FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.hash IN (sqlc.slice(hashes));
+
+-- name: MoveLibraryBookWork :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE hash = ?;
+
+-- name: MoveAllLibraryBooksWork :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id = ?;
 
 -- name: DeleteLibraryBook :execrows
 DELETE FROM library_books WHERE hash = ?;
 
+-- name: DeleteLibraryBooksByWork :execrows
+DELETE FROM library_books WHERE work_id = ?;
+
+-- name: GetUserWorkState :one
+SELECT * FROM user_work_states WHERE user_id = ? AND work_id = ?;
+
+-- name: GetUserWorkStatesByWorks :many
+SELECT * FROM user_work_states
+WHERE user_id = sqlc.arg(user_id) AND work_id IN (sqlc.slice(work_ids));
+
+-- name: UsersWithWorkState :many
+SELECT user_id FROM user_work_states WHERE work_id = ?;
+
+-- name: WorkUsersWithState :many
+SELECT work_id, user_id FROM user_work_states WHERE work_id IN (sqlc.slice(work_ids));
+
+-- name: WorkUsersWithLiveBooks :many
+SELECT DISTINCT l.work_id, b.user_id
+FROM books b
+JOIN library_books l ON l.hash = b.book_hash
+WHERE b.deleted_at IS NULL AND l.work_id IN (sqlc.slice(work_ids));
+
+-- name: UpsertUserWorkState :exec
+INSERT INTO user_work_states (
+  user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at,
+  progress, progress_book_hash, last_read_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (user_id, work_id) DO UPDATE SET
+  group_name = excluded.group_name,
+  group_updated_at = excluded.group_updated_at,
+  reading_status = excluded.reading_status,
+  reading_status_updated_at = excluded.reading_status_updated_at,
+  progress = excluded.progress,
+  progress_book_hash = excluded.progress_book_hash,
+  last_read_at = excluded.last_read_at,
+  updated_at = excluded.updated_at;
+
+-- name: DeleteUserWorkState :exec
+DELETE FROM user_work_states WHERE user_id = ? AND work_id = ?;
+
 -- name: EnqueueScrapeJob :exec
-INSERT INTO scrape_jobs (hash, status, attempts, next_run_at, last_error, updated_at)
+INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
 VALUES (?, 'pending', 0, ?, '', ?)
-ON CONFLICT (hash) DO UPDATE SET status = 'pending', attempts = 0, next_run_at = excluded.next_run_at,
+ON CONFLICT (work_id) DO UPDATE SET status = 'pending', attempts = 0, next_run_at = excluded.next_run_at,
   last_error = '', updated_at = excluded.updated_at;
 
 -- name: GetScrapeJob :one
-SELECT * FROM scrape_jobs WHERE hash = ?;
+SELECT * FROM scrape_jobs WHERE work_id = ?;
 
 -- name: NextDueScrapeJob :one
 SELECT * FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at LIMIT 1;
 
 -- name: UpdateScrapeJob :exec
-UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE hash = ?;
+UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?;
 
 -- name: GetProviderState :one
 SELECT * FROM provider_state WHERE provider = ?;

@@ -15,48 +15,278 @@ import (
 	"bookroom/internal/store/db"
 )
 
-// libraryColumns is the column list of library_books in db.LibraryBook field order.
-const libraryColumns = `l.hash, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.title, l.authors,
-l.series, l.series_index, l.description, l.publisher, l.published, l.language, l.isbn, l.tags, l.page_count,
-l.work_type, l.webnovel, l.cover_file, l.cover_hash, l.locked_fields, l.metadata_source, l.added_by,
-l.created_at, l.updated_at`
+// workColumns is the column list of `works` in `db.Work` field order.
+const workColumns = `w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author,
+w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type,
+w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at`
 
-// userState is the slice of a user's Readest books row the native API shows.
-type userState struct {
+type workUserRow struct {
+	stateWorkID   *string
 	groupName     *string
 	readingStatus *string
 	progress      *string
-	updatedAt     *int64
+	progressHash  *string
+	lastReadAt    *int64
 }
 
-func scanBook(sc interface{ Scan(...any) error }) (db.LibraryBook, userState, error) {
-	var lb db.LibraryBook
-	var u userState
-	err := sc.Scan(&lb.Hash, &lb.Format, &lb.Size, &lb.FileName, &lb.OriginalFilename, &lb.FilenameMd5, &lb.Title,
-		&lb.Authors, &lb.Series, &lb.SeriesIndex, &lb.Description, &lb.Publisher, &lb.Published, &lb.Language,
-		&lb.Isbn, &lb.Tags, &lb.PageCount, &lb.WorkType, &lb.Webnovel, &lb.CoverFile, &lb.CoverHash,
-		&lb.LockedFields, &lb.MetadataSource, &lb.AddedBy, &lb.CreatedAt, &lb.UpdatedAt,
-		&u.groupName, &u.readingStatus, &u.progress, &u.updatedAt)
-	return lb, u, err
+func scanWorkWithState(sc interface{ Scan(...any) error }) (db.Work, workUserRow, error) {
+	var w db.Work
+	var u workUserRow
+	err := sc.Scan(
+		&w.ID, &w.PrimaryHash, &w.PinnedHash, &w.Title, &w.Authors, &w.NormTitle, &w.NormAuthor,
+		&w.Series, &w.SeriesIndex, &w.Description, &w.Publisher, &w.Published, &w.Language, &w.Isbn,
+		&w.Tags, &w.WorkType, &w.Webnovel, &w.CoverFile, &w.CoverHash, &w.LockedFields, &w.MetadataSource,
+		&w.CreatedAt, &w.UpdatedAt,
+		&u.stateWorkID, &u.groupName, &u.readingStatus, &u.progress, &u.progressHash, &u.lastReadAt,
+	)
+	return w, u, err
 }
 
-const userJoin = ` FROM library_books l LEFT JOIN books b ON b.user_id = ? AND b.book_hash = l.hash AND b.deleted_at IS NULL`
+const workUserSelectCols = workColumns + `, u.work_id, u.group_name, u.reading_status, u.progress, u.progress_book_hash, u.last_read_at`
+const workUserJoin = ` FROM works w LEFT JOIN user_work_states u ON u.user_id = ? AND u.work_id = w.id`
 
-// Get returns one book with the user's state.
+// Get returns the single-file Book view for hash (`resp.Hash == hash`, `AddedAt = lb.CreatedAt`).
 func (s *Service) Get(ctx context.Context, userID, hash string) (api.Book, error) {
-	row := s.st.R.QueryRowContext(ctx, `SELECT `+libraryColumns+`, b.group_name, b.reading_status, b.progress, b.updated_at`+
-		userJoin+` WHERE l.hash = ?`, userID, hash)
-	lb, u, err := scanBook(row)
+	return s.GetByHash(ctx, userID, hash)
+}
+
+// GetByHash returns the single-file Book view for hash: top-level file fields project `{hash}` itself
+// (`AddedAt = lb.CreatedAt`), while bibliographic metadata, `files[]`, and `state` come from its work ([R1-8]).
+func (s *Service) GetByHash(ctx context.Context, userID, hash string) (api.Book, error) {
+	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
 		return api.Book{}, apperr.NotFound("no such book")
 	}
 	if err != nil {
 		return api.Book{}, err
 	}
-	return toAPI(&lb, &u), nil
+	u, err := s.loadWorkUserRow(ctx, userID, pair.Work.ID)
+	if err != nil {
+		return api.Book{}, err
+	}
+	books, err := s.hydrateWorks(ctx, userID, []db.Work{pair.Work}, []workUserRow{u}, "", hash, true)
+	if err != nil {
+		return api.Book{}, err
+	}
+	return books[0], nil
 }
 
-// ListQuery filters and orders a book listing.
+// GetWork returns the work view for workID: top-level file fields project the work's primary file
+// (`AddedAt = w.CreatedAt`).
+func (s *Service) GetWork(ctx context.Context, userID, workID string) (api.Book, error) {
+	if !IsWorkID(workID) {
+		return api.Book{}, apperr.NotFound("no such work")
+	}
+	w, err := s.st.Q.GetWork(ctx, workID)
+	if store.IsNotFound(err) {
+		return api.Book{}, apperr.NotFound("no such work")
+	}
+	if err != nil {
+		return api.Book{}, err
+	}
+	u, err := s.loadWorkUserRow(ctx, userID, w.ID)
+	if err != nil {
+		return api.Book{}, err
+	}
+	books, err := s.hydrateWorks(ctx, userID, []db.Work{w}, []workUserRow{u}, "", "", true)
+	if err != nil {
+		return api.Book{}, err
+	}
+	return books[0], nil
+}
+
+func (s *Service) loadWorkUserRow(ctx context.Context, userID, workID string) (workUserRow, error) {
+	if userID == "" {
+		return workUserRow{}, nil
+	}
+	uws, err := s.st.Q.GetUserWorkState(ctx, db.GetUserWorkStateParams{UserID: userID, WorkID: workID})
+	if store.IsNotFound(err) {
+		return workUserRow{}, nil
+	}
+	if err != nil {
+		return workUserRow{}, err
+	}
+	return workUserRow{
+		stateWorkID:   &uws.WorkID,
+		groupName:     &uws.GroupName,
+		readingStatus: &uws.ReadingStatus,
+		progress:      uws.Progress,
+		progressHash:  uws.ProgressBookHash,
+		lastReadAt:    uws.LastReadAt,
+	}, nil
+}
+
+type fileReadingProgress struct {
+	pair       []float64
+	lastReadAt *time.Time
+	readAtMs   *int64
+}
+
+// hydrateWorks batch-loads `library_books` (and per-file reading progress from `LiveUserWorkFiles`) for a
+// slice of works and constructs `api.Book` items.
+//   - When fixedFileHash != "", top-level file attributes project that exact hash (`AddedAt = lb.CreatedAt`).
+//   - Otherwise, top-level file attributes project `PickRepresentativeFile(files, w.PrimaryHash, formatFilter)`
+//     and `AddedAt = w.CreatedAt`.
+func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Work, states []workUserRow, formatFilter, fixedFileHash string, alwaysQueryLiveFiles bool) ([]api.Book, error) {
+	if len(works) == 0 {
+		return []api.Book{}, nil
+	}
+	workIDs := make([]string, len(works))
+	var liveQueryWorkIDs []string
+	for i := range works {
+		workIDs[i] = works[i].ID
+		if userID != "" && (alwaysQueryLiveFiles || (i < len(states) && states[i].stateWorkID != nil)) {
+			liveQueryWorkIDs = append(liveQueryWorkIDs, works[i].ID)
+		}
+	}
+
+	filesByWork := make(map[string][]db.LibraryBook, len(works))
+	const batch = 500
+	for start := 0; start < len(workIDs); start += batch {
+		rows, err := s.st.Q.ListLibraryBooksByWorks(ctx, workIDs[start:min(start+batch, len(workIDs))])
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			filesByWork[rows[i].WorkID] = append(filesByWork[rows[i].WorkID], rows[i])
+		}
+	}
+
+	fileProgressByHash := map[string]fileReadingProgress{}
+	if userID != "" && len(liveQueryWorkIDs) > 0 {
+		for start := 0; start < len(liveQueryWorkIDs); start += batch {
+			liveRows, err := s.st.Q.LiveUserWorkFiles(ctx, db.LiveUserWorkFilesParams{
+				UserID:  userID,
+				WorkIds: liveQueryWorkIDs[start:min(start+batch, len(liveQueryWorkIDs))],
+			})
+			if err != nil {
+				return nil, err
+			}
+			for i := range liveRows {
+				r := &liveRows[i]
+				pair, _, readAt, ok := EffectiveFileReading(r.Book.Progress, r.Book.UpdatedAt, r.CfgProgress, r.CfgUpdatedAt, r.CfgDeletedAt)
+				if !ok {
+					continue
+				}
+				fp := fileReadingProgress{pair: pair, readAtMs: readAt}
+				if readAt != nil {
+					fp.lastReadAt = new(time.UnixMilli(*readAt).UTC())
+				}
+				fileProgressByHash[r.Book.BookHash] = fp
+			}
+		}
+	}
+
+	out := make([]api.Book, len(works))
+	for i := range works {
+		w := &works[i]
+		var u *workUserRow
+		if i < len(states) {
+			u = &states[i]
+		}
+		sortedFiles := SortWorkFiles(filesByWork[w.ID], w.PrimaryHash)
+
+		var rep db.LibraryBook
+		addedAt := time.UnixMilli(w.CreatedAt).UTC()
+		if fixedFileHash != "" {
+			for j := range sortedFiles {
+				if sortedFiles[j].Hash == fixedFileHash {
+					rep = sortedFiles[j]
+					addedAt = time.UnixMilli(rep.CreatedAt).UTC()
+					break
+				}
+			}
+		} else {
+			rep = PickRepresentativeFile(sortedFiles, w.PrimaryHash, formatFilter)
+		}
+
+		apiFiles := make([]api.BookFile, len(sortedFiles))
+		for j := range sortedFiles {
+			f := &sortedFiles[j]
+			bf := api.BookFile{
+				Hash:             f.Hash,
+				Format:           api.BookFormat(f.Format),
+				Size:             f.Size,
+				OriginalFilename: nonEmpty(f.OriginalFilename),
+				IsPrimary:        f.Hash == w.PrimaryHash,
+				IsPinned:         w.PinnedHash != nil && *w.PinnedHash == f.Hash,
+				AddedAt:          time.UnixMilli(f.CreatedAt).UTC(),
+			}
+			if f.PageCount != nil {
+				bf.PageCount = new(int(*f.PageCount))
+			}
+			if fp, ok := fileProgressByHash[f.Hash]; ok {
+				pCopy := slices.Clone(fp.pair)
+				bf.Progress = &pCopy
+				bf.LastReadAt = fp.lastReadAt
+			}
+			apiFiles[j] = bf
+		}
+
+		out[i] = workToAPIBook(w, &rep, addedAt, apiFiles, u)
+	}
+	return out, nil
+}
+
+func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles []api.BookFile, u *workUserRow) api.Book {
+	wid := w.ID
+	b := api.Book{
+		WorkId:           &wid,
+		Hash:             rep.Hash,
+		Format:           api.BookFormat(rep.Format),
+		Size:             rep.Size,
+		OriginalFilename: nonEmpty(rep.OriginalFilename),
+		Title:            w.Title,
+		Authors:          decodeList(w.Authors),
+		Tags:             decodeList(w.Tags),
+		WorkType:         api.WorkType(w.WorkType),
+		HasCover:         w.CoverFile != "",
+		LockedFields:     decodeFields(w.LockedFields),
+		AddedAt:          addedAt,
+		UpdatedAt:        time.UnixMilli(w.UpdatedAt).UTC(),
+		Series:           nonEmpty(w.Series),
+		SeriesIndex:      w.SeriesIndex,
+		Description:      nonEmpty(w.Description),
+		Publisher:        nonEmpty(w.Publisher),
+		Published:        nonEmpty(w.Published),
+		Language:         nonEmpty(w.Language),
+		Isbn:             nonEmpty(w.Isbn),
+		MetadataSource:   nonEmpty(w.MetadataSource),
+		Files:            &apiFiles,
+	}
+	if rep.PageCount != nil {
+		b.PageCount = new(int(*rep.PageCount))
+	}
+	if w.Webnovel != nil {
+		var wn api.WebnovelInfo
+		if json.Unmarshal([]byte(*w.Webnovel), &wn) == nil {
+			b.Webnovel = &wn
+		}
+	}
+	if u != nil {
+		if u.groupName != nil {
+			if s := NormalizeShelf(*u.groupName); s != "" {
+				b.State.Shelf = &s
+			}
+		}
+		if u.readingStatus != nil && *u.readingStatus != "" {
+			b.State.ReadingStatus = new(api.ReadingStatus(*u.readingStatus))
+		}
+		if pair, _, ok := ValidProgress2Tuple(u.progress); ok {
+			b.State.Progress = &pair
+			if u.progressHash != nil && *u.progressHash != "" {
+				h := *u.progressHash
+				b.State.LastReadHash = &h
+			}
+			if u.lastReadAt != nil {
+				b.State.LastReadAt = new(time.UnixMilli(*u.lastReadAt).UTC())
+			}
+		}
+	}
+	return b
+}
+
+// ListQuery filters and orders a work listing.
 type ListQuery struct {
 	Q          string
 	Precision  *bool
@@ -78,28 +308,34 @@ func (q ListQuery) precisionEnabled() bool {
 	return q.Precision == nil || *q.Precision
 }
 
-// sortKey is one list order: its SQL expression and, for keyset paging, the row's value of it.
+// sortKey is one list order: its ORDER BY expression, keyset column + placeholder expression, and work row accessor.
+// Keeping `COLLATE NOCASE` on the bound parameter `(w.title, w.id) > (? COLLATE NOCASE, ?)` rather than wrapping the
+// left column preserves SQLite's B-tree range SEARCH on `works_title (title COLLATE NOCASE, id)`.
 type sortKey struct {
-	expr  string
-	value func(lb *db.LibraryBook) any // nil: offset paging only (the value lives on the user's row)
+	orderExpr string
+	keyCol    string
+	argExpr   string
+	value     func(w *db.Work) any // nil: offset paging only (the value lives on user_work_states)
 }
 
 var sortKeys = map[string]sortKey{
-	"added":    {"l.created_at", func(lb *db.LibraryBook) any { return lb.CreatedAt }},
-	"updated":  {"l.updated_at", func(lb *db.LibraryBook) any { return lb.UpdatedAt }},
-	"title":    {"l.title COLLATE NOCASE", func(lb *db.LibraryBook) any { return lb.Title }},
-	"author":   {"l.authors COLLATE NOCASE", func(lb *db.LibraryBook) any { return lb.Authors }},
-	"lastRead": {"COALESCE(b.updated_at, 0)", nil},
+	"added":    {"w.created_at", "w.created_at", "?", func(w *db.Work) any { return w.CreatedAt }},
+	"updated":  {"w.updated_at", "w.updated_at", "?", func(w *db.Work) any { return w.UpdatedAt }},
+	"title":    {"w.title COLLATE NOCASE", "w.title", "? COLLATE NOCASE", func(w *db.Work) any { return w.Title }},
+	"author":   {"w.authors COLLATE NOCASE", "w.authors", "? COLLATE NOCASE", func(w *db.Work) any { return w.Authors }},
+	"lastRead": {"COALESCE(u.last_read_at, 0)", "", "", nil},
 }
 
-// cursor is the decoded list cursor: an offset, or the sort value and hash of the last row returned.
+// cursor is the decoded list cursor: an offset, or the sort value and work id (`w`) of the last work returned.
+// Legacy `h` cursors from pre-work clients are explicitly rejected with 400 Bad Request ([R1-10]).
 type cursor struct {
-	Offset int    `json:"o,omitempty"`
-	Sort   string `json:"s,omitempty"`
-	Desc   bool   `json:"d,omitempty"`
-	Num    *int64 `json:"n,omitempty"`
-	Str    string `json:"t,omitempty"`
-	Hash   string `json:"h,omitempty"`
+	Offset     int    `json:"o,omitempty"`
+	Sort       string `json:"s,omitempty"`
+	Desc       bool   `json:"d,omitempty"`
+	Num        *int64 `json:"n,omitempty"`
+	Str        string `json:"t,omitempty"`
+	WorkID     string `json:"w,omitempty"`
+	LegacyHash string `json:"h,omitempty"`
 }
 
 func (c cursor) encode() string {
@@ -117,6 +353,9 @@ func decodeCursor(s string) (cursor, error) {
 	}
 	b, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil || json.Unmarshal(b, &c) != nil || c.Offset < 0 {
+		return c, apperr.BadRequest("invalid cursor")
+	}
+	if c.LegacyHash != "" || (c.WorkID != "" && !IsWorkID(c.WorkID)) {
 		return c, apperr.BadRequest("invalid cursor")
 	}
 	return c, nil
@@ -140,10 +379,8 @@ func (f *filter) and() string {
 	return " AND " + strings.Join(f.where, " AND ")
 }
 
-// List returns one page of books from the shared library with the user's active shelf/status state.
-// Removing a book from a Readest client tombstones only the user's `books` row; the book stays searchable
-// and browsable in the shared library with empty user state (ADR 0014). Pages are keyset-paged on the sort
-// column, so deep pages cost the same as the first.
+// List returns one page of works from the shared library with the user's active shelf/status/progress state.
+// Pages are keyset-paged on `(sort_col, w.id)` with zero `GROUP BY` so deep pages cost the same as page 1.
 func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
 	hasQuery := strings.TrimSpace(lq.Q) != ""
 	if lq.Sort == "" && hasQuery {
@@ -167,7 +404,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 		lq.Sort = "added"
 	}
 	key := sortKeys[lq.Sort]
-	keyset := cur.Hash != ""
+	keyset := cur.WorkID != ""
 	if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
 		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
@@ -178,8 +415,6 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
-	// Filters on library columns and on the user's row are kept apart: counting by library columns alone
-	// avoids joining every library book with the user's rows.
 	lib, user, unshelved := buildListFilters(lq)
 
 	total, err := s.count(ctx, userID, &lib, &user, unshelved)
@@ -204,42 +439,54 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 		if cur.Num != nil {
 			v = *cur.Num
 		}
-		// A row-value comparison is a single range on the (sort column, hash) index.
-		page.add(fmt.Sprintf("(%s, l.hash) %s (?, ?)", key.expr, cmpOp), v, cur.Hash)
+		// A row-value comparison is a single range on the (sort column, id) index.
+		page.add(fmt.Sprintf("(%s, w.id) %s (%s, ?)", key.keyCol, cmpOp, key.argExpr), v, cur.WorkID)
 	}
 	where := ""
 	if len(page.where) > 0 {
 		where = " WHERE " + strings.Join(page.where, " AND ")
 	}
-	query := `SELECT ` + libraryColumns + `, b.group_name, b.reading_status, b.progress, b.updated_at` + userJoin +
-		where + ` ORDER BY ` + key.expr + dir + `, l.hash` + dir + ` LIMIT ? OFFSET ?`
+	query := `SELECT ` + workUserSelectCols + workUserJoin +
+		where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ? OFFSET ?`
 	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, lq.Limit+1, cur.Offset)...)
 	if err != nil {
 		return api.BookPage{}, err
 	}
 	defer rows.Close()
-	out := api.BookPage{Items: make([]api.Book, 0, lq.Limit), Total: total}
-	var last db.LibraryBook
+
+	pageWorks := make([]db.Work, 0, lq.Limit)
+	pageStates := make([]workUserRow, 0, lq.Limit)
+	var last db.Work
 	more := false
 	for rows.Next() {
-		if len(out.Items) == lq.Limit {
+		if len(pageWorks) == lq.Limit {
 			more = true
 			break
 		}
-		lb, u, err := scanBook(rows)
+		w, u, err := scanWorkWithState(rows)
 		if err != nil {
 			return api.BookPage{}, err
 		}
-		out.Items = append(out.Items, toAPI(&lb, &u))
-		last = lb
+		pageWorks = append(pageWorks, w)
+		pageStates = append(pageStates, u)
+		last = w
 	}
 	if err := rows.Err(); err != nil {
 		return api.BookPage{}, err
 	}
+	if err := rows.Close(); err != nil {
+		return api.BookPage{}, err
+	}
+
+	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
+	if err != nil {
+		return api.BookPage{}, err
+	}
+	out := api.BookPage{Items: items, Total: total}
 	if more {
 		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
 		if key.value != nil {
-			next = cursor{Sort: lq.Sort, Desc: lq.Desc, Hash: last.Hash}
+			next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
 			switch v := key.value(&last).(type) {
 			case int64:
 				next.Num = &v
@@ -261,72 +508,38 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 	return out, nil
 }
 
-// count counts the books a listing matches without joining every library book with the user's rows where
-// it can: library filters alone count library_books directly; a shelf or status filter starts from the
-// user's rows. Only "unshelved" needs the left join (a book without a live row is unshelved).
+// count counts matching works without unnecessary joins:
+//   - shelf/status filter with no library filter scans the covering partial index on `user_work_states` directly;
+//   - library filters alone count `works` directly;
+//   - only "unshelved" requires the LEFT JOIN.
 func (s *Service) count(ctx context.Context, userID string, lib, user *filter, unshelved bool) (int, error) {
 	var n int
 	switch {
 	case unshelved:
 		args := append(append([]any{userID}, lib.args...), user.args...)
 		conds := append(append([]string{}, lib.where...), user.where...)
-		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*)`+userJoin+` WHERE `+strings.Join(conds, " AND "), args...).Scan(&n)
+		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*)`+workUserJoin+` WHERE `+strings.Join(conds, " AND "), args...).Scan(&n)
+		return n, err
+	case len(user.where) > 0 && len(lib.where) == 0:
+		args := append([]any{userID}, user.args...)
+		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_work_states u WHERE u.user_id = ?`+user.and(), args...).Scan(&n)
 		return n, err
 	case len(user.where) > 0:
 		args := append(append([]any{userID}, user.args...), lib.args...)
-		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM books b JOIN library_books l ON l.hash = b.book_hash
-			WHERE b.user_id = ? AND b.deleted_at IS NULL`+user.and()+lib.and(), args...).Scan(&n)
+		err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_work_states u JOIN works w ON w.id = u.work_id
+			WHERE u.user_id = ?`+user.and()+lib.and(), args...).Scan(&n)
 		return n, err
 	}
 	where := ""
 	if len(lib.where) > 0 {
 		where = " WHERE " + strings.Join(lib.where, " AND ")
 	}
-	err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books l`+where, lib.args...).Scan(&n)
+	err := s.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM works w`+where, lib.args...).Scan(&n)
 	return n, err
 }
 
 func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
-}
-
-func toAPI(lb *db.LibraryBook, u *userState) api.Book {
-	b := api.Book{
-		Hash: lb.Hash, Format: api.BookFormat(lb.Format), Size: lb.Size, Title: lb.Title,
-		Authors: decodeList(lb.Authors), Tags: decodeList(lb.Tags), WorkType: api.WorkType(lb.WorkType),
-		HasCover: lb.CoverFile != "", LockedFields: decodeFields(lb.LockedFields),
-		AddedAt: time.UnixMilli(lb.CreatedAt).UTC(), UpdatedAt: time.UnixMilli(lb.UpdatedAt).UTC(),
-		OriginalFilename: nonEmpty(lb.OriginalFilename), Series: nonEmpty(lb.Series), SeriesIndex: lb.SeriesIndex,
-		Description: nonEmpty(lb.Description), Publisher: nonEmpty(lb.Publisher), Published: nonEmpty(lb.Published),
-		Language: nonEmpty(lb.Language), Isbn: nonEmpty(lb.Isbn), MetadataSource: nonEmpty(lb.MetadataSource),
-	}
-	if lb.PageCount != nil {
-		b.PageCount = new(int(*lb.PageCount))
-	}
-	if lb.Webnovel != nil {
-		var w api.WebnovelInfo
-		if json.Unmarshal([]byte(*lb.Webnovel), &w) == nil {
-			b.Webnovel = &w
-		}
-	}
-	if u != nil {
-		if u.groupName != nil && *u.groupName != "" {
-			b.State.Shelf = u.groupName
-		}
-		if u.readingStatus != nil && *u.readingStatus != "" {
-			b.State.ReadingStatus = new(api.ReadingStatus(*u.readingStatus))
-		}
-		if u.progress != nil {
-			var p []float64
-			if json.Unmarshal([]byte(*u.progress), &p) == nil && len(p) == 2 {
-				b.State.Progress = &p
-				if u.updatedAt != nil {
-					b.State.LastReadAt = new(time.UnixMilli(*u.updatedAt).UTC())
-				}
-			}
-		}
-	}
-	return b
 }
 
 func nonEmpty(s string) *string {
@@ -337,34 +550,23 @@ func nonEmpty(s string) *string {
 }
 
 // NormalizeShelf trims a shelf path and collapses empty segments: " a//b/ " -> "a/b".
-func NormalizeShelf(p string) string {
-	parts := strings.Split(p, "/")
-	out := parts[:0]
-	for _, seg := range parts {
-		if seg = strings.TrimSpace(seg); seg != "" {
-			out = append(out, seg)
-		}
-	}
-	return strings.Join(out, "/")
-}
+func NormalizeShelf(p string) string { return store.NormalizeShelf(p) }
 
 // GroupID is Readest's group id for a shelf path: md5Fingerprint (first 7 hex characters of the MD5).
 func GroupID(path string) string { return md5Hex(path)[:7] }
 
-// SetState changes a user's shelf and/or reading status of a book with fresh Readest field clocks.
-// Under ADR 0014, setting a non-empty shelf or reading status materializes or revives the user's `books`
-// row on demand; clearing shelf/status on an absent or tombstoned row is a no-op so untouched library books
-// never bloat client sync.
+// SetState changes a user's shelf and/or reading status on the work owning hash ([R1-6], [R2-1], Red-Team #6):
+//   - Activating (`shelf != ""` or `readingStatus != ""`):
+//   - When `ReadestCanOpen(lb.Format)` is true, guarantees `(userID, hash)` itself is a live row in `books`
+//     (materializing or reviving it cleanly) and runs `SyncWorkStateTx` to synchronize sibling live rows;
+//   - When `lb.Format == "CBR"`, returns 409 for pure-CBR works, or updates existing live rows / materializes
+//     the best Readest-openable sibling file on mixed works (never inserting CBR into `books`).
+//   - Clearing (`!activating`):
+//   - Never early-returns on a single missing `hash`: clears the requested field(s) across ALL live `books`
+//     rows of `(userID, w.ID)` with monotonic `clock = max(now, prev_clock + 1)` and runs `SyncWorkStateTx`.
 func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *string, shelfSet bool, status *string, statusSet bool) (api.Book, error) {
 	if !shelfSet && !statusSet {
 		return api.Book{}, apperr.BadRequest("nothing to update")
-	}
-	lb, err := s.row(ctx, hash)
-	if err != nil {
-		return api.Book{}, err
-	}
-	if !ReadestCanOpen(lb.Format) {
-		return api.Book{}, apperr.Conflict(lb.Format + " books have no shelf or reading status: Readest cannot open them")
 	}
 	wantShelf := ""
 	if shelfSet && shelf != nil {
@@ -372,162 +574,192 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 	}
 	wantStatus := ""
 	if statusSet && status != nil {
-		wantStatus = *status
+		wantStatus = strings.TrimSpace(*status)
 	}
 	activating := (shelfSet && wantShelf != "") || (statusSet && wantStatus != "")
 	now := time.Now().UnixMilli()
-	err = s.st.Tx(ctx, func(q *db.Queries) error {
-		existing, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: hash})
-		switch {
-		case store.IsNotFound(err):
-			if !activating {
-				return nil
-			}
-			row := projection(&lb, now)
-			row.UserID = userID
-			if err := q.InsertBookIfAbsent(ctx, row); err != nil {
-				return err
-			}
-		case err != nil:
+
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		lb, w, err := workByHashInTx(ctx, q, hash)
+		if err != nil {
 			return err
-		case existing.DeletedAt != nil:
-			if !activating {
+		}
+		workFiles, err := q.ListLibraryBooksByWork(ctx, w.ID)
+		if err != nil {
+			return err
+		}
+		bestReadest := PickBestReadestFile(workFiles, w.PinnedHash)
+		if !ReadestCanOpen(lb.Format) && bestReadest == nil {
+			return apperr.Conflict(lb.Format + " books have no shelf or reading status: Readest cannot open them")
+		}
+
+		liveRows, err := q.LiveUserWorkFiles(ctx, db.LiveUserWorkFilesParams{
+			UserID:  userID,
+			WorkIds: []string{w.ID},
+		})
+		if err != nil {
+			return err
+		}
+
+		if !activating {
+			if len(liveRows) == 0 {
 				return nil
 			}
-			// Revive a previously removed book with a strictly newer clock so every synced device
-			// resurrects it cleanly, refreshes library metadata/cover, and clears pre-delete shelf/status.
-			reviveAt := max(now, msPtr(existing.UpdatedAt)+1, msPtr(existing.DeletedAt)+1)
-			row := BookRow(&lb, userID, reviveAt)
-			row.MetaHash = existing.MetaHash
-			row.SourceTitle = existing.SourceTitle
-			row.Progress = existing.Progress
-			if existing.CreatedAt != nil {
-				row.CreatedAt = existing.CreatedAt
+			gClock := maxGroupClock(now, liveRows)
+			sClock := maxStatusClock(now, liveRows)
+			for i := range liveRows {
+				b := &liveRows[i].Book
+				if shelfSet {
+					if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
+						GroupID: nil, GroupName: nil, Clock: &gClock, SyncedAt: now,
+						UserID: userID, BookHash: b.BookHash,
+					}); err != nil {
+						return err
+					}
+				}
+				if statusSet {
+					if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
+						ReadingStatus: nil, Clock: &sClock, SyncedAt: now,
+						UserID: userID, BookHash: b.BookHash,
+					}); err != nil {
+						return err
+					}
+				}
 			}
-			row.UpdatedAt = &reviveAt
-			row.DeletedAt = nil
-			row.SyncedAt = reviveAt
-			if shelfSet && wantShelf != "" {
-				row.GroupID, row.GroupName, row.GroupUpdatedAt = new(GroupID(wantShelf)), new(wantShelf), &reviveAt
-			} else if existing.GroupUpdatedAt != nil || existing.GroupName != nil {
-				row.GroupUpdatedAt = &reviveAt
-			}
-			if statusSet && wantStatus != "" {
-				row.ReadingStatus, row.ReadingStatusUpdatedAt = new(wantStatus), &reviveAt
-			} else if existing.ReadingStatusUpdatedAt != nil || existing.ReadingStatus != nil {
-				row.ReadingStatusUpdatedAt = &reviveAt
-			}
-			return q.UpsertBook(ctx, upsertParams(&row))
+			return SyncWorkStateTx(ctx, q, userID, w.ID, now)
 		}
-		if shelfSet {
-			if _, err := setGroup(ctx, q, userID, hash, wantShelf, now); err != nil {
-				return err
-			}
-		}
-		if statusSet {
-			var st *string
-			if wantStatus != "" {
-				st = &wantStatus
-			}
-			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{ReadingStatus: st, Now: new(now), UserID: userID, BookHash: hash}); err != nil {
-				return err
+
+		// Activating path: determine target physical file to ensure in `books`.
+		targetLB := lb
+		if !ReadestCanOpen(lb.Format) {
+			if len(liveRows) > 0 {
+				// Update existing live rows without materializing another file when user tapped a CBR sibling.
+				targetLB = db.LibraryBook{Hash: liveRows[0].Book.BookHash, Format: liveRows[0].Book.Format}
+			} else {
+				targetLB = *bestReadest
 			}
 		}
-		return nil
+
+		var uwsPtr *db.UserWorkState
+		if uws, uerr := q.GetUserWorkState(ctx, db.GetUserWorkStateParams{UserID: userID, WorkID: w.ID}); uerr == nil {
+			uwsPtr = &uws
+		} else if !store.IsNotFound(uerr) {
+			return uerr
+		}
+
+		return materializeUserWorkBookTx(ctx, q, &w, &targetLB, liveRows, uwsPtr, userID, stateMutation{
+			shelfSet:     shelfSet,
+			wantShelf:    wantShelf,
+			statusSet:    statusSet,
+			wantStatus:   wantStatus,
+			convergeWork: true,
+		}, now)
 	})
 	if err != nil {
 		return api.Book{}, err
 	}
-	return s.Get(ctx, userID, hash)
+	return s.GetByHash(ctx, userID, hash)
+}
+
+func applyExplicitStateToRow(row *db.Book, shelfSet bool, wantShelf string, gClock int64, statusSet bool, wantStatus string, sClock int64) {
+	if shelfSet {
+		if wantShelf != "" {
+			row.GroupID, row.GroupName = new(GroupID(wantShelf)), new(wantShelf)
+		} else {
+			row.GroupID, row.GroupName = nil, nil
+		}
+		row.GroupUpdatedAt = &gClock
+	}
+	if statusSet {
+		if wantStatus != "" {
+			row.ReadingStatus = &wantStatus
+		} else {
+			row.ReadingStatus = nil
+		}
+		row.ReadingStatusUpdatedAt = &sClock
+	}
+}
+
+func maxGroupClock(now int64, liveRows []db.LiveUserWorkFilesRow) int64 {
+	c := now
+	for i := range liveRows {
+		if prev := msPtr(liveRows[i].Book.GroupUpdatedAt); prev >= c {
+			c = prev + 1
+		}
+	}
+	return c
+}
+
+func maxStatusClock(now int64, liveRows []db.LiveUserWorkFilesRow) int64 {
+	c := now
+	for i := range liveRows {
+		if prev := msPtr(liveRows[i].Book.ReadingStatusUpdatedAt); prev >= c {
+			c = prev + 1
+		}
+	}
+	return c
 }
 
 // EnsureUserBook ensures the calling user has an active Readest `books` row for hash when materialize
-// is true and Readest can open the format (CBR is skipped). Missing rows are inserted even with empty
-// shelf/status, tombstones are revived with a strictly increasing clock and refreshed library metadata,
-// and live rows preserve existing shelf/status unless explicitly provided.
+// is true and Readest can open the format (CBR is skipped). Missing rows are inserted inheriting current
+// work state when shelf/status are omitted, tombstones are revived cleanly, and `SyncWorkStateTx` converges.
 func (s *Service) EnsureUserBook(ctx context.Context, userID, hash, shelf, readingStatus string, materialize bool) (api.Book, error) {
 	unlock := s.lock(hash)
 	defer unlock()
-	lb, err := s.row(ctx, hash)
+	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
+	if store.IsNotFound(err) {
+		return api.Book{}, apperr.NotFound("no such book")
+	}
 	if err != nil {
 		return api.Book{}, err
 	}
-	if !ReadestCanOpen(lb.Format) || !materialize {
-		return s.Get(ctx, userID, hash)
+	if !ReadestCanOpen(pair.LibraryBook.Format) || !materialize {
+		return s.GetByHash(ctx, userID, hash)
 	}
 	now := time.Now().UnixMilli()
 	if err := s.st.Tx(ctx, func(q *db.Queries) error {
-		return ensureUserBookTx(ctx, q, &lb, userID, shelf, readingStatus, now)
+		latest, err := q.GetLibraryBookWithWork(ctx, hash)
+		if store.IsNotFound(err) {
+			return apperr.NotFound("no such book")
+		}
+		if err != nil {
+			return err
+		}
+		return ensureUserBookTx(ctx, q, &latest.Work, &latest.LibraryBook, userID, shelf, readingStatus, now)
 	}); err != nil {
 		return api.Book{}, err
 	}
-	return s.Get(ctx, userID, hash)
+	return s.GetByHash(ctx, userID, hash)
 }
 
-func ensureUserBookTx(ctx context.Context, q *db.Queries, lb *db.LibraryBook, userID, shelf, readingStatus string, now int64) error {
-	wantShelf := NormalizeShelf(shelf)
-	wantStatus := strings.TrimSpace(readingStatus)
-	existing, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: lb.Hash})
-	switch {
-	case store.IsNotFound(err):
-		row := projection(lb, now)
-		row.UserID = userID
-		if err := q.InsertBookIfAbsent(ctx, row); err != nil {
-			return err
-		}
-		if wantShelf != "" {
-			if _, err := setGroup(ctx, q, userID, lb.Hash, wantShelf, now); err != nil {
-				return err
-			}
-		}
-		if wantStatus != "" {
-			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
-				ReadingStatus: &wantStatus, Now: new(now), UserID: userID, BookHash: lb.Hash,
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	case err != nil:
-		return err
-	case existing.DeletedAt != nil:
-		reviveAt := max(now, msPtr(existing.UpdatedAt)+1, msPtr(existing.DeletedAt)+1)
-		row := BookRow(lb, userID, reviveAt)
-		row.MetaHash = existing.MetaHash
-		row.SourceTitle = existing.SourceTitle
-		row.Progress = existing.Progress
-		if existing.CreatedAt != nil {
-			row.CreatedAt = existing.CreatedAt
-		}
-		row.UpdatedAt = &reviveAt
-		row.DeletedAt = nil
-		row.SyncedAt = reviveAt
-		if wantShelf != "" {
-			row.GroupID, row.GroupName, row.GroupUpdatedAt = new(GroupID(wantShelf)), new(wantShelf), &reviveAt
-		} else if existing.GroupUpdatedAt != nil || existing.GroupName != nil {
-			row.GroupUpdatedAt = &reviveAt
-		}
-		if wantStatus != "" {
-			row.ReadingStatus, row.ReadingStatusUpdatedAt = new(wantStatus), &reviveAt
-		} else if existing.ReadingStatusUpdatedAt != nil || existing.ReadingStatus != nil {
-			row.ReadingStatusUpdatedAt = &reviveAt
-		}
-		return q.UpsertBook(ctx, upsertParams(&row))
-	default:
-		if wantShelf != "" {
-			if _, err := setGroup(ctx, q, userID, lb.Hash, wantShelf, now); err != nil {
-				return err
-			}
-		}
-		if wantStatus != "" {
-			if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
-				ReadingStatus: &wantStatus, Now: new(now), UserID: userID, BookHash: lb.Hash,
-			}); err != nil {
-				return err
-			}
-		}
+func ensureUserBookTx(ctx context.Context, q *db.Queries, w *db.Work, lb *db.LibraryBook, userID, shelf, readingStatus string, now int64) error {
+	if !ReadestCanOpen(lb.Format) {
 		return nil
 	}
+	wantShelf := NormalizeShelf(shelf)
+	wantStatus := strings.TrimSpace(readingStatus)
+
+	liveRows, err := q.LiveUserWorkFiles(ctx, db.LiveUserWorkFilesParams{
+		UserID:  userID,
+		WorkIds: []string{w.ID},
+	})
+	if err != nil {
+		return err
+	}
+	var uwsPtr *db.UserWorkState
+	if uws, uerr := q.GetUserWorkState(ctx, db.GetUserWorkStateParams{UserID: userID, WorkID: w.ID}); uerr == nil {
+		uwsPtr = &uws
+	} else if !store.IsNotFound(uerr) {
+		return uerr
+	}
+
+	return materializeUserWorkBookTx(ctx, q, w, lb, liveRows, uwsPtr, userID, stateMutation{
+		shelfSet:     wantShelf != "",
+		wantShelf:    wantShelf,
+		statusSet:    wantStatus != "",
+		wantStatus:   wantStatus,
+		convergeWork: true,
+	}, now)
 }
 
 func msPtr(v *int64) int64 {
@@ -537,38 +769,12 @@ func msPtr(v *int64) int64 {
 	return *v
 }
 
-func upsertParams(b *db.Book) db.UpsertBookParams {
-	return db.UpsertBookParams{
-		UserID: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
-		SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author, GroupID: b.GroupID,
-		GroupName: b.GroupName, GroupUpdatedAt: b.GroupUpdatedAt, Tags: b.Tags, Progress: b.Progress,
-		ReadingStatus: b.ReadingStatus, ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt, CoverHash: b.CoverHash,
-		CoverUpdatedAt: b.CoverUpdatedAt, PageCount: b.PageCount, Metadata: b.Metadata,
-		MetadataUpdatedAt: b.MetadataUpdatedAt, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, DeletedAt: b.DeletedAt,
-		UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
-	}
-}
-
-func (s *Service) setShelf(ctx context.Context, userID, hash, shelf string) error {
-	_, err := s.SetState(ctx, userID, hash, &shelf, true, nil, false)
-	return err
-}
-
-func setGroup(ctx context.Context, q *db.Queries, userID, hash, path string, now int64) (int64, error) {
-	path = NormalizeShelf(path)
-	p := db.SetBookGroupParams{Now: new(now), UserID: userID, BookHash: hash}
-	if path != "" {
-		p.GroupID, p.GroupName = new(GroupID(path)), new(path)
-	}
-	return q.SetBookGroup(ctx, p)
-}
-
 // Shelves lists the user's shelf tree, flattened, with every intermediate path present.
+// Counts are work counts (`user_work_states`), matching `BookPage.total` on shelf filters.
 func (s *Service) Shelves(ctx context.Context, userID string) ([]api.Shelf, error) {
-	rows, err := s.st.R.QueryContext(ctx, `SELECT b.group_name, COUNT(*) FROM books b
-		JOIN library_books l ON l.hash = b.book_hash
-		WHERE b.user_id = ? AND b.deleted_at IS NULL AND b.group_name IS NOT NULL AND b.group_name != ''
-		GROUP BY b.group_name`, userID)
+	rows, err := s.st.R.QueryContext(ctx, `SELECT group_name, COUNT(*) FROM user_work_states
+		WHERE user_id = ? AND group_name != ''
+		GROUP BY group_name`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +809,9 @@ func (s *Service) Shelves(ctx context.Context, userID string) ([]api.Shelf, erro
 	return out, nil
 }
 
-// RenameShelf moves a shelf and its sub-shelves; an empty target unshelves the books.
+// RenameShelf moves a shelf and its sub-shelves; an empty target unshelves the works.
+// Uses monotonic clocks `max(now, prev_clock + 1)`, converges `user_work_states` via `SyncWorkStateTx`,
+// and returns the number of moved works ([R2-1], #10).
 func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int, error) {
 	from, to = NormalizeShelf(from), NormalizeShelf(to)
 	if from == "" {
@@ -615,7 +823,7 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 		}
 		return 0, apperr.BadRequest("cannot move a shelf into itself")
 	}
-	moved := 0
+	movedWorks := map[string]bool{}
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		rawNames, err := q.DistinctUserShelves(ctx, userID)
@@ -633,10 +841,12 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 				matched = append(matched, raw)
 			}
 		}
+		var touchedWorkOrder []string
 		const batch = 500
 		for start := 0; start < len(matched); start += batch {
 			rows, err := q.BooksByGroupNames(ctx, db.BooksByGroupNamesParams{
-				UserID: userID, Names: matched[start:min(start+batch, len(matched))],
+				UserID: userID,
+				Names:  matched[start:min(start+batch, len(matched))],
 			})
 			if err != nil {
 				return err
@@ -646,20 +856,35 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 				if to != "" {
 					target = to + strings.TrimPrefix(NormalizeShelf(*r.GroupName), from)
 				}
-				if _, err := setGroup(ctx, q, userID, r.BookHash, target, now); err != nil {
+				clock := max(now, msPtr(r.GroupUpdatedAt)+1)
+				var gid, gname *string
+				if target != "" {
+					gid, gname = new(GroupID(target)), new(target)
+				}
+				if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
+					GroupID:   gid,
+					GroupName: gname,
+					Clock:     &clock,
+					SyncedAt:  now,
+					UserID:    userID,
+					BookHash:  r.BookHash,
+				}); err != nil {
 					return err
 				}
-				moved++
+				if r.WorkID != "" && !movedWorks[r.WorkID] {
+					movedWorks[r.WorkID] = true
+					touchedWorkOrder = append(touchedWorkOrder, r.WorkID)
+				}
 			}
 		}
-		return nil
+		return SyncWorkStatesTx(ctx, q, userID, touchedWorkOrder, now)
 	})
-	return moved, err
+	return len(movedWorks), err
 }
 
-// Tags counts books per library tag.
+// Tags counts works per library tag.
 func (s *Service) Tags(ctx context.Context) ([]api.Tag, error) {
-	rows, err := s.st.R.QueryContext(ctx, `SELECT j.value, COUNT(*) FROM library_books l, json_each(l.tags) j
+	rows, err := s.st.R.QueryContext(ctx, `SELECT j.value, COUNT(*) FROM works w, json_each(w.tags) j
 		GROUP BY j.value ORDER BY j.value`)
 	if err != nil {
 		return nil, err
@@ -676,13 +901,43 @@ func (s *Service) Tags(ctx context.Context) ([]api.Tag, error) {
 	return out, rows.Err()
 }
 
-// Metadata returns the current library metadata of a book (the scraper's query input) and whether it has
-// a cover.
+func workBibliographicMetadata(w *db.Work) (Metadata, bool) {
+	return Metadata{
+		Title:       w.Title,
+		Authors:     decodeList(w.Authors),
+		ISBN:        w.Isbn,
+		Language:    w.Language,
+		WorkType:    api.WorkType(w.WorkType),
+		Description: w.Description,
+		Publisher:   w.Publisher,
+	}, w.CoverFile != ""
+}
+
+// Metadata returns the current bibliographic metadata of the work owning hash (and whether it has a cover).
 func (s *Service) Metadata(ctx context.Context, hash string) (Metadata, bool, error) {
-	lb, err := s.row(ctx, hash)
+	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
+	if store.IsNotFound(err) {
+		return Metadata{}, false, apperr.NotFound("no such book")
+	}
 	if err != nil {
 		return Metadata{}, false, err
 	}
-	return Metadata{Title: lb.Title, Authors: decodeList(lb.Authors), ISBN: lb.Isbn, Language: lb.Language,
-		WorkType: api.WorkType(lb.WorkType), Description: lb.Description, Publisher: lb.Publisher}, lb.CoverFile != "", nil
+	md, hasCov := workBibliographicMetadata(&pair.Work)
+	return md, hasCov, nil
+}
+
+// WorkMetadata returns the current bibliographic metadata of workID (used by background scrape worker).
+func (s *Service) WorkMetadata(ctx context.Context, workID string) (Metadata, bool, error) {
+	if !IsWorkID(workID) {
+		return Metadata{}, false, apperr.NotFound("no such work")
+	}
+	w, err := s.st.Q.GetWork(ctx, workID)
+	if store.IsNotFound(err) {
+		return Metadata{}, false, apperr.NotFound("no such work")
+	}
+	if err != nil {
+		return Metadata{}, false, err
+	}
+	md, hasCov := workBibliographicMetadata(&w)
+	return md, hasCov, nil
 }

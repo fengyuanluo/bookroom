@@ -428,14 +428,14 @@ func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []strin
 	hasBook := make(map[string]bool, len(needHashes))
 	hasCover := make(map[string]bool, len(needHashes))
 	for start := 0; start < len(needHashes); start += batch {
-		rows, err := s.st.Q.GetLibraryBooksByHashes(ctx, needHashes[start:min(start+batch, len(needHashes))])
+		rows, err := s.st.Q.GetLibraryBooksWithWorkByHashes(ctx, needHashes[start:min(start+batch, len(needHashes))])
 		if err != nil {
 			return nil, err
 		}
-		for _, lb := range rows {
-			hasBook[lb.Hash] = true
-			if lb.CoverFile != "" {
-				hasCover[lb.Hash] = true
+		for _, r := range rows {
+			hasBook[r.LibraryBook.Hash] = true
+			if r.Work.CoverFile != "" {
+				hasCover[r.LibraryBook.Hash] = true
 			}
 		}
 	}

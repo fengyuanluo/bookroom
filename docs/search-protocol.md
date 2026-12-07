@@ -66,7 +66,15 @@
 
 ### 2.1 `Book` 可选字段
 
-标准 `Book` 字段（`hash`, `format`, `size`, `title`, `authors`, `tags`, `workType`, `hasCover`, `lockedFields`, `addedAt`, `updatedAt`, `state` 等，以及可选的 `series`, `seriesIndex`, `description`, `publisher`, `published`, `language`, `isbn`, `webnovel`）保持不变。外部源可额外附带：
+标准 `Book` 字段（`hash`, `format`, `size`, `title`, `authors`, `tags`, `workType`, `hasCover`, `lockedFields`, `addedAt`, `updatedAt`, `state` 等，以及可选的 `series`, `seriesIndex`, `description`, `publisher`, `published`, `language`, `isbn`, `webnovel`）保持不变。
+
+当标准 BookRoom 实例作为搜索源被接入时，每个 `Book` 代表一部聚合后的作品，并额外携带：
+
+- `workId`（可选 `^wk_[0-9a-f]{32}$`）：标准 BookRoom 书库的作品标识（支持只读详情 `GET /api/v1/works/{workId}`）。
+- `files`（可选 `BookFile[]`）：同一作品在标准 BookRoom 书库内托管的全部物理文件列表（按生效主版本优先排序，每项含 `hash`、`format`、`size`、`isPrimary`、`isPinned`、`addedAt` 及可选 `pageCount`、`originalFilename`、`progress`、`lastReadAt`），客户端可直接按 `/api/v1/books/{file.hash}/file` 切换或下载任意格式版本。
+- `state.lastReadHash`（可选 `BookHash`）：标识作品级 `state.progress` / `state.lastReadAt` 来自哪个具体格式文件。
+
+外部聚合搜索端可额外附带：
 
 - `source`（可选）：标识当前记录来自聚合端内部的哪个子源：
   ```json
@@ -80,7 +88,7 @@
   - `cached`（可选 `boolean`）：是否已命中聚合端本地文件缓存。
   - `sourceKind`（可选）：`"text" | "manga" | "file" | "catalog"`。
   - `quota`（可选对象）：`{"cost": 1, "remaining": 9, "limit": 10, "resetAt": "...", "label": "每日限额"}`。
-  - `availableFormats`（可选 `string[]`）：同一在线源支持按需封装的格式列表（如 `["txt", "epub"]`）。
+  - `availableFormats`（可选 `string[]`）：同一在线源支持按需动态封装的格式列表（如 `["txt", "epub"]`，客户端会在下载 URL 后附带 `?format=`）。**标准 BookRoom 主库绝不填充此字段**，主库已托管的多格式物理文件一律通过 `files` 返回。
   - `chapterCount`（可选 `integer`）、`latestChapter`（可选 `string`）、`wordCount`（可选 `integer` int64）。
   - `verifiedPartialMd5`（可选 `string`）：聚合端已实算并缓存的真实 32 位 `partialMD5`（不替代不透明 `id`/`hash`）。
 - `alternates`（可选）：随搜索结果或详情一同返回的同作品候选版本数组（`BookAlternate[]`）：
@@ -144,4 +152,4 @@
     - `Access-Control-Allow-Methods`: `GET, POST, OPTIONS`
     - `Access-Control-Allow-Headers`: `Authorization, Content-Type, Accept, Range`
     - `Access-Control-Expose-Headers`: `Content-Length, Content-Range, Content-Disposition, ETag`
-  - 若外部源未开启 CORS，BookRoom-Reader Web 端会自动通过主服务端的 `POST /api/search-source/proxy` 转发请求，并在响应中通过 `X-Proxy-Upstream-Status` 保留上游状态码（含 `401` 与 `206`）。
+  - 若外部源未开启 CORS，BookRoom-Reader Web 端会自动通过主服务端的 `POST /api/search-source/proxy` 转发只读与发现请求（白名单放行 `/api/v1/auth/{login,refresh}`、`GET /api/v1/books*`、`GET /api/v1/works/{id}`、`GET /api/v1/sources` 与 `/api/v1/explore/*`），并在响应中通过 `X-Proxy-Upstream-Status` 保留上游状态码（含 `401` 与 `206`）。

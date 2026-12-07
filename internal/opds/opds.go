@@ -27,10 +27,11 @@ const (
 )
 
 type link struct {
-	Rel   string `xml:"rel,attr,omitempty"`
-	Href  string `xml:"href,attr"`
-	Type  string `xml:"type,attr,omitempty"`
-	Title string `xml:"title,attr,omitempty"`
+	Rel    string `xml:"rel,attr,omitempty"`
+	Href   string `xml:"href,attr"`
+	Type   string `xml:"type,attr,omitempty"`
+	Length int64  `xml:"length,attr,omitempty"`
+	Title  string `xml:"title,attr,omitempty"`
 }
 
 type person struct {
@@ -232,8 +233,12 @@ func withPage(u string, page int) string {
 }
 
 func bookEntry(base string, b *api.Book, coverType string) entry {
+	entryID := escapeURNID("book:" + b.Hash)
+	if b.WorkId != nil && *b.WorkId != "" {
+		entryID = escapeURNID("work:" + *b.WorkId)
+	}
 	e := entry{
-		Title: b.Title, ID: "urn:bookroom:book:" + b.Hash, Updated: stamp(b.UpdatedAt),
+		Title: b.Title, ID: entryID, Updated: stamp(b.UpdatedAt),
 		Language: deref(b.Language), Publisher: deref(b.Publisher), Issued: deref(b.Published),
 	}
 	for _, a := range b.Authors {
@@ -255,8 +260,34 @@ func bookEntry(base string, b *api.Book, coverType string) entry {
 	if b.Description != nil {
 		e.Summary = &text{Type: "text", Value: truncate(*b.Description, 2000)}
 	}
-	file := fmt.Sprintf("%s/opds/books/%s/file", base, b.Hash)
-	e.Links = append(e.Links, link{Rel: "http://opds-spec.org/acquisition", Href: file, Type: mediaType(b.Format), Title: string(b.Format)})
+	if b.Files != nil && len(*b.Files) > 0 {
+		counts := make(map[api.BookFormat]int, len(*b.Files))
+		for _, f := range *b.Files {
+			counts[f.Format]++
+		}
+		for _, f := range *b.Files {
+			title := string(f.Format)
+			if counts[f.Format] >= 2 && f.OriginalFilename != nil && *f.OriginalFilename != "" {
+				title += " — " + *f.OriginalFilename
+			}
+			e.Links = append(e.Links, link{
+				Rel:    "http://opds-spec.org/acquisition",
+				Href:   fmt.Sprintf("%s/opds/books/%s/file", base, f.Hash),
+				Type:   mediaType(f.Format),
+				Length: f.Size,
+				Title:  title,
+			})
+		}
+	} else {
+		file := fmt.Sprintf("%s/opds/books/%s/file", base, b.Hash)
+		e.Links = append(e.Links, link{
+			Rel:    "http://opds-spec.org/acquisition",
+			Href:   file,
+			Type:   mediaType(b.Format),
+			Length: b.Size,
+			Title:  string(b.Format),
+		})
+	}
 	if b.HasCover {
 		cover := fmt.Sprintf("%s/opds/books/%s/cover", base, b.Hash)
 		if coverType == "" {

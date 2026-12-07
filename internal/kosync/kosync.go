@@ -14,6 +14,7 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/library"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -125,9 +126,17 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 	}); err != nil {
 		return err
 	}
-	return q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
+	if err := q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
 		Progress: new(string(pagesJSON)), UpdatedAt: &now, SyncedAt: now, UserID: userID, BookHash: bookHash,
-	})
+	}); err != nil {
+		return err
+	}
+	if lb, err := q.GetLibraryBook(ctx, bookHash); err == nil {
+		return library.SyncWorkStateTx(ctx, q, userID, lb.WorkID, now)
+	} else if !store.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 func parsePages(p *string) []float64 {
@@ -182,32 +191,30 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 				return "", false, err
 			}
 			first := firstAuthor(authors)
-			for _, r := range rows {
-				if first != "" {
+			if first != "" {
+				for _, r := range rows {
 					if firstAuthor(r.Author) == first {
 						link = r.BookHash
 						break
 					}
-				} else if len(rows) == 1 {
-					link = r.BookHash
-					break
 				}
+			} else if hasSingleTarget(len(rows), func(i int) string { return anyString(rows[i].WorkID) }) {
+				link = rows[0].BookHash
 			}
 			if link == "" {
 				libRows, err := q.LibraryBooksByTitle(ctx, title)
 				if err != nil {
 					return "", false, err
 				}
-				for _, r := range libRows {
-					if first != "" {
+				if first != "" {
+					for _, r := range libRows {
 						if firstLibraryAuthor(r.Authors) == first {
 							link = r.Hash
 							break
 						}
-					} else if len(libRows) == 1 {
-						link = r.Hash
-						break
 					}
+				} else if hasSingleTarget(len(libRows), func(i int) string { return libRows[i].WorkID }) {
+					link = libRows[0].Hash
 				}
 			}
 		}
@@ -277,4 +284,36 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+func anyString(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case []byte:
+		return string(s)
+	default:
+		return ""
+	}
+}
+
+// hasSingleTarget reports whether n title-matched EPUB rows unambiguously identify a single work
+// (or a single standalone non-library book when n == 1).
+func hasSingleTarget(n int, workIDAt func(int) string) bool {
+	if n == 0 {
+		return false
+	}
+	if n == 1 {
+		return true
+	}
+	w0 := workIDAt(0)
+	if w0 == "" {
+		return false
+	}
+	for i := 1; i < n; i++ {
+		if workIDAt(i) != w0 {
+			return false
+		}
+	}
+	return true
 }

@@ -20,7 +20,8 @@ info:
     - Errors are RFC 9457 `application/problem+json` with a stable `type` URI.
     - Lists are cursor-paged: pass the returned `nextCursor` back as `cursor`.
     - A **book** is one file; its identity is the 32-hex partial MD5 (`hash`) shared with Readest and KOReader.
-    - A **shelf** is a nested folder path such as `小说/仙侠`; a book belongs to at most one shelf per user.
+    - A **work** (`workId`, `wk_<32hex>`) groups one or more files of the same title, sharing bibliographic metadata, cover, shelf and reading status while keeping per-file reading progress, notes and statistics.
+    - A **shelf** is a nested folder path such as `小说/仙侠`; a work belongs to at most one shelf per user.
 
     The Readest-compatible endpoints keep Readest's own wire format (snake_case rows, `{"error": "..."}` bodies)
     because unmodified Readest data-layer code and `readest.koplugin` call them.
@@ -40,6 +41,8 @@ tags:
     description: Per-device sync keys used as the KOSync / OPDS password.
   - name: books
     description: The shared library and each user's state of a book.
+  - name: works
+    description: Multi-format work grouping, primary file selection, duplicate detection and merging.
   - name: shelves
     description: Nested single-membership folders (Readest groups) and tags.
   - name: sources
@@ -303,12 +306,17 @@ paths:
       operationId: listBooks
       summary: List and search the library
       description: |
+        Returns one `Book` per **work** (`total` counts matching works). Top-level file fields (`hash`, `format`,
+        `size`, `pageCount`, `originalFilename`) project the work's representative file—the best matching `<FMT>` file
+        when `format=<FMT>` is set, otherwise the effective primary file—and `files` lists every file of the work.
+        `addedAt` is the work creation timestamp.
+
         `q` matches title, authors, series and tags with a substring match (works for one- and two-character Chinese
         queries). When `q` is non-empty and `sort` is omitted (or `sort=relevance`), results are ranked with bucketed
         CJK+Latin relevance scoring and derivative demotion (`<= 500` total matches globally ranked; larger sets ranked
         per page). When `precision` is true (default when omitted), zero-match items are filtered out. Filters combine
-        with AND. Books removed from a user's Readest shelves remain searchable and browsable in the shared library
-        with an empty `state` (ADR 0014).
+        with AND. Works removed from a user's Readest shelves remain searchable and browsable in the shared library
+        with an empty `state` (ADR 0014, ADR 0018).
       parameters:
         - {name: q, in: query, schema: {type: string, maxLength: 200}, description: Substring of title, author, series or tag.}
         - {name: precision, in: query, schema: {type: boolean, default: true}, description: 'When `q` is non-empty and `precision` is true (default), filter out zero-match candidates.'}
@@ -340,9 +348,12 @@ paths:
       operationId: uploadBook
       summary: Ingest a book file
       description: |
-        Streams the file to disk, computes its partial MD5 and reads embedded metadata. Uploading a file whose
-        hash is already in the library returns the existing book with `200`. Missing metadata is filled
-        asynchronously by the scraper.
+        Streams the file to disk, computes its partial MD5 and reads embedded metadata. When `workId` is omitted, the
+        file conservatively groups into an existing work (by exact ISBN-13 or normalized title + author with volume
+        isolation) or creates a new work. Explicitly setting `workId` requires an admin (`403` for non-admins, `404`
+        when `workId` does not exist, `409` when the file hash already belongs to a different work). Uploading a file
+        whose hash is already in the library returns the existing book with `200`. Top-level file fields always project
+        the uploaded file `{hash}`. Missing metadata is filled asynchronously by the scraper.
       requestBody:
         required: true
         content:
@@ -355,16 +366,18 @@ paths:
                   type: string
                   format: binary
                   description: The book file; its name (extension) decides the format.
+                workId:
+                  $ref: '#/components/schemas/WorkId'
                 shelf:
                   type: string
-                  description: Optional shelf for the uploading user (ignored for CBR, which has no per-user state).
+                  description: Optional shelf for the uploading user (ignored for pure CBR works with no Readest-readable file).
                 metadata:
                   type: string
-                  description: Optional JSON-encoded `ImportBookMetadata` string used when ingesting from an external source (preserved over filename fallback on new books; only fills empty unlocked fields on existing books).
+                  description: Optional JSON-encoded `ImportBookMetadata` string used when ingesting from an external source (preserved over filename fallback on new books; only fills empty unlocked fields on existing works).
                 cover:
                   type: string
                   format: binary
-                  description: Optional cover image file used when the book has no embedded cover.
+                  description: Optional cover image file used when the work has no cover yet.
       responses:
         '200':
           description: The file was already in the library.
@@ -378,6 +391,9 @@ paths:
               schema: {$ref: '#/components/schemas/Book'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/Unsupported'}
   /api/v1/books/import:
@@ -387,9 +403,12 @@ paths:
       summary: Import a book from an external URL into the shared library
       description: |
         Streams an ebook file from an external BookRoom-compatible source through the SSRF-guarded proxy,
-        computes its authoritative partial MD5, and ingests it into the shared library. Concurrent imports of
-        the same `(url, expectedHash)` are coalesced. When `materialize` is true (default), ensures the calling
-        user has a Readest `books` row (reviving tombstones, skipping CBR).
+        computes its authoritative partial MD5, and ingests it into the shared library. Explicitly setting `workId`
+        requires an admin (`403` for non-admins, `404` when `workId` does not exist, `409` when the file hash already
+        belongs to a different work), checked before cache fast-paths and `singleflight`. Concurrent imports of the
+        same `(url, expectedHash, workId)` are coalesced. When `materialize` is true (default), ensures the calling
+        user has a Readest `books` row (reviving tombstones, skipping CBR). Top-level file fields always project the
+        imported file `{hash}`.
       requestBody:
         required: true
         content:
@@ -408,6 +427,7 @@ paths:
               schema: {$ref: '#/components/schemas/Book'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
         '410':
@@ -448,7 +468,8 @@ paths:
     get:
       tags: [books]
       operationId: getBook
-      summary: One book with the current user's state
+      summary: One book file with its work metadata and the current user's state
+      description: Top-level file fields (`hash`, `format`, `size`, `pageCount`, `originalFilename`, `addedAt`) always project `{hash}` itself, accompanied by `workId`, `files` and the current user's work state.
       responses:
         '200':
           description: The book.
@@ -464,8 +485,9 @@ paths:
       security:
         - bearerAuth: [admin]
       description: |
-        Every field present in the body is written and **locked**: the scraper never overwrites it again
-        (see `PUT /api/v1/books/{hash}/metadata/locks`). The change propagates to every user's Readest library.
+        Updates the shared bibliographic metadata of the work that `{hash}` belongs to. Every field present in the body
+        is written and **locked**: the scraper never overwrites it again (see `PUT /api/v1/books/{hash}/metadata/locks`).
+        The change propagates to every user's live Readest rows of that work. Top-level file fields project `{hash}`.
       requestBody:
         required: true
         content:
@@ -484,8 +506,13 @@ paths:
     delete:
       tags: [books]
       operationId: deleteBook
-      summary: Remove a book from the library
-      description: Deletes the file and cover and tombstones the book in every user's Readest library. Notes, progress and reading statistics are kept.
+      summary: Remove a single book file from the library
+      description: |
+        Deletes only the physical file `{hash}`, clears its KOSync links, and tombstones `{hash}` in every user's
+        Readest library (notes, progress and reading statistics are kept). If other files remain in the work, the
+        primary file is recomputed and users who only held `{hash}` have their shelf and reading status carried over to
+        the surviving primary readable file; if `{hash}` was the last file of its work, the empty work and its cover
+        are removed as well. To delete an entire multi-file work at once, call `DELETE /api/v1/works/{workId}`.
       security:
         - bearerAuth: [admin]
       responses:
@@ -530,16 +557,96 @@ paths:
         '304': {description: Not modified.}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+    put:
+      tags: [books]
+      operationId: putBookCover
+      summary: Replace the cover image of the book's work
+      description: |
+        Replaces the shared cover image of the work that `{hash}` belongs to (JPEG, PNG, WebP or GIF, up to 10 MiB),
+        locks the `cover` metadata field against automatic scraping, and propagates the new `cover_hash` to every
+        user's live Readest rows of that work. Top-level file fields of the returned `Book` project `{hash}`.
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        description: Raw cover image bytes (`image/jpeg`, `image/png`, `image/webp`, `image/gif`, or `application/octet-stream`, up to 10 MiB; other formats return `415`).
+        content:
+          '*/*':
+            schema: {type: string, format: binary}
+      responses:
+        '200':
+          description: Updated book.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/Unsupported'}
+    delete:
+      tags: [books]
+      operationId: deleteBookCover
+      summary: Remove the cover image of the book's work
+      description: |
+        Deletes the shared cover image of the work that `{hash}` belongs to, locks the `cover` metadata field, and
+        clears `cover_hash` across every user's live Readest rows of that work. Top-level file fields of the returned
+        `Book` project `{hash}`.
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Updated book.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/books/{hash}/move:
+    parameters:
+      - $ref: '#/components/parameters/BookHash'
+    post:
+      tags: [books]
+      operationId: moveBook
+      summary: Split a book file into a new work or move it into another work
+      description: |
+        When `targetWorkId` is omitted or `null`, splits `{hash}` out of a multi-file work into a new independent work
+        (re-parsing embedded metadata and cover; returns `409 Conflict` when the current work has only this single
+        file). When `targetWorkId` is set, moves `{hash}` into that existing work (filling empty unlocked metadata
+        fields and removing the source work if emptied; returns `404` when `targetWorkId` does not exist). Recomputes
+        primary files and carries over shelves and reading statuses for users who only held `{hash}` in the source
+        work. Top-level file fields of the returned `Book` project `{hash}`.
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MoveBookRequest'}
+      responses:
+        '200':
+          description: Updated book after the split or move.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /api/v1/books/{hash}/state:
     parameters:
       - $ref: '#/components/parameters/BookHash'
     put:
       tags: [books]
       operationId: updateBookState
-      summary: Set the current user's shelf or reading status of a book
+      summary: Set the current user's shelf or reading status of a book's work
       description: |
-        Written into the user's Readest book row with fresh field clocks, so every Readest device picks it up on the
-        next sync. CBR books answer 409: Readest cannot open them, so they have no per-user state.
+        Updates the current user's work-level shelf or reading status and synchronizes all live Readest `books` rows of
+        the work with monotonic field clocks so every Readest device picks up the change on the next sync. Pure CBR
+        works (with no Readest-readable file) answer `409 Conflict`. Top-level file fields of the returned `Book`
+        project `{hash}`.
       requestBody:
         required: true
         content:
@@ -659,13 +766,131 @@ paths:
               schema: {$ref: '#/components/schemas/ProviderList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  # ───────────────────────── works ─────────────────────────
+  /api/v1/works/duplicates:
+    get:
+      tags: [works]
+      operationId: listDuplicateWorks
+      summary: Scan the library for candidate duplicate work groups
+      description: |
+        Performs deterministic O(N) hash-bucket grouping over library works (exact ISBN-13, normalized title + author,
+        and edition-stripped title + author with volume-marker isolation) and returns candidate clusters ordered by
+        `(confidence, minWorkId)`. Keyset pagination via `cursor` stays stable even while clusters on earlier pages are
+        merged.
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of candidate duplicate work groups.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DuplicateWorkGroupPage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+  /api/v1/works/merge:
+    post:
+      tags: [works]
+      operationId: mergeWorks
+      summary: Merge one or more groups of works into target works
+      description: |
+        Atomically merges `sourceWorkIds` into `targetWorkId` for every item in `merges` within a single transaction.
+        Fills empty unlocked metadata fields on each target work, keeps the target work's explicit `pinned_hash` (if
+        any), reconciles per-user shelves and reading statuses by field clocks, and deletes emptied source works.
+        Returns `400 Bad Request` when any work ID overlaps, merges into itself, or total merged source works exceed
+        `500`, and `404 Not Found` when any work ID does not exist.
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MergeWorksRequest'}
+      responses:
+        '200':
+          description: Merged target works.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MergeWorksResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/works/{workId}:
+    parameters:
+      - $ref: '#/components/parameters/WorkId'
+    get:
+      tags: [works]
+      operationId: getWork
+      summary: One work with all of its files and the current user's state
+      description: |
+        Returns the work projected through its effective primary file (`addedAt` is the work creation timestamp),
+        including every physical file in `files` and the current user's work state.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The work.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [works]
+      operationId: deleteWork
+      summary: Remove an entire work and all of its files from the library
+      description: |
+        Deletes the work, every physical book file belonging to it, its cover, and its KOSync links, and tombstones all
+        live Readest rows of those files across every user. Notes, progress and reading statistics are kept. Unlike
+        `DELETE /api/v1/books/{hash}`, which removes only one file, this endpoint removes the whole work.
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '204': {description: Deleted.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+  /api/v1/works/{workId}/primary:
+    parameters:
+      - $ref: '#/components/parameters/WorkId'
+    put:
+      tags: [works]
+      operationId: setWorkPrimaryFile
+      summary: Pin or reset the primary file of a work
+      description: |
+        Pins `hash` as the primary file of `{workId}` (returns `404` if `hash` does not belong to `{workId}`), or
+        clears the pin when `hash` is `null` so automatic format priority (`EPUB > AZW3 > MOBI > AZW > FB2 > FBZ >
+        CBZ > PDF > TXT > MD > CBR`) applies. Top-level file fields of the returned `Book` project the effective
+        primary file.
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SetPrimaryFileRequest'}
+      responses:
+        '200':
+          description: Updated work.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Book'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
   # ───────────────────────── shelves & tags ─────────────────────────
   /api/v1/shelves:
     get:
       tags: [shelves]
       operationId: listShelves
       summary: The current user's shelf tree, flattened
-      description: Every path segment appears as its own entry; `count` counts books directly in the shelf, `totalCount` includes sub-shelves.
+      description: Every path segment appears as its own entry; `count` counts works directly in the shelf, `totalCount` includes sub-shelves.
       responses:
         '200':
           description: Shelves sorted by path.
@@ -678,6 +903,7 @@ paths:
       tags: [shelves]
       operationId: renameShelf
       summary: Rename or move a shelf with all sub-shelves
+      description: Renames `from` (and all nested sub-shelves) to `to`, or unshelves matching works when `to` is empty; `moved` counts distinct works affected.
       requestBody:
         required: true
         content:
@@ -685,7 +911,7 @@ paths:
             schema: {$ref: '#/components/schemas/RenameShelfRequest'}
       responses:
         '200':
-          description: Number of books moved.
+          description: Number of works moved.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/RenameShelfResult'}
@@ -695,7 +921,8 @@ paths:
     get:
       tags: [shelves]
       operationId: listTags
-      summary: Library tags with book counts
+      summary: Library tags with work counts
+      description: Returns every tag in the shared library with `count` equal to the number of works carrying that tag.
       responses:
         '200':
           description: Tags sorted by name.
@@ -726,6 +953,10 @@ paths:
       description: |
         Returns BookRoom's primary library explore catalog (`mode: library`) with quick-view kinds laid out
         in 6-column flex rows and live faceted filter groups (`shelf`, `tag`, `format`, `status`, `workType`, `sort`).
+        Every facet option `count` counts distinct works: `tag`, `format`, `status`, and `workType` counts match
+        `GET /api/v1/explore/books` `total` 1:1, while `shelf` facet option `count` is the recursive work count
+        including sub-shelves (`totalCount`, matching `GET /api/v1/explore/books?kindId=shelf:<path>` or
+        `?shelf=<path>&recursive=true`).
       responses:
         '200':
           description: Explore catalog.
@@ -740,6 +971,7 @@ paths:
       tags: [explore]
       operationId: getExploreKinds
       summary: Get explore kinds for a source
+      description: Returns explore kinds for `sourceId` (for `library`, quick-view and shelf/tag counts are work counts).
       parameters:
         - name: refresh
           in: query
@@ -779,12 +1011,13 @@ paths:
     get:
       tags: [explore]
       operationId: listExploreBooks
-      summary: List books using the unified explore query contract
+      summary: List works using the unified explore query contract
       description: |
         Decodes an optional `kindId` into library filters, combines them with any explicit query filters, and
-        returns a cursor-paged `BookPage`. When `q` is non-empty and `sort=relevance` is requested, results are
-        ranked with CJK+Latin relevance scoring when total matches are bounded (`<= 500`), falling back to keyset
-        ordering for larger match sets.
+        returns a cursor-paged `BookPage` where each item represents one work (`total` counts matching works, and
+        top-level file fields project the representative file). When `q` is non-empty and `sort=relevance` is
+        requested, results are ranked with CJK+Latin relevance scoring when total matches are bounded (`<= 500`),
+        falling back to keyset ordering for larger match sets.
       parameters:
         - {name: sourceId, in: query, schema: {type: string}, description: Optional source identifier (`library` when omitted).}
         - {name: kindId, in: query, schema: {type: string}, description: Explore kind identifier returned by `/api/v1/explore/catalog` or `/kinds`.}
@@ -1325,7 +1558,8 @@ paths:
     get:
       tags: [opds]
       operationId: opdsBooks
-      summary: Acquisition feed of library books
+      summary: Acquisition feed of library works
+      description: Paginated by work (25 works per page) with stable `<id>urn:bookroom:work:{workId}</id>` entries and one acquisition link (with `length` and format `title`) per file of the work, ordered primary first.
       security:
         - basicAuth: []
       parameters:
@@ -1343,7 +1577,7 @@ paths:
       tags: [opds]
       operationId: opdsShelf
       summary: One shelf level
-      description: Sub-shelves as navigation entries, then the books directly on the shelf. Without `path` the top-level shelves are listed.
+      description: Sub-shelves as navigation entries, then the works directly on the shelf (with multi-format acquisition links). Without `path` the top-level shelves are listed.
       security:
         - basicAuth: []
       parameters:
@@ -1367,6 +1601,7 @@ paths:
       tags: [opds]
       operationId: opdsSearch
       summary: Search results as an acquisition feed
+      description: Paginated by work (25 works per page) with multi-format acquisition links per entry.
       security:
         - basicAuth: []
       parameters:
@@ -1692,6 +1927,12 @@ components:
       required: true
       description: Partial MD5 of the file, 32 lowercase hex characters.
       schema: {$ref: '#/components/schemas/BookHash'}
+    WorkId:
+      name: workId
+      in: path
+      required: true
+      description: Work identifier (`wk_` followed by 32 lowercase hex characters).
+      schema: {$ref: '#/components/schemas/WorkId'}
     Cursor:
       name: cursor
       in: query
@@ -1859,6 +2100,10 @@ components:
     BookHash:
       type: string
       pattern: '^[0-9a-f]{32}$'
+    WorkId:
+      type: string
+      pattern: '^wk_[0-9a-f]{32}$'
+      description: Work identifier (`wk_` followed by 32 lowercase hex characters; lexically disjoint from `BookHash`).
     BookFormat:
       type: string
       enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD]
@@ -1970,15 +2215,43 @@ components:
         key: {type: string, description: Shown once.}
         kosyncUsername: {type: string}
 
-    # ── books ──
-    Book:
+    # ── books & works ──
+    BookFile:
       type: object
-      required: [hash, format, size, title, authors, tags, workType, hasCover, lockedFields, addedAt, updatedAt, state]
+      description: One physical file belonging to a work.
+      required: [hash, format, size, isPrimary, isPinned, addedAt]
       properties:
         hash: {$ref: '#/components/schemas/BookHash'}
         format: {$ref: '#/components/schemas/BookFormat'}
         size: {type: integer, format: int64}
+        pageCount: {type: integer}
         originalFilename: {type: string}
+        isPrimary: {type: boolean, description: True when this file is the effective primary file of the work.}
+        isPinned: {type: boolean, description: True when an admin explicitly pinned this file as primary.}
+        addedAt: {type: string, format: date-time}
+        progress:
+          type: array
+          description: Current user's `[current, total]` reading position on this specific file.
+          items: {type: number}
+        lastReadAt: {type: string, format: date-time, description: Pure reading timestamp of this file.}
+    Book:
+      type: object
+      description: |
+        A library work projected with file attributes, shared bibliographic metadata, and the current user's state.
+        - **Single-file routes** (`/api/v1/books/{hash}*`, `POST /api/v1/books`, `POST /api/v1/books/import`): top-level `hash`, `format`, `size`, `pageCount`, `originalFilename`, and `addedAt` always project `{hash}` itself (`hash == {hash}`).
+        - **Collection and work routes** (`GET /api/v1/books`, `GET /api/v1/explore/books`, `/api/v1/works/*`): top-level file fields project the work's representative file (the best matching `<FMT>` file when filtered by `format=<FMT>`, otherwise the effective primary file), and `addedAt` is the work creation timestamp.
+        - The primary BookRoom library never populates `availableFormats` (reserved for external online sources that package formats on demand); multi-format library files are returned in `files`.
+      required: [hash, format, size, title, authors, tags, workType, hasCover, lockedFields, addedAt, updatedAt, state]
+      properties:
+        hash: {$ref: '#/components/schemas/BookHash'}
+        workId: {$ref: '#/components/schemas/WorkId'}
+        format: {$ref: '#/components/schemas/BookFormat'}
+        size: {type: integer, format: int64}
+        originalFilename: {type: string}
+        files:
+          type: array
+          description: Physical files of this work, ordered by effective primary first, then format priority (`EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR`), `addedAt DESC`, `hash ASC`.
+          items: {$ref: '#/components/schemas/BookFile'}
         title: {type: string}
         authors:
           type: array
@@ -2011,6 +2284,7 @@ components:
         quota: {$ref: '#/components/schemas/BookQuota'}
         availableFormats:
           type: array
+          description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
           items: {type: string}
         chapterCount: {type: integer}
         latestChapter: {type: string}
@@ -2075,6 +2349,7 @@ components:
         quota: {$ref: '#/components/schemas/BookQuota'}
         availableFormats:
           type: array
+          description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
           items: {type: string}
         chapterCount: {type: integer}
         latestChapter: {type: string}
@@ -2115,6 +2390,7 @@ components:
         filename: {type: string}
         format: {$ref: '#/components/schemas/BookFormat'}
         expectedHash: {$ref: '#/components/schemas/BookHash'}
+        workId: {$ref: '#/components/schemas/WorkId'}
         shelf: {type: string}
         readingStatus: {$ref: '#/components/schemas/ReadingStatus'}
         materialize: {type: boolean, default: true}
@@ -2130,6 +2406,7 @@ components:
         sourceUrl: {type: string}
     BookState:
       type: object
+      description: Current user's work-level shelf, reading status, and most recent reading position (`lastReadHash` identifies which file of the work produced `progress` and `lastReadAt`).
       properties:
         shelf: {type: string, description: Shelf path; absent when unshelved.}
         readingStatus: {$ref: '#/components/schemas/ReadingStatus'}
@@ -2138,6 +2415,7 @@ components:
           description: '`[current, total]` pages as reported by Readest.'
           items: {type: number}
         lastReadAt: {type: string, format: date-time}
+        lastReadHash: {$ref: '#/components/schemas/BookHash'}
     SearchWarning:
       type: object
       required: [provider, providerName, code, message]
@@ -2155,11 +2433,78 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/Book'}
-        total: {type: integer, description: Number of matching books.}
+        total: {type: integer, description: Number of matching works.}
         nextCursor: {type: string, description: Absent on the last page.}
         warnings:
           type: array
           items: {$ref: '#/components/schemas/SearchWarning'}
+    SetPrimaryFileRequest:
+      type: object
+      required: [hash]
+      description: Pin a file of the work as its primary file, or pass `null` to clear the pin and restore automatic format priority.
+      properties:
+        hash:
+          type: string
+          nullable: true
+          pattern: '^[0-9a-f]{32}$'
+          description: Target file `partialMD5` within the work, or `null` to reset to automatic format priority.
+    MoveBookRequest:
+      type: object
+      nullable: true
+      description: Target work for moving a single file, or `null` / omitted to split the file into a new independent work.
+      properties:
+        targetWorkId:
+          type: string
+          nullable: true
+          pattern: '^wk_[0-9a-f]{32}$'
+          description: Destination work ID; `null` or omitted splits `{hash}` into a new independent work.
+    DuplicateWorkGroup:
+      type: object
+      required: [key, confidence, reason, suggestedTargetWorkId, works]
+      properties:
+        key: {type: string, description: Deterministic cluster key.}
+        confidence: {type: string, enum: [high, medium]}
+        reason: {type: string, enum: [isbn, title_author, edition_title]}
+        suggestedTargetWorkId: {$ref: '#/components/schemas/WorkId'}
+        works:
+          type: array
+          items: {$ref: '#/components/schemas/Book'}
+    DuplicateWorkGroupPage:
+      type: object
+      required: [items, total]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/DuplicateWorkGroup'}
+        total: {type: integer, description: Total number of candidate duplicate groups.}
+        nextCursor: {type: string, description: Absent on the last page.}
+    MergeWorksItem:
+      type: object
+      required: [targetWorkId, sourceWorkIds]
+      properties:
+        targetWorkId: {$ref: '#/components/schemas/WorkId'}
+        sourceWorkIds:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items: {$ref: '#/components/schemas/WorkId'}
+    MergeWorksRequest:
+      type: object
+      required: [merges]
+      properties:
+        merges:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items: {$ref: '#/components/schemas/MergeWorksItem'}
+    MergeWorksResponse:
+      type: object
+      required: [items, mergedWorks]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/Book'}
+        mergedWorks: {type: integer, description: Total number of source works merged into target works.}
     BookMetadataPatch:
       type: object
       minProperties: 1
@@ -2269,6 +2614,7 @@ components:
       required: [hash, status]
       properties:
         hash: {$ref: '#/components/schemas/BookHash'}
+        workId: {$ref: '#/components/schemas/WorkId'}
         status: {type: string, enum: [pending, done, no_match, failed]}
         nextRunAt: {type: string, format: date-time}
     MetadataProvider:

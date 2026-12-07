@@ -366,7 +366,8 @@ func TestAutoFillContinuesPastNonPauseErrorAndFetchCoverSSRF(t *testing.T) {
 	assert.Empty(t, ext)
 
 	// autoFill continues past failing p1, succeeds on p2, and preserves candidate Publisher.
-	status, err := svc.autoFill(ctx, b.Hash)
+	require.NotNil(t, b.WorkId)
+	status, err := svc.autoFill(ctx, *b.WorkId)
 	require.NoError(t, err)
 	assert.Equal(t, string(api.Done), status)
 	md, hasCover, err := lib.Metadata(ctx, b.Hash)
@@ -509,7 +510,8 @@ func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
 
 	_, err = lib.ApplyMetadata(ctx, b.Hash, &library.Metadata{WorkType: api.WorkTypeComic}, []api.MetadataField{api.MetadataFieldWorkType}, true, "")
 	require.NoError(t, err)
-	_, err = svc.autoFill(ctx, b.Hash)
+	require.NotNil(t, b.WorkId)
+	_, err = svc.autoFill(ctx, *b.WorkId)
 	require.NoError(t, err)
 	assert.Equal(t, int32(0), webnovelCalls.Load(), "comic book must not query webnovel provider")
 
@@ -523,7 +525,74 @@ func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
 	wn.get = func(context.Context, string) (Candidate, error) {
 		return Candidate{Provider: "wn", ProviderID: "2", Metadata: library.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}, nil
 	}
-	_, err = svc.autoFill(ctx, b2.Hash)
+	require.NotNil(t, b2.WorkId)
+	_, err = svc.autoFill(ctx, *b2.WorkId)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), webnovelCalls.Load(), "unknown work_type may query webnovel provider")
+}
+
+func TestEnqueueAndWorkQueueMultiFormat(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "sc_work.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, true)
+	require.NoError(t, err)
+
+	ep := testutil.WriteEPUB(t, dir, "multi.epub", testutil.EPUB{Title: "MultiBook", Author: "Writer", ISBN: "9780765382030"})
+	eb, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, eb.WorkId)
+	workID := *eb.WorkId
+
+	txt := testutil.WriteFile(t, dir, "MultiBook - Writer.txt", []byte("Chapter 1\nHello world."))
+	tb, _, err := lib.IngestFile(ctx, txt, library.IngestOptions{WorkID: workID})
+	require.NoError(t, err)
+	require.NotNil(t, tb.WorkId)
+	assert.Equal(t, workID, *tb.WorkId)
+
+	prov := &stubProvider{
+		id: "pub", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "pub", ProviderID: "m1", Metadata: library.Metadata{Title: "MultiBook", ISBN: "9780765382030"}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "pub", ProviderID: "m1", Metadata: library.Metadata{Title: "MultiBook", Description: "Work-level scraped summary", Publisher: "PubHouse"}}, nil
+		},
+	}
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), prov)
+
+	// Enqueue via secondary TXT hash must resolve workID, return both Hash and WorkId, and deduplicate on work_id.
+	job, err := svc.Enqueue(ctx, tb.Hash)
+	require.NoError(t, err)
+	assert.Equal(t, tb.Hash, job.Hash)
+	require.NotNil(t, job.WorkId)
+	assert.Equal(t, workID, *job.WorkId)
+	assert.Equal(t, api.Pending, job.Status)
+
+	// Unknown hash returns 404.
+	_, err = svc.Enqueue(ctx, strings.Repeat("0", 32))
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusNotFound, ae.Status)
+
+	due, err := st.Q.NextDueScrapeJob(ctx, time.Now().Add(time.Second).UnixMilli())
+	require.NoError(t, err)
+	assert.Equal(t, workID, due.WorkID)
+	svc.process(ctx, due)
+
+	storedJob, err := st.Q.GetScrapeJob(ctx, workID)
+	require.NoError(t, err)
+	assert.Equal(t, string(api.Done), storedJob.Status)
+
+	gotEPUB, err := lib.GetByHash(ctx, "", eb.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, gotEPUB.Description)
+	assert.Equal(t, "Work-level scraped summary", *gotEPUB.Description)
+
+	gotTXT, err := lib.GetByHash(ctx, "", tb.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, gotTXT.Description)
+	assert.Equal(t, "Work-level scraped summary", *gotTXT.Description)
 }

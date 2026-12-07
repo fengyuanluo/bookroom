@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"bookroom/internal/api"
@@ -201,14 +202,52 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 	res := api.ReadestPushResponse{Books: []api.ReadestBookRow{}, Configs: []api.ReadestConfigRow{}, Notes: []api.ReadestNoteRow{}}
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		touchedWorks := map[string]bool{}
+		var outBookHashes []string
+		// Phase 1: Merge and persist incoming books and configs, recording touched work IDs.
 		if req.Books != nil {
-			if err := pushBooks(ctx, q, user, *req.Books, now, &res); err != nil {
+			var err error
+			outBookHashes, err = pushBooks(ctx, q, user, *req.Books, now, touchedWorks)
+			if err != nil {
 				return err
 			}
 		}
 		if req.Configs != nil {
-			if err := pushConfigs(ctx, q, user.ID, *req.Configs, now, &res); err != nil {
+			if err := pushConfigs(ctx, q, user.ID, *req.Configs, now, touchedWorks, &res); err != nil {
 				return err
+			}
+		}
+		// Phase 2: Converge work-level shelf, reading status, and pure reading progress across touched works.
+		if len(touchedWorks) > 0 {
+			workIDs := make([]string, 0, len(touchedWorks))
+			for wid := range touchedWorks {
+				workIDs = append(workIDs, wid)
+			}
+			if err := library.SyncWorkStatesTx(ctx, q, user.ID, workIDs, now); err != nil {
+				return err
+			}
+		}
+		// Phase 3: Re-read authoritative db.Book rows in input order so sibling state convergence and config
+		// progress piggybacking are reflected in res.Books.
+		if len(outBookHashes) > 0 {
+			uniq := uniqueStrings(outBookHashes)
+			finalByHash := make(map[string]db.Book, len(uniq))
+			for start := 0; start < len(uniq); start += batch {
+				rows, err := q.GetBooksByHashes(ctx, db.GetBooksByHashesParams{
+					UserID: user.ID,
+					Hashes: uniq[start:min(start+batch, len(uniq))],
+				})
+				if err != nil {
+					return err
+				}
+				for i := range rows {
+					finalByHash[rows[i].BookHash] = rows[i]
+				}
+			}
+			for _, h := range outBookHashes {
+				if b, ok := finalByHash[h]; ok {
+					res.Books = append(res.Books, bookRow(&b))
+				}
 			}
 		}
 		if req.Notes != nil {
@@ -277,89 +316,154 @@ func validStatFloat(v, maxVal float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxVal
 }
 
-func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.ReadestBookIn, now int64, res *api.ReadestPushResponse) error {
+func uniqueStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.ReadestBookIn, now int64, touchedWorks map[string]bool) ([]string, error) {
+	outHashes := make([]string, 0, len(in))
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
 		hashes := make([]string, 0, len(chunk))
 		for i := range chunk {
-			hashes = append(hashes, chunk[i].Hash)
+			if chunk[i].Hash != "" {
+				hashes = append(hashes, chunk[i].Hash)
+			}
+		}
+		if len(hashes) == 0 {
+			continue
 		}
 		existing, err := q.GetBooksByHashes(ctx, db.GetBooksByHashesParams{UserID: user.ID, Hashes: hashes})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		server := make(map[string]*db.Book, len(existing))
 		for i := range existing {
 			server[existing[i].BookHash] = &existing[i]
 		}
-		lib, err := q.GetLibraryBooksByHashes(ctx, hashes)
+		libRows, err := q.GetLibraryBooksWithWorkByHashes(ctx, hashes)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		inLibrary := make(map[string]*db.LibraryBook, len(lib))
-		for i := range lib {
-			inLibrary[lib[i].Hash] = &lib[i]
+		inLibrary := make(map[string]*db.GetLibraryBooksWithWorkByHashesRow, len(libRows))
+		var chunkWorkIDs []string
+		seenWorkID := make(map[string]bool, len(libRows))
+		for i := range libRows {
+			inLibrary[libRows[i].LibraryBook.Hash] = &libRows[i]
+			wid := libRows[i].Work.ID
+			if !seenWorkID[wid] && library.ReadestCanOpen(libRows[i].LibraryBook.Format) {
+				seenWorkID[wid] = true
+				chunkWorkIDs = append(chunkWorkIDs, wid)
+			}
 		}
+		workStates := make(map[string]*db.UserWorkState, len(chunkWorkIDs))
+		if len(chunkWorkIDs) > 0 {
+			uwsRows, err := q.GetUserWorkStatesByWorks(ctx, db.GetUserWorkStatesByWorksParams{
+				UserID:  user.ID,
+				WorkIds: chunkWorkIDs,
+			})
+			if err != nil {
+				return nil, err
+			}
+			for i := range uwsRows {
+				workStates[uwsRows[i].WorkID] = &uwsRows[i]
+			}
+		}
+		// Batch-load configs ONLY for library tombstones being resurrected in this chunk so dead pre-delete
+		// progress cannot borrow resurrection UpdatedAt to outrank a newer book_configs.progress ([P0-3]).
+		var reviveHashes []string
+		for i := range chunk {
+			h := chunk[i].Hash
+			if h == "" {
+				continue
+			}
+			st := server[h]
+			if st != nil && st.DeletedAt != nil && truthyMs(chunk[i].DeletedAt) == nil && inLibrary[h] != nil {
+				reviveHashes = append(reviveHashes, h)
+			}
+		}
+		reviveCfgs := map[string]*db.BookConfig{}
+		if len(reviveHashes) > 0 {
+			cfgRows, err := q.GetConfigsByHashes(ctx, db.GetConfigsByHashesParams{
+				UserID: user.ID,
+				Hashes: uniqueStrings(reviveHashes),
+			})
+			if err != nil {
+				return nil, err
+			}
+			for i := range cfgRows {
+				reviveCfgs[cfgRows[i].BookHash] = &cfgRows[i]
+			}
+		}
+
 		for i := range chunk {
 			if chunk[i].Hash == "" {
 				continue
 			}
 			client := bookFromWire(&chunk[i], user.ID, now)
+			lw := inLibrary[client.BookHash]
+			// ADR 0012 / [R1-6]: CBR files stay out of Readest `books` and never pollute work state.
+			if (lw != nil && !library.ReadestCanOpen(lw.LibraryBook.Format)) || strings.EqualFold(client.Format, string(library.CBR)) {
+				continue
+			}
+			if lw != nil {
+				touchedWorks[lw.Work.ID] = true
+			}
 			stored := server[client.BookHash]
-			lb := inLibrary[client.BookHash]
 			var write *db.Book
-			if stored == nil {
-				client.UpdatedAt = new(now) // an insert is stamped now (Readest does the same)
-				if lb != nil {
-					// Under ADR 0014 a library book has no pre-projected row: hydrate authoritative library
-					// metadata, cover, filename, page count and uploaded_at underneath the client's shelf/status.
-					base := library.BookRow(lb, user.ID, now)
-					base.UpdatedAt = new(now - 1) // insert always lets client own the row while inheriting library fields
+			if stored == nil || (stored.DeletedAt != nil && client.DeletedAt == nil) {
+				if stored == nil {
+					client.UpdatedAt = new(now) // an insert is stamped now (Readest does the same)
+				}
+				if lw != nil {
+					// Under ADR 0014 & [R1-2]: both fresh inserts and tombstone resurrections hydrate from a
+					// clean work-backed base row (wiping pre-delete group/status clocks and seeding current uws).
+					base := library.CleanSyncBaseRow(&lw.Work, &lw.LibraryBook, stored, workStates[lw.Work.ID], user.ID, now)
+					if stored != nil {
+						library.ReconcileRevivedTombstoneProgress(&base, stored, reviveCfgs[client.BookHash])
+					}
 					write = mergeBook(&client, &base)
-					if write.Format == "" {
-						write.Format = lb.Format
+					if write != nil {
+						if write.Format == "" {
+							write.Format = lw.LibraryBook.Format
+						}
+						if write.CreatedAt == nil {
+							write.CreatedAt = base.CreatedAt
+						}
 					}
-					if write.CreatedAt == nil {
-						write.CreatedAt = base.CreatedAt
-					}
-				} else {
+				} else if stored == nil {
 					write = &client
+				} else {
+					write = mergeBook(&client, stored)
 				}
 			} else {
 				write = mergeBook(&client, stored)
-				if write != nil && stored.DeletedAt != nil && write.DeletedAt == nil && lb != nil {
-					// Resurrecting a previously removed library book: backfill any missing library fields.
-					base := library.BookRow(lb, user.ID, now)
-					if write.CoverHash == nil && base.CoverHash != nil {
-						write.CoverHash, write.CoverUpdatedAt = base.CoverHash, base.CoverUpdatedAt
-					}
-					if write.Metadata == nil {
-						write.Metadata, write.MetadataUpdatedAt = base.Metadata, base.MetadataUpdatedAt
-					}
-					if str(write.OriginalFilename) == "" {
-						write.OriginalFilename = base.OriginalFilename
-					}
-					if write.PageCount == nil {
-						write.PageCount = base.PageCount
-					}
-				}
 			}
+			outHashes = append(outHashes, client.BookHash)
 			if write == nil {
-				res.Books = append(res.Books, bookRow(stored))
 				continue
 			}
 			// A library book is always downloadable: a device that never uploaded it must not hide that.
-			if lb != nil && write.UploadedAt == nil {
-				write.UploadedAt = new(lb.CreatedAt)
+			if lw != nil && write.UploadedAt == nil {
+				write.UploadedAt = new(lw.LibraryBook.CreatedAt)
 			}
 			write.SyncedAt = now
-			if err := q.UpsertBook(ctx, upsertBookParams(write)); err != nil {
-				return err
+			if err := q.UpsertBook(ctx, library.ToUpsertBookParams(write)); err != nil {
+				return nil, err
 			}
 			server[write.BookHash] = write
-			// An admin's metadata edit made in Readest becomes the library's metadata (locked).
-			if lb != nil && user.IsAdmin && ms(write.MetadataUpdatedAt) > lb.UpdatedAt &&
-				(stored == nil || ms(write.MetadataUpdatedAt) > ms(stored.MetadataUpdatedAt)) {
+			// An admin's metadata edit made in Readest becomes the work's metadata (locked) and propagates
+			// to all other rows of the work (including the admin's own sibling format rows, [R1-3]).
+			if lw != nil && user.IsAdmin && ms(write.MetadataUpdatedAt) > lw.Work.UpdatedAt &&
+				(stored == nil || stored.DeletedAt != nil || ms(write.MetadataUpdatedAt) > ms(stored.MetadataUpdatedAt)) {
 				var tags []string
 				if write.Tags != nil {
 					_ = json.Unmarshal([]byte(*write.Tags), &tags)
@@ -368,30 +472,46 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 				if write.Metadata != nil {
 					edit.Metadata = json.RawMessage(*write.Metadata)
 				}
-				if err := library.ApplyReadestEdit(ctx, q, write.BookHash, user.ID, edit, now); err != nil {
-					return err
+				editClock := max(now, ms(write.MetadataUpdatedAt))
+				if err := library.ApplyReadestEdit(ctx, q, write.BookHash, user.ID, edit, editClock); err != nil {
+					return nil, err
+				}
+				updatedWork, err := q.GetWork(ctx, lw.Work.ID)
+				if err != nil {
+					return nil, err
+				}
+				var refreshHashes []string
+				for h, entry := range inLibrary {
+					if entry.Work.ID == lw.Work.ID {
+						entry.Work = updatedWork
+						refreshHashes = append(refreshHashes, h)
+					}
+				}
+				if len(refreshHashes) > 0 {
+					sibBooks, err := q.GetBooksByHashes(ctx, db.GetBooksByHashesParams{UserID: user.ID, Hashes: refreshHashes})
+					if err != nil {
+						return nil, err
+					}
+					for j := range sibBooks {
+						server[sibBooks[j].BookHash] = &sibBooks[j]
+					}
 				}
 			}
-			res.Books = append(res.Books, bookRow(write))
 		}
 	}
-	return nil
+	return outHashes, nil
 }
 
-func upsertBookParams(b *db.Book) db.UpsertBookParams {
-	return db.UpsertBookParams{
-		UserID: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
-		SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author, GroupID: b.GroupID,
-		GroupName: b.GroupName, GroupUpdatedAt: b.GroupUpdatedAt, Tags: b.Tags, Progress: b.Progress,
-		ReadingStatus: b.ReadingStatus, ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt, CoverHash: b.CoverHash,
-		CoverUpdatedAt: b.CoverUpdatedAt, PageCount: b.PageCount, Metadata: b.Metadata,
-		MetadataUpdatedAt: b.MetadataUpdatedAt, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, DeletedAt: b.DeletedAt,
-		UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
-	}
-}
-
-func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.ReadestConfigIn, now int64, res *api.ReadestPushResponse) error {
+func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.ReadestConfigIn, now int64, touchedWorks map[string]bool, res *api.ReadestPushResponse) error {
 	var written []db.BookConfig
+	var changedHashes []string
+	seenChanged := map[string]bool{}
+	markChanged := func(h string) {
+		if h != "" && !seenChanged[h] {
+			seenChanged[h] = true
+			changedHashes = append(changedHashes, h)
+		}
+	}
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
 		hashes := make([]string, 0, len(chunk))
@@ -426,7 +546,6 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 			}
 			if write == nil {
 				res.Configs = append(res.Configs, configRow(stored))
-				written = append(written, *stored)
 				continue
 			}
 			if err := q.UpsertConfig(ctx, db.UpsertConfigParams{
@@ -437,25 +556,41 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 			}); err != nil {
 				return err
 			}
+			server[write.BookHash] = write
 			res.Configs = append(res.Configs, configRow(write))
 			written = append(written, *write)
+			if _, _, ok := library.ValidProgress2Tuple(write.Progress); ok || write.DeletedAt != nil {
+				markChanged(write.BookHash)
+			}
 		}
 	}
 	// Piggyback reading progress onto the books row so other devices' library views refresh; never
 	// downgrade a newer books row.
 	for i := range written {
 		c := &written[i]
-		if c.Progress == nil || c.UpdatedAt == nil {
+		if c.DeletedAt != nil || c.Progress == nil || c.UpdatedAt == nil {
 			continue
 		}
-		var p []float64
-		if json.Unmarshal([]byte(*c.Progress), &p) != nil || len(p) != 2 {
+		p, _, ok := library.ValidProgress2Tuple(c.Progress)
+		if !ok {
 			continue
 		}
 		if err := q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
 			Progress: jsonText(p), UpdatedAt: c.UpdatedAt, SyncedAt: now, UserID: userID, BookHash: c.BookHash,
 		}); err != nil {
 			return err
+		}
+		markChanged(c.BookHash)
+	}
+	for start := 0; start < len(changedHashes); start += batch {
+		lbs, err := q.GetLibraryBooksByHashes(ctx, changedHashes[start:min(start+batch, len(changedHashes))])
+		if err != nil {
+			return err
+		}
+		for i := range lbs {
+			if library.ReadestCanOpen(lbs[i].Format) {
+				touchedWorks[lbs[i].WorkID] = true
+			}
 		}
 	}
 	return nil

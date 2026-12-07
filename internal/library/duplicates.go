@@ -1,0 +1,844 @@
+package library
+
+import (
+	"cmp"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"bookroom/internal/api"
+	"bookroom/internal/apperr"
+	"bookroom/internal/store/db"
+)
+
+type duplicateCursor struct {
+	Rank      int    `json:"r"`
+	MinWorkID string `json:"w"`
+}
+
+func (c duplicateCursor) encode() string {
+	b, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeDuplicateCursor(s string) (duplicateCursor, bool, error) {
+	var c duplicateCursor
+	if s == "" {
+		return c, false, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || json.Unmarshal(b, &c) != nil {
+		return c, false, apperr.BadRequest("invalid cursor")
+	}
+	if (c.Rank != 0 && c.Rank != 1) || !IsWorkID(c.MinWorkID) {
+		return c, false, apperr.BadRequest("invalid cursor")
+	}
+	return c, true, nil
+}
+
+type dupScanNode struct {
+	id           string
+	title        string
+	normTitle    string
+	normAuthor   string
+	series       string
+	seriesIndex  *float64
+	isbn         string
+	workType     string
+	hasCover     bool
+	lockCount    int
+	metaRichness int
+	bestFmtRank  int
+	createdAt    int64
+	volBucket    string
+	cleanEdTitle string
+	repFilename  string
+}
+
+type workFileScan struct {
+	bestFmtRank      int
+	hasFmt           bool
+	explicitVol      string
+	explicitConflict bool
+	numStem          string
+	numVal           int
+	hasNum           bool
+	numConflict      bool
+	repFilename      string
+}
+
+type dupEdgeKind int
+
+const (
+	dupEdgeNone dupEdgeKind = iota
+	dupEdgeEditionTitle
+	dupEdgeTitleAuthor
+	dupEdgeISBN
+)
+
+func (k dupEdgeKind) confidenceAndReason() (int, api.DuplicateWorkGroupConfidence, api.DuplicateWorkGroupReason) {
+	switch k {
+	case dupEdgeISBN:
+		return 0, api.High, api.DuplicateWorkGroupReasonIsbn
+	case dupEdgeTitleAuthor:
+		return 0, api.High, api.DuplicateWorkGroupReasonTitleAuthor
+	default:
+		return 1, api.Medium, api.DuplicateWorkGroupReasonEditionTitle
+	}
+}
+
+type unionFind struct {
+	parent []int
+	edge   []dupEdgeKind
+	key    []string
+}
+
+func newUnionFind(n int) *unionFind {
+	p := make([]int, n)
+	for i := range p {
+		p[i] = i
+	}
+	return &unionFind{
+		parent: p,
+		edge:   make([]dupEdgeKind, n),
+		key:    make([]string, n),
+	}
+}
+
+func (u *unionFind) find(x int) int {
+	for u.parent[x] != x {
+		u.parent[x] = u.parent[u.parent[x]]
+		x = u.parent[x]
+	}
+	return x
+}
+
+func (u *unionFind) union(a, b int, kind dupEdgeKind, bucketKey string) {
+	ra, rb := u.find(a), u.find(b)
+	if ra != rb {
+		if ra > rb {
+			ra, rb = rb, ra
+		}
+		u.parent[rb] = ra
+		if u.edge[rb] > u.edge[ra] || (u.edge[rb] == u.edge[ra] && u.key[rb] < u.key[ra] && u.key[rb] != "") {
+			u.edge[ra] = u.edge[rb]
+			u.key[ra] = u.key[rb]
+		}
+	}
+	if kind > u.edge[ra] || (kind == u.edge[ra] && (u.key[ra] == "" || bucketKey < u.key[ra])) {
+		u.edge[ra] = kind
+		u.key[ra] = bucketKey
+	}
+}
+
+// ScanDuplicates previews candidate duplicate work clusters across the library in pure O(N) time using
+// volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
+// `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
+// ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
+func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (api.DuplicateWorkGroupPage, error) {
+	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
+	if err != nil {
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	// 1. Single sequential pass over `library_books` collecting best format rank AND unique non-conflicting
+	//    filename volume markers per work so multi-volume sets (e.g. `OnePiece_v01..v100.cbz` with identical
+	//    `<Title>One Piece</Title>` and missing numeric `series_index`) partition into O(1) per-volume buckets.
+	fileScanByWork := make(map[string]*workFileScan, 1024)
+	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books`)
+	if err != nil {
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	for fmtRows.Next() {
+		var f, wid, origName string
+		if err := fmtRows.Scan(&f, &wid, &origName); err != nil {
+			_ = fmtRows.Close()
+			return api.DuplicateWorkGroupPage{}, err
+		}
+		wf := fileScanByWork[wid]
+		if wf == nil {
+			wf = &workFileScan{}
+			fileScanByWork[wid] = wf
+		}
+		r := FormatPriority(Format(f))
+		if !wf.hasFmt || r < wf.bestFmtRank {
+			wf.bestFmtRank = r
+			wf.hasFmt = true
+		}
+		if wf.repFilename == "" && origName != "" {
+			wf.repFilename = origName
+		}
+		stem := filenameStem(origName)
+		if vf := ExtractExplicitVolumeMarker(stem); vf != "" {
+			if wf.explicitVol == "" {
+				wf.explicitVol = vf
+			} else if wf.explicitVol != vf {
+				wf.explicitConflict = true
+			}
+		} else if nStem, nVal, ok := splitStemTrailingNumber(stem); ok && nStem != "" {
+			if !wf.hasNum {
+				wf.hasNum = true
+				wf.numStem = nStem
+				wf.numVal = nVal
+			} else if wf.numStem != nStem || wf.numVal != nVal {
+				wf.numConflict = true
+			}
+		}
+	}
+	if err := fmtRows.Err(); err != nil {
+		_ = fmtRows.Close()
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	_ = fmtRows.Close()
+
+	// 2. Single sequential scan of lightweight `works` columns.
+	wRows, err := s.st.R.QueryContext(ctx, `SELECT id, title, norm_title, norm_author, series, series_index,
+		isbn, work_type, cover_file, locked_fields, authors, description, publisher, published, language, tags, created_at
+		FROM works ORDER BY id ASC`)
+	if err != nil {
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	nodes := make([]dupScanNode, 0, len(fileScanByWork))
+	for wRows.Next() {
+		var (
+			n                                                          dupScanNode
+			coverFile, lockedFields, authors, desc, pub, pubd, lang, t string
+		)
+		if err := wRows.Scan(
+			&n.id, &n.title, &n.normTitle, &n.normAuthor, &n.series, &n.seriesIndex,
+			&n.isbn, &n.workType, &coverFile, &lockedFields, &authors, &desc, &pub, &pubd, &lang, &t, &n.createdAt,
+		); err != nil {
+			_ = wRows.Close()
+			return api.DuplicateWorkGroupPage{}, err
+		}
+		n.hasCover = coverFile != ""
+		if lockedFields != "" && lockedFields != "[]" {
+			n.lockCount = len(decodeFields(lockedFields))
+		}
+		rich := 0
+		if authors != "" && authors != "[]" {
+			rich++
+		}
+		if n.isbn != "" {
+			rich++
+		}
+		if desc != "" {
+			rich++
+		}
+		if pub != "" {
+			rich++
+		}
+		if pubd != "" {
+			rich++
+		}
+		if lang != "" {
+			rich++
+		}
+		if n.series != "" {
+			rich++
+		}
+		if t != "" && t != "[]" {
+			rich++
+		}
+		n.metaRichness = rich
+		wf := fileScanByWork[n.id]
+		if wf != nil && wf.hasFmt {
+			n.bestFmtRank = wf.bestFmtRank
+		} else {
+			n.bestFmtRank = 100
+		}
+		n.volBucket = ExtractVolumeBucketKey(n.title, n.normTitle, n.series, n.seriesIndex)
+		if wf != nil {
+			if !wf.explicitConflict && !wf.numConflict {
+				n.repFilename = wf.repFilename
+			}
+			if n.volBucket == "" {
+				if !wf.explicitConflict && wf.explicitVol != "" {
+					n.volBucket = wf.explicitVol
+				} else if !wf.numConflict && wf.hasNum && n.normTitle != "" && wf.numStem == n.normTitle {
+					n.volBucket = "t:" + strconv.Itoa(wf.numVal)
+				}
+			}
+		}
+		if n.normAuthor != "" {
+			if mightContainEditionKeyword(n.title) {
+				n.cleanEdTitle = CleanEditionTitle(n.title)
+			} else {
+				n.cleanEdTitle = n.normTitle
+			}
+		}
+		nodes = append(nodes, n)
+	}
+	if err := wRows.Err(); err != nil {
+		_ = wRows.Close()
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	_ = wRows.Close()
+
+	if len(nodes) < 2 {
+		return api.DuplicateWorkGroupPage{Items: []api.DuplicateWorkGroup{}, Total: 0}, nil
+	}
+
+	// 3. Populate the 3 O(N) volume-disambiguated hash bucket maps.
+	isbnBuckets := make(map[string][]int)
+	taBuckets := make(map[string][]int, len(nodes))
+	edBuckets := make(map[string][]int, len(nodes))
+	edBucketHasEditionDiff := make(map[string]bool)
+
+	for i := range nodes {
+		nd := &nodes[i]
+		if nd.isbn != "" && nd.workType != string(api.WorkTypeWebnovel) {
+			k := "isbn:" + nd.isbn + "|" + nd.volBucket
+			isbnBuckets[k] = append(isbnBuckets[k], i)
+		}
+		if nd.normTitle != "" && nd.normAuthor != "" {
+			k := "ta:" + nd.normTitle + "\x00" + nd.normAuthor + "|" + nd.volBucket
+			taBuckets[k] = append(taBuckets[k], i)
+		}
+		if nd.cleanEdTitle != "" && nd.normAuthor != "" {
+			k := "ed:" + nd.cleanEdTitle + "\x00" + nd.normAuthor + "|" + nd.volBucket
+			edBuckets[k] = append(edBuckets[k], i)
+			if nd.cleanEdTitle != nd.normTitle {
+				edBucketHasEditionDiff[k] = true
+			}
+		}
+	}
+	for k := range edBuckets {
+		if !edBucketHasEditionDiff[k] {
+			delete(edBuckets, k)
+		}
+	}
+
+	uf := newUnionFind(len(nodes))
+
+	linkBucket := func(bucketMap map[string][]int, baseKind dupEdgeKind) {
+		for k, idxs := range bucketMap {
+			if len(idxs) < 2 {
+				continue
+			}
+			// Within a single per-volume bucket, anchor compatible nodes in O(|bucket|) against representative anchors
+			// (different workType/series_index partitions stay disjoint without quadratic blowup).
+			var reps []int
+			for _, idx := range idxs {
+				matchedRep := -1
+				for _, r := range reps {
+					if dupNodesCompatible(&nodes[r], &nodes[idx]) {
+						matchedRep = r
+						break
+					}
+				}
+				if matchedRep == -1 {
+					reps = append(reps, idx)
+					continue
+				}
+				kind := baseKind
+				if kind == dupEdgeTitleAuthor && nodes[matchedRep].isbn != "" && nodes[idx].isbn != "" && nodes[matchedRep].isbn != nodes[idx].isbn {
+					// Same title + author with two different non-empty ISBNs (e.g. 2nd vs 3rd edition) is medium confidence.
+					kind = dupEdgeEditionTitle
+				}
+				uf.union(matchedRep, idx, kind, strings.ReplaceAll(k, "\x00", ":"))
+			}
+		}
+	}
+
+	linkBucket(isbnBuckets, dupEdgeISBN)
+	linkBucket(taBuckets, dupEdgeTitleAuthor)
+	linkBucket(edBuckets, dupEdgeEditionTitle)
+
+	// 4. Collect connected components of size >= 2.
+	compMap := map[int][]int{}
+	for i := range nodes {
+		r := uf.find(i)
+		compMap[r] = append(compMap[r], i)
+	}
+
+	type dupCluster struct {
+		rank            int
+		confidence      api.DuplicateWorkGroupConfidence
+		reason          api.DuplicateWorkGroupReason
+		key             string
+		minWorkID       string
+		suggestedTarget string
+		memberIdxs      []int
+	}
+
+	var clusters []dupCluster
+	for root, members := range compMap {
+		if len(members) < 2 {
+			continue
+		}
+		// Sort members so SuggestedTargetWorkId comes first, breaking ties deterministically.
+		slices.SortFunc(members, func(a, b int) int {
+			return compareTargetPreference(&nodes[a], &nodes[b])
+		})
+		minID := nodes[members[0]].id
+		for _, m := range members[1:] {
+			if nodes[m].id < minID {
+				minID = nodes[m].id
+			}
+		}
+		rank, conf, reason := uf.edge[root].confidenceAndReason()
+		key := uf.key[root]
+		if key == "" {
+			key = string(reason) + ":" + minID
+		}
+		clusters = append(clusters, dupCluster{
+			rank:            rank,
+			confidence:      conf,
+			reason:          reason,
+			key:             key,
+			minWorkID:       minID,
+			suggestedTarget: nodes[members[0]].id,
+			memberIdxs:      members,
+		})
+	}
+
+	// Deterministic cluster ordering & keyset cursor: `(confidenceRank ASC, minWorkId ASC)` ([R2-2]).
+	slices.SortFunc(clusters, func(a, b dupCluster) int {
+		if c := cmp.Compare(a.rank, b.rank); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.minWorkID, b.minWorkID)
+	})
+
+	total := len(clusters)
+	startIdx := 0
+	if hasCursor {
+		startIdx = len(clusters)
+		for i := range clusters {
+			if clusters[i].rank > cur.Rank || (clusters[i].rank == cur.Rank && clusters[i].minWorkID > cur.MinWorkID) {
+				startIdx = i
+				break
+			}
+		}
+	}
+
+	endIdx := min(startIdx+limit, len(clusters))
+	pageSlice := clusters[startIdx:endIdx]
+
+	// 5. Hydrate full `api.Book` + `files[]` ONLY for works on the current page.
+	var needWorkIDs []string
+	for i := range pageSlice {
+		for _, m := range pageSlice[i].memberIdxs {
+			needWorkIDs = append(needWorkIDs, nodes[m].id)
+		}
+	}
+	hydratedBooks, err := s.getWorksOrdered(ctx, userID, needWorkIDs, false)
+	if err != nil {
+		return api.DuplicateWorkGroupPage{}, err
+	}
+	hydratedByID := make(map[string]api.Book, len(hydratedBooks))
+	for i := range hydratedBooks {
+		if hydratedBooks[i].WorkId != nil {
+			hydratedByID[*hydratedBooks[i].WorkId] = hydratedBooks[i]
+		}
+	}
+
+	items := make([]api.DuplicateWorkGroup, 0, len(pageSlice))
+	for i := range pageSlice {
+		cl := &pageSlice[i]
+		worksOut := make([]api.Book, 0, len(cl.memberIdxs))
+		for _, m := range cl.memberIdxs {
+			if b, ok := hydratedByID[nodes[m].id]; ok {
+				worksOut = append(worksOut, b)
+			}
+		}
+		items = append(items, api.DuplicateWorkGroup{
+			Key:                   cl.key,
+			Confidence:            cl.confidence,
+			Reason:                cl.reason,
+			SuggestedTargetWorkId: cl.suggestedTarget,
+			Works:                 worksOut,
+		})
+	}
+
+	out := api.DuplicateWorkGroupPage{
+		Items: items,
+		Total: total,
+	}
+	if endIdx < len(clusters) && len(pageSlice) > 0 {
+		last := pageSlice[len(pageSlice)-1]
+		out.NextCursor = new((duplicateCursor{Rank: last.rank, MinWorkID: last.minWorkID}).encode())
+	}
+	return out, nil
+}
+
+// getWorksOrdered batch-loads and hydrates `workIDs` in caller order without per-work N+1 queries.
+func (s *Service) getWorksOrdered(ctx context.Context, userID string, workIDs []string, alwaysQueryLiveFiles bool) ([]api.Book, error) {
+	if len(workIDs) == 0 {
+		return []api.Book{}, nil
+	}
+	workByID := make(map[string]db.Work, len(workIDs))
+	const batch = 500
+	for start := 0; start < len(workIDs); start += batch {
+		ws, err := s.st.Q.GetWorksByIDs(ctx, workIDs[start:min(start+batch, len(workIDs))])
+		if err != nil {
+			return nil, err
+		}
+		for i := range ws {
+			workByID[ws[i].ID] = ws[i]
+		}
+	}
+	stateByID := make(map[string]workUserRow, len(workIDs))
+	if userID != "" {
+		for start := 0; start < len(workIDs); start += batch {
+			uwsList, err := s.st.Q.GetUserWorkStatesByWorks(ctx, db.GetUserWorkStatesByWorksParams{
+				UserID:  userID,
+				WorkIds: workIDs[start:min(start+batch, len(workIDs))],
+			})
+			if err != nil {
+				return nil, err
+			}
+			for i := range uwsList {
+				u := uwsList[i]
+				stateByID[u.WorkID] = workUserRow{
+					stateWorkID:   &u.WorkID,
+					groupName:     &u.GroupName,
+					readingStatus: &u.ReadingStatus,
+					progress:      u.Progress,
+					progressHash:  u.ProgressBookHash,
+					lastReadAt:    u.LastReadAt,
+				}
+			}
+		}
+	}
+	orderedWorks := make([]db.Work, 0, len(workIDs))
+	orderedStates := make([]workUserRow, 0, len(workIDs))
+	for _, wid := range workIDs {
+		if w, ok := workByID[wid]; ok {
+			orderedWorks = append(orderedWorks, w)
+			orderedStates = append(orderedStates, stateByID[wid])
+		}
+	}
+	return s.hydrateWorks(ctx, userID, orderedWorks, orderedStates, "", "", alwaysQueryLiveFiles)
+}
+
+func dupNodesCompatible(a, b *dupScanNode) bool {
+	if !workTypesCompatible(a.workType, a.isbn, b.workType, b.isbn) {
+		return false
+	}
+	if a.seriesIndex != nil && b.seriesIndex != nil && *a.seriesIndex != *b.seriesIndex {
+		return false
+	}
+	var bFiles []db.LibraryBook
+	if b.repFilename != "" {
+		bFiles = []db.LibraryBook{{OriginalFilename: b.repFilename}}
+	}
+	if !volumesCompatible(a.title, a.repFilename, b.title, bFiles) {
+		return false
+	}
+	return true
+}
+
+// compareTargetPreference orders candidate works within a duplicate cluster so the best target comes first:
+// locked fields > has cover > metadata completeness > best format priority > earliest createdAt > workId ASC.
+func compareTargetPreference(a, b *dupScanNode) int {
+	aHasLock, bHasLock := a.lockCount > 0, b.lockCount > 0
+	if aHasLock != bHasLock {
+		if aHasLock {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(b.lockCount, a.lockCount); c != 0 {
+		return c
+	}
+	if a.hasCover != b.hasCover {
+		if a.hasCover {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(b.metaRichness, a.metaRichness); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.bestFmtRank, b.bestFmtRank); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.createdAt, b.createdAt); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.id, b.id)
+}
+
+// MergeWorks atomically merges one or more `(targetWorkId, sourceWorkIds[])` groups inside a single
+// `BEGIN IMMEDIATE` transaction ([R2-3]):
+//   - Self-merge, >200 sourceWorkIds per item, >500 total sourceWorkIds, or overlapping workIds return 400;
+//   - Missing target or source workIds return 404 Not Found;
+//   - Target `locked_fields` (including locked-empty cover, fields, and tags) are strictly respected;
+//   - `pinned_hash` retains ONLY `targetWorkId`'s existing pin (never inheriting source pins);
+//   - Superseded source cover files on disk are deleted strictly AFTER Tx commit while holding work locks.
+func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.MergeWorksItem) (api.MergeWorksResponse, error) {
+	if len(merges) == 0 || len(merges) > 200 {
+		return api.MergeWorksResponse{}, apperr.BadRequest("merges must contain between 1 and 200 items")
+	}
+
+	seenWorkIDs := make(map[string]bool, len(merges)*2)
+	allWorkIDs := make([]string, 0, len(merges)*2)
+	targetOrder := make([]string, len(merges))
+	totalMerged := 0
+
+	for i := range merges {
+		tID := strings.TrimSpace(merges[i].TargetWorkId)
+		if !IsWorkID(tID) {
+			return api.MergeWorksResponse{}, apperr.BadRequest("invalid targetWorkId")
+		}
+		if len(merges[i].SourceWorkIds) == 0 || len(merges[i].SourceWorkIds) > 200 {
+			return api.MergeWorksResponse{}, apperr.BadRequest("sourceWorkIds must contain between 1 and 200 items")
+		}
+		if seenWorkIDs[tID] {
+			return api.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
+		}
+		seenWorkIDs[tID] = true
+		allWorkIDs = append(allWorkIDs, tID)
+		targetOrder[i] = tID
+
+		for _, rawSrc := range merges[i].SourceWorkIds {
+			sID := strings.TrimSpace(rawSrc)
+			if !IsWorkID(sID) {
+				return api.MergeWorksResponse{}, apperr.BadRequest("invalid sourceWorkId")
+			}
+			if sID == tID {
+				return api.MergeWorksResponse{}, apperr.BadRequest("cannot merge a work into itself")
+			}
+			if seenWorkIDs[sID] {
+				return api.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
+			}
+			seenWorkIDs[sID] = true
+			allWorkIDs = append(allWorkIDs, sID)
+			totalMerged++
+			if totalMerged > 500 {
+				return api.MergeWorksResponse{}, apperr.BadRequest("cannot merge more than 500 source works in one request")
+			}
+		}
+	}
+
+	unlock := s.lockMany(allWorkIDs...)
+	var coversToDelete []string
+	var queuedScrape bool
+
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		workMap := make(map[string]db.Work, len(allWorkIDs))
+		const batch = 500
+		for start := 0; start < len(allWorkIDs); start += batch {
+			ws, err := q.GetWorksByIDs(ctx, allWorkIDs[start:min(start+batch, len(allWorkIDs))])
+			if err != nil {
+				return err
+			}
+			for i := range ws {
+				workMap[ws[i].ID] = ws[i]
+			}
+		}
+		for _, wid := range allWorkIDs {
+			if _, ok := workMap[wid]; !ok {
+				return apperr.NotFound("no such work: " + wid)
+			}
+		}
+
+		usersByWork, err := collectUsersByWorkTx(ctx, q, allWorkIDs)
+		if err != nil {
+			return err
+		}
+		syncTargetsByUser := make(map[string][]string)
+
+		now := time.Now().UnixMilli()
+		for _, item := range merges {
+			tID := strings.TrimSpace(item.TargetWorkId)
+			target := workMap[tID]
+			origTargetPin := target.PinnedHash
+
+			for _, u := range usersByWork[tID] {
+				syncTargetsByUser[u] = append(syncTargetsByUser[u], tID)
+			}
+
+			for _, rawSrc := range item.SourceWorkIds {
+				sID := strings.TrimSpace(rawSrc)
+				for _, u := range usersByWork[sID] {
+					syncTargetsByUser[u] = append(syncTargetsByUser[u], tID)
+				}
+				src := workMap[sID]
+				adoptedCover := mergeWorkFieldsFromSource(&target, &src)
+				if src.CoverFile != "" && !adoptedCover && src.CoverFile != target.CoverFile {
+					coversToDelete = append(coversToDelete, s.workCoverPath(src.CoverFile))
+				}
+				if err := q.MoveAllLibraryBooksWork(ctx, db.MoveAllLibraryBooksWorkParams{
+					WorkID:    tID,
+					UpdatedAt: now,
+					WorkID_2:  sID,
+				}); err != nil {
+					return err
+				}
+				// Delete source work (cascades source scrape_jobs & source user_work_states).
+				if _, err := q.DeleteWork(ctx, sID); err != nil {
+					return err
+				}
+			}
+
+			targetFiles, err := q.ListLibraryBooksByWork(ctx, tID)
+			if err != nil {
+				return err
+			}
+			// Retain ONLY target's original pinned_hash ([R2-3]), updating metadata + primary_hash in one UPDATE.
+			target.PrimaryHash, target.PinnedHash = PickBestWorkFile(targetFiles, origTargetPin)
+			target.UpdatedAt = now
+			if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&target)); err != nil {
+				return err
+			}
+
+			coverMode := int64(-1)
+			if target.CoverHash != "" {
+				coverMode = 1
+			}
+			if err := propagateWork(ctx, q, &target, "", "", now, coverMode); err != nil {
+				return err
+			}
+
+			if s.autoScrape && hasEmptyUnlockedFields(&target) {
+				if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+					WorkID:    tID,
+					NextRunAt: now,
+					UpdatedAt: now,
+				}); err != nil {
+					return err
+				}
+				queuedScrape = true
+			}
+		}
+
+		affectedUsers := make([]string, 0, len(syncTargetsByUser))
+		for uid := range syncTargetsByUser {
+			affectedUsers = append(affectedUsers, uid)
+		}
+		slices.Sort(affectedUsers)
+		for _, uid := range affectedUsers {
+			if err := SyncWorkStatesTx(ctx, q, uid, syncTargetsByUser[uid], now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		unlock()
+		return api.MergeWorksResponse{}, err
+	}
+
+	// Strictly after Tx commit (and still holding work locks): clean up superseded source cover files on disk.
+	for _, p := range coversToDelete {
+		os.Remove(p)
+	}
+	unlock()
+
+	if queuedScrape {
+		s.WakeScrape()
+	}
+
+	items, err := s.getWorksOrdered(ctx, userID, targetOrder, true)
+	if err != nil {
+		return api.MergeWorksResponse{}, err
+	}
+	return api.MergeWorksResponse{
+		Items:       items,
+		MergedWorks: totalMerged,
+	}, nil
+}
+
+// mergeWorkFieldsFromSource complements empty UNLOCKED fields of dst from src (tags are unioned only when
+// tags is unlocked on dst; locks from src are carried over ONLY for fields actually adopted from src).
+// Reports whether src.CoverFile was zero-copy adopted by dst.
+func mergeWorkFieldsFromSource(dst, src *db.Work) (adoptedCover bool) {
+	dstLocks := decodeFields(dst.LockedFields)
+	srcLocks := decodeFields(src.LockedFields)
+	isDstLocked := func(f api.MetadataField) bool {
+		return slices.Contains(dstLocks, f)
+	}
+	addSrcLockIfPresent := func(f api.MetadataField) {
+		if slices.Contains(srcLocks, f) {
+			dstLocks = append(dstLocks, f)
+		}
+	}
+
+	if !isDstLocked(api.MetadataFieldTitle) && dst.Title == "" && src.Title != "" {
+		dst.Title = src.Title
+		addSrcLockIfPresent(api.MetadataFieldTitle)
+	}
+	if !isDstLocked(api.MetadataFieldAuthors) && (dst.Authors == "" || dst.Authors == "[]") && src.Authors != "" && src.Authors != "[]" {
+		dst.Authors = src.Authors
+		addSrcLockIfPresent(api.MetadataFieldAuthors)
+	}
+	if !isDstLocked(api.MetadataFieldSeries) && dst.Series == "" && src.Series != "" {
+		dst.Series = src.Series
+		addSrcLockIfPresent(api.MetadataFieldSeries)
+	}
+	if !isDstLocked(api.MetadataFieldSeriesIndex) && !(isDstLocked(api.MetadataFieldSeries) && dst.Series == "") &&
+		dst.SeriesIndex == nil && src.SeriesIndex != nil {
+		v := *src.SeriesIndex
+		dst.SeriesIndex = &v
+		addSrcLockIfPresent(api.MetadataFieldSeriesIndex)
+	}
+	if !isDstLocked(api.MetadataFieldDescription) && dst.Description == "" && src.Description != "" {
+		dst.Description = src.Description
+		addSrcLockIfPresent(api.MetadataFieldDescription)
+	}
+	if !isDstLocked(api.MetadataFieldPublisher) && dst.Publisher == "" && src.Publisher != "" {
+		dst.Publisher = src.Publisher
+		addSrcLockIfPresent(api.MetadataFieldPublisher)
+	}
+	if !isDstLocked(api.MetadataFieldPublished) && dst.Published == "" && src.Published != "" {
+		dst.Published = src.Published
+		addSrcLockIfPresent(api.MetadataFieldPublished)
+	}
+	if !isDstLocked(api.MetadataFieldLanguage) && dst.Language == "" && src.Language != "" {
+		dst.Language = src.Language
+		addSrcLockIfPresent(api.MetadataFieldLanguage)
+	}
+	if !isDstLocked(api.MetadataFieldIsbn) && dst.Isbn == "" && src.Isbn != "" {
+		dst.Isbn = src.Isbn
+		addSrcLockIfPresent(api.MetadataFieldIsbn)
+	}
+
+	// Union tags preserving dst order first, ONLY when tags is not locked on dst.
+	if !isDstLocked(api.MetadataFieldTags) {
+		dstTags := decodeList(dst.Tags)
+		srcTags := decodeList(src.Tags)
+		if len(srcTags) > 0 {
+			mergedTags := cleanList(append(dstTags, srcTags...))
+			if len(mergedTags) > len(dstTags) {
+				dst.Tags = encodeList(mergedTags)
+				addSrcLockIfPresent(api.MetadataFieldTags)
+			}
+		}
+	}
+
+	if !isDstLocked(api.MetadataFieldWorkType) && (dst.WorkType == "" || dst.WorkType == string(api.WorkTypeUnknown)) &&
+		src.WorkType != "" && src.WorkType != string(api.WorkTypeUnknown) {
+		dst.WorkType = src.WorkType
+		addSrcLockIfPresent(api.MetadataFieldWorkType)
+	}
+	if !isDstLocked(api.MetadataFieldWorkType) && dst.Webnovel == nil && src.Webnovel != nil && dst.WorkType == string(api.WorkTypeWebnovel) {
+		cp := *src.Webnovel
+		dst.Webnovel = &cp
+	}
+	if !isDstLocked(api.MetadataFieldCover) && dst.CoverFile == "" && src.CoverFile != "" {
+		dst.CoverFile = src.CoverFile
+		dst.CoverHash = src.CoverHash
+		adoptedCover = true
+		addSrcLockIfPresent(api.MetadataFieldCover)
+	}
+	if dst.MetadataSource == "" && src.MetadataSource != "" {
+		dst.MetadataSource = src.MetadataSource
+	}
+	if !isDstLocked(api.MetadataFieldWorkType) && dst.Isbn != "" && (dst.WorkType == "" || dst.WorkType == string(api.WorkTypeUnknown)) {
+		dst.WorkType = string(api.WorkTypePublished)
+	}
+	dst.LockedFields = encodeFields(dstLocks)
+	refreshWorkNorms(dst)
+	return adoptedCover
+}

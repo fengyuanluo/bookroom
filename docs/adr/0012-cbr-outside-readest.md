@@ -9,4 +9,5 @@ Readest 的格式表（`libs/document.ts` 的 `EXTS`）没有 CBR，foliate-js �
 
 ## 后果
 
+- 引入多格式作品聚合（[ADR 0018](0018-multi-format-works.md)）后，`CBR` 置于自动主版本格式优先级最末（`EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR`）：同时含 `CBR` 与可读格式（如 `PDF`、`CBZ`）的混合作品默认以可读格式为主版本，并通过该可读文件物化书单与阅读状态；纯 `CBR` 作品仍不在 Readest 物化（设置状态返回 `409`，上传附带书单忽略）；OPDS 条目照常暴露作品下含 `CBR` 在内的全部格式。
 - 客户端 fork 以后若支持 CBR，把 `library.ReadestCanOpen` 改为放行，再对现有用户补一次投影即可。

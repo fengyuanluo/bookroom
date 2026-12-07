@@ -26,7 +26,7 @@ flowchart LR
 
 | 层 | 包 | 职责 | 手写还是生成 |
 |---|---|---|---|
-| 契约 | `api/openapi.yaml` | 全部 76 个操作、请求响应结构、鉴权方式 | 手写，唯一真相源 |
+| 契约 | `api/openapi.yaml` | 全部 93 个操作、请求响应结构、鉴权方式 | 手写，唯一真相源 |
 | 路由与类型 | `internal/api` | Gin 路由、参数绑定、`StrictServerInterface`、内嵌规格 | oapi-codegen 生成 |
 | HTTP 适配 | `internal/httpapi` | 实现 `StrictServerInterface`：把 API 类型翻译成服务调用；按规格的 `security` 鉴权；按协议族渲染错误；规格校验中间件 | 手写，薄 |
 | 服务 | `internal/{auth,library,readest,kosync,opds,stats,scrape,proxy}` | 业务规则，不依赖 Gin | 手写 |
@@ -40,10 +40,10 @@ flowchart LR
 | 包 | 拥有的数据 | 要点 |
 |---|---|---|
 | `auth` | `users` `refresh_tokens` `devices` | Argon2id 密码；HS256 访问令牌（默认 1 h）+ 轮换的刷新令牌（只存 SHA-256，用过即删）；设备密钥只存 `sha256(md5hex(key))`，正好对上 KOSync 发来的 `x-auth-key`；OPDS Basic 认证的口令校验结果缓存 5 分钟，改密码或吊销即清空 |
-| `library` | `library_books`，文件与封面 | partialMD5（与 KOReader 金向量一致）；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；同一哈希的并发入库串行化；按需物化用户的 Readest 书单记录（ADR 0014）；元数据编辑、锁定和传播；列表、书单、标签 |
-| `readest` | `books` `book_configs` `book_notes` `stat_*` `replicas` `replica_keys` `files` | `/api/sync` 合并规则逐函数移植自 Readest v0.12.20（`merge.go` 与 `pages/api/sync.ts` 同名对照）；存储签名 URL；副本 CRDT（移植 `crdt_merge_replica`） |
-| `kosync` | `kosync_progress` `kosync_links` | 协议逐字节兼容；EPUB XPointer 写进 Readest 的书配置，防回退规则照搬 Readest 的 CrossPoint 实现 |
-| `opds` | — | OPDS 1.2 Atom：根导航、最新、按书名、在读、书单层级、标签、OpenSearch，25 条一页 |
+| `library` | `works` `library_books` `user_work_states`，文件与封面 | partialMD5（与 KOReader 金向量一致）；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；多格式作品保守自动归组、主版本选择、重复扫描与合并拆分（ADR 0018）；按需物化与跨格式同步用户的 Readest 书单和阅读状态（ADR 0014、ADR 0018）；元数据编辑、锁定和传播；列表、书单、标签、发现分面 |
+| `readest` | `books` `book_configs` `book_notes` `stat_*` `replicas` `replica_keys` `vocabulary` `files` | `/api/sync` 合并规则逐函数移植自 Readest v0.12.26（`merge.go` 与 `pages/api/sync.ts` 同名对照）；推送落库后调 `SyncWorkStateTx` 同步同作品其他活文件状态；存储签名 URL；副本 CRDT；生词本同步 |
+| `kosync` | `kosync_progress` `kosync_links` | 协议逐字节兼容；EPUB XPointer 写进 Readest 的书配置并同步作品进度，防回退规则照搬 Readest 的 CrossPoint 实现 |
+| `opds` | — | OPDS 1.2 Atom：根导航、最新、按书名、在读、书单层级、标签、OpenSearch，25 部作品一页，单条目输出多格式获取链接 |
 | `stats` | — | 从 `stat_pages` 实时聚合，按时区切天，连续天数取全部历史 |
 | `scrape` | `scrape_jobs` `provider_state` | 五个元数据源（统一 `Provider` 接口）；每源独立令牌桶；配额耗尽持久化暂停；后台只做精确匹配补缺 |
 | `proxy` | — | Readest Web 版的跨域代理；拨号时 SSRF 校验（`code.dny.dev/ssrf`），每次重定向重查，跨源去掉凭据 |
@@ -52,22 +52,22 @@ flowchart LR
 
 ### 入库
 
-1. 上传流式写进 `tmp/`（受 `BOOKROOM_MAX_UPLOAD_BYTES` 限制）；服务端导入命令则直接硬链接原文件。
-2. 计算 partialMD5；已在书库则直接返回（幂等）。
+1. 上传流式写进 `tmp/`（受 `BOOKROOM_MAX_UPLOAD_BYTES` 限制）；服务端导入命令则先按格式优先级（`EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR`）排序待导入文件，再硬链接原文件（符号链接改走文件复制）。
+2. 计算 partialMD5；已在书库则直接返回（幂等；若管理员显式指定了与已有记录冲突的 `workId` 则返回 `409`）。
 3. 解析内嵌元数据；`TXT`、`MOBI` 等无内嵌元数据的格式从文件名取书名作者（规则移植自 Readest `extractTxtFilenameMetadata`）。
-4. 文件放到 `library/<哈希前两位>/<哈希>/<哈希>.<扩展名>`，封面写 `covers/`。
-5. 一个事务里：插入 `library_books`；仅当同时提供上传用户与显式书单时为该用户插入一条 Readest 书记录（CBR 除外，ADR 0012、ADR 0014）；排队刮削任务。
+4. 文件放到 `library/<哈希前两位>/<哈希>/<哈希>.<扩展名>`。
+5. 一个事务里：按管理员显式 `workId` 或保守自动归组（精确 ISBN-13 → 归一化书名+作者，校验卷册标与作者黑名单）挂入已有 `works` 并补全空未锁定字段，或新建 `works`；确认采用封面时写入 `covers/<作品32位十六进制前两位>/`；插入 `library_books` 并重算 `primary_hash`；仅当需要为用户物化（如带显式书单或 `import` 默认物化）时插入一条 Readest 书记录并同步 `user_work_states`（CBR 除外，ADR 0012、ADR 0014、ADR 0018）；按 `work_id` 排队刮削任务。
 6. 唤醒刮削 worker。
 
 ### Readest 同步
 
 - **拉取** `GET /api/sync?since=`：书记录按服务端写入的 `synced_at` 游标（服务端合并改写行时也会推进，不碰 `updated_at`）；配置和批注按 `updated_at`/`deleted_at`；统计按 `updated_at`。带 `limit` 时只返回一页并补齐到最后一个毫秒，客户端用严格的 `> cursor` 不会漏行。
-- **推送** `POST /api/sync`：整个批次一个写事务。书记录整行 LWW，阅读状态、封面、元数据组、书单组各有字段级时钟；配置保留被省略的列、朗读包取并集；批注同一 ID 跨书副本按最近变更去重、墓碑优先；翻页事件重复时保留更长的时长；配置里的进度顺带写回书记录。
-- **管理员在 Readest 里改元数据**：合并后若该书在书库且元数据时钟更新，写回书库、锁定改动的字段并传播给其他用户。
+- **推送** `POST /api/sync`：整个批次一个写事务。书记录整行 LWW，阅读状态、封面、元数据组、书单组各有字段级时钟（墓碑行复活时清空死前书单与阅读状态，以当前 `user_work_states` 铺底）；配置保留被省略的列、朗读包取并集；批注同一 ID 跨书副本按最近变更去重、墓碑优先；翻页事件重复时保留更长的时长；整批落库后按去重 `work_id` 调用 `SyncWorkStateTx` 将书单与阅读状态同步刷齐到同作品其他活 `books` 行，再回读权威行返回客户端。
+- **管理员在 Readest 里改元数据**：合并后若该文件在书库且元数据时钟新于所属 `works.updated_at`，写回 `works`、锁定改动的字段并传播给其他用户的活 `books` 行（不传播单文件 `page_count`）。
 
 ### KOSync ↔ Readest
 
-`PUT /kosync/syncs/progress` 先存 KOSync 自己的位置；若是 EPUB XPointer（以 `/body` 开头），解析文档 ID 对应的书（已保存的链接 → 书哈希 → 原始文件名的 MD5 → 书名 + 第一作者），再写进该用户的书配置。`GET` 时比较 KOSync 记录与 Readest 配置的更新时间，返回较新的一个。
+`PUT /kosync/syncs/progress` 先存 KOSync 自己的位置；若是 EPUB XPointer（以 `/body` 开头），解析文档 ID 对应的书（已保存的链接 → 书哈希 → 原始文件名的 MD5 → 书名 + 第一作者；同作品下存在多个 EPUB 时优先选主版本），写进该用户的书配置并调用 `SyncWorkStateTx` 更新作品阅读进度。`GET` 时比较 KOSync 记录与 Readest 配置的更新时间，返回较新的一个。
 
 ### 刮削
 
@@ -94,7 +94,7 @@ sequenceDiagram
 ## 并发与性能
 
 - 写操作全部走单连接写池，事务以 `BEGIN IMMEDIATE` 开始，不会在事务中途升级锁；读操作走独立读池，WAL 下与写并发。
-- 列表用键集分页（游标里是排序列值和哈希），索引覆盖每种排序；计数把书库过滤和用户过滤分开，默认列表不必把每本书都与用户行连接。启动和每小时执行 `PRAGMA optimize`，导入后也执行，保证规划器选中部分索引。
+- 列表用键集分页（`FROM works w LEFT JOIN user_work_states u`，零 `GROUP BY`，游标里是排序列值和作品 ID `w`），索引覆盖每种排序，页内按 `work_id IN (...)` 批量水合 `files[]`；计数把作品过滤和用户状态过滤分开，默认列表不必把每部作品都与用户行连接。重复作品扫描采用单趟 $O(N)$ 哈希分桶与并查集，严禁 $O(N^2)$ 两两字符串比较。启动和每小时执行 `PRAGMA optimize`，导入后也执行，保证规划器选中部分索引。
 - 两万本书的实测（Xeon E5-2673 v3，`make bench`）：
 
 | 操作 | 耗时 |
@@ -121,14 +121,17 @@ sequenceDiagram
 | 表 | 主键 | 说明 |
 |---|---|---|
 | `users` `refresh_tokens` `devices` | | 账号与凭据 |
-| `library_books` | `hash` | 共享书库，含锁定字段、刮削来源、网文信息 |
+| `works` | `id`（`wk_<32hex>`） | 共享作品元数据、独占封面、锁定字段、刮削来源、主版本与置顶哈希 |
+| `library_books` | `hash` | 共享书库物理文件表（关联 `work_id`） |
+| `user_work_states` | `(user_id, work_id)` | 保存作品级书单、阅读状态并缓存最新进度 |
 | `books` | `(user_id, book_hash)` | Readest 书记录（列名与 Readest 一致） |
 | `book_configs` | `(user_id, book_hash)` | 阅读位置、显示设置、朗读包 |
 | `book_notes` | `(user_id, book_hash, id)` | 高亮、批注、书签、手写 |
 | `stat_books` `stat_pages` | | KOReader 格式的阅读统计 |
 | `replicas` `replica_keys` | | 客户端配置 CRDT 与加密盐 |
+| `vocabulary` | `(user_id, id)` | Readest 生词本 |
 | `files` | `(user_id, file_key)` | 每用户存储对象（书库文件不在此表） |
 | `kosync_progress` `kosync_links` | | KOSync 位置与文档→书链接 |
-| `scrape_jobs` `provider_state` | | 刮削队列与元数据源暂停状态 |
+| `scrape_jobs` `provider_state` | `work_id` / `provider` | 按作品排队的刮削队列与元数据源暂停状态 |
 
 时间一律存 UTC 毫秒整数；SQL 基本只用 SQLite 与 PostgreSQL 都支持的写法，例外清单见 ADR 0003。

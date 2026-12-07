@@ -22,26 +22,64 @@ func (q *Queries) DeleteLibraryBook(ctx context.Context, hash string) (int64, er
 	return result.RowsAffected()
 }
 
+const deleteLibraryBooksByWork = `-- name: DeleteLibraryBooksByWork :execrows
+DELETE FROM library_books WHERE work_id = ?
+`
+
+func (q *Queries) DeleteLibraryBooksByWork(ctx context.Context, workID string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteLibraryBooksByWork, workID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteUserWorkState = `-- name: DeleteUserWorkState :exec
+DELETE FROM user_work_states WHERE user_id = ? AND work_id = ?
+`
+
+type DeleteUserWorkStateParams struct {
+	UserID string
+	WorkID string
+}
+
+func (q *Queries) DeleteUserWorkState(ctx context.Context, arg DeleteUserWorkStateParams) error {
+	_, err := q.db.ExecContext(ctx, deleteUserWorkState, arg.UserID, arg.WorkID)
+	return err
+}
+
+const deleteWork = `-- name: DeleteWork :execrows
+DELETE FROM works WHERE id = ?
+`
+
+func (q *Queries) DeleteWork(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteWork, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const enqueueScrapeJob = `-- name: EnqueueScrapeJob :exec
-INSERT INTO scrape_jobs (hash, status, attempts, next_run_at, last_error, updated_at)
+INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
 VALUES (?, 'pending', 0, ?, '', ?)
-ON CONFLICT (hash) DO UPDATE SET status = 'pending', attempts = 0, next_run_at = excluded.next_run_at,
+ON CONFLICT (work_id) DO UPDATE SET status = 'pending', attempts = 0, next_run_at = excluded.next_run_at,
   last_error = '', updated_at = excluded.updated_at
 `
 
 type EnqueueScrapeJobParams struct {
-	Hash      string
+	WorkID    string
 	NextRunAt int64
 	UpdatedAt int64
 }
 
 func (q *Queries) EnqueueScrapeJob(ctx context.Context, arg EnqueueScrapeJobParams) error {
-	_, err := q.db.ExecContext(ctx, enqueueScrapeJob, arg.Hash, arg.NextRunAt, arg.UpdatedAt)
+	_, err := q.db.ExecContext(ctx, enqueueScrapeJob, arg.WorkID, arg.NextRunAt, arg.UpdatedAt)
 	return err
 }
 
 const getLibraryBook = `-- name: GetLibraryBook :one
-SELECT hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index, description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at FROM library_books WHERE hash = ?
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at FROM library_books WHERE hash = ?
 `
 
 func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook, error) {
@@ -49,28 +87,13 @@ func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook,
 	var i LibraryBook
 	err := row.Scan(
 		&i.Hash,
+		&i.WorkID,
 		&i.Format,
 		&i.Size,
 		&i.FileName,
 		&i.OriginalFilename,
 		&i.FilenameMd5,
-		&i.Title,
-		&i.Authors,
-		&i.Series,
-		&i.SeriesIndex,
-		&i.Description,
-		&i.Publisher,
-		&i.Published,
-		&i.Language,
-		&i.Isbn,
-		&i.Tags,
 		&i.PageCount,
-		&i.WorkType,
-		&i.Webnovel,
-		&i.CoverFile,
-		&i.CoverHash,
-		&i.LockedFields,
-		&i.MetadataSource,
 		&i.AddedBy,
 		&i.CreatedAt,
 		&i.UpdatedAt,
@@ -78,8 +101,62 @@ func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook,
 	return i, err
 }
 
+const getLibraryBookWithWork = `-- name: GetLibraryBookWithWork :one
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.hash = ?
+`
+
+type GetLibraryBookWithWorkRow struct {
+	LibraryBook LibraryBook
+	Work        Work
+}
+
+func (q *Queries) GetLibraryBookWithWork(ctx context.Context, hash string) (GetLibraryBookWithWorkRow, error) {
+	row := q.db.QueryRowContext(ctx, getLibraryBookWithWork, hash)
+	var i GetLibraryBookWithWorkRow
+	err := row.Scan(
+		&i.LibraryBook.Hash,
+		&i.LibraryBook.WorkID,
+		&i.LibraryBook.Format,
+		&i.LibraryBook.Size,
+		&i.LibraryBook.FileName,
+		&i.LibraryBook.OriginalFilename,
+		&i.LibraryBook.FilenameMd5,
+		&i.LibraryBook.PageCount,
+		&i.LibraryBook.AddedBy,
+		&i.LibraryBook.CreatedAt,
+		&i.LibraryBook.UpdatedAt,
+		&i.Work.ID,
+		&i.Work.PrimaryHash,
+		&i.Work.PinnedHash,
+		&i.Work.Title,
+		&i.Work.Authors,
+		&i.Work.NormTitle,
+		&i.Work.NormAuthor,
+		&i.Work.Series,
+		&i.Work.SeriesIndex,
+		&i.Work.Description,
+		&i.Work.Publisher,
+		&i.Work.Published,
+		&i.Work.Language,
+		&i.Work.Isbn,
+		&i.Work.Tags,
+		&i.Work.WorkType,
+		&i.Work.Webnovel,
+		&i.Work.CoverFile,
+		&i.Work.CoverHash,
+		&i.Work.LockedFields,
+		&i.Work.MetadataSource,
+		&i.Work.CreatedAt,
+		&i.Work.UpdatedAt,
+	)
+	return i, err
+}
+
 const getLibraryBooksByHashes = `-- name: GetLibraryBooksByHashes :many
-SELECT hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index, description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at FROM library_books WHERE hash IN (/*SLICE:hashes*/?)
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at FROM library_books WHERE hash IN (/*SLICE:hashes*/?)
 `
 
 func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) ([]LibraryBook, error) {
@@ -103,31 +180,96 @@ func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) 
 		var i LibraryBook
 		if err := rows.Scan(
 			&i.Hash,
+			&i.WorkID,
 			&i.Format,
 			&i.Size,
 			&i.FileName,
 			&i.OriginalFilename,
 			&i.FilenameMd5,
-			&i.Title,
-			&i.Authors,
-			&i.Series,
-			&i.SeriesIndex,
-			&i.Description,
-			&i.Publisher,
-			&i.Published,
-			&i.Language,
-			&i.Isbn,
-			&i.Tags,
 			&i.PageCount,
-			&i.WorkType,
-			&i.Webnovel,
-			&i.CoverFile,
-			&i.CoverHash,
-			&i.LockedFields,
-			&i.MetadataSource,
 			&i.AddedBy,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getLibraryBooksWithWorkByHashes = `-- name: GetLibraryBooksWithWorkByHashes :many
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+FROM library_books l
+JOIN works w ON w.id = l.work_id
+WHERE l.hash IN (/*SLICE:hashes*/?)
+`
+
+type GetLibraryBooksWithWorkByHashesRow struct {
+	LibraryBook LibraryBook
+	Work        Work
+}
+
+func (q *Queries) GetLibraryBooksWithWorkByHashes(ctx context.Context, hashes []string) ([]GetLibraryBooksWithWorkByHashesRow, error) {
+	query := getLibraryBooksWithWorkByHashes
+	var queryParams []interface{}
+	if len(hashes) > 0 {
+		for _, v := range hashes {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:hashes*/?", strings.Repeat(",?", len(hashes))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:hashes*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetLibraryBooksWithWorkByHashesRow{}
+	for rows.Next() {
+		var i GetLibraryBooksWithWorkByHashesRow
+		if err := rows.Scan(
+			&i.LibraryBook.Hash,
+			&i.LibraryBook.WorkID,
+			&i.LibraryBook.Format,
+			&i.LibraryBook.Size,
+			&i.LibraryBook.FileName,
+			&i.LibraryBook.OriginalFilename,
+			&i.LibraryBook.FilenameMd5,
+			&i.LibraryBook.PageCount,
+			&i.LibraryBook.AddedBy,
+			&i.LibraryBook.CreatedAt,
+			&i.LibraryBook.UpdatedAt,
+			&i.Work.ID,
+			&i.Work.PrimaryHash,
+			&i.Work.PinnedHash,
+			&i.Work.Title,
+			&i.Work.Authors,
+			&i.Work.NormTitle,
+			&i.Work.NormAuthor,
+			&i.Work.Series,
+			&i.Work.SeriesIndex,
+			&i.Work.Description,
+			&i.Work.Publisher,
+			&i.Work.Published,
+			&i.Work.Language,
+			&i.Work.Isbn,
+			&i.Work.Tags,
+			&i.Work.WorkType,
+			&i.Work.Webnovel,
+			&i.Work.CoverFile,
+			&i.Work.CoverHash,
+			&i.Work.LockedFields,
+			&i.Work.MetadataSource,
+			&i.Work.CreatedAt,
+			&i.Work.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -154,14 +296,14 @@ func (q *Queries) GetProviderState(ctx context.Context, provider string) (Provid
 }
 
 const getScrapeJob = `-- name: GetScrapeJob :one
-SELECT hash, status, attempts, next_run_at, last_error, updated_at FROM scrape_jobs WHERE hash = ?
+SELECT work_id, status, attempts, next_run_at, last_error, updated_at FROM scrape_jobs WHERE work_id = ?
 `
 
-func (q *Queries) GetScrapeJob(ctx context.Context, hash string) (ScrapeJob, error) {
-	row := q.db.QueryRowContext(ctx, getScrapeJob, hash)
+func (q *Queries) GetScrapeJob(ctx context.Context, workID string) (ScrapeJob, error) {
+	row := q.db.QueryRowContext(ctx, getScrapeJob, workID)
 	var i ScrapeJob
 	err := row.Scan(
-		&i.Hash,
+		&i.WorkID,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -171,38 +313,311 @@ func (q *Queries) GetScrapeJob(ctx context.Context, hash string) (ScrapeJob, err
 	return i, err
 }
 
+const getUserWorkState = `-- name: GetUserWorkState :one
+SELECT user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at, progress, progress_book_hash, last_read_at, updated_at FROM user_work_states WHERE user_id = ? AND work_id = ?
+`
+
+type GetUserWorkStateParams struct {
+	UserID string
+	WorkID string
+}
+
+func (q *Queries) GetUserWorkState(ctx context.Context, arg GetUserWorkStateParams) (UserWorkState, error) {
+	row := q.db.QueryRowContext(ctx, getUserWorkState, arg.UserID, arg.WorkID)
+	var i UserWorkState
+	err := row.Scan(
+		&i.UserID,
+		&i.WorkID,
+		&i.GroupName,
+		&i.GroupUpdatedAt,
+		&i.ReadingStatus,
+		&i.ReadingStatusUpdatedAt,
+		&i.Progress,
+		&i.ProgressBookHash,
+		&i.LastReadAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getUserWorkStatesByWorks = `-- name: GetUserWorkStatesByWorks :many
+SELECT user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at, progress, progress_book_hash, last_read_at, updated_at FROM user_work_states
+WHERE user_id = ?1 AND work_id IN (/*SLICE:work_ids*/?)
+`
+
+type GetUserWorkStatesByWorksParams struct {
+	UserID  string
+	WorkIds []string
+}
+
+func (q *Queries) GetUserWorkStatesByWorks(ctx context.Context, arg GetUserWorkStatesByWorksParams) ([]UserWorkState, error) {
+	query := getUserWorkStatesByWorks
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.UserID)
+	if len(arg.WorkIds) > 0 {
+		for _, v := range arg.WorkIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(arg.WorkIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []UserWorkState{}
+	for rows.Next() {
+		var i UserWorkState
+		if err := rows.Scan(
+			&i.UserID,
+			&i.WorkID,
+			&i.GroupName,
+			&i.GroupUpdatedAt,
+			&i.ReadingStatus,
+			&i.ReadingStatusUpdatedAt,
+			&i.Progress,
+			&i.ProgressBookHash,
+			&i.LastReadAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getWork = `-- name: GetWork :one
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works WHERE id = ?
+`
+
+func (q *Queries) GetWork(ctx context.Context, id string) (Work, error) {
+	row := q.db.QueryRowContext(ctx, getWork, id)
+	var i Work
+	err := row.Scan(
+		&i.ID,
+		&i.PrimaryHash,
+		&i.PinnedHash,
+		&i.Title,
+		&i.Authors,
+		&i.NormTitle,
+		&i.NormAuthor,
+		&i.Series,
+		&i.SeriesIndex,
+		&i.Description,
+		&i.Publisher,
+		&i.Published,
+		&i.Language,
+		&i.Isbn,
+		&i.Tags,
+		&i.WorkType,
+		&i.Webnovel,
+		&i.CoverFile,
+		&i.CoverHash,
+		&i.LockedFields,
+		&i.MetadataSource,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getWorksByIDs = `-- name: GetWorksByIDs :many
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works WHERE id IN (/*SLICE:ids*/?)
+`
+
+func (q *Queries) GetWorksByIDs(ctx context.Context, ids []string) ([]Work, error) {
+	query := getWorksByIDs
+	var queryParams []interface{}
+	if len(ids) > 0 {
+		for _, v := range ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Work{}
+	for rows.Next() {
+		var i Work
+		if err := rows.Scan(
+			&i.ID,
+			&i.PrimaryHash,
+			&i.PinnedHash,
+			&i.Title,
+			&i.Authors,
+			&i.NormTitle,
+			&i.NormAuthor,
+			&i.Series,
+			&i.SeriesIndex,
+			&i.Description,
+			&i.Publisher,
+			&i.Published,
+			&i.Language,
+			&i.Isbn,
+			&i.Tags,
+			&i.WorkType,
+			&i.Webnovel,
+			&i.CoverFile,
+			&i.CoverHash,
+			&i.LockedFields,
+			&i.MetadataSource,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getWorksByISBN = `-- name: GetWorksByISBN :many
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works
+WHERE isbn = ? AND isbn != ''
+ORDER BY created_at ASC, id ASC
+`
+
+func (q *Queries) GetWorksByISBN(ctx context.Context, isbn string) ([]Work, error) {
+	rows, err := q.db.QueryContext(ctx, getWorksByISBN, isbn)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Work{}
+	for rows.Next() {
+		var i Work
+		if err := rows.Scan(
+			&i.ID,
+			&i.PrimaryHash,
+			&i.PinnedHash,
+			&i.Title,
+			&i.Authors,
+			&i.NormTitle,
+			&i.NormAuthor,
+			&i.Series,
+			&i.SeriesIndex,
+			&i.Description,
+			&i.Publisher,
+			&i.Published,
+			&i.Language,
+			&i.Isbn,
+			&i.Tags,
+			&i.WorkType,
+			&i.Webnovel,
+			&i.CoverFile,
+			&i.CoverHash,
+			&i.LockedFields,
+			&i.MetadataSource,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getWorksByNormTitleAuthor = `-- name: GetWorksByNormTitleAuthor :many
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works
+WHERE norm_title = ? AND norm_author = ? AND norm_title != '' AND norm_author != ''
+ORDER BY created_at ASC, id ASC
+`
+
+type GetWorksByNormTitleAuthorParams struct {
+	NormTitle  string
+	NormAuthor string
+}
+
+func (q *Queries) GetWorksByNormTitleAuthor(ctx context.Context, arg GetWorksByNormTitleAuthorParams) ([]Work, error) {
+	rows, err := q.db.QueryContext(ctx, getWorksByNormTitleAuthor, arg.NormTitle, arg.NormAuthor)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Work{}
+	for rows.Next() {
+		var i Work
+		if err := rows.Scan(
+			&i.ID,
+			&i.PrimaryHash,
+			&i.PinnedHash,
+			&i.Title,
+			&i.Authors,
+			&i.NormTitle,
+			&i.NormAuthor,
+			&i.Series,
+			&i.SeriesIndex,
+			&i.Description,
+			&i.Publisher,
+			&i.Published,
+			&i.Language,
+			&i.Isbn,
+			&i.Tags,
+			&i.WorkType,
+			&i.Webnovel,
+			&i.CoverFile,
+			&i.CoverHash,
+			&i.LockedFields,
+			&i.MetadataSource,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertLibraryBook = `-- name: InsertLibraryBook :exec
 INSERT INTO library_books (
-  hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index,
-  description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file,
-  cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  hash, work_id, format, size, file_name, original_filename, filename_md5,
+  page_count, added_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertLibraryBookParams struct {
 	Hash             string
+	WorkID           string
 	Format           string
 	Size             int64
 	FileName         string
 	OriginalFilename string
 	FilenameMd5      string
-	Title            string
-	Authors          string
-	Series           string
-	SeriesIndex      *float64
-	Description      string
-	Publisher        string
-	Published        string
-	Language         string
-	Isbn             string
-	Tags             string
 	PageCount        *int64
-	WorkType         string
-	Webnovel         *string
-	CoverFile        string
-	CoverHash        string
-	LockedFields     string
-	MetadataSource   string
 	AddedBy          *string
 	CreatedAt        int64
 	UpdatedAt        int64
@@ -211,13 +626,64 @@ type InsertLibraryBookParams struct {
 func (q *Queries) InsertLibraryBook(ctx context.Context, arg InsertLibraryBookParams) error {
 	_, err := q.db.ExecContext(ctx, insertLibraryBook,
 		arg.Hash,
+		arg.WorkID,
 		arg.Format,
 		arg.Size,
 		arg.FileName,
 		arg.OriginalFilename,
 		arg.FilenameMd5,
+		arg.PageCount,
+		arg.AddedBy,
+		arg.CreatedAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const insertWork = `-- name: InsertWork :exec
+INSERT INTO works (
+  id, primary_hash, pinned_hash, title, authors, norm_title, norm_author,
+  series, series_index, description, publisher, published, language, isbn,
+  tags, work_type, webnovel, cover_file, cover_hash, locked_fields,
+  metadata_source, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type InsertWorkParams struct {
+	ID             string
+	PrimaryHash    string
+	PinnedHash     *string
+	Title          string
+	Authors        string
+	NormTitle      string
+	NormAuthor     string
+	Series         string
+	SeriesIndex    *float64
+	Description    string
+	Publisher      string
+	Published      string
+	Language       string
+	Isbn           string
+	Tags           string
+	WorkType       string
+	Webnovel       *string
+	CoverFile      string
+	CoverHash      string
+	LockedFields   string
+	MetadataSource string
+	CreatedAt      int64
+	UpdatedAt      int64
+}
+
+func (q *Queries) InsertWork(ctx context.Context, arg InsertWorkParams) error {
+	_, err := q.db.ExecContext(ctx, insertWork,
+		arg.ID,
+		arg.PrimaryHash,
+		arg.PinnedHash,
 		arg.Title,
 		arg.Authors,
+		arg.NormTitle,
+		arg.NormAuthor,
 		arg.Series,
 		arg.SeriesIndex,
 		arg.Description,
@@ -226,14 +692,12 @@ func (q *Queries) InsertLibraryBook(ctx context.Context, arg InsertLibraryBookPa
 		arg.Language,
 		arg.Isbn,
 		arg.Tags,
-		arg.PageCount,
 		arg.WorkType,
 		arg.Webnovel,
 		arg.CoverFile,
 		arg.CoverHash,
 		arg.LockedFields,
 		arg.MetadataSource,
-		arg.AddedBy,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -241,7 +705,7 @@ func (q *Queries) InsertLibraryBook(ctx context.Context, arg InsertLibraryBookPa
 }
 
 const listLibraryBooks = `-- name: ListLibraryBooks :many
-SELECT hash, format, size, file_name, original_filename, filename_md5, title, authors, series, series_index, description, publisher, published, language, isbn, tags, page_count, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, added_by, created_at, updated_at FROM library_books ORDER BY created_at
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at FROM library_books ORDER BY created_at
 `
 
 func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
@@ -255,28 +719,13 @@ func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
 		var i LibraryBook
 		if err := rows.Scan(
 			&i.Hash,
+			&i.WorkID,
 			&i.Format,
 			&i.Size,
 			&i.FileName,
 			&i.OriginalFilename,
 			&i.FilenameMd5,
-			&i.Title,
-			&i.Authors,
-			&i.Series,
-			&i.SeriesIndex,
-			&i.Description,
-			&i.Publisher,
-			&i.Published,
-			&i.Language,
-			&i.Isbn,
-			&i.Tags,
 			&i.PageCount,
-			&i.WorkType,
-			&i.Webnovel,
-			&i.CoverFile,
-			&i.CoverHash,
-			&i.LockedFields,
-			&i.MetadataSource,
 			&i.AddedBy,
 			&i.CreatedAt,
 			&i.UpdatedAt,
@@ -294,15 +743,137 @@ func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
 	return items, nil
 }
 
+const listLibraryBooksByWork = `-- name: ListLibraryBooksByWork :many
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at FROM library_books
+WHERE work_id = ?
+ORDER BY created_at DESC, hash ASC
+`
+
+func (q *Queries) ListLibraryBooksByWork(ctx context.Context, workID string) ([]LibraryBook, error) {
+	rows, err := q.db.QueryContext(ctx, listLibraryBooksByWork, workID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LibraryBook{}
+	for rows.Next() {
+		var i LibraryBook
+		if err := rows.Scan(
+			&i.Hash,
+			&i.WorkID,
+			&i.Format,
+			&i.Size,
+			&i.FileName,
+			&i.OriginalFilename,
+			&i.FilenameMd5,
+			&i.PageCount,
+			&i.AddedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLibraryBooksByWorks = `-- name: ListLibraryBooksByWorks :many
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at FROM library_books
+WHERE work_id IN (/*SLICE:work_ids*/?)
+ORDER BY work_id ASC, created_at DESC, hash ASC
+`
+
+func (q *Queries) ListLibraryBooksByWorks(ctx context.Context, workIds []string) ([]LibraryBook, error) {
+	query := listLibraryBooksByWorks
+	var queryParams []interface{}
+	if len(workIds) > 0 {
+		for _, v := range workIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(workIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []LibraryBook{}
+	for rows.Next() {
+		var i LibraryBook
+		if err := rows.Scan(
+			&i.Hash,
+			&i.WorkID,
+			&i.Format,
+			&i.Size,
+			&i.FileName,
+			&i.OriginalFilename,
+			&i.FilenameMd5,
+			&i.PageCount,
+			&i.AddedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const moveAllLibraryBooksWork = `-- name: MoveAllLibraryBooksWork :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id = ?
+`
+
+type MoveAllLibraryBooksWorkParams struct {
+	WorkID    string
+	UpdatedAt int64
+	WorkID_2  string
+}
+
+func (q *Queries) MoveAllLibraryBooksWork(ctx context.Context, arg MoveAllLibraryBooksWorkParams) error {
+	_, err := q.db.ExecContext(ctx, moveAllLibraryBooksWork, arg.WorkID, arg.UpdatedAt, arg.WorkID_2)
+	return err
+}
+
+const moveLibraryBookWork = `-- name: MoveLibraryBookWork :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE hash = ?
+`
+
+type MoveLibraryBookWorkParams struct {
+	WorkID    string
+	UpdatedAt int64
+	Hash      string
+}
+
+func (q *Queries) MoveLibraryBookWork(ctx context.Context, arg MoveLibraryBookWorkParams) error {
+	_, err := q.db.ExecContext(ctx, moveLibraryBookWork, arg.WorkID, arg.UpdatedAt, arg.Hash)
+	return err
+}
+
 const nextDueScrapeJob = `-- name: NextDueScrapeJob :one
-SELECT hash, status, attempts, next_run_at, last_error, updated_at FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at LIMIT 1
+SELECT work_id, status, attempts, next_run_at, last_error, updated_at FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at LIMIT 1
 `
 
 func (q *Queries) NextDueScrapeJob(ctx context.Context, nextRunAt int64) (ScrapeJob, error) {
 	row := q.db.QueryRowContext(ctx, nextDueScrapeJob, nextRunAt)
 	var i ScrapeJob
 	err := row.Scan(
-		&i.Hash,
+		&i.WorkID,
 		&i.Status,
 		&i.Attempts,
 		&i.NextRunAt,
@@ -328,63 +899,8 @@ func (q *Queries) SetProviderPausedUntil(ctx context.Context, arg SetProviderPau
 	return err
 }
 
-const updateLibraryMetadata = `-- name: UpdateLibraryMetadata :exec
-UPDATE library_books SET
-  title = ?, authors = ?, series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
-  language = ?, isbn = ?, tags = ?, page_count = ?, work_type = ?, webnovel = ?, cover_file = ?, cover_hash = ?,
-  locked_fields = ?, metadata_source = ?, updated_at = ?
-WHERE hash = ?
-`
-
-type UpdateLibraryMetadataParams struct {
-	Title          string
-	Authors        string
-	Series         string
-	SeriesIndex    *float64
-	Description    string
-	Publisher      string
-	Published      string
-	Language       string
-	Isbn           string
-	Tags           string
-	PageCount      *int64
-	WorkType       string
-	Webnovel       *string
-	CoverFile      string
-	CoverHash      string
-	LockedFields   string
-	MetadataSource string
-	UpdatedAt      int64
-	Hash           string
-}
-
-func (q *Queries) UpdateLibraryMetadata(ctx context.Context, arg UpdateLibraryMetadataParams) error {
-	_, err := q.db.ExecContext(ctx, updateLibraryMetadata,
-		arg.Title,
-		arg.Authors,
-		arg.Series,
-		arg.SeriesIndex,
-		arg.Description,
-		arg.Publisher,
-		arg.Published,
-		arg.Language,
-		arg.Isbn,
-		arg.Tags,
-		arg.PageCount,
-		arg.WorkType,
-		arg.Webnovel,
-		arg.CoverFile,
-		arg.CoverHash,
-		arg.LockedFields,
-		arg.MetadataSource,
-		arg.UpdatedAt,
-		arg.Hash,
-	)
-	return err
-}
-
 const updateScrapeJob = `-- name: UpdateScrapeJob :exec
-UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE hash = ?
+UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?
 `
 
 type UpdateScrapeJobParams struct {
@@ -393,7 +909,7 @@ type UpdateScrapeJobParams struct {
 	NextRunAt int64
 	LastError string
 	UpdatedAt int64
-	Hash      string
+	WorkID    string
 }
 
 func (q *Queries) UpdateScrapeJob(ctx context.Context, arg UpdateScrapeJobParams) error {
@@ -403,7 +919,253 @@ func (q *Queries) UpdateScrapeJob(ctx context.Context, arg UpdateScrapeJobParams
 		arg.NextRunAt,
 		arg.LastError,
 		arg.UpdatedAt,
-		arg.Hash,
+		arg.WorkID,
 	)
 	return err
+}
+
+const updateWorkMetadata = `-- name: UpdateWorkMetadata :exec
+UPDATE works SET
+  primary_hash = ?, pinned_hash = ?,
+  title = ?, authors = ?, norm_title = ?, norm_author = ?,
+  series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
+  language = ?, isbn = ?, tags = ?, work_type = ?, webnovel = ?,
+  cover_file = ?, cover_hash = ?, locked_fields = ?, metadata_source = ?,
+  updated_at = ?
+WHERE id = ?
+`
+
+type UpdateWorkMetadataParams struct {
+	PrimaryHash    string
+	PinnedHash     *string
+	Title          string
+	Authors        string
+	NormTitle      string
+	NormAuthor     string
+	Series         string
+	SeriesIndex    *float64
+	Description    string
+	Publisher      string
+	Published      string
+	Language       string
+	Isbn           string
+	Tags           string
+	WorkType       string
+	Webnovel       *string
+	CoverFile      string
+	CoverHash      string
+	LockedFields   string
+	MetadataSource string
+	UpdatedAt      int64
+	ID             string
+}
+
+func (q *Queries) UpdateWorkMetadata(ctx context.Context, arg UpdateWorkMetadataParams) error {
+	_, err := q.db.ExecContext(ctx, updateWorkMetadata,
+		arg.PrimaryHash,
+		arg.PinnedHash,
+		arg.Title,
+		arg.Authors,
+		arg.NormTitle,
+		arg.NormAuthor,
+		arg.Series,
+		arg.SeriesIndex,
+		arg.Description,
+		arg.Publisher,
+		arg.Published,
+		arg.Language,
+		arg.Isbn,
+		arg.Tags,
+		arg.WorkType,
+		arg.Webnovel,
+		arg.CoverFile,
+		arg.CoverHash,
+		arg.LockedFields,
+		arg.MetadataSource,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	return err
+}
+
+const updateWorkPrimary = `-- name: UpdateWorkPrimary :exec
+UPDATE works SET
+  primary_hash = ?, pinned_hash = ?, updated_at = ?
+WHERE id = ?
+`
+
+type UpdateWorkPrimaryParams struct {
+	PrimaryHash string
+	PinnedHash  *string
+	UpdatedAt   int64
+	ID          string
+}
+
+func (q *Queries) UpdateWorkPrimary(ctx context.Context, arg UpdateWorkPrimaryParams) error {
+	_, err := q.db.ExecContext(ctx, updateWorkPrimary,
+		arg.PrimaryHash,
+		arg.PinnedHash,
+		arg.UpdatedAt,
+		arg.ID,
+	)
+	return err
+}
+
+const upsertUserWorkState = `-- name: UpsertUserWorkState :exec
+INSERT INTO user_work_states (
+  user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at,
+  progress, progress_book_hash, last_read_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (user_id, work_id) DO UPDATE SET
+  group_name = excluded.group_name,
+  group_updated_at = excluded.group_updated_at,
+  reading_status = excluded.reading_status,
+  reading_status_updated_at = excluded.reading_status_updated_at,
+  progress = excluded.progress,
+  progress_book_hash = excluded.progress_book_hash,
+  last_read_at = excluded.last_read_at,
+  updated_at = excluded.updated_at
+`
+
+type UpsertUserWorkStateParams struct {
+	UserID                 string
+	WorkID                 string
+	GroupName              string
+	GroupUpdatedAt         int64
+	ReadingStatus          string
+	ReadingStatusUpdatedAt int64
+	Progress               *string
+	ProgressBookHash       *string
+	LastReadAt             *int64
+	UpdatedAt              int64
+}
+
+func (q *Queries) UpsertUserWorkState(ctx context.Context, arg UpsertUserWorkStateParams) error {
+	_, err := q.db.ExecContext(ctx, upsertUserWorkState,
+		arg.UserID,
+		arg.WorkID,
+		arg.GroupName,
+		arg.GroupUpdatedAt,
+		arg.ReadingStatus,
+		arg.ReadingStatusUpdatedAt,
+		arg.Progress,
+		arg.ProgressBookHash,
+		arg.LastReadAt,
+		arg.UpdatedAt,
+	)
+	return err
+}
+
+const usersWithWorkState = `-- name: UsersWithWorkState :many
+SELECT user_id FROM user_work_states WHERE work_id = ?
+`
+
+func (q *Queries) UsersWithWorkState(ctx context.Context, workID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, usersWithWorkState, workID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var user_id string
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const workUsersWithLiveBooks = `-- name: WorkUsersWithLiveBooks :many
+SELECT DISTINCT l.work_id, b.user_id
+FROM books b
+JOIN library_books l ON l.hash = b.book_hash
+WHERE b.deleted_at IS NULL AND l.work_id IN (/*SLICE:work_ids*/?)
+`
+
+type WorkUsersWithLiveBooksRow struct {
+	WorkID string
+	UserID string
+}
+
+func (q *Queries) WorkUsersWithLiveBooks(ctx context.Context, workIds []string) ([]WorkUsersWithLiveBooksRow, error) {
+	query := workUsersWithLiveBooks
+	var queryParams []interface{}
+	if len(workIds) > 0 {
+		for _, v := range workIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(workIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkUsersWithLiveBooksRow{}
+	for rows.Next() {
+		var i WorkUsersWithLiveBooksRow
+		if err := rows.Scan(&i.WorkID, &i.UserID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const workUsersWithState = `-- name: WorkUsersWithState :many
+SELECT work_id, user_id FROM user_work_states WHERE work_id IN (/*SLICE:work_ids*/?)
+`
+
+type WorkUsersWithStateRow struct {
+	WorkID string
+	UserID string
+}
+
+func (q *Queries) WorkUsersWithState(ctx context.Context, workIds []string) ([]WorkUsersWithStateRow, error) {
+	query := workUsersWithState
+	var queryParams []interface{}
+	if len(workIds) > 0 {
+		for _, v := range workIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(workIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkUsersWithStateRow{}
+	for rows.Next() {
+		var i WorkUsersWithStateRow
+		if err := rows.Scan(&i.WorkID, &i.UserID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

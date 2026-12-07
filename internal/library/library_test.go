@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -344,14 +345,20 @@ func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {
 		hashes = append(hashes, b.Hash)
 	}
 	now := time.Now().UnixMilli()
-	// Simulate unnormalized group_names written via Readest sync.
+	// Simulate unnormalized group_names written via Readest sync (which runs SyncWorkStateTx).
 	rawGroups := []string{"/", "   ", " 小说 / 玄幻 ", "小说//仙侠"}
-	for i, raw := range rawGroups {
-		_, err := st.WQ.SetBookGroup(ctx, db.SetBookGroupParams{
-			GroupID: new(GroupID(raw)), GroupName: new(raw), Now: &now, UserID: uid, BookHash: hashes[i],
-		})
-		require.NoError(t, err)
-	}
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		for i, raw := range rawGroups {
+			_, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
+				GroupID: new(GroupID(raw)), GroupName: new(raw), Clock: &now, SyncedAt: now, UserID: uid, BookHash: hashes[i],
+			})
+			require.NoError(t, err)
+			lb, err := q.GetLibraryBook(ctx, hashes[i])
+			require.NoError(t, err)
+			require.NoError(t, SyncWorkStateTx(ctx, q, uid, lb.WorkID, now))
+		}
+		return nil
+	}))
 
 	shelves, err := svc.Shelves(ctx, uid)
 	require.NoError(t, err)
@@ -424,14 +431,17 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	require.NotNil(t, got.State.ReadingStatus)
 	assert.Equal(t, api.ReadingStatus("abandoned"), *got.State.ReadingStatus)
 
-	// Tombstone bob's books row (as Readest delete does): b1 must stay searchable in List with empty state.
+	// Tombstone bob's books row (as Readest delete does, followed by SyncWorkStateTx): b1 must stay searchable in List with empty state.
 	delAt := time.Now().UnixMilli() + 50
-	existing, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: "u2", BookHash: b1.Hash})
-	require.NoError(t, err)
-	existing.DeletedAt = &delAt
-	existing.UpdatedAt = &delAt
-	existing.SyncedAt = delAt
-	require.NoError(t, st.WQ.UpsertBook(ctx, upsertParams(&existing)))
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		existing, err := q.GetBook(ctx, db.GetBookParams{UserID: "u2", BookHash: b1.Hash})
+		require.NoError(t, err)
+		existing.DeletedAt = &delAt
+		existing.UpdatedAt = &delAt
+		existing.SyncedAt = delAt
+		require.NoError(t, q.UpsertBook(ctx, ToUpsertBookParams(&existing)))
+		return SyncWorkStateTx(ctx, q, "u2", *b1.WorkId, delAt)
+	}))
 
 	page, err := svc.List(ctx, "u2", ListQuery{Q: "Big Catalog"})
 	require.NoError(t, err)
@@ -488,7 +498,8 @@ func TestSaveMetadataPreservesOldCoverOnTxFailure(t *testing.T) {
 	afterBytes, err := os.ReadFile(origFile.Path)
 	require.NoError(t, err)
 	assert.Equal(t, origBytes, afterBytes)
-	_, statErr := os.Stat(filepath.Join(svc.coverDir, b.Hash[:2], b.Hash+".jpg.part"))
+	workHex := strings.TrimPrefix(*b.WorkId, "wk_")
+	_, statErr := os.Stat(filepath.Join(svc.coverDir, workHex[:2], workHex+".jpg.part"))
 	assert.True(t, os.IsNotExist(statErr))
 }
 
@@ -531,7 +542,10 @@ func TestValidateBookFileAndEnsureUserBook(t *testing.T) {
 	// Future tombstone clock is strictly beaten by EnsureUserBook revival.
 	futureDel := time.Now().Add(time.Hour).UnixMilli()
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
-		return q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: &futureDel, BookHash: b.Hash})
+		if err := q.TombstoneLibraryBook(ctx, db.TombstoneLibraryBookParams{Now: &futureDel, BookHash: b.Hash}); err != nil {
+			return err
+		}
+		return SyncWorkStateTx(ctx, q, uid, *b.WorkId, futureDel)
 	}))
 	_, err = svc.EnsureUserBook(ctx, uid, b.Hash, "", "", true)
 	require.NoError(t, err)

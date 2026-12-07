@@ -25,6 +25,7 @@ import (
 
 type book struct {
 	Hash         string   `json:"hash"`
+	WorkId       string   `json:"workId"`
 	Title        string   `json:"title"`
 	Authors      []string `json:"authors"`
 	Isbn         string   `json:"isbn"`

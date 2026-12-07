@@ -13,6 +13,7 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/store/db"
 )
 
 const (
@@ -30,7 +31,7 @@ const (
 func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	if q := strings.TrimSpace(lq.Q); q != "" {
 		like := "%" + escapeLike(q) + "%"
-		lib.add(`(l.title LIKE ? ESCAPE '\' OR l.authors LIKE ? ESCAPE '\' OR l.series LIKE ? ESCAPE '\' OR l.tags LIKE ? ESCAPE '\')`, like, like, like, like)
+		lib.add(`(w.title LIKE ? ESCAPE '\' OR w.authors LIKE ? ESCAPE '\' OR w.series LIKE ? ESCAPE '\' OR w.tags LIKE ? ESCAPE '\')`, like, like, like, like)
 	}
 	var tags []string
 	seenTag := map[string]bool{}
@@ -47,28 +48,30 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	for _, t := range tags {
 		// instr on the JSON text is a cheap prefilter; json_each makes the match exact.
 		tagJSON, _ := json.Marshal(t)
-		lib.add("instr(l.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(l.tags) WHERE value = ?)", string(tagJSON), t)
+		lib.add("instr(w.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(w.tags) WHERE value = ?)", string(tagJSON), t)
 	}
 	if lq.Format != "" {
-		lib.add("l.format = ?", lq.Format)
+		lib.add("w.id IN (SELECT lb.work_id FROM library_books lb WHERE lb.format = ?)", lq.Format)
 	}
 	if lq.WorkType != "" {
-		lib.add("l.work_type = ?", lq.WorkType)
+		lib.add("w.work_type = ?", lq.WorkType)
 	}
 	if lq.Shelf != nil {
 		switch shelf := NormalizeShelf(*lq.Shelf); {
 		case shelf == "":
 			unshelved = true
-			user.add("(b.group_name IS NULL OR b.group_name = '')")
+			user.add("(u.group_name IS NULL OR u.group_name = '')")
 		case lq.Recursive:
 			// '0' follows '/' in byte order, so the range holds exactly the paths below shelf.
-			user.add("(b.group_name = ? OR (b.group_name >= ? AND b.group_name < ?))", shelf, shelf+"/", shelf+"0")
+			// Explicit `u.group_name != ''` lets SQLite prove that the covering partial index
+			// `user_work_states_shelf WHERE group_name != ''` satisfies the query without scanning `u`.
+			user.add("u.group_name != '' AND (u.group_name = ? OR (u.group_name >= ? AND u.group_name < ?))", shelf, shelf+"/", shelf+"0")
 		default:
-			user.add("b.group_name = ?", shelf)
+			user.add("u.group_name != '' AND u.group_name = ?", shelf)
 		}
 	}
 	if lq.Status != "" {
-		user.add("b.reading_status = ?", lq.Status)
+		user.add("u.reading_status != '' AND u.reading_status = ?", lq.Status)
 	}
 	return lib, user, unshelved
 }
@@ -82,7 +85,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		lq.Limit = 50
 	}
 	if lq.Impossible {
-		if cur.Hash != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
+		if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
 			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 		}
 		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
@@ -104,10 +107,10 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 		}
 		key := sortKeys[lq.Sort]
-		keyset := cur.Hash != ""
+		keyset := cur.WorkID != ""
 		return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, unshelved, total, true)
 	}
-	if cur.Hash != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
+	if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
 		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
 	if total == 0 {
@@ -123,26 +126,34 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	if len(page.where) > 0 {
 		where = " WHERE " + strings.Join(page.where, " AND ")
 	}
-	query := `SELECT ` + libraryColumns + `, b.group_name, b.reading_status, b.progress, b.updated_at` + userJoin +
-		where + ` LIMIT ?`
+	query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` LIMIT ?`
 	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, maxRelevanceCandidate)...)
 	if err != nil {
 		return api.BookPage{}, err
 	}
 	defer rows.Close()
 
-	candidates := make([]api.Book, 0, total)
+	candWorks := make([]db.Work, 0, total)
+	candStates := make([]workUserRow, 0, total)
 	for rows.Next() {
-		lb, u, err := scanBook(rows)
+		w, u, err := scanWorkWithState(rows)
 		if err != nil {
 			return api.BookPage{}, err
 		}
-		candidates = append(candidates, toAPI(&lb, &u))
+		candWorks = append(candWorks, w)
+		candStates = append(candStates, u)
 	}
 	if err := rows.Err(); err != nil {
 		return api.BookPage{}, err
 	}
+	if err := rows.Close(); err != nil {
+		return api.BookPage{}, err
+	}
 
+	candidates, err := s.hydrateWorks(ctx, userID, candWorks, candStates, lq.Format, "", false)
+	if err != nil {
+		return api.BookPage{}, err
+	}
 	ranked := scoreFilterAndRankBooks(lq.Q, candidates, lq.precisionEnabled(), true)
 
 	start := min(cur.Offset, len(ranked))
@@ -213,7 +224,17 @@ func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortB
 			if c := b.book.AddedAt.Compare(a.book.AddedAt); c != 0 {
 				return c
 			}
-			return cmp.Compare(b.book.Hash, a.book.Hash)
+			var wa, wb string
+			if a.book.WorkId != nil {
+				wa = *a.book.WorkId
+			}
+			if b.book.WorkId != nil {
+				wb = *b.book.WorkId
+			}
+			if c := cmp.Compare(wa, wb); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.book.Hash, b.book.Hash)
 		})
 	}
 	out := make([]api.Book, len(scored))
@@ -223,7 +244,7 @@ func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortB
 	return out
 }
 
-// ExploreFacets captures live library counts used to populate explore kinds and filter groups.
+// ExploreFacets captures live library work counts used to populate explore kinds and filter groups.
 type ExploreFacets struct {
 	Shelves   []api.Shelf
 	Tags      []api.Tag
@@ -232,7 +253,7 @@ type ExploreFacets struct {
 	Statuses  map[string]int
 }
 
-// ExploreFacets loads shelves, tags, formats, reading statuses, and work types for userID.
+// ExploreFacets loads work-scoped shelves, tags, formats, reading statuses, and work types for userID.
 func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFacets, error) {
 	shelves, err := s.Shelves(ctx, userID)
 	if err != nil {
@@ -250,42 +271,59 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 		Statuses:  map[string]int{},
 	}
 
-	libRows, err := s.st.R.QueryContext(ctx, `SELECT work_type, format, COUNT(*) FROM library_books GROUP BY work_type, format`)
+	wtRows, err := s.st.R.QueryContext(ctx, `SELECT work_type, COUNT(*) FROM works GROUP BY work_type`)
 	if err != nil {
 		return ExploreFacets{}, err
 	}
-	defer libRows.Close()
-	for libRows.Next() {
-		var wt, f string
+	defer wtRows.Close()
+	for wtRows.Next() {
+		var wt string
 		var cnt int
-		if err := libRows.Scan(&wt, &f, &cnt); err != nil {
+		if err := wtRows.Scan(&wt, &cnt); err != nil {
 			return ExploreFacets{}, err
 		}
-		facets.Formats[f] += cnt
 		facets.WorkTypes[wt] += cnt
 	}
-	if err := libRows.Err(); err != nil {
+	if err := wtRows.Err(); err != nil {
 		return ExploreFacets{}, err
 	}
 
-	statusRows, err := s.st.R.QueryContext(ctx, `SELECT b.reading_status, COUNT(*) FROM books b
-		JOIN library_books l ON l.hash = b.book_hash
-		WHERE b.user_id = ? AND b.deleted_at IS NULL AND b.reading_status IS NOT NULL AND b.reading_status != ''
-		GROUP BY b.reading_status`, userID)
+	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, COUNT(DISTINCT work_id) FROM library_books GROUP BY format`)
 	if err != nil {
 		return ExploreFacets{}, err
 	}
-	defer statusRows.Close()
-	for statusRows.Next() {
-		var st string
+	defer fmtRows.Close()
+	for fmtRows.Next() {
+		var f string
 		var cnt int
-		if err := statusRows.Scan(&st, &cnt); err != nil {
+		if err := fmtRows.Scan(&f, &cnt); err != nil {
 			return ExploreFacets{}, err
 		}
-		facets.Statuses[st] += cnt
+		facets.Formats[f] += cnt
 	}
-	if err := statusRows.Err(); err != nil {
+	if err := fmtRows.Err(); err != nil {
 		return ExploreFacets{}, err
+	}
+
+	if userID != "" {
+		statusRows, err := s.st.R.QueryContext(ctx, `SELECT reading_status, COUNT(*) FROM user_work_states
+			WHERE user_id = ? AND reading_status != ''
+			GROUP BY reading_status`, userID)
+		if err != nil {
+			return ExploreFacets{}, err
+		}
+		defer statusRows.Close()
+		for statusRows.Next() {
+			var st string
+			var cnt int
+			if err := statusRows.Scan(&st, &cnt); err != nil {
+				return ExploreFacets{}, err
+			}
+			facets.Statuses[st] += cnt
+		}
+		if err := statusRows.Err(); err != nil {
+			return ExploreFacets{}, err
+		}
 	}
 	return facets, nil
 }
