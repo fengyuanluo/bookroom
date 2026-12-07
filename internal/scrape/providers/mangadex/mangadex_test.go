@@ -32,6 +32,8 @@ func TestMangaDexSearchAndGet(t *testing.T) {
 	p := New(true)
 	p.Base = srv.URL
 	p.UploadsBase = "https://uploads.mangadex.org"
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Berserk"})
 	require.NoError(t, err)
@@ -52,4 +54,9 @@ func TestMangaDexSearchAndGet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Berserk", got.Title)
 	assert.Equal(t, "Desc", got.Description)
+
+	for _, bad := range []string{"", ".", "..", "a/b", "id?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

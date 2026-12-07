@@ -2,7 +2,9 @@
 package wikisource
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -51,7 +53,13 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_WIKISOURCE_ENABLED", descriptor.DefaultEnabled)
-		lang := rc.Setting("language", "BOOKROOM_WIKISOURCE_LANGUAGE", "zh")
+		lang := strings.ToLower(strings.TrimSpace(rc.Setting("language", "BOOKROOM_WIKISOURCE_LANGUAGE", "zh")))
+		if lang == "" {
+			lang = "zh"
+		}
+		if !scrape.ValidWikiLanguage(lang) {
+			return nil, fmt.Errorf("wikisource: invalid language %q", lang)
+		}
 		p := New(enabled, lang)
 		if rc.RateLimit > 0 {
 			p.c.SetRateLimit(rc.RateLimit)
@@ -74,7 +82,7 @@ type Provider struct {
 // New constructs a Wikisource provider for the given language subdomain (default "zh").
 func New(enabled bool, language string) *Provider {
 	lang := strings.ToLower(strings.TrimSpace(language))
-	if lang == "" {
+	if !scrape.ValidWikiLanguage(lang) {
 		lang = "zh"
 	}
 	return &Provider{
@@ -109,21 +117,73 @@ type wsSearchResp struct {
 }
 
 type wsPage struct {
-	PageID       int64  `json:"pageid"`
-	Title        string `json:"title"`
-	Missing      bool   `json:"missing"`
-	Extract      string `json:"extract"`
-	PageLanguage string `json:"pagelanguage"`
-	FullURL      string `json:"fullurl"`
-	CanonicalURL string `json:"canonicalurl"`
+	PageID       int64           `json:"pageid"`
+	Title        string          `json:"title"`
+	Missing      json.RawMessage `json:"missing"`
+	Extract      string          `json:"extract"`
+	PageLanguage string          `json:"pagelanguage"`
+	FullURL      string          `json:"fullurl"`
+	CanonicalURL string          `json:"canonicalurl"`
 	Categories   []struct {
 		Title string `json:"title"`
 	} `json:"categories"`
 }
 
+func (p wsPage) isMissing() bool {
+	raw := bytes.TrimSpace(p.Missing)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		// MediaWiki formatversion=1 represents missing pages as `"missing": ""`.
+		return true
+	}
+	return false
+}
+
+// wsPages decodes MediaWiki query.pages from both formatversion=2 (array) and formatversion=1 (object map).
+type wsPages map[string]wsPage
+
+func (p *wsPages) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*p = nil
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var list []wsPage
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return err
+		}
+		m := make(map[string]wsPage, len(list))
+		for i, pg := range list {
+			key := strconv.Itoa(i)
+			if pg.PageID > 0 {
+				key = strconv.FormatInt(pg.PageID, 10)
+			} else if pg.Title != "" {
+				key = pg.Title
+			}
+			m[key] = pg
+		}
+		*p = m
+		return nil
+	}
+	var m map[string]wsPage
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return err
+	}
+	*p = m
+	return nil
+}
+
 type wsPagesResp struct {
 	Query struct {
-		Pages map[string]wsPage `json:"pages"`
+		Pages wsPages `json:"pages"`
 	} `json:"query"`
 }
 
@@ -164,7 +224,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	out := make([]scrape.Candidate, 0, len(ids))
 	for _, idStr := range ids {
 		pg, ok := pages[idStr]
-		if !ok || pg.Missing {
+		if !ok || pg.isMissing() {
 			continue
 		}
 		out = append(out, p.pageToCandidate(pg, snippets[pg.PageID]))
@@ -186,24 +246,50 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, err
 	}
 	for _, pg := range pages {
-		if pg.Missing || pg.PageID == 0 {
+		if pg.isMissing() || pg.PageID == 0 {
 			return scrape.Candidate{}, scrape.ErrNotFound
 		}
-		return p.pageToCandidate(pg, ""), nil
+		snippet := ""
+		if strings.TrimSpace(pg.Extract) == "" && pg.Title != "" {
+			snippet = p.searchSnippet(ctx, pg.Title, pg.PageID)
+		}
+		return p.pageToCandidate(pg, snippet), nil
 	}
 	return scrape.Candidate{}, scrape.ErrNotFound
 }
 
+func (p *Provider) searchSnippet(ctx context.Context, title string, pageID int64) string {
+	params := url.Values{
+		"action":        {"query"},
+		"list":          {"search"},
+		"srsearch":      {title},
+		"srlimit":       {"5"},
+		"format":        {"json"},
+		"formatversion": {"2"},
+	}
+	var sr wsSearchResp
+	if err := p.c.GetJSON(ctx, p.Endpoint+"?"+params.Encode(), nil, &sr); err != nil {
+		return ""
+	}
+	for _, item := range sr.Query.Search {
+		if item.PageID == pageID {
+			return library.StripHTML(item.Snippet)
+		}
+	}
+	return ""
+}
+
 func (p *Provider) fetchPages(ctx context.Context, key, val string) (map[string]wsPage, error) {
 	params := url.Values{
-		"action":      {"query"},
-		key:           {val},
-		"prop":        {"extracts|info|categories"},
-		"exintro":     {"1"},
-		"explaintext": {"1"},
-		"inprop":      {"url"},
-		"cllimit":     {"20"},
-		"format":      {"json"},
+		"action":        {"query"},
+		key:             {val},
+		"prop":          {"extracts|info|categories"},
+		"exchars":       {"600"},
+		"explaintext":   {"1"},
+		"inprop":        {"url"},
+		"cllimit":       {"20"},
+		"format":        {"json"},
+		"formatversion": {"2"},
 	}
 	var res wsPagesResp
 	if err := p.c.GetJSON(ctx, p.Endpoint+"?"+params.Encode(), nil, &res); err != nil {

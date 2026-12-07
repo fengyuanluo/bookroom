@@ -118,22 +118,57 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	if id == "" {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	path := "/ksiazka/" + strings.TrimPrefix(id, "/")
-	if m := bookIDRe.FindStringSubmatch(id); len(m) >= 2 {
-		path = "/ksiazka/" + m[1]
-		if len(m) >= 3 && m[2] != "" {
-			path += "/" + m[2]
-		}
+	path, canonID, ok := safeBookPath(id)
+	if !ok {
+		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	doc, err := p.c.GetHTML(ctx, p.Base+path, http.Header{"Referer": {p.Base + "/"}})
 	if err != nil {
 		return scrape.Candidate{}, err
 	}
-	c := parseDetailDoc(doc, strings.TrimPrefix(path, "/ksiazka/"), p.Base)
+	c := parseDetailDoc(doc, canonID, p.Base)
 	if c.Title == "" {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	return c, nil
+}
+
+func safeBookPath(id string) (path, canonID string, ok bool) {
+	var numPart, slugPart string
+	if m := bookIDRe.FindStringSubmatch(id); len(m) >= 2 {
+		// Reject unexpected prefix/suffix garbage around /ksiazka/<id> (e.g. "../../foo?/ksiazka/1").
+		if !strings.HasPrefix(id, "/ksiazka/") && !strings.HasPrefix(id, "http://") && !strings.HasPrefix(id, "https://") {
+			return "", "", false
+		}
+		if strings.ContainsAny(id, "?#") {
+			return "", "", false
+		}
+		numPart = m[1]
+		if len(m) >= 3 {
+			slugPart = m[2]
+		}
+	} else {
+		var hasSlug bool
+		numPart, slugPart, hasSlug = strings.Cut(strings.TrimPrefix(id, "/"), "/")
+		if hasSlug && slugPart == "" {
+			return "", "", false
+		}
+	}
+	n, err := strconv.Atoi(numPart)
+	if err != nil || n <= 0 || numPart != strconv.Itoa(n) {
+		return "", "", false
+	}
+	if _, err := scrape.SafePathSegment(numPart); err != nil {
+		return "", "", false
+	}
+	if slugPart == "" {
+		return "/ksiazka/" + numPart, numPart, true
+	}
+	safeSlug, err := scrape.SafePathSegment(slugPart)
+	if err != nil {
+		return "", "", false
+	}
+	return "/ksiazka/" + numPart + "/" + safeSlug, numPart + "/" + safeSlug, true
 }
 
 func parseSearchDoc(doc *goquery.Document, base string) []scrape.Candidate {
@@ -264,7 +299,7 @@ func parseDetailDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 			}
 		case strings.Contains(key, "język") || strings.Contains(key, "jezyk"):
 			if c.Language == "" {
-				c.Language = mapLang(val)
+				c.Language = scrape.NormalizeLang(val)
 			}
 		case strings.Contains(key, "isbn"):
 			if c.ISBN == "" {
@@ -321,21 +356,4 @@ func parseSeries(raw string) (string, *float64) {
 		return name, nil
 	}
 	return raw, nil
-}
-
-func mapLang(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "polski", "pl":
-		return "pl"
-	case "angielski", "en":
-		return "en"
-	case "niemiecki", "de":
-		return "de"
-	case "francuski", "fr":
-		return "fr"
-	case "rosyjski", "ru":
-		return "ru"
-	default:
-		return strings.ToLower(strings.TrimSpace(s))
-	}
 }

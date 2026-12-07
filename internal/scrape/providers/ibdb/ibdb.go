@@ -33,7 +33,6 @@ var descriptor = scrape.Descriptor{
 	SourceProject: "Calibre-Web-Automated",
 	DocsURL:       "https://ibdb.dev",
 	SampleQuery: scrape.Query{
-		ISBN:   "9780441172719",
 		Title:  "Dune",
 		Author: "Frank Herbert",
 	},
@@ -131,52 +130,89 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	}
 	out := make([]scrape.Candidate, 0, len(res.Books))
 	for _, b := range res.Books {
-		out = append(out, toCandidate(b, q.ISBN))
+		out = append(out, p.toCandidate(b))
 	}
 	return out, nil
 }
 
-// Get resolves a book by IBDB UUID or ISBN via /api/search since ibdb.dev embeds full details in search results.
+// Get resolves a book by encoded ProviderID (`isbn:<isbn13>` or `id:<uuid>|<title>`) via /api/search
+// since ibdb.dev embeds full details in search results and has no single-UUID lookup endpoint.
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	query := strings.TrimPrefix(id, "isbn:")
+
+	if isbnRaw, ok := strings.CutPrefix(id, "isbn:"); ok {
+		normISBN, ok := library.NormalizeISBN(isbnRaw)
+		if !ok {
+			return scrape.Candidate{}, scrape.ErrNotFound
+		}
+		return p.getByISBN(ctx, normISBN)
+	}
+
+	if rest, ok := strings.CutPrefix(id, "id:"); ok {
+		uuid, title, _ := strings.Cut(rest, "|")
+		uuid = strings.TrimSpace(uuid)
+		title = strings.TrimSpace(title)
+		if uuid == "" {
+			return scrape.Candidate{}, scrape.ErrNotFound
+		}
+		query := title
+		if query == "" {
+			query = uuid
+		}
+		return p.getByUUID(ctx, uuid, query)
+	}
+
+	if normISBN, ok := library.NormalizeISBN(id); ok {
+		return p.getByISBN(ctx, normISBN)
+	}
+	return p.getByUUID(ctx, id, id)
+}
+
+func (p *Provider) getByISBN(ctx context.Context, normISBN string) (scrape.Candidate, error) {
 	var res ibdbSearchResponse
-	if err := p.c.GetJSON(ctx, p.Base+"/api/search?q="+url.QueryEscape(query), nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/api/search?q="+url.QueryEscape(normISBN), nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
-	if len(res.Books) == 0 {
-		return scrape.Candidate{}, scrape.ErrNotFound
-	}
-	normQuery, isISBN := library.NormalizeISBN(query)
 	for _, b := range res.Books {
-		if b.ID == id {
-			return toCandidate(b, ""), nil
+		if n, ok := library.NormalizeISBN(b.ISBN13); ok && n == normISBN {
+			return p.toCandidate(b), nil
 		}
-		if isISBN {
-			if n, ok := library.NormalizeISBN(b.ISBN13); ok && n == normQuery {
-				return toCandidate(b, normQuery), nil
-			}
-			for _, ed := range b.Editions {
-				if n, ok := library.NormalizeISBN(ed.ISBN13); ok && n == normQuery {
-					return toCandidate(b, normQuery), nil
+		for _, ed := range b.Editions {
+			if n, ok := library.NormalizeISBN(ed.ISBN13); ok && n == normISBN {
+				c := p.toCandidate(b)
+				if c.ISBN == "" {
+					c.ISBN = normISBN
+					c.ProviderID = "isbn:" + normISBN
 				}
+				return c, nil
 			}
 		}
-	}
-	if isISBN {
-		return toCandidate(res.Books[0], normQuery), nil
 	}
 	return scrape.Candidate{}, scrape.ErrNotFound
 }
 
-func toCandidate(b ibdbBook, queryISBN string) scrape.Candidate {
+func (p *Provider) getByUUID(ctx context.Context, uuid, query string) (scrape.Candidate, error) {
+	var res ibdbSearchResponse
+	if err := p.c.GetJSON(ctx, p.Base+"/api/search?q="+url.QueryEscape(query), nil, &res); err != nil {
+		return scrape.Candidate{}, err
+	}
+	for _, b := range res.Books {
+		if b.ID == uuid {
+			return p.toCandidate(b), nil
+		}
+	}
+	return scrape.Candidate{}, scrape.ErrNotFound
+}
+
+func (p *Provider) toCandidate(b ibdbBook) scrape.Candidate {
 	c := scrape.Candidate{
-		Provider:   descriptor.ID,
-		ProviderID: b.ID,
-		SourceURL:  defaultBase + "/book/" + b.ID,
+		Provider: descriptor.ID,
+	}
+	if b.ID != "" {
+		c.SourceURL = p.Base + "/book/" + url.PathEscape(b.ID)
 	}
 	c.WorkType = api.WorkTypePublished
 	c.Title = strings.TrimSpace(b.Title)
@@ -200,8 +236,9 @@ func toCandidate(b ibdbBook, queryISBN string) scrape.Candidate {
 	}
 	if n, ok := library.NormalizeISBN(b.ISBN13); ok {
 		c.ISBN = n
-	} else if n, ok := library.NormalizeISBN(queryISBN); ok {
-		c.ISBN = n
+		c.ProviderID = "isbn:" + n
+	} else if b.ID != "" {
+		c.ProviderID = "id:" + b.ID + "|" + c.Title
 	}
 	if b.Language != nil {
 		c.Language = strings.TrimSpace(*b.Language)

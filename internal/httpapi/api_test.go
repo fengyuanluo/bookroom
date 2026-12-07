@@ -718,6 +718,7 @@ func TestMetadataSearchApplyAndAutoFill(t *testing.T) {
 	fake := fakeOpenLibrary(t, isbn)
 	defer fake.Close()
 	ol := openlibrary.New(true, "test@example.com") // a contact raises the limit to 3 req/s
+	ol.SetHTTPClient(fake.Client())
 	ol.Base, ol.Covers = fake.URL, fake.URL
 	e := newEnv(t, envOptions{providers: []scrape.Provider{googlebooks.New(""), ol}})
 

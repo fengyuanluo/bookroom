@@ -2,8 +2,12 @@ package httpapi_test
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +17,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
+	"bookroom/internal/auth"
+	"bookroom/internal/config"
+	"bookroom/internal/httpapi"
+	"bookroom/internal/kosync"
 	"bookroom/internal/library"
+	"bookroom/internal/opds"
+	"bookroom/internal/proxy"
+	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
+	_ "bookroom/internal/scrape/all"
+	"bookroom/internal/stats"
+	"bookroom/internal/store"
 	"bookroom/internal/testutil"
 )
 
@@ -507,4 +521,79 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 	e.expect(e.call("POST", "/api/v1/books/"+bk.Hash+"/metadata/search", e.admin, map[string]any{"provider": "probeprov"}), 200, &cands)
 	assert.Empty(t, cands.Errors)
 	require.Len(t, cands.Candidates, 1)
+}
+
+func TestMetadataProvidersSecurityHardening(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir: dir, JWTSecret: strings.Repeat("s", 40),
+		AccessTTL: time.Hour, RefreshTTL: time.Hour,
+		MaxUpload: 64 << 20, CORSOrigins: []string{"*"}, ScrapeAuto: true,
+	}
+	st, err := store.Open(ctx, filepath.Join(dir, "sec.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, cfg.MaxUpload, true)
+	require.NoError(t, err)
+	storage, err := readest.NewStorage(st, lib, dir, cfg.JWTSecret)
+	require.NoError(t, err)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sc, err := scrape.BuildFromRegistry(st, lib, time.Millisecond, log, cfg)
+	require.NoError(t, err)
+
+	deps := httpapi.Deps{
+		Cfg: cfg, Store: st, Auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil), Lib: lib,
+		Sync: readest.NewSync(st), Storage: storage, Replicas: readest.NewReplicas(st),
+		Vocabulary: readest.NewVocabulary(st), Kosync: kosync.New(st),
+		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, Proxy: proxy.New(false, nil), Log: log, Version: "test",
+	}
+	defer deps.Auth.Close()
+
+	srv, err := httpapi.New(deps)
+	require.NoError(t, err)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	_, err = deps.Auth.CreateUser(ctx, "admin", "adminpass", "admin@example.com", true)
+	require.NoError(t, err)
+	e := &env{t: t, srv: ts, dataDir: dir, deps: deps, scrape: sc}
+	e.admin = e.login("admin", "adminpass")
+
+	// 1. Malicious wikisource language (SSRF authority injection) returns 400; valid language succeeds.
+	e.expect(e.call("PATCH", "/api/v1/metadata/providers/wikisource", e.admin, map[string]any{
+		"settings": map[string]any{"language": "x@169.254.169.254/?"},
+	}), 400, nil)
+	var wsUpdated api.MetadataProvider
+	e.expect(e.call("PATCH", "/api/v1/metadata/providers/wikisource", e.admin, map[string]any{
+		"settings": map[string]any{"language": "en"},
+	}), 200, &wsUpdated)
+	assert.Equal(t, "en", (*wsUpdated.Settings)["language"])
+
+	// 2. Runtime baseUrl injection on weread (and other env-only baseUrl providers) is rejected with 400.
+	for _, pid := range []string{"weread", "xiaoshuohub", "bangumi", "ranobedb", "openbd", "ndl"} {
+		e.expect(e.call("PATCH", "/api/v1/metadata/providers/"+pid, e.admin, map[string]any{
+			"settings": map[string]any{"baseUrl": "http://169.254.169.254/latest"},
+		}), 400, nil)
+	}
+
+	// 3. Invalid applebooks country returns 400.
+	e.expect(e.call("PATCH", "/api/v1/metadata/providers/applebooks", e.admin, map[string]any{
+		"settings": map[string]any{"country": "US1"},
+	}), 400, nil)
+
+	// 4. Setting value exceeding 512 chars returns 400 via OpenAPI validator & service guard.
+	e.expect(e.call("PATCH", "/api/v1/metadata/providers/openlibrary", e.admin, map[string]any{
+		"settings": map[string]any{"contact": strings.Repeat("a", 513)},
+	}), 400, nil)
+
+	// 5. Unknown top-level fields rejected by additionalProperties: false.
+	e.expect(e.call("PATCH", "/api/v1/metadata/providers/openlibrary", e.admin, map[string]any{
+		"enabled":      true,
+		"extraUnknown": 123,
+	}), 400, nil)
+	e.expect(e.call("PUT", "/api/v1/metadata/providers/order", e.admin, map[string]any{
+		"providerIds":  []string{"openlibrary"},
+		"extraUnknown": true,
+	}), 400, nil)
 }

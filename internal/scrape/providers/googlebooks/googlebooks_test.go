@@ -30,6 +30,7 @@ func TestGoogleParsesVolumesHeaderKeyAndCleansCover(t *testing.T) {
 	defer srv.Close()
 	g := New("k1")
 	g.Base = srv.URL
+	g.c.SetHTTPClient(srv.Client())
 	ok, _ := g.Enabled()
 	require.True(t, ok)
 	cands, err := g.Search(context.Background(), scrape.Query{ISBN: "9787536692930"})
@@ -68,6 +69,8 @@ func TestGoogleSearchUnquotedSyntaxAndISBNFallback(t *testing.T) {
 	defer srv.Close()
 	g := New("k1")
 	g.Base = srv.URL
+	g.c.SetHTTPClient(srv.Client())
+	g.c.SetRateLimit(50)
 
 	_, err := g.Search(context.Background(), scrape.Query{Title: "Dune", Author: "Frank Herbert"})
 	require.NoError(t, err)
@@ -101,6 +104,7 @@ func TestGoogleErrorClassificationAndKeyRedaction(t *testing.T) {
 
 	g := New("secret-key-xyz")
 	g.Base = srv.URL
+	g.c.SetHTTPClient(srv.Client())
 	g.c.SetRateLimit(50)
 
 	_, err := g.Get(context.Background(), "quota403")
@@ -128,7 +132,13 @@ func TestGoogleErrorClassificationAndKeyRedaction(t *testing.T) {
 	dead.Close()
 	g2 := New("secret-key-xyz")
 	g2.Base = deadURL
+	g2.c.SetHTTPClient(dead.Client())
 	_, err = g2.Search(context.Background(), scrape.Query{ISBN: "9787536692930"})
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "secret-key-xyz")
+
+	for _, bad := range []string{"", ".", "..", "a/b", "id?x=1"} {
+		_, err = g.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

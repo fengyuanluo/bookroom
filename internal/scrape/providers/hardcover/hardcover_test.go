@@ -52,6 +52,8 @@ func TestHardcoverSendsBearerParsesRichFieldsAndAuthErrors(t *testing.T) {
 	defer srv.Close()
 	h := New("secret-tok")
 	h.Endpoint = srv.URL
+	h.c.SetHTTPClient(srv.Client())
+	h.c.SetRateLimit(50)
 	cands, err := h.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
@@ -77,6 +79,7 @@ func TestHardcoverSendsBearerParsesRichFieldsAndAuthErrors(t *testing.T) {
 	}))
 	defer bad401.Close()
 	h.Endpoint = bad401.URL
+	h.c.SetHTTPClient(bad401.Client())
 	_, err = h.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	var ae *scrape.AuthError
 	require.ErrorAs(t, err, &ae)
@@ -89,6 +92,7 @@ func TestHardcoverSendsBearerParsesRichFieldsAndAuthErrors(t *testing.T) {
 	}))
 	defer bad403.Close()
 	h.Endpoint = bad403.URL
+	h.c.SetHTTPClient(bad403.Client())
 	_, err = h.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	require.ErrorAs(t, err, &ae)
 	assert.Equal(t, http.StatusForbidden, ae.StatusCode)
@@ -99,6 +103,7 @@ func TestHardcoverSendsBearerParsesRichFieldsAndAuthErrors(t *testing.T) {
 	}))
 	defer badGQL.Close()
 	h.Endpoint = badGQL.URL
+	h.c.SetHTTPClient(badGQL.Client())
 	_, err = h.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	require.ErrorAs(t, err, &ae)
 	assert.ErrorContains(t, err, "invalid token")
@@ -141,6 +146,7 @@ func TestHardcoverISBN10FallbackAndTitleSearchMetadata(t *testing.T) {
 	defer srv.Close()
 	h := New("secret-tok")
 	h.Endpoint = srv.URL
+	h.c.SetHTTPClient(srv.Client())
 	h.c.SetRateLimit(50)
 
 	cands, err := h.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
@@ -187,6 +193,7 @@ func TestHardcoverGetSelectsBestEditionAndFiltersByISBN(t *testing.T) {
 	defer srv.Close()
 	h := New("secret-tok")
 	h.Endpoint = srv.URL
+	h.c.SetHTTPClient(srv.Client())
 	h.c.SetRateLimit(50)
 
 	c, err := h.Get(context.Background(), "7")
@@ -201,4 +208,9 @@ func TestHardcoverGetSelectsBestEditionAndFiltersByISBN(t *testing.T) {
 	assert.Equal(t, "Matched Edition", c2.Publisher)
 	assert.Equal(t, "en", c2.Language)
 	assert.Equal(t, "A & B", c2.Description)
+
+	for _, bad := range []string{"", ".", "..", "-1", "+7"} {
+		_, err = h.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

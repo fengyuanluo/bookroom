@@ -54,6 +54,7 @@ func TestNDLSearchAndGet(t *testing.T) {
 	defer srv.Close()
 
 	p := New(true, srv.URL)
+	p.c.SetHTTPClient(srv.Client())
 	p.c.SetRateLimit(100) // speed up unit test
 	ctx := context.Background()
 
@@ -85,4 +86,18 @@ func TestNDLSearchAndGet(t *testing.T) {
 	var pe *scrape.PauseError
 	require.ErrorAs(t, err, &pe)
 	assert.Equal(t, 429, pe.StatusCode)
+}
+
+func TestNDLNoBaseURLSetting(t *testing.T) {
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("ndl")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
+	assert.Equal(t, "foo bar", cleanCQL(`foo\"bar`))
 }

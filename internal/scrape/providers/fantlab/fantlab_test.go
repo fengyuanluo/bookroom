@@ -63,6 +63,8 @@ func TestFantLabSearchAndGet(t *testing.T) {
 	p := New(true)
 	p.Base = srv.URL
 	p.WebBase = "https://fantlab.ru"
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Solaris"})
 	require.NoError(t, err)
@@ -87,6 +89,11 @@ func TestFantLabSearchAndGet(t *testing.T) {
 	assert.Equal(t, 288, *got.PageCount)
 	assert.Equal(t, "9785171234560", got.ISBN)
 	assert.Equal(t, []string{"Фантастика", "Научная фантастика"}, got.Tags)
+
+	for _, bad := range []string{"", ".", "..", "../3104", "+3104"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestFantLabDisabledByDefault(t *testing.T) {

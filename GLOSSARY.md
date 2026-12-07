@@ -87,7 +87,7 @@ _Avoid_: 阅读时长表、会话
 ## 元数据
 
 **作品类型**：
-网文（无 ISBN、按章节连载的网络小说）或出版书（有 ISBN）。两类的元数据互不合并。
+区分作品内容形态的分类，包括出版书（`published`，有 ISBN 的正式出版物）、网文（`webnovel`，无 ISBN、按章节连载的网络小说）、漫画（`comic`，单行本或连载漫画）与文档（`document`，学术专著、论文、古籍公版文本等），未分类时为 `unknown`。网文与出版书的元数据互不合并。
 _Avoid_: 书籍类型、format
 
 **刮削**：
@@ -95,7 +95,7 @@ _Avoid_: 书籍类型、format
 _Avoid_: 抓取、匹配、enrich
 
 **元数据源**：
-提供书目元数据的外部服务，如 Google Books、Open Library、Hardcover、豆瓣、xiaoshuohub。
+提供书目元数据（书名、作者、简介、封面、ISBN、系列等）的外部目录或开放平台，如 Google Books、Open Library、Apple Books、Hardcover、小说汇、微信读书、Bangumi、RanobeDB、MangaBaka、AniList、Crossref、OpenAlex 等。
 _Avoid_: provider、数据源
 
 **元数据锁定**：

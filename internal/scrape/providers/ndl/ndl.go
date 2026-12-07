@@ -38,17 +38,6 @@ var descriptor = scrape.Descriptor{
 	},
 	SourceProject: "NDL Search",
 	DocsURL:       "https://ndlsearch.ndl.go.jp/help/api/specifications",
-	SettingsSchema: []scrape.SettingField{
-		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "NDL Search base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_NDL_URL",
-			DefaultValue: defaultBase,
-		},
-	},
 	SampleQuery: scrape.Query{
 		ISBN: "9784048692748",
 	},
@@ -57,7 +46,10 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_NDL_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_NDL_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_NDL_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}
@@ -213,8 +205,9 @@ func buildCQL(q scrape.Query) string {
 }
 
 func cleanCQL(s string) string {
+	s = strings.ReplaceAll(s, `\`, " ")
 	s = strings.ReplaceAll(s, `"`, " ")
-	return strings.TrimSpace(s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func (p *Provider) querySRU(ctx context.Context, cql string, maxRecords int) ([]scrape.Candidate, error) {
@@ -349,7 +342,7 @@ func (b *bibResource) candidate() scrape.Candidate {
 	}
 
 	for _, lang := range b.Languages {
-		if norm := normalizeLang(lang); norm != "" {
+		if norm := scrape.NormalizeLang(lang); norm != "" {
 			c.Language = norm
 			break
 		}
@@ -388,17 +381,4 @@ func formatIssued(s string) string {
 		}
 	}
 	return s
-}
-
-func normalizeLang(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "jpn", "ja":
-		return "ja"
-	case "eng", "en":
-		return "en"
-	case "chi", "zho", "zh":
-		return "zh"
-	default:
-		return strings.TrimSpace(s)
-	}
 }

@@ -153,7 +153,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	}
 	out := make([]scrape.Candidate, 0, len(res.Results))
 	for _, w := range res.Results {
-		c := workToCandidate(w, q.ISBN)
+		c := workToCandidate(w)
 		if c.Title != "" {
 			out = append(out, c)
 		}
@@ -165,12 +165,13 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	id = strings.TrimSpace(id)
 	id = strings.TrimPrefix(id, "https://openalex.org/")
 	id = strings.TrimPrefix(id, "http://openalex.org/")
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	params := url.Values{}
 	p.attachParams(params)
-	u := p.Base + "/works/" + url.PathEscape(id)
+	u := p.Base + "/works/" + safeID
 	if enc := params.Encode(); enc != "" {
 		u += "?" + enc
 	}
@@ -178,7 +179,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	if err := p.c.GetJSON(ctx, u, nil, &w); err != nil {
 		return scrape.Candidate{}, err
 	}
-	c := workToCandidate(w, "")
+	c := workToCandidate(w)
 	if c.Title == "" && c.ProviderID == "" {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
@@ -194,7 +195,7 @@ func (p *Provider) attachParams(params url.Values) {
 	}
 }
 
-func workToCandidate(w oaWork, isbn string) scrape.Candidate {
+func workToCandidate(w oaWork) scrape.Candidate {
 	pid := strings.TrimPrefix(w.ID, "https://openalex.org/")
 	pid = strings.TrimPrefix(pid, "http://openalex.org/")
 	title := strings.TrimSpace(w.Title)
@@ -209,9 +210,6 @@ func workToCandidate(w oaWork, isbn string) scrape.Candidate {
 	c.Title = title
 	c.WorkType = api.WorkTypePublished
 	c.Language = strings.TrimSpace(w.Language)
-	if isbn != "" {
-		c.ISBN = isbn
-	}
 	if w.PublicationDate != "" {
 		c.Published = w.PublicationDate
 	} else if w.PublicationYear > 0 {
@@ -234,26 +232,15 @@ func workToCandidate(w oaWork, isbn string) scrape.Candidate {
 		}
 	}
 	c.Description = reconstructAbstract(w.AbstractInvertedIndex)
-	seen := map[string]struct{}{}
+	rawTags := make([]string, 0, len(w.Topics)+len(w.Concepts))
 	for _, t := range w.Topics {
-		addTag(&c.Tags, seen, t.DisplayName)
+		rawTags = append(rawTags, t.DisplayName)
 	}
 	for _, con := range w.Concepts {
-		addTag(&c.Tags, seen, con.DisplayName)
+		rawTags = append(rawTags, con.DisplayName)
 	}
+	c.Tags = scrape.DedupStrings(rawTags)
 	return c
-}
-
-func addTag(tags *[]string, seen map[string]struct{}, raw string) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return
-	}
-	if _, ok := seen[s]; ok {
-		return
-	}
-	seen[s] = struct{}{}
-	*tags = append(*tags, s)
 }
 
 func reconstructAbstract(idx map[string][]int) string {

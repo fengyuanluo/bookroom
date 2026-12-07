@@ -165,13 +165,14 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(strings.TrimPrefix(id, "isbn:"))
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
 		Book *isbndbBook `json:"book"`
 	}
-	if err := p.getJSON(ctx, p.Base+"/book/"+url.PathEscape(id), &res); err != nil {
+	if err := p.getJSON(ctx, p.Base+"/book/"+safeID, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if res.Book == nil {

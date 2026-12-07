@@ -28,6 +28,7 @@ func TestRanobeDBSearchAndGet(t *testing.T) {
 	defer srv.Close()
 
 	p := New(true, srv.URL)
+	p.c.SetHTTPClient(srv.Client())
 	ctx := context.Background()
 
 	cands, err := p.Search(ctx, scrape.Query{Title: "Spice and Wolf"})
@@ -53,4 +54,23 @@ func TestRanobeDBSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(ctx, "not-an-id")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	for _, bad := range []string{"", ".", "..", "../2787", "+2787"} {
+		_, err = p.Get(ctx, bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
+}
+
+func TestRanobeDBHardening(t *testing.T) {
+	assert.False(t, descriptor.Capabilities.ISBN)
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("ranobedb")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
 }

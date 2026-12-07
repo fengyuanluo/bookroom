@@ -39,6 +39,7 @@ func TestBangumiSearchAndGet(t *testing.T) {
 	defer srv.Close()
 
 	p := New(true, srv.URL, "bgm-opt-token")
+	p.c.SetHTTPClient(srv.Client())
 	ctx := context.Background()
 
 	cands, err := p.Search(ctx, scrape.Query{Title: "狼与香辛料"})
@@ -67,4 +68,23 @@ func TestBangumiSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(ctx, "abc")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	for _, bad := range []string{"", ".", "..", "../1", "870?x=1", "+870"} {
+		_, err = p.Get(ctx, bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
+}
+
+func TestBangumiSecurityHardening(t *testing.T) {
+	assert.False(t, descriptor.Capabilities.ISBN)
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("bangumi")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
 }

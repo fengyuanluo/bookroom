@@ -80,6 +80,16 @@ curl -s -X POST localhost:8080/api/v1/books/$HASH/metadata/search -H "$H" -H 'co
 curl -s -X POST localhost:8080/api/v1/books/$HASH/metadata/apply -H "$H" -H 'content-type: application/json' \
   -d '{"provider":"openlibrary","providerId":"isbn:9780765382030","fields":["description","cover"]}'
 
+# 元数据源运行时管理与 Agent 诊断（管理员）
+curl -s localhost:8080/api/v1/metadata/providers -H "$H"
+curl -s -X PATCH localhost:8080/api/v1/metadata/providers/openlibrary -H "$H" -H 'content-type: application/json' \
+  -d '{"enabled":true,"rateLimit":3,"settings":{"contact":"admin@example.com"}}'
+curl -s -X PUT localhost:8080/api/v1/metadata/providers/order -H "$H" -H 'content-type: application/json' \
+  -d '{"providerIds":["applebooks","openlibrary","bangumi"]}'
+curl -s -X POST localhost:8080/api/v1/metadata/providers/bangumi/test -H "$H" -H 'content-type: application/json' \
+  -d '{"fetchDetail":true,"probeCover":true}'
+curl -s -X DELETE localhost:8080/api/v1/metadata/providers/bangumi/pause -H "$H"
+
 # 多格式作品管理（管理员）：上传自定义封面、指定主版本、单文件拆分/迁移、扫描与合并重复作品
 curl -s -X PUT localhost:8080/api/v1/books/$HASH/cover -H "$H" -H 'content-type: image/jpeg' --data-binary @cover.jpg
 curl -s -X PUT localhost:8080/api/v1/works/$WORK_ID/primary -H "$H" -H 'content-type: application/json' -d "{\"hash\":\"$HASH\"}"
@@ -97,7 +107,9 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 ## 给 Agent 的提示
 
 - 读 `/openapi.json`；每个操作都有稳定的 `operationId`、`summary` 和 `description`，可直接映射成工具。
-- 先 `GET /api/v1/metadata/providers` 看哪些元数据源可用（`enabled`、`reason`、`pausedUntil`）。
+- 先 `GET /api/v1/metadata/providers` 查看全部 28 个元数据源的自描述与运行态（`enabled`、`configured`、`authEnvVars`、`priority`、`rateLimit`、`riskLevel`、`capabilities`、`settingsSchema`、`settings`、`pausedUntil`、`lastError`）。密钥字段只能通过环境变量注入，绝不回显或落盘。
+- 需要调整元数据源时，`PATCH /api/v1/metadata/providers/{providerId}` 支持增量更新非密钥配置（传 `null` 清除覆写恢复默认；试图写密钥字段返 `400`，缺必填凭据强开返 `409`）；`PUT /api/v1/metadata/providers/order` 批量按 `10, 20, ...` 重排优先级；`DELETE /api/v1/metadata/providers/{providerId}/pause` 清除冷却状态。
+- 用 `POST /api/v1/metadata/providers/{providerId}/test` 做隔离探活与根因诊断：不传查询参数会自动使用各源内置 `SampleQuery`，可选 `fetchDetail` 与 `probeCover`，返回耗时、候选预览与 10 类 `diagnosis.category`（`ok` / `no_results` / `missing_credentials` / `auth_failed` / `rate_limited` / `antibot_challenge` / `network_error` / `decode_error` / `upstream_http_error` / `disabled`），不写入书库或全局暂停状态。
 - 批量整理书单用 `PUT /api/v1/books/{hash}/state` 和 `POST /api/v1/shelves/rename`；它们写的就是 Readest 的分组，客户端下次同步即可见。
 - 不要调用 Readest 兼容端点做整理工作：它们的合并规则依赖客户端时钟，原生端点会替你盖好时间戳。
 
@@ -196,6 +208,10 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | POST | `/api/v1/books/{hash}/metadata/apply` | `applyBookMetadata` | bearerAuth[admin] | Apply a candidate to the book |
 | POST | `/api/v1/books/{hash}/metadata/refresh` | `refreshBookMetadata` | bearerAuth | Queue automatic gap filling |
 | GET | `/api/v1/metadata/providers` | `listMetadataProviders` | bearerAuth | Configured metadata sources |
+| PUT | `/api/v1/metadata/providers/order` | `reorderMetadataProviders` | bearerAuth[admin] | Reorder metadata providers by priority |
+| PATCH | `/api/v1/metadata/providers/{providerId}` | `updateMetadataProvider` | bearerAuth[admin] | Update runtime configuration of a metadata source |
+| DELETE | `/api/v1/metadata/providers/{providerId}/pause` | `clearMetadataProviderPause` | bearerAuth[admin] | Clear cooldown pause state of a metadata source |
+| POST | `/api/v1/metadata/providers/{providerId}/test` | `testMetadataProvider` | bearerAuth[admin] | Run an isolated live probe against a metadata source |
 
 ### stats
 

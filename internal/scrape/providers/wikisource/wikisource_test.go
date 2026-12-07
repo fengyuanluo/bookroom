@@ -30,6 +30,15 @@ func TestWikisourceRegistryAndDescriptor(t *testing.T) {
 	assert.Equal(t, "https://en.wikisource.org/w/api.php", ws.Endpoint)
 	enabled, _ := ws.Enabled()
 	assert.False(t, enabled)
+
+	for _, badLang := range []string{"x@169.254.169.254/latest/meta-data/?", "en/../../", "a", "en_US"} {
+		_, err := rp.Factory(scrape.RuntimeConfig{
+			Settings: map[string]string{"language": badLang},
+		})
+		assert.Error(t, err, "factory must reject invalid wikisource language %q", badLang)
+	}
+	fallback := New(true, "x@169.254.169.254")
+	assert.Equal(t, "zh", fallback.Language)
 }
 
 func TestWikisourceSearchAndGet(t *testing.T) {
@@ -38,6 +47,14 @@ func TestWikisourceSearchAndGet(t *testing.T) {
 		q := r.URL.Query()
 		assert.Equal(t, "query", q.Get("action"))
 		if q.Get("list") == "search" {
+			if q.Get("srsearch") == "無簡介頁面" {
+				fmt.Fprint(w, `{
+					"query": {
+						"search": [{"pageid": 8888, "title": "無簡介頁面", "snippet": "<b>搜尋</b>摘要降級"}]
+					}
+				}`)
+				return
+			}
 			fmt.Fprint(w, `{
 				"query": {
 					"search": [{"pageid": 7683, "title": "紅樓夢", "snippet": "<span>清代</span>長篇小說"}]
@@ -46,13 +63,23 @@ func TestWikisourceSearchAndGet(t *testing.T) {
 			return
 		}
 		if q.Get("pageids") == "999999" {
-			fmt.Fprint(w, `{"query": {"pages": {"999999": {"pageid": 0, "missing": true}}}}`)
+			assert.Equal(t, "2", q.Get("formatversion"))
+			fmt.Fprint(w, `{"query": {"pages": [{"pageid": 999999, "missing": true}]}}`)
+			return
+		}
+		if q.Get("pageids") == "999998" {
+			// Legacy formatversion=1 style string missing marker.
+			fmt.Fprint(w, `{"query": {"pages": {"999998": {"pageid": 0, "missing": ""}}}}`)
+			return
+		}
+		if q.Get("pageids") == "8888" {
+			fmt.Fprint(w, `{"query": {"pages": [{"pageid": 8888, "title": "無簡介頁面", "extract": "", "pagelanguage": "zh"}]}}`)
 			return
 		}
 		_, _ = w.Write([]byte(`{
 			"query": {
-				"pages": {
-					"7683": {
+				"pages": [
+					{
 						"pageid": 7683,
 						"title": "紅樓夢",
 						"extract": "中國古典四大名著之一。",
@@ -64,7 +91,7 @@ func TestWikisourceSearchAndGet(t *testing.T) {
 							{"title": "Category:作者:曹雪芹"}
 						]
 					}
-				}
+				]
 			}
 		}`))
 	}))
@@ -72,6 +99,8 @@ func TestWikisourceSearchAndGet(t *testing.T) {
 
 	p := New(true, "zh")
 	p.Endpoint = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "紅樓夢"})
 	require.NoError(t, err)
@@ -92,4 +121,11 @@ func TestWikisourceSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(context.Background(), "999999")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	_, err = p.Get(context.Background(), "999998")
+	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	fallbackCand, err := p.Get(context.Background(), "8888")
+	require.NoError(t, err)
+	assert.Equal(t, "搜尋摘要降級", fallbackCand.Description)
 }

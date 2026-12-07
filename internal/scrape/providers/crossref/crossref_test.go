@@ -59,6 +59,8 @@ func TestCrossrefSearchAndGet(t *testing.T) {
 
 	p := New(true, "ops@example.com")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{ISBN: "9783030500269"})
 	require.NoError(t, err)
@@ -82,6 +84,11 @@ func TestCrossrefSearchAndGet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Distributed Systems", got.Title)
 	assert.Equal(t, "2023", got.Published)
+
+	for _, bad := range []string{"", ".", "..", "../../members?x=1", "10.1000/../evil", "10.1000/a#b"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestCrossrefDisabledByDefault(t *testing.T) {

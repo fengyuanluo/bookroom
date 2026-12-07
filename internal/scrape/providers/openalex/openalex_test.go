@@ -57,6 +57,8 @@ func TestOpenAlexSearchGetAndAbstractReconstruction(t *testing.T) {
 
 	p := New(true, "secret-oa-key-123", "ops@example.com")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Designing Data-Intensive Applications"})
 	require.NoError(t, err)
@@ -78,6 +80,17 @@ func TestOpenAlexSearchGetAndAbstractReconstruction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Hello world", got.Description)
 	assert.Equal(t, "2017", got.Published)
+
+	// Search with ISBN must not forge c.ISBN when OpenAlex returns no ISBN.
+	byISBN, err := p.Search(context.Background(), scrape.Query{ISBN: "9781449373320"})
+	require.NoError(t, err)
+	require.Len(t, byISBN, 1)
+	assert.Empty(t, byISBN[0].ISBN)
+
+	for _, bad := range []string{"", ".", "..", "../../works", "W1?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestOpenAlexRateLimit429AndSecretRedaction(t *testing.T) {
@@ -89,6 +102,7 @@ func TestOpenAlexRateLimit429AndSecretRedaction(t *testing.T) {
 
 	p := New(true, "super-secret-oa-key", "")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
 
 	_, err := p.Search(context.Background(), scrape.Query{Title: "Test"})
 	var pe *scrape.PauseError

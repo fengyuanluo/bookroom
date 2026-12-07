@@ -84,6 +84,8 @@ func TestISBNdbSearchAndGet(t *testing.T) {
 
 	p := New(testKey)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	require.NoError(t, err)
@@ -106,6 +108,11 @@ func TestISBNdbSearchAndGet(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, titleCands, 1)
 	assert.Equal(t, "Translated by Ken Liu.", titleCands[0].Description)
+
+	for _, bad := range []string{"", ".", "..", "a/b", "id?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestISBNdbErrorClassificationAndRedaction(t *testing.T) {
@@ -120,6 +127,7 @@ func TestISBNdbErrorClassificationAndRedaction(t *testing.T) {
 
 			p := New(secretKey)
 			p.Base = srv.URL
+			p.c.SetHTTPClient(srv.Client())
 			_, err := p.Get(context.Background(), "9780765382030")
 			var ae *scrape.AuthError
 			require.True(t, errors.As(err, &ae))
@@ -138,6 +146,7 @@ func TestISBNdbErrorClassificationAndRedaction(t *testing.T) {
 
 		p := New(secretKey)
 		p.Base = srv.URL
+		p.c.SetHTTPClient(srv.Client())
 		_, err := p.Get(context.Background(), "9780765382030")
 		var pe *scrape.PauseError
 		require.True(t, errors.As(err, &pe))

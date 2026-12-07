@@ -24,6 +24,8 @@ func TestWikidataRegistryAndDescriptor(t *testing.T) {
 	require.NoError(t, err)
 	enabled, _ := p.Enabled()
 	assert.False(t, enabled)
+	assert.False(t, rp.Descriptor.Capabilities.ISBN)
+	assert.Empty(t, rp.Descriptor.SampleQuery.Author)
 }
 
 func TestWikidataSearchAndGet(t *testing.T) {
@@ -32,6 +34,7 @@ func TestWikidataSearchAndGet(t *testing.T) {
 		q := r.URL.Query()
 		switch q.Get("action") {
 		case "wbsearchentities":
+			assert.Equal(t, "The Three-Body Problem", q.Get("search"))
 			fmt.Fprint(w, `{
 				"search": [{"id": "Q607112", "label": "The Three-Body Problem", "description": "science fiction novel by Liu Cixin"}]
 			}`)
@@ -78,8 +81,10 @@ func TestWikidataSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Endpoint = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
-	cands, err := p.Search(context.Background(), scrape.Query{Title: "The Three-Body Problem"})
+	cands, err := p.Search(context.Background(), scrape.Query{Title: "The Three-Body Problem", Author: "Liu Cixin"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
 	c := cands[0]
@@ -99,4 +104,9 @@ func TestWikidataSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(context.Background(), "Q9999999")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	for _, bad := range []string{"", ".", "..", "Q1|Q2", "a/b"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

@@ -78,6 +78,7 @@ type Provider struct {
 
 // New constructs a Comic Vine provider with the given API key.
 func New(key string) *Provider {
+	key = strings.TrimSpace(key)
 	return &Provider{
 		Key:  key,
 		Base: defaultBase,
@@ -216,6 +217,7 @@ type cvEnvelope struct {
 }
 
 func (p *Provider) checkStatus(env cvEnvelope) error {
+	msg := scrape.RedactString(env.Error, p.Key)
 	switch env.StatusCode {
 	case 1:
 		return nil
@@ -223,7 +225,7 @@ func (p *Provider) checkStatus(env cvEnvelope) error {
 		return &scrape.AuthError{
 			Provider:   descriptor.ID,
 			StatusCode: http.StatusUnauthorized,
-			Message:    env.Error,
+			Message:    msg,
 		}
 	case 101:
 		return scrape.ErrNotFound
@@ -231,14 +233,14 @@ func (p *Provider) checkStatus(env cvEnvelope) error {
 		return &scrape.PauseError{
 			Provider:   descriptor.ID,
 			RetryAt:    time.Now().Add(time.Hour),
-			Reason:     env.Error,
+			Reason:     msg,
 			StatusCode: http.StatusTooManyRequests,
 		}
 	default:
 		return &scrape.UpstreamError{
 			Provider:   descriptor.ID,
 			StatusCode: http.StatusBadGateway,
-			Message:    env.Error,
+			Message:    msg,
 		}
 	}
 }
@@ -277,17 +279,18 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var endpoint string
 	switch {
 	case strings.HasPrefix(id, "4000-"):
-		endpoint = p.Base + "/issue/" + url.PathEscape(id) + "/"
+		endpoint = p.Base + "/issue/" + safeID + "/"
 	case strings.HasPrefix(id, "4050-"):
-		endpoint = p.Base + "/volume/" + url.PathEscape(id) + "/"
+		endpoint = p.Base + "/volume/" + safeID + "/"
 	default:
-		endpoint = p.Base + "/volume/4050-" + url.PathEscape(id) + "/"
+		endpoint = p.Base + "/volume/4050-" + safeID + "/"
 	}
 	params := url.Values{
 		"api_key": {p.Key},

@@ -4,9 +4,7 @@ package crossref
 import (
 	"context"
 	"fmt"
-	"html"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -16,8 +14,6 @@ import (
 )
 
 const defaultBase = "https://api.crossref.org"
-
-var jatsTagRe = regexp.MustCompile(`<[^>]+>`)
 
 var descriptor = scrape.Descriptor{
 	ID:               "crossref",
@@ -48,8 +44,7 @@ var descriptor = scrape.Descriptor{
 		},
 	},
 	SampleQuery: scrape.Query{
-		Title:  "Designing Data-Intensive Applications",
-		Author: "Martin Kleppmann",
+		Title: "Introduction to Algorithms",
 	},
 }
 
@@ -162,13 +157,14 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	id = strings.TrimSpace(id)
 	id = strings.TrimPrefix(id, "https://doi.org/")
 	id = strings.TrimPrefix(id, "http://doi.org/")
-	if id == "" {
+	safeDOI, err := scrape.SafeDOIPath(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
 		Message crWork `json:"message"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/works/"+escapeDOIPath(id), nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/works/"+safeDOI, nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	c := workToCandidate(res.Message, "")
@@ -176,14 +172,6 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	return c, nil
-}
-
-func escapeDOIPath(doi string) string {
-	parts := strings.Split(doi, "/")
-	for i, seg := range parts {
-		parts[i] = url.PathEscape(seg)
-	}
-	return strings.Join(parts, "/")
 }
 
 func workToCandidate(w crWork, preferredISBN string) scrape.Candidate {
@@ -210,9 +198,9 @@ func workToCandidate(w crWork, preferredISBN string) scrape.Candidate {
 	c.Publisher = strings.TrimSpace(w.Publisher)
 	c.Published = formatDateParts(w.PublishedPrint, w.Published, w.PublishedOnline, w.Issued)
 	c.Language = strings.TrimSpace(w.Language)
-	c.Description = cleanJATS(w.Abstract)
-	c.ISBN = pickISBN(w.ISBN, preferredISBN)
-	c.Tags = dedupeNonEmpty(w.Subject)
+	c.Description = library.StripHTML(w.Abstract)
+	c.ISBN = scrape.PickISBN(w.ISBN, preferredISBN)
+	c.Tags = scrape.DedupStrings(w.Subject)
 	return c
 }
 
@@ -246,47 +234,4 @@ func formatDateParts(candidates ...crDateParts) string {
 		}
 	}
 	return ""
-}
-
-func pickISBN(isbns []string, preferred string) string {
-	first := ""
-	for _, raw := range isbns {
-		n, ok := library.NormalizeISBN(raw)
-		if !ok {
-			continue
-		}
-		if preferred != "" && n == preferred {
-			return n
-		}
-		if first == "" {
-			first = n
-		}
-	}
-	return first
-}
-
-func cleanJATS(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	s := jatsTagRe.ReplaceAllString(raw, " ")
-	s = html.UnescapeString(s)
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func dedupeNonEmpty(in []string) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, s := range in {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
 }

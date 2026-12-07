@@ -58,6 +58,8 @@ func TestLubimyczytacSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Solaris"})
 	require.NoError(t, err)
@@ -81,6 +83,11 @@ func TestLubimyczytacSearchAndGet(t *testing.T) {
 	assert.Equal(t, 3.0, *got.SeriesIndex)
 	assert.Equal(t, []string{"fantasy", "science fiction"}, got.Tags)
 	assert.Equal(t, "Powieść science fiction o planecie pokrytej oceanem.", got.Description)
+
+	for _, bad := range []string{"", ".", "..", "../../internal?x=1#bar", "5216768/../../evil", "5216768/solaris?x=1", "5216768/"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestLubimyczytacOptInAndAntiBot(t *testing.T) {
@@ -96,6 +103,7 @@ func TestLubimyczytacOptInAndAntiBot(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
 	_, err := p.Search(context.Background(), scrape.Query{Title: "Solaris"})
 	var abe *scrape.AntiBotError
 	require.True(t, errors.As(err, &abe))

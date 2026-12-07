@@ -248,7 +248,6 @@ func (d *Provider) searchMobileISBN(ctx context.Context, isbn string) ([]scrape.
 			CoverURL:   cover,
 		}
 		c.Title = title
-		c.ISBN = isbn
 		c.WorkType = api.WorkTypePublished
 		out = append(out, c)
 	})
@@ -293,14 +292,20 @@ var (
 )
 
 func (d *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
-	if _, err := strconv.Atoi(id); err != nil {
+	id = strings.TrimSpace(id)
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	doc, err := d.getHTML(ctx, d.Base+"/subject/"+id+"/", http.Header{"Referer": {d.Base + "/"}})
+	n, err := strconv.Atoi(id)
+	if err != nil || n <= 0 || id != strconv.Itoa(n) {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	doc, err := d.getHTML(ctx, d.Base+"/subject/"+safeID+"/", http.Header{"Referer": {d.Base + "/"}})
 	if err != nil {
 		return scrape.Candidate{}, err
 	}
-	c := ParseDoc(doc, id, d.Base)
+	c := ParseDoc(doc, safeID, d.Base)
 	if c.Title == "" && doc.Find("form[action*='captcha'], input[name*='captcha'], img[src*='captcha']").Length() > 0 {
 		return scrape.Candidate{}, &scrape.AntiBotError{
 			Provider:   descriptor.ID,

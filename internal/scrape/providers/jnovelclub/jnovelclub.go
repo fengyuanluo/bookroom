@@ -250,12 +250,13 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	if strings.HasPrefix(id, "VOL-") {
 		var vol jncVolume
-		if err := p.c.GetJSON(ctx, p.Base+"/app/v2/volumes/"+url.PathEscape(id)+"?format=json", nil, &vol); err != nil {
+		if err := p.c.GetJSON(ctx, p.Base+"/app/v2/volumes/"+safeID+"?format=json", nil, &vol); err != nil {
 			return scrape.Candidate{}, err
 		}
 		if vol.ID == "" {
@@ -265,7 +266,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	}
 
 	var s jncSeries
-	if err := p.c.GetJSON(ctx, p.Base+"/app/v2/series/"+url.PathEscape(id)+"?format=json", nil, &s); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/app/v2/series/"+safeID+"?format=json", nil, &s); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if s.ID == "" {
@@ -277,7 +278,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	var vols struct {
 		Volumes []jncVolume `json:"volumes"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/app/v2/series/"+url.PathEscape(id)+"/volumes?format=json", nil, &vols); err == nil && len(vols.Volumes) > 0 {
+	if err := p.c.GetJSON(ctx, p.Base+"/app/v2/series/"+safeID+"/volumes?format=json", nil, &vols); err == nil && len(vols.Volumes) > 0 {
 		first := vols.Volumes[0]
 		if authors := extractAuthors(first.Creators); len(authors) > 0 {
 			cand.Authors = authors

@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"bookroom/internal/api"
-	"bookroom/internal/library"
 	"bookroom/internal/scrape"
 )
 
@@ -138,10 +138,11 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	id = strings.TrimSpace(id)
 	id = strings.TrimPrefix(id, "https://libris.kb.se/bib/")
 	id = strings.TrimPrefix(id, "http://libris.kb.se/bib/")
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	cands, err := p.queryXSearch(ctx, "ONR:"+id, 1, "")
+	cands, err := p.queryXSearch(ctx, "ONR:"+safeID, 1, "")
 	if err != nil {
 		return scrape.Candidate{}, err
 	}
@@ -152,10 +153,13 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 }
 
 func (p *Provider) queryXSearch(ctx context.Context, queryStr string, n int, preferredISBN string) ([]scrape.Candidate, error) {
+	if n <= 0 {
+		n = 10
+	}
 	params := url.Values{
 		"query":  {queryStr},
 		"format": {"json"},
-		"n":      {strconvItoa(n)},
+		"n":      {strconv.Itoa(n)},
 	}
 	var res struct {
 		XSearch struct {
@@ -192,11 +196,11 @@ func itemToCandidate(item librisItem, preferredISBN string) scrape.Candidate {
 		c.Publisher = item.Publisher[0]
 	}
 	c.Published = pickDate(item.Date)
-	c.ISBN = pickISBN(item.ISBN, preferredISBN)
+	c.ISBN = scrape.PickISBN(item.ISBN, preferredISBN)
 	if len(item.Language) > 0 {
-		c.Language = mapLang(item.Language[0])
+		c.Language = scrape.NormalizeLang(item.Language[0])
 	}
-	c.Tags = dedupe(item.Subject)
+	c.Tags = scrape.DedupStrings(item.Subject)
 	return c
 }
 
@@ -210,60 +214,4 @@ func pickDate(dates []string) string {
 		return dates[0]
 	}
 	return ""
-}
-
-func pickISBN(raw []string, preferred string) string {
-	first := ""
-	for _, s := range raw {
-		n, ok := library.NormalizeISBN(s)
-		if !ok {
-			continue
-		}
-		if preferred != "" && n == preferred {
-			return n
-		}
-		if first == "" {
-			first = n
-		}
-	}
-	return first
-}
-
-func dedupe(in []string) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, s := range in {
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
-}
-
-func mapLang(code string) string {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "swe", "sv":
-		return "sv"
-	case "eng", "en":
-		return "en"
-	case "ger", "deu", "de":
-		return "de"
-	case "fre", "fra", "fr":
-		return "fr"
-	default:
-		return strings.ToLower(strings.TrimSpace(code))
-	}
-}
-
-func strconvItoa(n int) string {
-	if n <= 0 {
-		return "10"
-	}
-	const digits = "0123456789"
-	if n < 10 {
-		return digits[n : n+1]
-	}
-	return "10"
 }

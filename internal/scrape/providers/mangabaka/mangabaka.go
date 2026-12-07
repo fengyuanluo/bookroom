@@ -185,13 +185,14 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
 		Data *mbSeries `json:"data"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/v1/series/"+url.PathEscape(id), nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/v1/series/"+safeID, nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if res.Data == nil || res.Data.ID == 0 {

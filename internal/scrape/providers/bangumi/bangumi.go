@@ -37,7 +37,7 @@ var descriptor = scrape.Descriptor{
 	AuthEnvVars:      []string{"BOOKROOM_BANGUMI_TOKEN"},
 	RiskLevel:        scrape.RiskOfficial,
 	Capabilities: scrape.ProviderCapabilities{
-		ISBN:        true,
+		ISBN:        false,
 		TitleAuthor: true,
 		Cover:       true,
 		Series:      true,
@@ -45,15 +45,6 @@ var descriptor = scrape.Descriptor{
 	SourceProject: "Komf",
 	DocsURL:       "https://bangumi.github.io/api/",
 	SettingsSchema: []scrape.SettingField{
-		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "Bangumi API base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_BANGUMI_URL",
-			DefaultValue: defaultBase,
-		},
 		{
 			Key:         "token",
 			Label:       "Bangumi Access Token",
@@ -64,14 +55,17 @@ var descriptor = scrape.Descriptor{
 		},
 	},
 	SampleQuery: scrape.Query{
-		Title: "狼与香辛料",
+		Title: "三体",
 	},
 }
 
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_BANGUMI_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_BANGUMI_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_BANGUMI_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}
@@ -97,11 +91,12 @@ func New(enabled bool, base, token string) *Provider {
 	if base == "" {
 		base = defaultBase
 	}
+	token = strings.TrimSpace(token)
 	c := scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, userAgent, token)
 	return &Provider{
 		On:    enabled,
 		Base:  strings.TrimRight(base, "/"),
-		Token: strings.TrimSpace(token),
+		Token: token,
 		c:     c,
 	}
 }
@@ -194,11 +189,16 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if n, err := strconv.ParseInt(id, 10, 64); err != nil || n <= 0 {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 || id != strconv.FormatInt(n, 10) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var s subject
-	if err := p.c.GetJSON(ctx, p.Base+"/v0/subjects/"+id, p.headers(), &s); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/v0/subjects/"+safeID, p.headers(), &s); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if s.ID == 0 && s.Name == "" && s.NameCN == "" {
@@ -243,17 +243,13 @@ func (s *subject) candidate() scrape.Candidate {
 		c.Language = "ja"
 	}
 
-	seenTags := map[string]bool{}
+	rawTags := make([]string, 0, len(s.Tags))
 	for _, t := range s.Tags {
-		name := strings.TrimSpace(t.Name)
-		if name == "" || seenTags[name] {
-			continue
-		}
-		seenTags[name] = true
-		c.Tags = append(c.Tags, name)
-		if len(c.Tags) >= 15 {
-			break
-		}
+		rawTags = append(rawTags, t.Name)
+	}
+	c.Tags = scrape.DedupStrings(rawTags)
+	if len(c.Tags) > 15 {
+		c.Tags = c.Tags[:15]
 	}
 
 	parseInfobox(&c, s.Infobox)

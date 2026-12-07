@@ -53,14 +53,8 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
 | `SCRAPE_AUTO` | `true` | 入库后自动补缺元数据 |
 | `SCRAPE_INTERVAL` | `2s` | 两个刮削任务之间的间隔 |
-| `GOOGLE_BOOKS_KEY` | 空 | Google Books API key；不配置则不启用（无 key 的日配额为 0） |
-| `HARDCOVER_TOKEN` | 空 | Hardcover 个人令牌 |
-| `OPENLIBRARY_ENABLED` | `true` | Open Library 开关 |
-| `OPENLIBRARY_CONTACT` | 空 | 联系邮箱；填写后放进 User-Agent，限速从 1 次/秒提高到 3 次/秒 |
-| `DOUBAN_ENABLED` | `false` | 豆瓣（抓取网页，违反其条款，风险自负） |
-| `XIAOSHUOHUB_ENABLED` | `true` | 小说汇开关 |
-| `XIAOSHUOHUB_URL` | `https://api.xiaoshuohub.com` | 小说汇开发者 API 地址（[开发者文档](https://www.xiaoshuohub.com/developers/)） |
-| `XIAOSHUOHUB_APP_KEY` / `XIAOSHUOHUB_APP_SECRET` | 空 | 应用凭据（在 `https://api.xiaoshuohub.com/apps/developer/` 创建）；不填则匿名调用（200 次/天/IP），填写后 1000 次/滚动 24 小时 |
+
+其余 28 个元数据源各自支持独立的 `BOOKROOM_*` 环境变量（见下文 [元数据源矩阵](#元数据源28-个)）。密钥型变量（`*_KEY` / `*_TOKEN` / `*_APP_SECRET`）**仅从环境变量读取**，不会写入 SQLite 或在 API 中回显。
 
 ## 数据目录
 
@@ -98,11 +92,47 @@ server {
 }
 ```
 
-## 元数据源
+## 元数据源（28 个）
 
-- 自动补缺只在精确匹配时写入：出版书按 ISBN（文件里有、或手动填写），网文（无 ISBN）按书名 + 作者在小说汇上完全一致。其余情况用 `POST /api/v1/books/{hash}/metadata/search` 查看候选、`…/apply` 手动应用。
-- 某个源返回 429 或配额将尽时，它会被暂停到配额窗口滚动之后；连不上时暂停 10 分钟（`GET /api/v1/metadata/providers` 的 `pausedUntil`）。依赖它的任务改期等待，不计入重试次数，也不会被判为"无匹配"；暂停状态重启后仍然有效。
-- 失败的任务指数退避重试，5 次后标记失败；`POST /api/v1/books/{hash}/metadata/refresh` 可重新排队。
+- **自动补缺规则**：后台 `autoFill` 按当前生效优先级顺序遍历已启用且支持目标 `workType` 的源，只在精确匹配时写入空且未锁定的字段：非网文作品（`published` / `comic` / `document`）按 ISBN 精确匹配，网文（无 ISBN）按书名 + 作者在支持 `webnovel` 的源上精确匹配，核心缺口（简介、出版社、语言、作者、封面）补齐后提前结束。其余情况用 `POST /api/v1/books/{hash}/metadata/search` 查看候选、`…/apply` 手动应用。
+- **冷却与重试**：某个源返回 429 或配额将尽时，它会被暂停到配额窗口滚动之后；连不上时暂停 10 分钟（`GET /api/v1/metadata/providers` 的 `pausedUntil`），脱敏错误记录在 `lastError`。依赖它的任务改期等待，不计入重试次数；管理员可通过 `DELETE /api/v1/metadata/providers/{providerId}/pause` 立即解除冷却。失败任务指数退避重试，5 次后标记失败；`POST /api/v1/books/{hash}/metadata/refresh` 可重新排队。
+- **运行时调优与诊断**：管理员可通过 `PATCH /api/v1/metadata/providers/{providerId}` 修改 `enabled`、`priority`（`1..10000`）、`rateLimit`（`(0, 50]`）和非密钥 `settings`（单值长度 `<= 512`；`applebooks.country` 限两位小写字母，`wikisource.language` 限合法语言子域标签；所有 `BOOKROOM_*_URL` 上游地址仅支持环境变量设置，不开放运行时 `baseUrl` 修改；传 `null` 清除 SQLite 覆写恢复默认；向 `settings` 写密钥返 `400`，未配必填凭据强开返 `409`），通过 `PUT /api/v1/metadata/providers/order` 按 `10, 20, ...` 批量重排优先级，并通过 `POST /api/v1/metadata/providers/{providerId}/test` 构造一次性独立实例做隔离探活与结构化诊断（不写入书库，也不污染线上实例的冷却状态或 `pausedUntil`）。
+- **ISBN 能力边界**：`ranobedb`、`bangumi`、`wikidata` 与 `litres` 的上游搜索接口不索引 ISBN（`capabilities.isbn` 为 `false`），仅用于手动按书名/作者检索，不参与出版物 ISBN 自动精确匹配；对未声明 ISBN 能力的源，手动搜索时也不会因候选未返回 ISBN 被扣分。
+
+### 全量元数据源配置表
+
+下表按默认优先级（`DefaultPriority`，越小越优先）升序排列；`默认开关` 为未配置任何运行期覆写时的初始状态（注：`googlebooks`、`hardcover`、`isbndb`、`comicvine` 与 `weread` 需先设置必填密钥环境变量才会实际激活）。
+
+| ID | 默认优先级 | 默认开关 | 限速 (req/s) | 作品类型 (`workTypes`) | 风险等级 | 开关 / 非密钥设置环境变量（括号内为 `settings` 键） | 凭据 / 密钥环境变量（只读注入） |
+|---|---|---|---|---|---|---|---|
+| `googlebooks` | `10` | `true`（需 Key） | `1` | `published` | `official` | — | `BOOKROOM_GOOGLE_BOOKS_KEY`（必填） |
+| `openlibrary` | `20` | `true` | `1` | `published` | `official` | `BOOKROOM_OPENLIBRARY_ENABLED`；`BOOKROOM_OPENLIBRARY_CONTACT`（`contact`，填邮箱升至 3 req/s） | — |
+| `applebooks` | `30` | `true` | `2` | `published` | `official` | `BOOKROOM_APPLEBOOKS_ENABLED`；`BOOKROOM_APPLEBOOKS_COUNTRY`（`country`，默认 `us`） | — |
+| `ibdb` | `40` | `true` | `2` | `published` | `community` | `BOOKROOM_IBDB_ENABLED` | — |
+| `hardcover` | `50` | `true`（需 Token） | `1` | `published` | `official` | — | `BOOKROOM_HARDCOVER_TOKEN`（必填） |
+| `isbndb` | `60` | `true`（需 Key） | `1` | `published` | `official` | — | `BOOKROOM_ISBNDB_KEY`（必填） |
+| `xiaoshuohub` | `100` | `true` | `2` | `webnovel` | `official` | `BOOKROOM_XIAOSHUOHUB_ENABLED`；`BOOKROOM_XIAOSHUOHUB_URL`（仅环境变量，默认 `https://api.xiaoshuohub.com`） | `BOOKROOM_XIAOSHUOHUB_APP_KEY`、`BOOKROOM_XIAOSHUOHUB_APP_SECRET`（可选） |
+| `weread` | `110` | `true`（需 Token） | `1` | `published`, `webnovel` | `official` | `BOOKROOM_WEREAD_ENABLED`；`BOOKROOM_WEREAD_URL`（仅环境变量，默认 `https://i.weread.qq.com`） | `BOOKROOM_WEREAD_TOKEN`（必填） |
+| `bangumi` | `120` | `true` | `2` | `published`, `comic` | `official` | `BOOKROOM_BANGUMI_ENABLED`；`BOOKROOM_BANGUMI_URL`（仅环境变量，默认 `https://api.bgm.tv`；无 ISBN 搜索能力） | `BOOKROOM_BANGUMI_TOKEN`（可选） |
+| `ranobedb` | `130` | `true` | `2` | `published` | `official` | `BOOKROOM_RANOBEDB_ENABLED`；`BOOKROOM_RANOBEDB_URL`（仅环境变量，默认 `https://ranobedb.org`；无 ISBN 搜索能力） | — |
+| `mangabaka` | `140` | `true` | `2` | `comic`, `published` | `official` | `BOOKROOM_MANGABAKA_ENABLED` | — |
+| `anilist` | `150` | `true` | `1.5` | `comic`, `published` | `official` | `BOOKROOM_ANILIST_ENABLED` | — |
+| `openbd` | `210` | `true` | `5` | `published` | `official` | `BOOKROOM_OPENBD_ENABLED`；`BOOKROOM_OPENBD_URL`（仅环境变量，默认 `https://api.openbd.jp`） | — |
+| `ndl` | `220` | `false` | `1` | `published`, `document` | `official` | `BOOKROOM_NDL_ENABLED`；`BOOKROOM_NDL_URL`（仅环境变量，默认 `https://ndlsearch.ndl.go.jp`） | — |
+| `mangadex` | `230` | `false` | `2` | `comic` | `official` | `BOOKROOM_MANGADEX_ENABLED` | — |
+| `mangaupdates` | `240` | `false` | `1.5` | `comic`, `published` | `official` | `BOOKROOM_MANGAUPDATES_ENABLED` | — |
+| `jnovelclub` | `250` | `false` | `2` | `published`, `comic` | `official` | `BOOKROOM_JNOVELCLUB_ENABLED` | — |
+| `comicvine` | `260` | `true`（需 Key） | `0.5` | `comic` | `official` | — | `BOOKROOM_COMICVINE_KEY`（必填） |
+| `crossref` | `270` | `false` | `3` | `published`, `document` | `official` | `BOOKROOM_CROSSREF_ENABLED`；`BOOKROOM_CROSSREF_CONTACT`（`contact`） | — |
+| `openalex` | `280` | `false` | `2` | `published`, `document` | `official` | `BOOKROOM_OPENALEX_ENABLED`；`BOOKROOM_OPENALEX_CONTACT`（`contact`） | `BOOKROOM_OPENALEX_API_KEY`（可选） |
+| `dnb` | `290` | `false` | `2` | `published` | `official` | `BOOKROOM_DNB_ENABLED` | — |
+| `libris` | `300` | `false` | `2` | `published` | `official` | `BOOKROOM_LIBRIS_ENABLED` | — |
+| `wikidata` | `310` | `false` | `2` | `published`, `document` | `community` | `BOOKROOM_WIKIDATA_ENABLED`（无 ISBN 搜索能力） | — |
+| `wikisource` | `320` | `false` | `2` | `published`, `document` | `community` | `BOOKROOM_WIKISOURCE_ENABLED`；`BOOKROOM_WIKISOURCE_LANGUAGE`（`language`，默认 `zh`） | — |
+| `fantlab` | `330` | `false` | `2` | `published` | `community` | `BOOKROOM_FANTLAB_ENABLED` | — |
+| `litres` | `340` | `false` | `2` | `published` | `official` | `BOOKROOM_LITRES_ENABLED`（无 ISBN 搜索能力） | — |
+| `douban` | `900` | `false` | `0.33`（`1/3`） | `published` | `scraping` | `BOOKROOM_DOUBAN_ENABLED`（网页抓取，违反条款风险自负） | — |
+| `lubimyczytac` | `910` | `false` | `1` | `published` | `scraping` | `BOOKROOM_LUBIMYCZYTAC_ENABLED`（网页抓取，结构易变风险自负） | — |
 
 ## 观测
 

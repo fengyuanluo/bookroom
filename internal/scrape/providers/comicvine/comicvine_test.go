@@ -54,6 +54,8 @@ func TestComicVineSearchGetAndErrorCodes(t *testing.T) {
 
 	p := New("test-key")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Batman"})
 	require.NoError(t, err)
@@ -71,13 +73,24 @@ func TestComicVineSearchGetAndErrorCodes(t *testing.T) {
 
 	pBad := New("bad-key")
 	pBad.Base = srv.URL
+	pBad.c.SetHTTPClient(srv.Client())
 	_, err = pBad.Search(context.Background(), scrape.Query{Title: "Batman"})
 	var ae *scrape.AuthError
 	require.ErrorAs(t, err, &ae)
 
 	pRate := New("rate-limited")
 	pRate.Base = srv.URL
+	pRate.c.SetHTTPClient(srv.Client())
 	_, err = pRate.Search(context.Background(), scrape.Query{Title: "Batman"})
 	var pe *scrape.PauseError
 	require.True(t, errors.As(err, &pe))
+
+	for _, bad := range []string{"", ".", "..", "4000-../1", "796?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
+
+	err = p.checkStatus(cvEnvelope{StatusCode: 100, Error: "leaked test-key"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "test-key")
 }

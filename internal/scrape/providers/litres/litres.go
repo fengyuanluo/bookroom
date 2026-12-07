@@ -4,9 +4,7 @@ package litres
 import (
 	"context"
 	"encoding/json"
-	"html"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -19,8 +17,6 @@ const (
 	defaultBase    = "https://api.litres.ru"
 	defaultWebBase = "https://www.litres.ru"
 )
-
-var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
 
 var descriptor = scrape.Descriptor{
 	ID:               "litres",
@@ -35,7 +31,7 @@ var descriptor = scrape.Descriptor{
 	RequiresAuth:     false,
 	RiskLevel:        scrape.RiskOfficial,
 	Capabilities: scrape.ProviderCapabilities{
-		ISBN:        true,
+		ISBN:        false,
 		TitleAuthor: true,
 		Cover:       true,
 		Series:      true,
@@ -116,8 +112,9 @@ type litresArt struct {
 		Name string `json:"name"`
 	} `json:"tags"`
 	Series []struct {
-		Name   string   `json:"name"`
-		Number *float64 `json:"number"`
+		Name     string   `json:"name"`
+		ArtOrder *float64 `json:"art_order"`
+		Number   *float64 `json:"number"`
 	} `json:"series"`
 }
 
@@ -157,7 +154,12 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if _, err := strconv.Atoi(id); err != nil {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	n, err := strconv.Atoi(id)
+	if err != nil || n <= 0 || id != strconv.Itoa(n) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
@@ -165,7 +167,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 			Data litresArt `json:"data"`
 		} `json:"payload"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/foundation/api/arts/"+id, nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/foundation/api/arts/"+safeID, nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if res.Payload.Data.ID <= 0 && res.Payload.Data.Title == "" {
@@ -189,7 +191,7 @@ func (p *Provider) artToCandidate(a litresArt) scrape.Candidate {
 	c.WorkType = api.WorkTypePublished
 	c.Language = strings.TrimSpace(a.LanguageCode)
 	c.Publisher = parsePublisher(a.Publisher)
-	c.Description = cleanHTML(a.HTMLAnnotation)
+	c.Description = library.StripHTML(a.HTMLAnnotation)
 	if n, ok := library.NormalizeISBN(a.ISBN); ok {
 		c.ISBN = n
 	}
@@ -204,15 +206,20 @@ func (p *Provider) artToCandidate(a litresArt) scrape.Candidate {
 	}
 	if len(a.Series) > 0 && strings.TrimSpace(a.Series[0].Name) != "" {
 		c.Series = strings.TrimSpace(a.Series[0].Name)
-		c.SeriesIndex = a.Series[0].Number
+		if a.Series[0].ArtOrder != nil {
+			c.SeriesIndex = a.Series[0].ArtOrder
+		} else {
+			c.SeriesIndex = a.Series[0].Number
+		}
 	}
-	seen := map[string]struct{}{}
+	rawTags := make([]string, 0, len(a.Genres)+len(a.Tags))
 	for _, g := range a.Genres {
-		addTag(&c.Tags, seen, g.Name)
+		rawTags = append(rawTags, g.Name)
 	}
 	for _, t := range a.Tags {
-		addTag(&c.Tags, seen, t.Name)
+		rawTags = append(rawTags, t.Name)
 	}
+	c.Tags = scrape.DedupStrings(rawTags)
 	return c
 }
 
@@ -263,25 +270,4 @@ func firstDate(candidates ...string) string {
 		return d
 	}
 	return ""
-}
-
-func cleanHTML(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	s := htmlTagRe.ReplaceAllString(raw, " ")
-	s = html.UnescapeString(s)
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func addTag(tags *[]string, seen map[string]struct{}, raw string) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return
-	}
-	if _, ok := seen[s]; ok {
-		return
-	}
-	seen[s] = struct{}{}
-	*tags = append(*tags, s)
 }

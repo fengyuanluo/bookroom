@@ -119,7 +119,9 @@ func TestWebnovelTXTAutoFill(t *testing.T) {
 		}
 	}))
 	defer works.Close()
-	e := newEnv(t, envOptions{providers: []scrape.Provider{xiaoshuohub.New(true, works.URL, "", "")}})
+	xsh := xiaoshuohub.New(true, works.URL, "", "")
+	xsh.SetHTTPClient(works.Client())
+	e := newEnv(t, envOptions{providers: []scrape.Provider{xsh}})
 	p := testutil.WriteFile(t, t.TempDir(), "《凡人修仙传》作者：忘语.txt", []byte("第一章 山边小村\n\n二愣子睁大着双眼。\n"))
 	var b book
 	e.expect(e.upload(e.admin, p), 201, &b)
@@ -254,8 +256,11 @@ func TestListPaging(t *testing.T) {
 func TestUnreachableSourcePausesInsteadOfGivingUp(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	deadURL := dead.URL
+	deadClient := dead.Client()
 	dead.Close() // connection refused from now on
-	e := newEnv(t, envOptions{providers: []scrape.Provider{xiaoshuohub.New(true, deadURL, "", "")}})
+	xsh := xiaoshuohub.New(true, deadURL, "", "")
+	xsh.SetHTTPClient(deadClient)
+	e := newEnv(t, envOptions{providers: []scrape.Provider{xsh}})
 	var b1, b2 book
 	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《甲》作者：某.txt", []byte("一"))), 201, &b1)
 

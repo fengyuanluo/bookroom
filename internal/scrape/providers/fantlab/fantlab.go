@@ -165,7 +165,12 @@ type flGenre struct {
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
 	id = strings.TrimPrefix(id, "work")
-	if _, err := strconv.Atoi(id); err != nil {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	n, err := strconv.Atoi(id)
+	if err != nil || n <= 0 || id != strconv.Itoa(n) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
@@ -194,7 +199,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 			} `json:"list"`
 		} `json:"editions_blocks"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/work/"+id+"/extended", nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/work/"+safeID+"/extended", nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	title := strings.TrimSpace(res.WorkName)

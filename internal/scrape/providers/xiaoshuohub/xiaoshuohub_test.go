@@ -56,6 +56,7 @@ func TestXiaoshuohubTokenSearchTagsAndQuota(t *testing.T) {
 	srv := xshServer(t, &remaining, &calls)
 	defer srv.Close()
 	x := New(true, srv.URL, "app", "secret")
+	x.c.SetHTTPClient(srv.Client())
 	x.c.SetRateLimit(50)
 	ctx := context.Background()
 	cands, err := x.Search(ctx, scrape.Query{Title: "凡人修仙传", Author: "忘语"})
@@ -101,6 +102,11 @@ func TestXiaoshuohubTokenSearchTagsAndQuota(t *testing.T) {
 
 	_, err = x.Get(ctx, "abc")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	for _, bad := range []string{"", ".", "..", "../549460", "+549460"} {
+		_, err = x.Get(ctx, bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestXiaoshuohubRejectsEmptyToken(t *testing.T) {
@@ -115,10 +121,40 @@ func TestXiaoshuohubRejectsEmptyToken(t *testing.T) {
 	}))
 	defer srv.Close()
 	x := New(true, srv.URL, "app", "secret")
+	x.c.SetHTTPClient(srv.Client())
 	_, err := x.Search(context.Background(), scrape.Query{Title: "T"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty access_token")
 	assert.Empty(t, x.token)
 	assert.True(t, x.expires.IsZero())
 	assert.Equal(t, int32(1), tokenCalls.Load())
+}
+
+func TestXiaoshuohubNoBaseURLAndTokenRedaction(t *testing.T) {
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("xiaoshuohub")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/authorization/token" {
+			fmt.Fprint(w, `{"access_token":"runtime-secret-tok","expires_in":3600}`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "upstream failed for token runtime-secret-tok")
+	}))
+	defer srv.Close()
+
+	x := New(true, srv.URL, "app", "secret")
+	x.c.SetHTTPClient(srv.Client())
+	_, err = x.Search(context.Background(), scrape.Query{Title: "T"})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "runtime-secret-tok")
 }

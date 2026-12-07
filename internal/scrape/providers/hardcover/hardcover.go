@@ -81,6 +81,7 @@ type Provider struct {
 
 // New constructs a Hardcover provider with the given personal access token.
 func New(token string) *Provider {
+	token = strings.TrimSpace(token)
 	return &Provider{
 		Token:    token,
 		Endpoint: defaultEndpoint,
@@ -207,20 +208,6 @@ type hcBook struct {
 	Editions      []hcEdition     `json:"editions"`
 }
 
-var iso6392To1 = map[string]string{
-	"chi": "zh", "zho": "zh",
-	"eng": "en",
-	"jpn": "ja",
-	"deu": "de", "ger": "de",
-	"fre": "fr", "fra": "fr",
-	"rus": "ru",
-	"pol": "pl",
-	"spa": "es",
-	"ita": "it",
-	"por": "pt",
-	"kor": "ko",
-}
-
 func mergeTitleSubtitle(title, subtitle string) string {
 	t := strings.TrimSpace(title)
 	s := strings.TrimSpace(subtitle)
@@ -240,28 +227,10 @@ func extractLanguage(l *hcLang) string {
 	if l == nil {
 		return ""
 	}
-	if c2 := strings.ToLower(strings.TrimSpace(l.Code2)); c2 != "" {
-		return c2
-	}
-	if c3 := strings.ToLower(strings.TrimSpace(l.Code3)); c3 != "" {
-		if m, ok := iso6392To1[c3]; ok {
-			return m
+	for _, raw := range []string{l.Code2, l.Code3, l.Language} {
+		if norm := scrape.NormalizeLang(raw); norm != "" {
+			return norm
 		}
-		return c3
-	}
-	switch strings.ToLower(strings.TrimSpace(l.Language)) {
-	case "english":
-		return "en"
-	case "chinese":
-		return "zh"
-	case "japanese":
-		return "ja"
-	case "german":
-		return "de"
-	case "french":
-		return "fr"
-	case "spanish":
-		return "es"
 	}
 	return ""
 }
@@ -622,9 +591,13 @@ func (h *Provider) getBookByID(ctx context.Context, id int, whereClause string, 
 }
 
 func (h *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
+	id = strings.TrimSpace(id)
 	bookIDStr, isbn, hasISBN := strings.Cut(id, ":")
+	if _, err := scrape.SafePathSegment(bookIDStr); err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
 	n, err := strconv.Atoi(bookIDStr)
-	if err != nil {
+	if err != nil || n <= 0 || bookIDStr != strconv.Itoa(n) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var book *hcBook

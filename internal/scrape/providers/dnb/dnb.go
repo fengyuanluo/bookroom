@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"bookroom/internal/api"
-	"bookroom/internal/library"
 	"bookroom/internal/scrape"
 )
 
@@ -131,10 +130,11 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	id = strings.TrimSpace(id)
 	id = strings.TrimPrefix(id, "https://d-nb.info/")
 	id = strings.TrimPrefix(id, "http://d-nb.info/")
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	cands, err := p.querySRU(ctx, "idn="+id, 1, "")
+	cands, err := p.querySRU(ctx, "idn="+safeID, 1, "")
 	if err != nil {
 		return scrape.Candidate{}, err
 	}
@@ -185,7 +185,9 @@ func buildSRUQuery(q scrape.Query) string {
 }
 
 func escapeSRU(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(s), `"`, `\"`)
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `"`, `\"`)
 }
 
 func (p *Provider) marcToCandidate(rec marcRecord, preferredISBN string) scrape.Candidate {
@@ -207,9 +209,7 @@ func (p *Provider) marcToCandidate(rec marcRecord, preferredISBN string) scrape.
 
 	var isbns []string
 	var authors []string
-	authorSeen := map[string]struct{}{}
 	var tags []string
-	tagSeen := map[string]struct{}{}
 
 	for _, df := range rec.DataFields {
 		subs := map[string][]string{}
@@ -224,12 +224,10 @@ func (p *Provider) marcToCandidate(rec marcRecord, preferredISBN string) scrape.
 			isbns = append(isbns, subs["a"]...)
 		case "041":
 			if c.Language == "" && len(subs["a"]) > 0 {
-				c.Language = mapLang(subs["a"][0])
+				c.Language = scrape.NormalizeLang(subs["a"][0])
 			}
 		case "100", "700":
-			for _, a := range subs["a"] {
-				addUnique(&authors, authorSeen, a)
-			}
+			authors = append(authors, subs["a"]...)
 		case "245":
 			if c.Title == "" && len(subs["a"]) > 0 {
 				c.Title = subs["a"][0]
@@ -260,15 +258,13 @@ func (p *Provider) marcToCandidate(rec marcRecord, preferredISBN string) scrape.
 				}
 			}
 		case "650", "655":
-			for _, t := range subs["a"] {
-				addUnique(&tags, tagSeen, t)
-			}
+			tags = append(tags, subs["a"]...)
 		}
 	}
 
-	c.Authors = authors
-	c.Tags = tags
-	c.ISBN = pickISBN(isbns, preferredISBN)
+	c.Authors = scrape.DedupStrings(authors)
+	c.Tags = scrape.DedupStrings(tags)
+	c.ISBN = scrape.PickISBN(isbns, preferredISBN)
 	if c.ISBN != "" && p.CoverBase != "" {
 		c.CoverURL = p.CoverBase + "/opac/mvb/cover?isbn=" + url.QueryEscape(c.ISBN)
 	}
@@ -279,34 +275,6 @@ func cleanMARC(s string) string {
 	s = strings.ReplaceAll(s, "\u0098", "")
 	s = strings.ReplaceAll(s, "\u009c", "")
 	return strings.TrimSpace(s)
-}
-
-func addUnique(dst *[]string, seen map[string]struct{}, v string) {
-	if v == "" {
-		return
-	}
-	if _, ok := seen[v]; ok {
-		return
-	}
-	seen[v] = struct{}{}
-	*dst = append(*dst, v)
-}
-
-func pickISBN(raw []string, preferred string) string {
-	first := ""
-	for _, s := range raw {
-		n, ok := library.NormalizeISBN(s)
-		if !ok {
-			continue
-		}
-		if preferred != "" && n == preferred {
-			return n
-		}
-		if first == "" {
-			first = n
-		}
-	}
-	return first
 }
 
 func extractYear(s string) string {
@@ -336,23 +304,4 @@ func parseSeriesIndex(s string) *float64 {
 		return nil
 	}
 	return &v
-}
-
-func mapLang(code string) string {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "ger", "deu", "de":
-		return "de"
-	case "eng", "en":
-		return "en"
-	case "fre", "fra", "fr":
-		return "fr"
-	case "spa", "es":
-		return "es"
-	case "ita", "it":
-		return "it"
-	case "rus", "ru":
-		return "ru"
-	default:
-		return strings.ToLower(strings.TrimSpace(code))
-	}
 }

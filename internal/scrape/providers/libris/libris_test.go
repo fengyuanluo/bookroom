@@ -15,8 +15,10 @@ import (
 
 func TestLibrisSearchAndGetMixedTypes(t *testing.T) {
 	var queries []string
+	var counts []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries = append(queries, r.URL.Query().Get("query"))
+		counts = append(counts, r.URL.Query().Get("n"))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{
 			"xsearch": {
@@ -51,6 +53,8 @@ func TestLibrisSearchAndGetMixedTypes(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{ISBN: "9789129657326"})
 	require.NoError(t, err)
@@ -73,7 +77,17 @@ func TestLibrisSearchAndGetMixedTypes(t *testing.T) {
 	got, err := p.Get(context.Background(), "http://libris.kb.se/bib/123456")
 	require.NoError(t, err)
 	assert.Equal(t, "ONR:123456", queries[1])
+	assert.Equal(t, []string{"10", "1"}, counts)
 	assert.Equal(t, "Pippi Långstrump", got.Title)
+
+	_, err = p.queryXSearch(context.Background(), "test", 25, "")
+	require.NoError(t, err)
+	assert.Equal(t, "25", counts[2])
+
+	for _, bad := range []string{"", ".", "..", "123/../../x"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }
 
 func TestLibrisDisabledByDefault(t *testing.T) {

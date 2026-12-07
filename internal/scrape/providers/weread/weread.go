@@ -43,15 +43,6 @@ var descriptor = scrape.Descriptor{
 	DocsURL:       "https://weread.qq.com",
 	SettingsSchema: []scrape.SettingField{
 		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "WeRead Agent gateway base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_WEREAD_URL",
-			DefaultValue: defaultBase,
-		},
-		{
 			Key:         "token",
 			Label:       "WeRead Agent Token",
 			Type:        "string",
@@ -69,7 +60,10 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_WEREAD_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_WEREAD_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_WEREAD_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}
@@ -95,11 +89,12 @@ func New(enabled bool, base, token string) *Provider {
 	if base == "" {
 		base = defaultBase
 	}
+	token = strings.TrimSpace(token)
 	c := scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, "", token)
 	return &Provider{
 		On:    enabled,
 		Base:  strings.TrimRight(base, "/"),
-		Token: strings.TrimSpace(token),
+		Token: token,
 		c:     c,
 	}
 }

@@ -243,7 +243,8 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	params := url.Values{
@@ -252,7 +253,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	var res struct {
 		Data *mdManga `json:"data"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/manga/"+url.PathEscape(id)+"?"+params.Encode(), nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/manga/"+safeID+"?"+params.Encode(), nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if res.Data == nil || res.Data.ID == "" {

@@ -3,7 +3,6 @@ package mangaupdates
 
 import (
 	"context"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -209,11 +208,12 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var s muSeries
-	if err := p.c.GetJSON(ctx, p.Base+"/v1/series/"+url.PathEscape(id), nil, &s); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/v1/series/"+safeID, nil, &s); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if s.SeriesID == 0 {

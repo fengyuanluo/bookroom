@@ -2782,6 +2782,7 @@ components:
           items: {$ref: '#/components/schemas/MetadataProvider'}
     ReorderMetadataProvidersRequest:
       type: object
+      additionalProperties: false
       required: [providerIds]
       properties:
         providerIds:
@@ -2792,6 +2793,7 @@ components:
             minLength: 1
     UpdateMetadataProviderRequest:
       type: object
+      additionalProperties: false
       minProperties: 1
       description: Absent fields stay; `null` clears the stored override back to default.
       properties:
@@ -2822,6 +2824,7 @@ components:
           additionalProperties:
             type: string
             nullable: true
+            maxLength: 512
           x-go-type: json.RawMessage
           x-go-type-skip-optional-pointer: true
     TestMetadataProviderRequest:

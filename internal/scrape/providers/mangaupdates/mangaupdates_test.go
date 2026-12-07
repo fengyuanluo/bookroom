@@ -33,6 +33,8 @@ func TestMangaUpdatesSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Berserk"})
 	require.NoError(t, err)
@@ -49,4 +51,9 @@ func TestMangaUpdatesSearchAndGet(t *testing.T) {
 	assert.Equal(t, []string{"Action", "Tragic Past"}, got.Tags)
 	assert.Equal(t, "https://cdn.mangaupdates.com/thumb.png", got.CoverURL)
 	assert.Equal(t, api.WorkTypePublished, got.WorkType)
+
+	for _, bad := range []string{"", ".", "..", "a/b", "id?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

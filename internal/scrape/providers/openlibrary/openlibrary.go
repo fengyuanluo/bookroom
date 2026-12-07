@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -100,55 +101,14 @@ func (o *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
 func (o *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (o *Provider) ResetPause()                   { o.c.ResetPause() }
 
+// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
+func (o *Provider) SetHTTPClient(hc *http.Client) { o.c.SetHTTPClient(hc) }
+
 func (o *Provider) Enabled() (bool, string) {
 	if !o.On {
 		return false, "disabled by BOOKROOM_OPENLIBRARY_ENABLED"
 	}
 	return true, ""
-}
-
-var iso6392To1 = map[string]string{
-	"chi": "zh", "zho": "zh",
-	"eng": "en",
-	"jpn": "ja",
-	"deu": "de", "ger": "de",
-	"fre": "fr", "fra": "fr",
-	"rus": "ru",
-	"pol": "pl",
-	"spa": "es",
-	"ita": "it",
-	"por": "pt",
-	"kor": "ko",
-	"ara": "ar",
-	"dut": "nl", "nld": "nl",
-	"swe": "sv",
-	"nor": "no", "nob": "no", "nno": "no",
-	"dan": "da",
-	"fin": "fi",
-	"tur": "tr",
-	"vie": "vi",
-	"tha": "th",
-	"ind": "id",
-	"ukr": "uk",
-	"ces": "cs", "cze": "cs",
-	"hun": "hu",
-	"ron": "ro", "rum": "ro",
-	"ell": "el", "gre": "el",
-	"heb": "he",
-	"hin": "hi",
-	"lat": "la",
-}
-
-func normalizeLanguage(raw string) string {
-	s := strings.TrimSpace(strings.ToLower(raw))
-	s = strings.TrimPrefix(s, "/languages/")
-	if s == "" {
-		return ""
-	}
-	if mapped, ok := iso6392To1[s]; ok {
-		return mapped
-	}
-	return s
 }
 
 func coverByID(coversBase string, id int) string {
@@ -241,7 +201,7 @@ func (o *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 			c.Published = strconv.Itoa(d.FirstPub)
 		}
 		if len(d.Language) == 1 {
-			c.Language = normalizeLanguage(d.Language[0])
+			c.Language = scrape.NormalizeLang(d.Language[0])
 		}
 		c.Tags = first(d.Subject, 10)
 		if d.PagesMedian > 0 {
@@ -402,7 +362,7 @@ func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
 	}
 	if c.Language == "" {
 		for _, l := range ed.Languages {
-			if norm := normalizeLanguage(l.Key); norm != "" {
+			if norm := scrape.NormalizeLang(l.Key); norm != "" {
 				c.Language = norm
 				break
 			}
@@ -453,7 +413,7 @@ func editionScore(ed olEdition) int {
 	if len(ed.Publishers) > 0 && strings.TrimSpace(ed.Publishers[0]) != "" {
 		score += 2
 	}
-	if len(ed.Languages) > 0 && normalizeLanguage(ed.Languages[0].Key) != "" {
+	if len(ed.Languages) > 0 && scrape.NormalizeLang(ed.Languages[0].Key) != "" {
 		score += 2
 	}
 	if ed.PublishDate != "" {
@@ -515,12 +475,16 @@ func (o *Provider) applyBookData(c *scrape.Candidate, d olBookData) {
 }
 
 func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candidate) error {
+	safeWorkID, err := scrape.SafePathSegment(workID)
+	if err != nil {
+		return scrape.ErrNotFound
+	}
 	var w olWork
-	if err := o.c.GetJSON(ctx, o.Base+"/works/"+url.PathEscape(workID)+".json", nil, &w); err != nil {
+	if err := o.c.GetJSON(ctx, o.Base+"/works/"+safeWorkID+".json", nil, &w); err != nil {
 		return err
 	}
 	if c.SourceURL == "" {
-		c.SourceURL = o.Base + "/works/" + workID
+		c.SourceURL = o.Base + "/works/" + safeWorkID
 	}
 	if c.Title == "" {
 		c.Title = w.Title
@@ -541,10 +505,18 @@ func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candi
 	}
 	if len(c.Authors) == 0 {
 		for _, key := range filterWorkAuthorKeys(w.Authors) {
+			authorID, ok := strings.CutPrefix(key, "/authors/")
+			if !ok {
+				continue
+			}
+			safeAuthorID, err := scrape.SafePathSegment(authorID)
+			if err != nil {
+				continue
+			}
 			var author struct {
 				Name string `json:"name"`
 			}
-			if err := o.c.GetJSON(ctx, o.Base+key+".json", nil, &author); err == nil && author.Name != "" {
+			if err := o.c.GetJSON(ctx, o.Base+"/authors/"+safeAuthorID+".json", nil, &author); err == nil && author.Name != "" {
 				c.Authors = append(c.Authors, author.Name)
 			}
 		}
@@ -554,10 +526,23 @@ func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candi
 
 // Get accepts a work id (OL123W) or "isbn:<isbn13>" for a specific edition.
 func (o *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: id}
 	c.WorkType = api.WorkTypePublished
-	if isbn, ok := strings.CutPrefix(id, "isbn:"); ok {
+	if rawISBN, ok := strings.CutPrefix(id, "isbn:"); ok {
+		isbn, ok := library.NormalizeISBN(strings.TrimSpace(rawISBN))
+		if !ok {
+			return scrape.Candidate{}, scrape.ErrNotFound
+		}
+		safeISBN, err := scrape.SafePathSegment(isbn)
+		if err != nil {
+			return scrape.Candidate{}, scrape.ErrNotFound
+		}
 		c.ISBN = isbn
+		c.ProviderID = "isbn:" + isbn
 		hasBookData := false
 		var bookMap map[string]olBookData
 		bibKey := "ISBN:" + isbn
@@ -574,17 +559,17 @@ func (o *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		needEdition := !hasBookData || c.Language == "" || c.Description == "" || len(c.Authors) == 0 || c.Title == ""
 		if !needEdition {
 			if c.SourceURL == "" {
-				c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+				c.SourceURL = o.Base + "/isbn/" + safeISBN
 			}
 			return c, nil
 		}
 
 		var ed olEdition
-		err := o.c.GetJSON(ctx, o.Base+"/isbn/"+url.PathEscape(isbn)+".json", nil, &ed)
+		err = o.c.GetJSON(ctx, o.Base+"/isbn/"+safeISBN+".json", nil, &ed)
 		if err != nil {
 			if hasBookData && errors.Is(err, scrape.ErrNotFound) {
 				if c.SourceURL == "" {
-					c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+					c.SourceURL = o.Base + "/isbn/" + safeISBN
 				}
 				return c, nil
 			}
@@ -601,19 +586,23 @@ func (o *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 			}
 		}
 		if c.SourceURL == "" {
-			c.SourceURL = o.Base + "/isbn/" + url.PathEscape(isbn)
+			c.SourceURL = o.Base + "/isbn/" + safeISBN
 		}
 		return c, nil
 	}
 
-	workID := strings.TrimPrefix(id, "/works/")
-	if err := o.fetchWork(ctx, workID, &c); err != nil {
+	workID := strings.TrimSpace(strings.TrimPrefix(id, "/works/"))
+	safeWorkID, err := scrape.SafePathSegment(workID)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	if err := o.fetchWork(ctx, safeWorkID, &c); err != nil {
 		return c, err
 	}
 	var eds struct {
 		Entries []olEdition `json:"entries"`
 	}
-	edURL := fmt.Sprintf("%s/works/%s/editions.json?limit=5", o.Base, url.PathEscape(workID))
+	edURL := fmt.Sprintf("%s/works/%s/editions.json?limit=5", o.Base, safeWorkID)
 	if err := o.c.GetJSON(ctx, edURL, nil, &eds); err != nil {
 		var pe *scrape.PauseError
 		if errors.As(err, &pe) {

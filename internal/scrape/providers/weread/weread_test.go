@@ -58,6 +58,7 @@ func TestWeReadSearchFallbackAndGet(t *testing.T) {
 	defer srv.Close()
 
 	p := New(true, srv.URL, "wrk-secret-token")
+	p.c.SetHTTPClient(srv.Client())
 	ctx := context.Background()
 
 	// Published search (scope 10)
@@ -94,8 +95,22 @@ func TestWeReadRedactsTokenOnError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := New(true, srv.URL, "wrk-top-secret-value")
+	p := New(true, srv.URL, "  wrk-top-secret-value  ")
+	p.c.SetHTTPClient(srv.Client())
 	_, err := p.Get(context.Background(), "123")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "wrk-top-secret-value")
+}
+
+func TestWeReadNoBaseURLSetting(t *testing.T) {
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("weread")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
 }

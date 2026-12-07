@@ -35,6 +35,8 @@ func TestJNovelClubSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "World Peace"})
 	require.NoError(t, err)
@@ -60,4 +62,9 @@ func TestJNovelClubSearchAndGet(t *testing.T) {
 	require.NotNil(t, gotVol.SeriesIndex)
 	assert.Equal(t, 1.0, *gotVol.SeriesIndex)
 	assert.Equal(t, []string{"Daken"}, gotVol.Authors)
+
+	for _, bad := range []string{"", ".", "..", "a/b", "VOL-../1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

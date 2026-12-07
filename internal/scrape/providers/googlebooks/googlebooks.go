@@ -89,6 +89,9 @@ func (g *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
 func (g *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (g *Provider) ResetPause()                   { g.c.ResetPause() }
 
+// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
+func (g *Provider) SetHTTPClient(hc *http.Client) { g.c.SetHTTPClient(hc) }
+
 func (g *Provider) Enabled() (bool, string) {
 	if g.Key == "" {
 		return false, "set BOOKROOM_GOOGLE_BOOKS_KEY (the keyless quota is 0)"
@@ -252,8 +255,12 @@ func (g *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 }
 
 func (g *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
+	safeID, err := scrape.SafePathSegment(strings.TrimSpace(id))
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
 	var v googleVolume
-	u := fmt.Sprintf("%s/volumes/%s", g.Base, url.PathEscape(id))
+	u := fmt.Sprintf("%s/volumes/%s", g.Base, safeID)
 	if err := g.c.GetJSON(ctx, u, g.headers(), &v); err != nil {
 		return scrape.Candidate{}, g.classifyErr(err)
 	}

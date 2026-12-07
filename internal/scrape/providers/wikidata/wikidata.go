@@ -30,15 +30,14 @@ var descriptor = scrape.Descriptor{
 	RequiresAuth:     false,
 	RiskLevel:        scrape.RiskCommunity,
 	Capabilities: scrape.ProviderCapabilities{
-		ISBN:        true,
+		ISBN:        false,
 		TitleAuthor: true,
 		Cover:       true,
 	},
 	SourceProject: "Wikimedia",
 	DocsURL:       "https://www.wikidata.org/w/api.php",
 	SampleQuery: scrape.Query{
-		Title:  "The Three-Body Problem",
-		Author: "Liu Cixin",
+		Title: "The Three-Body Problem",
 	},
 }
 
@@ -126,10 +125,7 @@ type wbEntitiesResp struct {
 }
 
 func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candidate, error) {
-	term := strings.TrimSpace(q.ISBN)
-	if term == "" {
-		term = strings.TrimSpace(strings.TrimSpace(q.Title) + " " + strings.TrimSpace(q.Author))
-	}
+	term := strings.TrimSpace(q.Title)
 	if term == "" {
 		return nil, nil
 	}
@@ -171,7 +167,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if _, err := scrape.SafePathSegment(id); err != nil || strings.Contains(id, "|") {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	entities, err := p.fetchEntities(ctx, []string{id}, "labels|descriptions|claims")

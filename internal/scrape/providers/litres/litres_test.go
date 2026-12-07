@@ -34,7 +34,7 @@ func TestLitResSearchAndGet(t *testing.T) {
 								{"full_name": "Станислав Лем", "role": "author"},
 								{"full_name": "Иван Иванов", "role": "translator"}
 							],
-							"series": [{"name": "Шедевры фантастики", "number": 2}]
+							"series": [{"name": "Шедевры фантастики", "art_order": 2}]
 						}
 					}]
 				}
@@ -68,6 +68,8 @@ func TestLitResSearchAndGet(t *testing.T) {
 	p := New(true)
 	p.Base = srv.URL
 	p.WebBase = "https://www.litres.ru"
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Солярис"})
 	require.NoError(t, err)
@@ -94,6 +96,13 @@ func TestLitResSearchAndGet(t *testing.T) {
 }
 
 func TestLitResDisabledByDefault(t *testing.T) {
+	assert.False(t, descriptor.Capabilities.ISBN)
 	ok, _ := New(false).Enabled()
 	assert.False(t, ok)
+
+	p := New(true)
+	for _, bad := range []string{"", ".", "..", "../1", "+1"} {
+		_, err := p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

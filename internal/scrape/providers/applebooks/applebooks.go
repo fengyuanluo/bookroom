@@ -53,7 +53,13 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_APPLEBOOKS_ENABLED", descriptor.DefaultEnabled)
-		country := rc.Setting("country", "BOOKROOM_APPLEBOOKS_COUNTRY", "us")
+		country := strings.ToLower(strings.TrimSpace(rc.Setting("country", "BOOKROOM_APPLEBOOKS_COUNTRY", "us")))
+		if country == "" {
+			country = "us"
+		}
+		if !scrape.ValidCountryCode(country) {
+			return nil, fmt.Errorf("applebooks: invalid country code %q", country)
+		}
 		p := New(enabled, country)
 		if rc.RateLimit > 0 {
 			p.c.SetRateLimit(rc.RateLimit)
@@ -76,7 +82,7 @@ type Provider struct {
 // New constructs an Apple Books provider.
 func New(enabled bool, country string) *Provider {
 	country = strings.ToLower(strings.TrimSpace(country))
-	if country == "" {
+	if !scrape.ValidCountryCode(country) {
 		country = "us"
 	}
 	return &Provider{
@@ -137,7 +143,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	}
 	out := make([]scrape.Candidate, 0, len(res.Results))
 	for _, item := range res.Results {
-		out = append(out, toCandidate(item, q.ISBN))
+		out = append(out, toCandidate(item))
 	}
 	return out, nil
 }
@@ -158,10 +164,10 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	if len(res.Results) == 0 {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	return toCandidate(res.Results[0], ""), nil
+	return toCandidate(res.Results[0]), nil
 }
 
-func toCandidate(item itunesItem, queryISBN string) scrape.Candidate {
+func toCandidate(item itunesItem) scrape.Candidate {
 	c := scrape.Candidate{
 		Provider:   descriptor.ID,
 		ProviderID: fmt.Sprintf("%d", item.TrackID),
@@ -182,9 +188,6 @@ func toCandidate(item itunesItem, queryISBN string) scrape.Candidate {
 		c.Published = item.ReleaseDate
 	}
 	c.Tags = cleanGenres(item.Genres)
-	if n, ok := library.NormalizeISBN(queryISBN); ok {
-		c.ISBN = n
-	}
 	return c
 }
 

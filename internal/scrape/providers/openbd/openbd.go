@@ -36,17 +36,6 @@ var descriptor = scrape.Descriptor{
 	},
 	SourceProject: "openBD",
 	DocsURL:       "https://openbd.jp/",
-	SettingsSchema: []scrape.SettingField{
-		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "openBD API base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_OPENBD_URL",
-			DefaultValue: defaultBase,
-		},
-	},
 	SampleQuery: scrape.Query{
 		ISBN: "9784780802047",
 	},
@@ -55,7 +44,10 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_OPENBD_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_OPENBD_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_OPENBD_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}

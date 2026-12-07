@@ -23,6 +23,7 @@ func TestTooManyRequestsBecomesPauseError(t *testing.T) {
 	defer srv.Close()
 	ol := New(true, "")
 	ol.Base = srv.URL
+	ol.c.SetHTTPClient(srv.Client())
 	_, err := ol.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	var qe *scrape.PauseError
 	require.True(t, errors.As(err, &qe))
@@ -47,6 +48,7 @@ func TestOpenLibraryGetStripsHTMLAndShortCircuitsPause(t *testing.T) {
 
 	ol := New(true, "")
 	ol.Base = srv.URL
+	ol.c.SetHTTPClient(srv.Client())
 	oc, err := ol.Get(context.Background(), "OL1W")
 	require.NoError(t, err)
 	assert.Equal(t, "Line & two", oc.Description)
@@ -81,6 +83,7 @@ func TestOpenLibrarySearchAvoidsMultiEditionPollutionAndMapsLanguages(t *testing
 	ol := New(true, "ops@example.com")
 	ol.Base = srv.URL
 	ol.Covers = srv.URL
+	ol.c.SetHTTPClient(srv.Client())
 
 	cands, err := ol.Search(context.Background(), scrape.Query{ISBN: "9787536692930"})
 	require.NoError(t, err)
@@ -99,13 +102,13 @@ func TestOpenLibrarySearchAvoidsMultiEditionPollutionAndMapsLanguages(t *testing
 	assert.Equal(t, "zh", cands[1].Language)
 	assert.Equal(t, srv.URL+"/b/id/102-L.jpg?default=false", cands[1].CoverURL)
 
-	assert.Equal(t, "en", normalizeLanguage("eng"))
-	assert.Equal(t, "ja", normalizeLanguage("/languages/jpn"))
-	assert.Equal(t, "de", normalizeLanguage("ger"))
-	assert.Equal(t, "fr", normalizeLanguage("fra"))
-	assert.Equal(t, "ru", normalizeLanguage("rus"))
-	assert.Equal(t, "pl", normalizeLanguage("pol"))
-	assert.Equal(t, "es", normalizeLanguage("spa"))
+	assert.Equal(t, "en", scrape.NormalizeLang("eng"))
+	assert.Equal(t, "ja", scrape.NormalizeLang("/languages/jpn"))
+	assert.Equal(t, "de", scrape.NormalizeLang("ger"))
+	assert.Equal(t, "fr", scrape.NormalizeLang("fra"))
+	assert.Equal(t, "ru", scrape.NormalizeLang("rus"))
+	assert.Equal(t, "pl", scrape.NormalizeLang("pol"))
+	assert.Equal(t, "es", scrape.NormalizeLang("spa"))
 }
 
 func TestOpenLibraryGetISBNUsesBooksAPIAndDecodesLanguage(t *testing.T) {
@@ -140,6 +143,8 @@ func TestOpenLibraryGetISBNUsesBooksAPIAndDecodesLanguage(t *testing.T) {
 
 	ol := New(true, "ops@example.com")
 	ol.Base = srv.URL
+	ol.c.SetHTTPClient(srv.Client())
+	ol.c.SetRateLimit(50)
 
 	c, err := ol.Get(context.Background(), "isbn:9787536692930")
 	require.NoError(t, err)
@@ -188,6 +193,8 @@ func TestOpenLibraryGetWorkFillsRepresentativeEditionAndFiltersTranslators(t *te
 	ol := New(true, "ops@example.com")
 	ol.Base = srv.URL
 	ol.Covers = srv.URL
+	ol.c.SetHTTPClient(srv.Client())
+	ol.c.SetRateLimit(50)
 
 	c, err := ol.Get(context.Background(), "OL99W")
 	require.NoError(t, err)
@@ -199,4 +206,9 @@ func TestOpenLibraryGetWorkFillsRepresentativeEditionAndFiltersTranslators(t *te
 	require.NotNil(t, c.PageCount)
 	assert.Equal(t, 400, *c.PageCount)
 	assert.Equal(t, srv.URL+"/b/id/888-L.jpg?default=false", c.CoverURL)
+
+	for _, bad := range []string{"", ".", "..", "../editions", "isbn:../evil", "isbn:not-an-isbn"} {
+		_, err = ol.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

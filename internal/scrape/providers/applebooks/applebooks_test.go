@@ -31,6 +31,14 @@ func TestAppleBooksRegistryAndDescriptor(t *testing.T) {
 	enabled, reason := ab.Enabled()
 	assert.True(t, enabled)
 	assert.Empty(t, reason)
+
+	for _, bad := range []string{"us@evil.com", "usa", "12", "../"} {
+		_, err := rp.Factory(scrape.RuntimeConfig{
+			Settings: map[string]string{"country": bad},
+		})
+		assert.Error(t, err, "factory must reject invalid country code %q", bad)
+	}
+	assert.Equal(t, "us", New(true, "invalid-country").Country)
 }
 
 func TestAppleBooksSearchAndGet(t *testing.T) {
@@ -80,6 +88,8 @@ func TestAppleBooksSearchAndGet(t *testing.T) {
 
 	p := New(true, "cn")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Three-Body", Author: "Liu"})
 	require.NoError(t, err)
@@ -101,6 +111,12 @@ func TestAppleBooksSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(context.Background(), "999999")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	// Search by ISBN must not forge c.ISBN when iTunes response carries no ISBN.
+	byISBN, err := p.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
+	require.NoError(t, err)
+	require.Len(t, byISBN, 1)
+	assert.Empty(t, byISBN[0].ISBN)
 }
 
 func TestAppleBooksRateLimitError(t *testing.T) {
@@ -112,6 +128,7 @@ func TestAppleBooksRateLimitError(t *testing.T) {
 
 	p := New(true, "us")
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
 	_, err := p.Search(context.Background(), scrape.Query{ISBN: "9780765382030"})
 	var pe *scrape.PauseError
 	require.True(t, errors.As(err, &pe))

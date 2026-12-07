@@ -45,13 +45,25 @@ func TestMatchingAndScoring(t *testing.T) {
 	c.ISBN = "9787536692930"
 	assert.True(t, exactMatch(&c, isbnQ, false))
 
-	strong := scoreWithRank(&Candidate{Metadata: c.Metadata, CoverURL: "x"}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, 0, 2)
-	weak := scoreWithRank(&Candidate{Metadata: candMeta("三体", "刘慈欣")}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, 0, 2)
+	strong := scoreWithRank(&Candidate{Metadata: c.Metadata, CoverURL: "x"}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, true, 0, 2)
+	weak := scoreWithRank(&Candidate{Metadata: candMeta("三体", "刘慈欣")}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, true, 0, 2)
 	assert.Equal(t, 100, strong)
 	assert.Less(t, weak, 60, "an ISBN mismatch sinks the candidate")
 
+	// Provider without ISBN search capability must NOT be penalized -40 when candidate omits ISBN,
+	// but MUST still be penalized if candidate returns a conflicting ISBN.
+	noISBNCap := scoreWithRank(&Candidate{Metadata: candMeta("三体", "刘慈欣")}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, false, 0, 2)
+	assert.GreaterOrEqual(t, noISBNCap, 70)
+	conflictISBN := scoreWithRank(&Candidate{Metadata: library.Metadata{Title: "三体", Authors: []string{"刘慈欣"}, ISBN: "9780000000000"}}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, false, 0, 2)
+	assert.Less(t, conflictISBN, 60)
+
+	// Priority weight (0..4) + cover (10) = 14 must never outweigh exact author match (15).
+	authorMatchWorstRank := scoreWithRank(&Candidate{Metadata: candMeta("Dune", "Frank Herbert")}, Query{Title: "Dune", Author: "Frank Herbert"}, true, 9, 10)
+	wrongAuthorBestRankCover := scoreWithRank(&Candidate{Metadata: candMeta("Dune", "Someone Else"), CoverURL: "https://example.com/c.jpg"}, Query{Title: "Dune", Author: "Frank Herbert"}, true, 0, 10)
+	assert.Greater(t, authorMatchWorstRank, wrongAuthorBestRankCover)
+
 	// Missing q.Author must not penalize candidate by 15 points.
-	noQueryAuthor := scoreWithRank(&Candidate{Metadata: c.Metadata, CoverURL: "x"}, Query{ISBN: c.ISBN, Title: "三体"}, 0, 2)
+	noQueryAuthor := scoreWithRank(&Candidate{Metadata: c.Metadata, CoverURL: "x"}, Query{ISBN: c.ISBN, Title: "三体"}, true, 0, 2)
 	assert.Equal(t, 100, noQueryAuthor)
 }
 
@@ -418,7 +430,14 @@ func TestRedactAndHTTPClientClassification(t *testing.T) {
 
 	c := NewHTTPClient("testsrc", 50, "", "topsecret")
 	var out any
+	// Default SSRF dial guard must block loopback httptest server before SetHTTPClient.
 	err := c.GetJSON(context.Background(), srv.URL+"/401", nil, &out)
+	var ssrfPause *PauseError
+	require.ErrorAs(t, err, &ssrfPause)
+	c.ResetPause()
+	c.SetHTTPClient(srv.Client())
+
+	err = c.GetJSON(context.Background(), srv.URL+"/401", nil, &out)
 	var ae *AuthError
 	require.ErrorAs(t, err, &ae)
 	assert.Equal(t, 401, ae.StatusCode)
@@ -651,4 +670,370 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, cleared.PausedUntil)
 	assert.Equal(t, int32(1), pFree.resetCount.Load())
+}
+
+func TestSafeHelpers(t *testing.T) {
+	// SafePathSegment rejects traversal, separators, query/fragment, whitespace, and control chars.
+	for _, bad := range []string{"", ".", "..", "../etc", "a/b", `a\b`, "a?x=1", "a#frag", "a b", "a\tb", "a\nb", "a\x00b"} {
+		_, err := SafePathSegment(bad)
+		assert.Error(t, err, "expected SafePathSegment to reject %q", bad)
+	}
+	esc, err := SafePathSegment("OL123W")
+	require.NoError(t, err)
+	assert.Equal(t, "OL123W", esc)
+
+	// SafeDOIPath rejects dot segments, empty segments, query/fragment, backslash, whitespace, and control chars.
+	for _, bad := range []string{"", ".", "..", "../../members?x=1", "../../members", "10.1000/../x", "10.1000/./x", "10.1000//1", "/10.1000/1", "10.1000/1/", "10.1000/1?a=b", "10.1000/1#f", `10.1000\1`, "10.1000/1 2", "10.1000/1\x00"} {
+		_, err := SafeDOIPath(bad)
+		assert.Error(t, err, "expected SafeDOIPath to reject %q", bad)
+	}
+	doi, err := SafeDOIPath("10.1000/xyz(1)")
+	require.NoError(t, err)
+	assert.Equal(t, "10.1000/xyz%281%29", doi)
+
+	assert.Equal(t, "en", NormalizeLang("eng"))
+	assert.Equal(t, "ja", NormalizeLang("/languages/jpn"))
+	assert.Equal(t, "zh", NormalizeLang("zh-CN"))
+	assert.Equal(t, "pl", NormalizeLang("polski"))
+
+	assert.Equal(t, "9780765382030", PickISBN([]string{"invalid", "0765382032", "9780765382030"}, "9780765382030"))
+	assert.Equal(t, []string{"a", "b"}, DedupStrings([]string{" a ", "", "b", "a"}))
+
+	assert.True(t, ValidCountryCode("us"))
+	assert.False(t, ValidCountryCode("US"))
+	assert.False(t, ValidCountryCode("usa"))
+	assert.True(t, ValidWikiLanguage("zh"))
+	assert.True(t, ValidWikiLanguage("zh-min-nan"))
+	assert.False(t, ValidWikiLanguage("x@169.254.169.254/?"))
+	assert.False(t, ValidWikiLanguage("EN"))
+}
+
+func TestHTTPClientSSRFAndRedirectHardening(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// Default NewHTTPClient must block 127.0.0.1 without making any TCP connection.
+	c := NewHTTPClient("ssrf-test", 50, "")
+	var out map[string]any
+	err := c.GetJSON(context.Background(), srv.URL+"/secret", nil, &out)
+	require.Error(t, err)
+	assert.Equal(t, int32(0), hits.Load(), "SSRF dial guard must block loopback before connecting")
+
+	// Reject userinfo and non-HTTP schemes.
+	c.ResetPause()
+	err = c.GetJSON(context.Background(), "http://user:pass@example.com/book", nil, &out)
+	require.Error(t, err)
+	err = c.GetJSON(context.Background(), "file:///etc/passwd", nil, &out)
+	require.Error(t, err)
+
+	// Cross-host redirect must strip Authorization, X-Goog-Api-Key, Cookie, and Referer.
+	var targetAuth, targetGoog, targetCookie, targetReferer string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetAuth = r.Header.Get("Authorization")
+		targetGoog = r.Header.Get("X-Goog-Api-Key")
+		targetCookie = r.Header.Get("Cookie")
+		targetReferer = r.Header.Get("Referer")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/next", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	c2 := NewHTTPClient("redir-test", 50, "", "tok-123")
+	c2.SetHTTPClient(redirSrv.Client())
+	hdr := http.Header{
+		"Authorization":  {"Bearer tok-123"},
+		"X-Goog-Api-Key": {"goog-key-123"},
+		"Cookie":         {"sid=xyz"},
+		"Referer":        {"https://source.example/"},
+	}
+	require.NoError(t, c2.GetJSON(context.Background(), redirSrv.URL+"/start", hdr, &out))
+	assert.Empty(t, targetAuth)
+	assert.Empty(t, targetGoog)
+	assert.Empty(t, targetCookie)
+	assert.Empty(t, targetReferer)
+
+	// Exceeding 5 redirects must fail.
+	var hopSrv *httptest.Server
+	hopSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hopSrv.URL+"/loop", http.StatusFound)
+	}))
+	defer hopSrv.Close()
+	c3 := NewHTTPClient("hop-test", 50, "")
+	c3.SetHTTPClient(hopSrv.Client())
+	err = c3.GetJSON(context.Background(), hopSrv.URL+"/loop", nil, &out)
+	require.Error(t, err)
+}
+
+type httpBackedTestProvider struct {
+	id   string
+	base string
+	c    *HTTPClient
+}
+
+func (p *httpBackedTestProvider) ID() string              { return p.id }
+func (p *httpBackedTestProvider) Name() string            { return p.id }
+func (p *httpBackedTestProvider) WorkType() api.WorkType  { return api.WorkTypePublished }
+func (p *httpBackedTestProvider) Enabled() (bool, string) { return true, "" }
+func (p *httpBackedTestProvider) ResetPause()             { p.c.ResetPause() }
+func (p *httpBackedTestProvider) Search(ctx context.Context, q Query) ([]Candidate, error) {
+	var out struct {
+		Title string `json:"title"`
+	}
+	if err := p.c.GetJSON(ctx, p.base+"/search", nil, &out); err != nil {
+		return nil, err
+	}
+	return []Candidate{{Provider: p.id, ProviderID: "1", Metadata: library.Metadata{Title: out.Title}}}, nil
+}
+func (p *httpBackedTestProvider) Get(ctx context.Context, id string) (Candidate, error) {
+	return Candidate{Provider: p.id, ProviderID: id, Metadata: library.Metadata{Title: "Dune"}}, nil
+}
+
+func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "iso.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+
+	ep := testutil.WriteEPUB(t, dir, "dune.epub", testutil.EPUB{Title: "Dune", Author: "Frank Herbert"})
+	bk, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := int(status.Load())
+		if code != http.StatusOK {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(code)
+			return
+		}
+		_, _ = w.Write([]byte(`{"title":"Dune"}`))
+	}))
+	defer srv.Close()
+
+	factory := func(rc RuntimeConfig) (Provider, error) {
+		c := NewHTTPClient("isoprov", rc.Rate(10), "")
+		c.SetHTTPClient(srv.Client())
+		return &httpBackedTestProvider{id: "isoprov", base: srv.URL, c: c}, nil
+	}
+	desc := normalizeDescriptor(Descriptor{
+		ID:               "isoprov",
+		Name:             "IsoProv",
+		WorkType:         api.WorkTypePublished,
+		DefaultPriority:  10,
+		DefaultEnabled:   true,
+		DefaultRateLimit: 10,
+		SampleQuery:      Query{Title: "Dune"},
+	})
+	entry := &providerEntry{desc: desc, factory: factory, envFn: EnvLookupFunc(nil)}
+	require.NoError(t, entry.rebuild())
+
+	svc := &Service{
+		st:       st,
+		lib:      lib,
+		entries:  []*providerEntry{entry},
+		envFn:    EnvLookupFunc(nil),
+		interval: time.Millisecond,
+		http:     newCoverClient(),
+		wake:     make(chan struct{}, 1),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// 1. TestProvider hits 429: must diagnose RateLimited WITHOUT polluting live c.until or DB state.
+	status.Store(http.StatusTooManyRequests)
+	probeRes, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
+	require.NoError(t, err)
+	assert.False(t, probeRes.Ok)
+	assert.Equal(t, api.RateLimited, probeRes.Diagnosis.Category)
+
+	status.Store(http.StatusOK)
+	searchRes, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{Provider: new("isoprov")})
+	require.NoError(t, err)
+	assert.Empty(t, searchRes.Errors, "live Search must not be blocked by TestProvider 429")
+	require.Len(t, searchRes.Candidates, 1)
+
+	provs := svc.Providers(ctx)
+	require.Len(t, provs, 1)
+	assert.Nil(t, provs[0].PausedUntil)
+
+	// 2. Live Search hits 429 (pausing live client & DB), then upstream recovers -> TestProvider still succeeds!
+	status.Store(http.StatusTooManyRequests)
+	pausedRes, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{Provider: new("isoprov")})
+	require.NoError(t, err)
+	require.Len(t, pausedRes.Errors, 1)
+
+	status.Store(http.StatusOK)
+	probeWhilePaused, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
+	require.NoError(t, err)
+	assert.True(t, probeWhilePaused.Ok, "isolated TestProvider must probe independently even while live provider is paused")
+	assert.Equal(t, api.Ok, probeWhilePaused.Diagnosis.Category)
+}
+
+func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "fillguard.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, true)
+	require.NoError(t, err)
+
+	// 1. Published book: Get returns conflicting ISBN -> rejected.
+	const isbn = "9780765382030"
+	ep := testutil.WriteEPUB(t, dir, "pub.epub", testutil.EPUB{Title: "Way of Kings", Author: "Brandon Sanderson", ISBN: isbn})
+	bkPub, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+
+	badISBNProv := &stubProvider{
+		id: "bad-isbn", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "bad-isbn", ProviderID: "1", Metadata: library.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "bad-isbn", ProviderID: "1", Metadata: library.Metadata{
+				Title: "Wrong Edition", Description: "Should NOT be written", ISBN: "9780000000002", WorkType: api.WorkTypePublished,
+			}}, nil
+		},
+	}
+	// Published book: Get returns WorkTypeWebnovel -> rejected.
+	badWorkTypeProv := &stubProvider{
+		id: "bad-wt", workType: api.WorkTypePublished,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "bad-wt", ProviderID: "2", Metadata: library.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "bad-wt", ProviderID: "2", Metadata: library.Metadata{
+				Title: "Way of Kings", Description: "Webnovel leakage", ISBN: isbn, WorkType: api.WorkTypeWebnovel,
+			}}, nil
+		},
+	}
+
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), badISBNProv, badWorkTypeProv)
+	status, err := svc.autoFill(ctx, *bkPub.WorkId)
+	require.NoError(t, err)
+	assert.Equal(t, string(api.NoMatch), status)
+	md, _, err := lib.Metadata(ctx, bkPub.Hash)
+	require.NoError(t, err)
+	assert.Empty(t, md.Description)
+
+	// 2. Webnovel: Get returns mismatched author OR WorkTypePublished -> rejected.
+	epWN := testutil.WriteEPUB(t, dir, "wn.epub", testutil.EPUB{Title: "凡人修仙传", Author: "忘语"})
+	bkWN, _, err := lib.IngestFile(ctx, epWN, library.IngestOptions{})
+	require.NoError(t, err)
+	_, err = lib.ApplyMetadata(ctx, bkWN.Hash, &library.Metadata{WorkType: api.WorkTypeWebnovel}, []api.MetadataField{api.MetadataFieldWorkType}, true, "")
+	require.NoError(t, err)
+
+	wnMismatchAuthor := &stubProvider{
+		id: "wn-bad-auth", workType: api.WorkTypeWebnovel,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: library.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: library.Metadata{
+				Title: "凡人修仙传", Authors: []string{"冒牌作者"}, Description: "Bad author", WorkType: api.WorkTypeWebnovel,
+			}}, nil
+		},
+	}
+	wnPublished := &stubProvider{
+		id: "wn-pub", workType: api.WorkTypeWebnovel,
+		search: func(context.Context, Query) ([]Candidate, error) {
+			return []Candidate{{Provider: "wn-pub", ProviderID: "w2", Metadata: library.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
+		},
+		get: func(context.Context, string) (Candidate, error) {
+			return Candidate{Provider: "wn-pub", ProviderID: "w2", Metadata: library.Metadata{
+				Title: "凡人修仙传", Authors: []string{"忘语"}, Description: "Published edition", WorkType: api.WorkTypePublished,
+			}}, nil
+		},
+	}
+	svcWN := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), wnMismatchAuthor, wnPublished)
+	statusWN, err := svcWN.autoFill(ctx, *bkWN.WorkId)
+	require.NoError(t, err)
+	assert.Equal(t, string(api.NoMatch), statusWN)
+	mdWN, _, err := lib.Metadata(ctx, bkWN.Hash)
+	require.NoError(t, err)
+	assert.Empty(t, mdWN.Description)
+}
+
+func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "upd.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+
+	failFactory := false
+	factory := func(rc RuntimeConfig) (Provider, error) {
+		if failFactory {
+			return nil, errors.New("factory rejected config")
+		}
+		return &stubProvider{id: "cfgprov", workType: api.WorkTypePublished}, nil
+	}
+	desc := normalizeDescriptor(Descriptor{
+		ID: "cfgprov", Name: "CfgProv", WorkType: api.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
+		SettingsSchema: []SettingField{
+			{Key: "country", Label: "Country", Type: "string"},
+			{Key: "language", Label: "Language", Type: "string"},
+			{Key: "baseUrl", Label: "Base URL", Type: "string"},
+		},
+	})
+	entry := &providerEntry{desc: desc, factory: factory, envFn: EnvLookupFunc(nil)}
+	require.NoError(t, entry.rebuild())
+	svc := &Service{
+		st: st, lib: lib, entries: []*providerEntry{entry}, envFn: EnvLookupFunc(nil),
+		interval: time.Millisecond, http: newCoverClient(), wake: make(chan struct{}, 1),
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	for _, badCountry := range []string{"US", "usa", "u1", "us/.."} {
+		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+			Settings: json.RawMessage(fmt.Sprintf(`{"country":%q}`, badCountry)),
+		})
+		ae, ok := apperr.As(err)
+		require.True(t, ok)
+		assert.Equal(t, http.StatusBadRequest, ae.Status)
+	}
+	for _, badLang := range []string{"EN", "x@169.254.169.254/?", "zh/../../x", "zh_cn"} {
+		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+			Settings: json.RawMessage(fmt.Sprintf(`{"language":%q}`, badLang)),
+		})
+		ae, ok := apperr.As(err)
+		require.True(t, ok)
+		assert.Equal(t, http.StatusBadRequest, ae.Status)
+	}
+	for _, badURL := range []string{"http://127.0.0.1:8080", "http://169.254.169.254/latest", "http://localhost:8080", "https://user:pass@example.com"} {
+		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+			Settings: json.RawMessage(fmt.Sprintf(`{"baseUrl":%q}`, badURL)),
+		})
+		ae, ok := apperr.As(err)
+		require.True(t, ok)
+		assert.Equal(t, http.StatusBadRequest, ae.Status)
+	}
+
+	_, err = svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+		Settings: json.RawMessage(fmt.Sprintf(`{"country":%q}`, strings.Repeat("a", 513))),
+	})
+	require.Error(t, err)
+
+	// Factory error must abort BEFORE persisting to SQLite.
+	failFactory = true
+	_, err = svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+		Settings: json.RawMessage(`{"country":"jp"}`),
+	})
+	require.Error(t, err)
+	_, dbErr := st.Q.GetProviderState(ctx, "cfgprov")
+	assert.Error(t, dbErr, "failed factory must not persist config to SQLite")
 }

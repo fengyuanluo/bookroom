@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"code.dny.dev/ssrf"
 	"github.com/PuerkitoBio/goquery"
 	"golang.org/x/time/rate"
 )
@@ -121,7 +123,7 @@ type HTTPClient struct {
 	until time.Time
 }
 
-// NewHTTPClient creates a shared rate-limited HTTP client for provider id.
+// NewHTTPClient creates a shared rate-limited, SSRF-hardened HTTP client for provider id.
 func NewHTTPClient(id string, perSecond float64, ua string, secrets ...string) *HTTPClient {
 	if perSecond <= 0 {
 		perSecond = 1
@@ -131,7 +133,7 @@ func NewHTTPClient(id string, perSecond float64, ua string, secrets ...string) *
 	}
 	c := &HTTPClient{
 		id:      id,
-		http:    &http.Client{Timeout: DefaultTimeout},
+		http:    newSafeHTTPClient(DefaultTimeout),
 		limiter: rate.NewLimiter(rate.Limit(perSecond), 1),
 		ua:      ua,
 	}
@@ -139,11 +141,64 @@ func NewHTTPClient(id string, perSecond float64, ua string, secrets ...string) *
 	return c
 }
 
+func newSafeHTTPClient(timeout time.Duration) *http.Client {
+	guard := ssrf.New(ssrf.WithAnyPort())
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, Control: guard.Safe}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
+			MaxIdleConnsPerHost:   4,
+		},
+		CheckRedirect: safeCheckRedirect,
+	}
+}
+
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("scrape: too many redirects")
+	}
+	if !validHTTPURL(req.URL) {
+		return errors.New("scrape: invalid redirect URL")
+	}
+	if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+		req.Header.Del("Authorization")
+		req.Header.Del("X-Goog-Api-Key")
+		req.Header.Del("Cookie")
+		req.Header.Del("Referer")
+	}
+	return nil
+}
+
+func validHTTPURL(u *url.URL) bool {
+	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+}
+
+// SetHTTPClient overrides the underlying *http.Client (intended for httptest tests).
+func (c *HTTPClient) SetHTTPClient(hc *http.Client) {
+	if hc == nil {
+		return
+	}
+	cp := *hc
+	if cp.CheckRedirect == nil {
+		cp.CheckRedirect = safeCheckRedirect
+	}
+	c.mu.Lock()
+	if cp.Timeout <= 0 && c.http != nil && c.http.Timeout > 0 {
+		cp.Timeout = c.http.Timeout
+	}
+	c.http = &cp
+	c.mu.Unlock()
+}
+
 // SetTimeout updates the HTTP client timeout.
 func (c *HTTPClient) SetTimeout(d time.Duration) {
 	if d > 0 {
 		c.mu.Lock()
-		c.http.Timeout = d
+		cp := *c.http
+		cp.Timeout = d
+		c.http = &cp
 		c.mu.Unlock()
 	}
 }
@@ -188,15 +243,14 @@ func (c *HTTPClient) SetSecrets(secrets ...string) {
 	c.secrets = out
 }
 
-// AddSecret appends a secret string (e.g. a runtime OAuth token) to the client's redaction list.
-func (c *HTTPClient) AddSecret(secret string) {
-	if secret == "" {
-		return
-	}
+// AddSecret appends secret strings (e.g. a runtime OAuth token) to the client's redaction list.
+func (c *HTTPClient) AddSecret(secrets ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !slices.Contains(c.secrets, secret) {
-		c.secrets = append(c.secrets, secret)
+	for _, secret := range secrets {
+		if secret != "" && !slices.Contains(c.secrets, secret) {
+			c.secrets = append(c.secrets, secret)
+		}
 	}
 }
 
@@ -217,6 +271,9 @@ func (c *HTTPClient) snapshotConfig() (*http.Client, *rate.Limiter, string, func
 
 // Do executes req with rate limiting, pause short-circuiting, secret redaction, and error classification.
 func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
+	if req == nil || !validHTTPURL(req.URL) {
+		return nil, fmt.Errorf("%s: invalid request URL", c.id)
+	}
 	c.mu.Lock()
 	until := c.until
 	c.mu.Unlock()

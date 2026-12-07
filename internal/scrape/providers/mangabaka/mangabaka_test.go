@@ -30,6 +30,8 @@ func TestMangaBakaSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Base = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	ok, _ := p.Enabled()
 	assert.True(t, ok)
@@ -58,4 +60,9 @@ func TestMangaBakaSearchAndGet(t *testing.T) {
 
 	_, err = p.Get(context.Background(), "999999")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+
+	for _, bad := range []string{"", ".", "..", "a/b", "377?x=1"} {
+		_, err = p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

@@ -31,6 +31,7 @@ func TestOpenBDTitleOnlyFastReturnAndISBNLookup(t *testing.T) {
 	defer srv.Close()
 
 	p := New(true, srv.URL)
+	p.c.SetHTTPClient(srv.Client())
 	ctx := context.Background()
 
 	// Title-only query must return empty slice with zero network calls.
@@ -60,4 +61,17 @@ func TestOpenBDTitleOnlyFastReturnAndISBNLookup(t *testing.T) {
 	// Null array response -> ErrNotFound on Get, empty on Search
 	_, err = p.Get(ctx, "9780000000000")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)
+}
+
+func TestOpenBDNoBaseURLSetting(t *testing.T) {
+	for _, f := range descriptor.SettingsSchema {
+		assert.NotEqual(t, "baseUrl", f.Key)
+	}
+	rp, ok := scrape.LookupRegistered("openbd")
+	require.True(t, ok)
+	p, err := rp.Factory(scrape.RuntimeConfig{
+		Settings: map[string]string{"baseUrl": "http://127.0.0.1:9999"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, defaultBase, p.(*Provider).Base)
 }

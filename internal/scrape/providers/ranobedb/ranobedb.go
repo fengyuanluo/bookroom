@@ -35,33 +35,25 @@ var descriptor = scrape.Descriptor{
 	RequiresAuth:     false,
 	RiskLevel:        scrape.RiskOfficial,
 	Capabilities: scrape.ProviderCapabilities{
-		ISBN:        true,
+		ISBN:        false,
 		TitleAuthor: true,
 		Cover:       true,
 		Series:      true,
 	},
 	SourceProject: "BookLore / Grimmory / BookOrbit",
 	DocsURL:       "https://ranobedb.org/api/v0",
-	SettingsSchema: []scrape.SettingField{
-		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "RanobeDB base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_RANOBEDB_URL",
-			DefaultValue: defaultBase,
-		},
-	},
 	SampleQuery: scrape.Query{
-		Title: "Spice and Wolf",
+		Title: "Sword Art Online",
 	},
 }
 
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_RANOBEDB_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_RANOBEDB_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_RANOBEDB_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}
@@ -173,13 +165,18 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
 	id = strings.TrimSpace(id)
-	if n, err := strconv.ParseInt(id, 10, 64); err != nil || n <= 0 {
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 || id != strconv.FormatInt(n, 10) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var res struct {
 		Book *rdbBook `json:"book"`
 	}
-	if err := p.c.GetJSON(ctx, p.Base+"/api/v0/book/"+id, nil, &res); err != nil {
+	if err := p.c.GetJSON(ctx, p.Base+"/api/v0/book/"+safeID, nil, &res); err != nil {
 		return scrape.Candidate{}, err
 	}
 	if res.Book == nil || res.Book.ID == 0 {

@@ -96,15 +96,16 @@ func TestDoubanSearchMobileISBNAndTitleFallback(t *testing.T) {
 
 	d := New(true)
 	d.Base = srv.URL
+	d.c.SetHTTPClient(srv.Client())
 	d.c.SetRateLimit(50)
 
-	// 1. ISBN hits mobile search first.
+	// 1. ISBN hits mobile search first, without forging c.ISBN before Get().
 	cands, err := d.Search(context.Background(), scrape.Query{ISBN: "9787536692930"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
 	assert.Equal(t, "2567698", cands[0].ProviderID)
 	assert.Equal(t, "三体", cands[0].Title)
-	assert.Equal(t, "9787536692930", cands[0].ISBN)
+	assert.Empty(t, cands[0].ISBN)
 
 	// 2. ISBN with empty mobile result falls back to subject_suggest.
 	cands2, err := d.Search(context.Background(), scrape.Query{ISBN: "9787506365437"})
@@ -136,6 +137,7 @@ func TestDoubanGetLimitsBodySize(t *testing.T) {
 	defer srv.Close()
 	d := New(true)
 	d.Base = srv.URL
+	d.c.SetHTTPClient(srv.Client())
 	c, err := d.Get(context.Background(), "12345")
 	require.NoError(t, err)
 	assert.Equal(t, "BigBook", c.Title)
@@ -169,6 +171,7 @@ func TestDoubanCoverHeadersWhitelistAndAntiBotDetection(t *testing.T) {
 	}))
 	defer srv.Close()
 	d.Base = srv.URL
+	d.c.SetHTTPClient(srv.Client())
 	d.c.SetRateLimit(50)
 
 	var abe *scrape.AntiBotError
@@ -188,4 +191,9 @@ func TestDoubanCoverHeadersWhitelistAndAntiBotDetection(t *testing.T) {
 	_, err = d.Search(context.Background(), scrape.Query{Title: "三体"})
 	require.ErrorAs(t, err, &abe)
 	assert.Equal(t, http.StatusForbidden, abe.StatusCode)
+
+	for _, bad := range []string{"", ".", "..", "../1", "+1"} {
+		_, err = d.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

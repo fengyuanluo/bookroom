@@ -12,8 +12,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -21,8 +21,6 @@ import (
 	"sync"
 	"time"
 	"unicode"
-
-	"code.dny.dev/ssrf"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -32,10 +30,12 @@ import (
 )
 
 const (
-	searchConcurrency = 6
-	perProviderSearch = 8 * time.Second
-	perProviderTest   = 15 * time.Second
-	maxAttempts       = 5
+	searchConcurrency   = 8
+	perProviderSearch   = 8 * time.Second
+	searchTotalTimeout  = 15 * time.Second
+	perProviderAutoFill = 12 * time.Second
+	perProviderTest     = 15 * time.Second
+	maxAttempts         = 5
 )
 
 type providerEntry struct {
@@ -151,15 +151,20 @@ func (e *providerEntry) isWebnovelOnly() bool {
 	return e.desc.WorkType == api.WorkTypeWebnovel
 }
 
-func (e *providerEntry) rebuild() error {
+func (e *providerEntry) buildRuntimeConfig(enabled *bool, rateLimit *float64, settings map[string]string) RuntimeConfig {
 	rc := RuntimeConfig{
 		Env:      e.envFn,
-		Enabled:  e.enabledOverride,
-		Settings: maps.Clone(e.settings),
+		Enabled:  enabled,
+		Settings: maps.Clone(settings),
 	}
-	if e.rateLimitOverride != nil {
-		rc.RateLimit = *e.rateLimitOverride
+	if rateLimit != nil {
+		rc.RateLimit = *rateLimit
 	}
+	return rc
+}
+
+func (e *providerEntry) rebuild() error {
+	rc := e.buildRuntimeConfig(e.enabledOverride, e.rateLimitOverride, e.settings)
 	if e.factory != nil {
 		p, err := e.factory(rc)
 		if err != nil {
@@ -315,34 +320,11 @@ func (s *Service) SetCoverHTTPClient(c *http.Client) {
 // newCoverClient returns an SSRF-hardened HTTP client for cover image downloads: dial-time IP checks
 // block loopback, link-local, and private addresses on every hop, and redirects are validated per hop.
 func newCoverClient() *http.Client {
-	guard := ssrf.New(ssrf.WithAnyPort())
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, Control: guard.Safe}).DialContext,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 20 * time.Second,
-			MaxIdleConnsPerHost:   4,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("scrape: too many cover redirects")
-			}
-			if !validCoverURL(req.URL) {
-				return errors.New("scrape: invalid cover redirect URL")
-			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
-				req.Header.Del("Referer")
-				req.Header.Del("Authorization")
-				req.Header.Del("Cookie")
-			}
-			return nil
-		},
-	}
+	return newSafeHTTPClient(30 * time.Second)
 }
 
 func validCoverURL(u *url.URL) bool {
-	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+	return validHTTPURL(u)
 }
 
 func (s *Service) pausedUntil(ctx context.Context, id string) time.Time {
@@ -377,37 +359,35 @@ func (s *Service) recordError(ctx context.Context, id string, err error, secrets
 	if len(msg) > 512 {
 		msg = msg[:512] + "..."
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
 		Provider: id, LastError: msg, UpdatedAt: time.Now().UnixMilli(),
 	}); dbErr != nil {
 		s.log.Warn("scrape: persist last_error", "provider", id, "err", dbErr)
 	}
-	s.mu.Lock()
 	if e, ok := s.findEntryLocked(id); ok {
 		e.lastError = msg
 	}
-	s.mu.Unlock()
 }
 
 func (s *Service) clearError(ctx context.Context, id string) {
 	if s.st == nil {
 		return
 	}
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	e, ok := s.findEntryLocked(id)
-	hadErr := ok && e.lastError != ""
-	s.mu.RUnlock()
-	if !hadErr {
+	if !ok || e.lastError == "" {
 		return
 	}
-	_ = s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
+	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
 		Provider: id, LastError: "", UpdatedAt: time.Now().UnixMilli(),
-	})
-	s.mu.Lock()
-	if e, ok := s.findEntryLocked(id); ok {
-		e.lastError = ""
+	}); dbErr != nil {
+		s.log.Warn("scrape: clear last_error", "provider", id, "err", dbErr)
+		return
 	}
-	s.mu.Unlock()
+	e.lastError = ""
 }
 
 // Providers lists every source sorted by effective priority ASC, ID ASC with full descriptor and runtime state.
@@ -526,9 +506,7 @@ func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataPro
 				mp.PausedUntil = &until
 			}
 		}
-		if row.LastError != "" {
-			lastErr = row.LastError
-		}
+		lastErr = row.LastError
 	}
 	if lastErr != "" {
 		mp.LastError = new(RedactString(lastErr, e.secrets()...))
@@ -631,10 +609,18 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 					delete(nextSettings, k)
 					continue
 				}
+				if len(*val) > 512 {
+					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q exceeds maximum length of 512", k))
+				}
+				if strings.EqualFold(k, "country") && !ValidCountryCode(*val) {
+					return api.MetadataProvider{}, apperr.BadRequest("country must be a two-letter lowercase ISO country code")
+				}
+				if strings.EqualFold(k, "language") && !ValidWikiLanguage(*val) {
+					return api.MetadataProvider{}, apperr.BadRequest("language must be a valid lowercase language tag")
+				}
 				if strings.EqualFold(k, "baseUrl") {
-					parsed, err := url.Parse(*val)
-					if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-						return api.MetadataProvider{}, apperr.BadRequest("baseUrl must be a valid http or https URL")
+					if err := validateBaseURL(*val); err != nil {
+						return api.MetadataProvider{}, apperr.BadRequest(err.Error())
 					}
 				}
 				nextSettings[k] = *val
@@ -647,6 +633,15 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 
 	if nextEnabled != nil && *nextEnabled && entry.desc.RequiresAuth && !entry.isConfigured() {
 		return api.MetadataProvider{}, apperr.Conflict(fmt.Sprintf("%s requires credentials (%s) before it can be enabled", id, strings.Join(entry.desc.AuthEnvVars, ", ")))
+	}
+
+	var nextProv Provider
+	if entry.factory != nil {
+		var err error
+		nextProv, err = entry.factory(entry.buildRuntimeConfig(nextEnabled, nextRate, nextSettings))
+		if err != nil {
+			return api.MetadataProvider{}, apperr.BadRequest(err.Error())
+		}
 	}
 
 	settingsJSON := "{}"
@@ -689,7 +684,9 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 	entry.priorityOverride = nextPriority
 	entry.rateLimitOverride = nextRate
 	entry.settings = nextSettings
-	if err := entry.rebuild(); err != nil {
+	if nextProv != nil {
+		entry.provider = nextProv
+	} else if err := entry.rebuild(); err != nil {
 		return api.MetadataProvider{}, err
 	}
 	s.sortEntriesLocked()
@@ -850,11 +847,20 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 		}, nil
 	}
 
+	probeProv := entry.provider
+	if entry.factory != nil {
+		isolated, err := entry.factory(entry.buildRuntimeConfig(entry.enabledOverride, entry.rateLimitOverride, entry.settings))
+		if err != nil {
+			return api.TestMetadataProviderResponse{}, apperr.BadRequest(err.Error())
+		}
+		probeProv = isolated
+	}
+
 	testCtx, cancel := context.WithTimeout(ctx, perProviderTest)
 	defer cancel()
 
 	start := time.Now()
-	cands, err := entry.provider.Search(testCtx, q)
+	cands, err := probeProv.Search(testCtx, q)
 	if err != nil {
 		return api.TestMetadataProviderResponse{
 			ProviderId: id,
@@ -879,7 +885,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	top := cands[0]
 	fetchDetail := req.FetchDetail == nil || *req.FetchDetail
 	if fetchDetail && top.ProviderID != "" {
-		full, gerr := entry.provider.Get(testCtx, top.ProviderID)
+		full, gerr := probeProv.Get(testCtx, top.ProviderID)
 		if gerr != nil {
 			diag := classifyDiagnosis(gerr, secrets...)
 			hint := "Search returned candidates, but Get(" + top.ProviderID + ") failed"
@@ -901,7 +907,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 		top = full
 	}
 
-	top.Score = scoreWithRank(&top, q, 0, 1)
+	top.Score = scoreWithRank(&top, q, entry.desc.Capabilities.ISBN, 0, 1)
 	if top.Provider == "" {
 		top.Provider = id
 	}
@@ -909,7 +915,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 
 	var coverProbe *api.CoverProbeResult
 	if req.ProbeCover != nil && *req.ProbeCover && top.CoverURL != "" {
-		coverProbe = s.probeCover(testCtx, entry.provider, top.CoverURL, secrets...)
+		coverProbe = s.probeCover(testCtx, probeProv, top.CoverURL, secrets...)
 	}
 
 	return api.TestMetadataProviderResponse{
@@ -1117,18 +1123,21 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		sem    = make(chan struct{}, searchConcurrency)
 	)
 
+	searchCtx, searchCancel := context.WithTimeout(ctx, searchTotalTimeout)
+	defer searchCancel()
+
 	for _, t := range tasks {
 		wg.Add(1)
 		go func(task activeTask) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
+			case <-searchCtx.Done():
 				return
 			}
 			defer func() { <-sem }()
 
-			pCtx, cancel := context.WithTimeout(ctx, perProviderSearch)
+			pCtx, cancel := context.WithTimeout(searchCtx, perProviderSearch)
 			defer cancel()
 
 			found, err := task.entry.provider.Search(pCtx, task.query)
@@ -1144,12 +1153,13 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 			s.clearError(ctx, task.entry.desc.ID)
 
 			prio := task.entry.effectivePriority()
+			supportsISBN := task.entry.desc.Capabilities.ISBN
 			mu.Lock()
 			for i := range found {
 				if found[i].Provider == "" {
 					found[i].Provider = task.entry.desc.ID
 				}
-				found[i].Score = scoreWithRank(&found[i], task.query, task.rank, totalTasks)
+				found[i].Score = scoreWithRank(&found[i], task.query, supportsISBN, task.rank, totalTasks)
 				scored = append(scored, scoredCandidate{cand: found[i], priority: prio, id: task.entry.desc.ID})
 			}
 			mu.Unlock()
@@ -1418,7 +1428,9 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			continue
 		}
 
-		done, err := s.fillFrom(ctx, e, workID, q, webnovel, hasCover)
+		pCtx, cancel := context.WithTimeout(ctx, perProviderAutoFill)
+		done, err := s.fillFrom(pCtx, e, workID, q, webnovel, hasCover)
+		cancel()
 		secrets := e.secrets()
 		var pe *PauseError
 		switch {
@@ -1474,17 +1486,26 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		if err != nil {
 			return false, err
 		}
+		if full.WorkType == "" {
+			full.WorkType = e.provider.WorkType()
+		}
+		if webnovel && full.WorkType == api.WorkTypePublished {
+			continue
+		}
+		if !webnovel && full.WorkType == api.WorkTypeWebnovel {
+			continue
+		}
 		if !webnovel && full.ISBN == "" {
 			full.ISBN = q.ISBN // an edition lookup may omit the ISBN it was found by
+		}
+		if !exactMatch(&full, q, webnovel) {
+			continue
 		}
 		if full.Publisher == "" && cands[i].Publisher != "" {
 			full.Publisher = cands[i].Publisher
 		}
 		if !hasCover && full.CoverURL != "" {
 			full.Cover, full.CoverExt = s.fetchCover(ctx, e.provider, full.CoverURL)
-		}
-		if full.WorkType == "" {
-			full.WorkType = e.provider.WorkType()
 		}
 		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, e.desc.ID+":"+full.ProviderID); err != nil {
 			return false, err
@@ -1577,12 +1598,13 @@ func authorSimilarity(a, b string) float64 {
 	return similarity(na, nb)
 }
 
-func scoreWithRank(c *Candidate, q Query, rank, total int) int {
+func scoreWithRank(c *Candidate, q Query, supportsISBN bool, rank, total int) int {
 	s := 30.0
 	if q.ISBN != "" {
-		if c.ISBN == q.ISBN {
+		switch {
+		case c.ISBN == q.ISBN:
 			s += 40
-		} else {
+		case c.ISBN != "" || supportsISBN:
 			s -= 40
 		}
 	}
@@ -1600,11 +1622,32 @@ func scoreWithRank(c *Candidate, q Query, rank, total int) int {
 		s += 10
 	}
 	if total <= 1 {
-		s += 10
+		s += 4
 	} else if rank >= 0 && rank < total {
-		s += 10 * float64(total-1-rank) / float64(total-1)
+		s += 4 * float64(total-1-rank) / float64(total-1)
 	}
 	return int(math.Round(math.Max(0, math.Min(100, s))))
+}
+
+func validateBaseURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return errors.New("baseUrl must be a valid http or https URL without credentials")
+	}
+	host := parsed.Hostname()
+	if host == "" || strings.Contains(host, "%") {
+		return errors.New("baseUrl host is invalid")
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		return errors.New("baseUrl must not point to localhost")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return errors.New("baseUrl must not point to loopback or private network addresses")
+		}
+	}
+	return nil
 }
 
 func toAPI(c *Candidate) api.MetadataCandidate {

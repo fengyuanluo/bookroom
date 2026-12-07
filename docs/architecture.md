@@ -19,14 +19,14 @@ flowchart LR
   S --> DB[(SQLite WAL<br/>读池 + 单写连接)]
   S --> FS[数据目录<br/>library/ covers/ objects/]
   W[scrape worker] --> S
-  W -- 限速 HTTP --> M[Google Books / Open Library<br/>Hardcover / 小说汇 / 豆瓣]
+  W -- 限速 HTTP --> M[28 个模块化元数据源<br/>出版书 / 网文 / 漫画 / 学术]
 ```
 
 ## 分层
 
 | 层 | 包 | 职责 | 手写还是生成 |
 |---|---|---|---|
-| 契约 | `api/openapi.yaml` | 全部 93 个操作、请求响应结构、鉴权方式 | 手写，唯一真相源 |
+| 契约 | `api/openapi.yaml` | 全部 97 个操作、请求响应结构、鉴权方式 | 手写，唯一真相源 |
 | 路由与类型 | `internal/api` | Gin 路由、参数绑定、`StrictServerInterface`、内嵌规格 | oapi-codegen 生成 |
 | HTTP 适配 | `internal/httpapi` | 实现 `StrictServerInterface`：把 API 类型翻译成服务调用；按规格的 `security` 鉴权；按协议族渲染错误；规格校验中间件 | 手写，薄 |
 | 服务 | `internal/{auth,library,readest,kosync,opds,stats,scrape,proxy}` | 业务规则，不依赖 Gin | 手写 |
@@ -45,7 +45,7 @@ flowchart LR
 | `kosync` | `kosync_progress` `kosync_links` | 协议逐字节兼容；EPUB XPointer 写进 Readest 的书配置并同步作品进度，防回退规则照搬 Readest 的 CrossPoint 实现 |
 | `opds` | — | OPDS 1.2 Atom：根导航、最新、按书名、在读、书单层级、标签、OpenSearch，25 部作品一页，单条目输出多格式获取链接 |
 | `stats` | — | 从 `stat_pages` 实时聚合，按时区切天，连续天数取全部历史 |
-| `scrape` | `scrape_jobs` `provider_state` | 五个元数据源（统一 `Provider` 接口）；每源独立令牌桶；配额耗尽持久化暂停；后台只做精确匹配补缺 |
+| `scrape` | `scrape_jobs` `provider_state` | 28 个自注册元数据源（`internal/scrape/providers/*` + `all/batch_*.go`），统一 `Provider` 与可选 `Describable`/`Configurable`/`CoverHeaderProvider`/`PauseResetter` 接口；每源独立令牌桶限流与双层密钥脱敏；支持运行时非密钥配置、优先级重排与 Agent `/test` 探针；后台按动态优先级级联精确匹配补缺（ADR 0019） |
 | `proxy` | — | Readest Web 版的跨域代理；拨号时 SSRF 校验（`code.dny.dev/ssrf`），每次重定向重查，跨源去掉凭据 |
 
 ## 关键数据流
@@ -75,21 +75,21 @@ flowchart LR
 sequenceDiagram
   participant L as library
   participant W as scrape worker
-  participant P as 元数据源
-  L->>W: 入库后排队 + 唤醒
-  W->>W: 取到期任务
-  alt 有 ISBN
-    W->>P: 出版书源按 ISBN 查询
-  else 无 ISBN 且非出版书
-    W->>P: 网文源按书名+作者查询
+  participant P as 元数据源 (28 个)
+  L->>W: 入库后按 work_id 排队 + 唤醒
+  W->>W: 取到期任务，按生效优先级遍历已启用源
+  alt 非网文且有 ISBN
+    W->>P: 适用出版/漫画/学术源按 ISBN 查询
+  else 无 ISBN 且非纯出版书
+    W->>P: 支持 webnovel 的源按书名+作者查询
   end
   P-->>W: 候选
-  W->>W: 只接受精确匹配
+  W->>W: 只接受精确匹配（核心缺口补齐即提前结束）
   W->>L: 仅写空的、未锁定的字段（不锁定）
-  Note over W,P: 429 / 配额低水位 → 记录暂停到窗口滚动，任务改期
+  Note over W,P: 429 / 配额低水位 / 不可达 → 持久化 paused_until 与脱敏 last_error，任务改期
 ```
 
-手动流程：`POST …/metadata/search` 返回打分候选（ISBN 一致 +40、书名作者相似度、封面、来源加权），`POST …/metadata/apply` 写入所选字段并锁定。
+手动流程：`POST …/metadata/search` 以 6 并发（单源 8 秒超时）查询符合 `workType` 的适用源，返回打分候选（基准 30 分、ISBN 一致 +40 / 不一致 -40、书名相似度最高 +25、作者相似度最高 +15、有封面 +10、动态优先级排位加权最高 +10）；`POST …/metadata/apply` 写入所选字段并锁定，封面下载经 `code.dny.dev/ssrf` 拨号守卫并在跨主机重定向时剥离 `Referer`/`Authorization`/`Cookie`。运行时治理与探活通过 `/api/v1/metadata/providers*` 完成（见 [ADR 0019](adr/0019-modular-metadata-providers.md)）。
 
 ## 并发与性能
 
@@ -132,6 +132,6 @@ sequenceDiagram
 | `vocabulary` | `(user_id, id)` | Readest 生词本 |
 | `files` | `(user_id, file_key)` | 每用户存储对象（书库文件不在此表） |
 | `kosync_progress` `kosync_links` | | KOSync 位置与文档→书链接 |
-| `scrape_jobs` `provider_state` | `work_id` / `provider` | 按作品排队的刮削队列与元数据源暂停状态 |
+| `scrape_jobs` `provider_state` | `work_id` / `provider` | 按作品排队的刮削队列与元数据源运行态（`paused_until` 及迁移 `00008` 新增的 `enabled`、`priority`、`rate_limit`、`settings_json`、`last_error`） |
 
 时间一律存 UTC 毫秒整数；SQL 基本只用 SQLite 与 PostgreSQL 都支持的写法，例外清单见 ADR 0003。

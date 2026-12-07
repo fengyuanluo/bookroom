@@ -72,6 +72,8 @@ func TestDNBSearchAndGet(t *testing.T) {
 	p := New(true)
 	p.Base = srv.URL
 	p.CoverBase = srv.URL
+	p.c.SetHTTPClient(srv.Client())
+	p.c.SetRateLimit(50)
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Der Prozess", Author: "Franz Kafka"})
 	require.NoError(t, err)
@@ -104,4 +106,13 @@ func TestDNBSearchAndGet(t *testing.T) {
 func TestDNBDisabledByDefault(t *testing.T) {
 	ok, _ := New(false).Enabled()
 	assert.False(t, ok)
+
+	assert.Equal(t, `foo\\`, escapeSRU(`foo\`))
+	assert.Equal(t, `foo\\\"bar`, escapeSRU(`foo\"bar`))
+
+	p := New(true)
+	for _, bad := range []string{"", ".", "..", "a/b"} {
+		_, err := p.Get(context.Background(), bad)
+		assert.ErrorIs(t, err, scrape.ErrNotFound)
+	}
 }

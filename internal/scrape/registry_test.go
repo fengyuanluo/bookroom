@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,6 +67,13 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 		assert.Greater(t, d.DefaultRateLimit, 0.0, "provider %s must declare DefaultRateLimit", d.ID)
 		assert.NotEmpty(t, d.RiskLevel, "provider %s must declare RiskLevel", d.ID)
 		assert.NotEmpty(t, d.SourceProject, "provider %s must declare SourceProject", d.ID)
+		for _, f := range d.SettingsSchema {
+			assert.False(t, strings.EqualFold(f.Key, "baseUrl"), "provider %s must not expose runtime baseUrl setting", d.ID)
+		}
+		switch d.ID {
+		case "ranobedb", "bangumi", "wikidata", "litres":
+			assert.False(t, d.Capabilities.ISBN, "provider %s must not claim ISBN search capability", d.ID)
+		}
 	}
 
 	assert.Panics(t, func() {

@@ -34,6 +34,7 @@ func TestAniListSearchAndGet(t *testing.T) {
 
 	p := New(true)
 	p.Endpoint = srv.URL
+	p.c.SetHTTPClient(srv.Client())
 
 	cands, err := p.Search(context.Background(), scrape.Query{Title: "Berserk"})
 	require.NoError(t, err)

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,15 +46,6 @@ var descriptor = scrape.Descriptor{
 	DocsURL:       "https://api.xiaoshuohub.com",
 	SettingsSchema: []scrape.SettingField{
 		{
-			Key:          "baseUrl",
-			Label:        "API Base URL",
-			Type:         "string",
-			Description:  "xiaoshuohub API base URL",
-			Secret:       false,
-			EnvVar:       "BOOKROOM_XIAOSHUOHUB_URL",
-			DefaultValue: defaultBase,
-		},
-		{
 			Key:         "appKey",
 			Label:       "App Key",
 			Type:        "string",
@@ -81,7 +71,10 @@ var descriptor = scrape.Descriptor{
 func init() {
 	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
 		enabled := rc.ResolveEnabled("BOOKROOM_XIAOSHUOHUB_ENABLED", descriptor.DefaultEnabled)
-		base := rc.Setting("baseUrl", "BOOKROOM_XIAOSHUOHUB_URL", defaultBase)
+		base := defaultBase
+		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_XIAOSHUOHUB_URL")); v != "" {
+			base = v
+		}
 		if rc.BaseURL != "" {
 			base = rc.BaseURL
 		}
@@ -134,6 +127,9 @@ func (x *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
 func (x *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (x *Provider) ResetPause()                   { x.c.ResetPause() }
 
+// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
+func (x *Provider) SetHTTPClient(hc *http.Client) { x.c.SetHTTPClient(hc) }
+
 func (x *Provider) Enabled() (bool, string) {
 	if !x.On {
 		return false, "disabled by BOOKROOM_XIAOSHUOHUB_ENABLED"
@@ -185,10 +181,16 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 	return h, nil
 }
 
+func (x *Provider) currentToken() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.token
+}
+
 func (x *Provider) getJSON(ctx context.Context, rawURL string, hdr http.Header, v any) error {
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return scrape.RedactError(err, x.Key, x.Secret)
+		return scrape.RedactError(err, x.Key, x.Secret, x.currentToken())
 	}
 	for k, vs := range hdr {
 		req.Header[k] = append([]string(nil), vs...)
@@ -212,7 +214,7 @@ func (x *Provider) getJSON(ctx context.Context, rawURL string, hdr http.Header, 
 	}
 
 	if err := json.NewDecoder(io.LimitReader(resp.Body, scrape.MaxBodyBytes)).Decode(v); err != nil {
-		return fmt.Errorf("%s: decode: %w", descriptor.ID, scrape.RedactError(err, x.Key, x.Secret))
+		return fmt.Errorf("%s: decode: %w", descriptor.ID, scrape.RedactError(err, x.Key, x.Secret, x.currentToken()))
 	}
 	return nil
 }
@@ -235,17 +237,6 @@ type xshWork struct {
 	Genre         *struct {
 		Name string `json:"name"`
 	} `json:"genre"`
-}
-
-func dedupTags(raw ...string) []string {
-	var out []string
-	for _, s := range raw {
-		s = strings.TrimSpace(s)
-		if s != "" && !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 func (w *xshWork) candidate() scrape.Candidate {
@@ -285,7 +276,7 @@ func (w *xshWork) candidate() scrape.Candidate {
 			}
 		}
 	}
-	c.Tags = dedupTags(rawTags...)
+	c.Tags = scrape.DedupStrings(rawTags)
 
 	isPublished := false
 	if w.WordCount == nil && w.ChapterCount == nil {
@@ -348,7 +339,13 @@ func (x *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 }
 
 func (x *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
-	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+	id = strings.TrimSpace(id)
+	safeID, err := scrape.SafePathSegment(id)
+	if err != nil {
+		return scrape.Candidate{}, scrape.ErrNotFound
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 || id != strconv.FormatInt(n, 10) {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	h, err := x.header(ctx)
@@ -356,7 +353,7 @@ func (x *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, err
 	}
 	var w xshWork
-	if err := x.getJSON(ctx, x.Base+"/v1/works/"+id, h, &w); err != nil {
+	if err := x.getJSON(ctx, x.Base+"/v1/works/"+safeID, h, &w); err != nil {
 		return scrape.Candidate{}, err
 	}
 	return w.candidate(), nil

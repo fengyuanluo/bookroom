@@ -24,6 +24,8 @@ internal/store/migrations/  goose 迁移（同时是 sqlc 的 schema）
 internal/store/queries/     sqlc 查询
 internal/store/db/          生成的查询代码（勿手改）
 internal/<服务>/             auth library readest kosync opds stats scrape proxy
+internal/scrape/providers/  独立自注册元数据源子包（28 个）
+internal/scrape/all/        按批次空白导入注册各元数据源子包
 internal/testutil/          生成测试用 EPUB/CBZ/PNG
 cmd/bookroom/               CLI 与依赖装配
 docs/                       本文档体系与 ADR
@@ -48,6 +50,16 @@ research/                   设计期调研
 - 时间存 UTC 毫秒整数；不要用 `INSERT OR REPLACE`；SQLite 专有语法的现有例外见 ADR 0003，新增要同步记录。
 - 写操作用 `store.Tx`（单写连接，`BEGIN IMMEDIATE`）或 `st.WQ`；读用 `st.Q` / `st.R`。
 - 动态 SQL（列表过滤）集中在 `library/query.go`、`readest/storage.go`，一律参数化。
+
+## 新增一个元数据源
+
+新增元数据源无需修改 `internal/config/config.go`、`cmd/bookroom/main.go` 或 `api/openapi.yaml`：
+
+1. **新建独立子包**：创建 `internal/scrape/providers/<id>/<id>.go` 与 `<id>_test.go`。
+2. **声明静态描述符并自注册**：在包内定义 `scrape.Descriptor`（`ID`、`Name`、`WorkType`、`WorkTypes`、`Languages`、`DefaultPriority`、`DefaultEnabled`、`DefaultRateLimit`、`RequiresAuth`、`AuthEnvVars`、`RiskLevel`、`Capabilities`、`SourceProject`、`DocsURL`、`SettingsSchema`、`SampleQuery`），并在 `init()` 调用 `scrape.Register(descriptor, New)`（重复 `ID` 启动即 panic）。
+3. **实现工厂与接口**：在 `New(rc scrape.RuntimeConfig)` 中通过 `rc.ResolveEnabled("BOOKROOM_<ID>_ENABLED", descriptor.DefaultEnabled)`、`rc.Rate(descriptor.DefaultRateLimit)`、`rc.Setting(...)`、`rc.GetEnv(...)` 读取运行态配置与环境变量；使用 `scrape.NewHTTPClient` 共享限流与错误分类（`*scrape.AuthError`、`*scrape.PauseError`、`*scrape.AntiBotError`、`*scrape.UpstreamError`、`scrape.ErrNotFound`）。所有 `Secret: true` 密钥仅从环境变量读取，严禁写入 SQLite 或硬编码进源码，并必须传入 `NewHTTPClient` / `AddSecret` 保证日志与错误脱敏。
+4. **按需实现可选接口**：实现 `scrape.Describable` 与 `scrape.PauseResetter`；若封面 CDN 强制要求防盗链请求头，实现 `scrape.CoverHeaderProvider` 并严格限定合法域名后缀白名单。
+5. **注册与测试**：在 `internal/scrape/all/` 添加 `_ "bookroom/internal/scrape/providers/<id>"`，使用 `httptest.Server` 编写无外网依赖的单测（覆盖 `Search`、`Get`、错误分类与密钥脱敏），同步更新 `internal/scrape/registry_test.go`、`docs/operations.md` 与 `ACKNOWLEDGMENTS.md`，提交前运行 `make check`。
 
 ## 测试
 
