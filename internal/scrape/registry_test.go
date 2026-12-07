@@ -26,7 +26,47 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 	for _, rp := range reg {
 		ids = append(ids, rp.Descriptor.ID)
 	}
-	assert.Equal(t, []string{"googlebooks", "openlibrary", "hardcover", "xiaoshuohub", "douban"}, ids)
+	expectedIDs := []string{
+		"googlebooks",
+		"openlibrary",
+		"applebooks",
+		"ibdb",
+		"hardcover",
+		"isbndb",
+		"xiaoshuohub",
+		"weread",
+		"bangumi",
+		"ranobedb",
+		"mangabaka",
+		"anilist",
+		"openbd",
+		"ndl",
+		"mangadex",
+		"mangaupdates",
+		"jnovelclub",
+		"comicvine",
+		"crossref",
+		"openalex",
+		"dnb",
+		"libris",
+		"wikidata",
+		"wikisource",
+		"fantlab",
+		"litres",
+		"douban",
+		"lubimyczytac",
+	}
+	assert.Equal(t, expectedIDs, ids)
+	for _, rp := range reg {
+		d := rp.Descriptor
+		assert.NotEmpty(t, d.ID)
+		assert.NotEmpty(t, d.Name)
+		assert.NotEmpty(t, d.WorkTypes, "provider %s must declare WorkTypes", d.ID)
+		assert.Greater(t, d.DefaultPriority, 0, "provider %s must declare DefaultPriority", d.ID)
+		assert.Greater(t, d.DefaultRateLimit, 0.0, "provider %s must declare DefaultRateLimit", d.ID)
+		assert.NotEmpty(t, d.RiskLevel, "provider %s must declare RiskLevel", d.ID)
+		assert.NotEmpty(t, d.SourceProject, "provider %s must declare SourceProject", d.ID)
+	}
 
 	assert.Panics(t, func() {
 		scrape.Register(scrape.Descriptor{ID: "googlebooks"}, func(scrape.RuntimeConfig) (scrape.Provider, error) {
@@ -51,7 +91,7 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 	require.NoError(t, err)
 
 	provs := svc.Providers(ctx)
-	require.Len(t, provs, 5)
+	require.Len(t, provs, 28)
 	byID := map[string]api.MetadataProvider{}
 	for _, p := range provs {
 		byID[p.Id] = p
@@ -59,8 +99,19 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 	assert.False(t, byID["googlebooks"].Enabled)
 	assert.False(t, *byID["googlebooks"].Configured)
 	assert.True(t, byID["openlibrary"].Enabled)
+	assert.True(t, byID["applebooks"].Enabled)
+	assert.True(t, byID["ibdb"].Enabled)
 	assert.True(t, byID["xiaoshuohub"].Enabled)
+	assert.True(t, byID["bangumi"].Enabled)
+	assert.True(t, byID["ranobedb"].Enabled)
+	assert.True(t, byID["mangabaka"].Enabled)
+	assert.True(t, byID["anilist"].Enabled)
+	assert.True(t, byID["openbd"].Enabled)
 	assert.False(t, byID["douban"].Enabled, "douban is opt-in by default")
+	assert.False(t, byID["lubimyczytac"].Enabled, "lubimyczytac is opt-in by default")
+	assert.False(t, byID["comicvine"].Enabled, "comicvine requires API key")
+	assert.False(t, byID["isbndb"].Enabled, "isbndb requires API key")
+	assert.False(t, byID["weread"].Enabled, "weread requires token")
 
 	// Admin enables douban and updates openlibrary contact -> hot rebuilds provider instances.
 	updDouban, err := svc.UpdateProvider(ctx, "douban", api.UpdateMetadataProviderRequest{
