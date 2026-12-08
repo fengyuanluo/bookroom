@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"code.dny.dev/ssrf"
 	"github.com/PuerkitoBio/goquery"
+	"github.com/fengyuanluo/bookroom-sdk/netutil"
 	"golang.org/x/time/rate"
 )
 
@@ -157,11 +157,11 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 	}
 	dialTimeout := min(5*time.Second, timeout)
 	tlsTimeout := min(5*time.Second, timeout)
-	guard := ssrf.New(ssrf.WithAnyPort())
+	guard := netutil.MustGuard(netutil.Policy{})
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: dialTimeout, Control: guard.Safe}).DialContext,
+			DialContext:           (&net.Dialer{Timeout: dialTimeout, Control: guard.DialControl}).DialContext,
 			TLSHandshakeTimeout:   tlsTimeout,
 			ResponseHeaderTimeout: timeout,
 			MaxIdleConnsPerHost:   4,
@@ -178,16 +178,13 @@ func safeCheckRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("scrape: invalid redirect URL")
 	}
 	if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
-		req.Header.Del("Authorization")
-		req.Header.Del("X-Goog-Api-Key")
-		req.Header.Del("Cookie")
-		req.Header.Del("Referer")
+		netutil.StripHeaders(req.Header, "X-Goog-Api-Key")
 	}
 	return nil
 }
 
 func validHTTPURL(u *url.URL) bool {
-	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.User == nil
+	return netutil.ValidHTTPURL(u) == nil
 }
 
 // SetHTTPClient overrides the underlying *http.Client (intended for httptest tests).

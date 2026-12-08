@@ -1,6 +1,6 @@
 // Package proxy forwards the Readest web build's cross-origin calls (OPDS catalogs, KOSync, BookOrbit,
 // Grimmory, Hardcover, Notion), mirroring Readest's Next.js proxy routes. Every connection goes through a
-// dial-time SSRF guard (code.dny.dev/ssrf), so DNS rebinding cannot reach private networks; operators can
+// dial-time SSRF guard (bookroom-sdk/netutil), so DNS rebinding cannot reach private networks; operators can
 // allow LAN targets (a self-hosted Komga next door) or name trusted hosts.
 package proxy
 
@@ -21,10 +21,11 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
-	"code.dny.dev/ssrf"
+	"github.com/fengyuanluo/bookroom-sdk/netutil"
 
 	"bookroom/internal/apperr"
 )
@@ -44,8 +45,6 @@ const (
 	defaultImportHeaderTimeout = 120 * time.Second
 )
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
 // Options configures a Proxy instance.
 type Options struct {
 	AllowPrivate       bool
@@ -55,13 +54,9 @@ type Options struct {
 
 // Proxy holds the guarded clients.
 type Proxy struct {
-	guarded            *http.Client // dial guard on, no automatic redirects
-	trusted            *http.Client // dial guard blocks loopback/link-local/metadata (unless allowLoopback test mode)
-	trustedHosts       map[string]bool
-	trustedHostPorts   map[string]bool
-	allowPrivate       bool
-	allowInternalNames bool
-	allowLoopback      bool
+	guarded *http.Client // dial guard on, no automatic redirects
+	trusted *http.Client // dial guard blocks loopback/link-local/metadata (unless allowLoopback test mode)
+	guard   *netutil.Guard
 
 	IdleTimeout         time.Duration // per-read idle timeout for streamed bodies (defaults to 30s)
 	ImportHeaderTimeout time.Duration // response header timeout per hop for book imports (defaults to 120s)
@@ -72,62 +67,19 @@ type Proxy struct {
 // ValidateTrustedHost validates a single PROXY_TRUSTED_HOSTS entry, rejecting loopback, link-local,
 // multicast, unspecified, CGNAT, and private IP literals as well as localhost names.
 func ValidateTrustedHost(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return errors.New("empty trusted host entry")
-	}
-	host := raw
-	if strings.HasPrefix(raw, "[") {
-		if h, port, err := net.SplitHostPort(raw); err == nil {
-			if !validTrustedPort(port) {
-				return fmt.Errorf("invalid port in trusted host %q", raw)
-			}
-			host = h
-		} else if strings.HasSuffix(raw, "]") {
-			host = raw[1 : len(raw)-1]
-		} else {
-			return fmt.Errorf("invalid bracketed host %q", raw)
-		}
-	} else if h, port, err := net.SplitHostPort(raw); err == nil {
-		if !validTrustedPort(port) {
-			return fmt.Errorf("invalid port in trusted host %q", raw)
-		}
-		host = h
-	}
-	h := normalizeHost(host)
-	if h == "" {
-		return fmt.Errorf("empty host in trusted host %q", raw)
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return fmt.Errorf("trusted host %q must not target localhost", raw)
-	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-			addr.IsMulticast() || addr.IsUnspecified() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
-			return fmt.Errorf("trusted host %q must not be a loopback, link-local, or private IP", raw)
-		}
-	}
-	return nil
+	return netutil.ValidateTrustedHost(raw)
 }
 
-func validTrustedPort(p string) bool {
-	if p == "" || len(p) > 5 {
-		return false
-	}
-	n, err := strconv.Atoi(p)
-	return err == nil && n >= 1 && n <= 65535
+type ssrfGuardShim struct {
+	g *netutil.Guard
 }
 
-func buildSSRFGuard(allowPrivate bool) *ssrf.Guardian {
-	opts := []ssrf.Option{ssrf.WithAnyPort()}
-	if allowPrivate {
-		opts = append(opts,
-			ssrf.WithAllowedV4Prefixes(netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
-				netip.MustParsePrefix("192.168.0.0/16")),
-			ssrf.WithAllowedV6Prefixes(netip.MustParsePrefix("fc00::/7")))
-	}
-	return ssrf.New(opts...)
+func (s ssrfGuardShim) Safe(network, address string, c syscall.RawConn) error {
+	return s.g.DialControl(network, address, c)
+}
+
+func buildSSRFGuard(allowPrivate bool) ssrfGuardShim {
+	return ssrfGuardShim{g: netutil.MustGuard(netutil.Policy{AllowPrivate: allowPrivate})}
 }
 
 // New builds the proxy. allowPrivate permits RFC 1918 / ULA IP targets (never loopback, link-local, or CGNAT).
@@ -149,100 +101,58 @@ func NewForTest(allowPrivate bool, trustedHosts []string) *Proxy {
 }
 
 func newProxy(opts Options, allowLoopback, strict bool) (*Proxy, error) {
-	guard := buildSSRFGuard(opts.AllowPrivate)
-	trustedGuard := buildSSRFGuard(opts.AllowPrivate)
+	dialGuard := netutil.MustGuard(netutil.Policy{
+		AllowPrivate:       opts.AllowPrivate,
+		AllowInternalNames: opts.AllowInternalNames,
+	})
+	trustGuard, err := netutil.NewGuard(netutil.Policy{
+		AllowPrivate:       opts.AllowPrivate,
+		AllowInternalNames: opts.AllowInternalNames,
+		AllowLoopback:      allowLoopback,
+		TrustedHosts:       opts.TrustedHosts,
+		StrictTrustedHosts: strict && !allowLoopback,
+	})
+	if err != nil {
+		return nil, err
+	}
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	trustedTransport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, Control: trustedGuard.Safe}).DialContext,
+		DialContext:           trustGuard.TrustedDialer().DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: defaultHeaderTimeout,
 		MaxIdleConnsPerHost:   4,
 	}
-	if allowLoopback {
-		trustedTransport.DialContext = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
-	}
 
-	p := &Proxy{
+	return &Proxy{
 		guarded: &http.Client{
 			Transport: &http.Transport{
-				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, Control: guard.Safe}).DialContext,
-				TLSHandshakeTimeout: 10 * time.Second,
-				MaxIdleConnsPerHost: 4,
+				DialContext:           dialGuard.Dialer().DialContext,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ResponseHeaderTimeout: defaultHeaderTimeout,
+				MaxIdleConnsPerHost:   4,
 			},
 			CheckRedirect: noRedirect,
 		},
 		trusted:             &http.Client{CheckRedirect: noRedirect, Transport: trustedTransport},
-		trustedHosts:        map[string]bool{},
-		trustedHostPorts:    map[string]bool{},
-		allowPrivate:        opts.AllowPrivate,
-		allowInternalNames:  opts.AllowInternalNames,
-		allowLoopback:       allowLoopback,
+		guard:               trustGuard,
 		IdleTimeout:         defaultIdleTimeout,
 		ImportHeaderTimeout: defaultImportHeaderTimeout,
 		HardcoverEndpoint:   "https://api.hardcover.app/v1/graphql",
 		NotionBase:          "https://api.notion.com/v1",
-	}
-	for _, raw := range opts.TrustedHosts {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		if !allowLoopback {
-			if err := ValidateTrustedHost(raw); err != nil {
-				if strict {
-					return nil, err
-				}
-				continue
-			}
-		}
-		if host, port, err := net.SplitHostPort(raw); err == nil && port != "" {
-			if h := normalizeHost(host); h != "" {
-				p.trustedHostPorts[h+":"+port] = true
-			}
-			continue
-		}
-		if h := normalizeHost(raw); h != "" {
-			p.trustedHosts[h] = true
-		}
-	}
-	return p, nil
+	}, nil
 }
 
-func normalizeHost(h string) string {
-	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
-	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
-}
-
-func effectivePort(u *url.URL) string {
-	if port := u.Port(); port != "" {
-		return port
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	}
-	return ""
-}
+var (
+	normalizeHost = netutil.NormalizeHost
+	effectivePort = netutil.EffectivePort
+	sameOrigin    = netutil.SameOrigin
+	sanitizeURL   = netutil.SanitizeURL
+	sanitizeErr   = netutil.SanitizeErr
+)
 
 func (p *Proxy) isTrusted(u *url.URL) bool {
-	host := normalizeHost(u.Hostname())
-	port := effectivePort(u)
-	if port == "" {
-		return false
-	}
-	if p.trustedHostPorts[host+":"+port] {
-		return true
-	}
-	if p.trustedHosts[host] {
-		if p.allowLoopback {
-			return true
-		}
-		return port == "80" || port == "443"
-	}
-	return false
+	return p.guard.IsTrustedURL(u)
 }
 
 func (p *Proxy) idleTimeout() time.Duration {
@@ -272,10 +182,7 @@ func (p *Proxy) blockedName(host string) bool {
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
-	if p.allowInternalNames {
-		return false
-	}
-	return strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") || strings.HasSuffix(h, ".lan") || !strings.Contains(h, ".")
+	return p.guard.IsBlockedHostname(host)
 }
 
 // clientFor validates a target URL and picks the client.
@@ -290,39 +197,6 @@ func (p *Proxy) clientFor(u *url.URL) (*http.Client, error) {
 		return nil, fmt.Errorf("%w: this URL is not allowed", Blocked)
 	}
 	return p.guarded, nil
-}
-
-// sanitizeURL strips query parameters, fragments, and userinfo before logging or returning URLs in errors.
-func sanitizeURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "[invalid-url]"
-	}
-	u.User = nil
-	u.RawQuery = ""
-	u.Fragment = ""
-	u.ForceQuery = false
-	return u.String()
-}
-
-// sanitizeErr strips URL query strings and userinfo from any wrapped *url.Error.
-func sanitizeErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return &url.Error{Op: ue.Op, URL: sanitizeURL(ue.URL), Err: ue.Err}
-	}
-	return err
-}
-
-func isTimeoutErr(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUpstreamTimeout) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // do sends one request, translating guard rejections into Blocked.
@@ -345,10 +219,114 @@ func (p *Proxy) do(ctx context.Context, method, target string, header http.Heade
 	}
 	req.Header = header.Clone()
 	resp, err := c.Do(req)
-	if err != nil && (errors.Is(err, ssrf.ErrProhibitedIP) || errors.Is(err, ssrf.ErrProhibitedNetwork) || errors.Is(err, ssrf.ErrProhibitedPort) || errors.Is(err, ssrf.ErrInvalidHostPort)) {
+	if err != nil && netutil.IsBlocked(err) {
 		return nil, fmt.Errorf("%w: requests to private/internal addresses are not allowed", Blocked)
 	}
 	return resp, sanitizeErr(err)
+}
+
+type hopState struct {
+	method string
+	url    *url.URL
+	header http.Header
+	body   []byte
+}
+
+type redirectSpec struct {
+	headerTimeout   time.Duration
+	mapErr          func(timedOut bool, err error) error
+	rejectPOST      bool
+	requireHost     bool
+	requireHTTP     bool
+	downgradeActive func() bool
+	tooManyErr      func() error
+	invalidErr      func() error
+	schemeErr       func() error
+	downgradeErr    func() error
+	postErr         func() error
+	onHop           func(status int, st hopState, next *url.URL) (hopState, error)
+}
+
+func (p *Proxy) doWithRedirects(ctx context.Context, cancel context.CancelFunc, init hopState, spec redirectSpec) (*http.Response, *url.URL, error) {
+	st := init
+	for hop := 0; ; hop++ {
+		resp, timedOut, err := p.doWithHeaderTimeout(ctx, cancel, st.method, st.url.String(), st.header, st.body, spec.headerTimeout)
+		if timedOut || err != nil {
+			cancel()
+			return nil, nil, spec.mapErr(timedOut, err)
+		}
+		loc := resp.Header.Get("Location")
+		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
+			return resp, st.url, nil
+		}
+		resp.Body.Close()
+		var rerr error
+		switch {
+		case spec.rejectPOST && st.method == http.MethodPost:
+			rerr = spec.postErr()
+		case hop >= 5:
+			rerr = spec.tooManyErr()
+		}
+		if rerr != nil {
+			cancel()
+			return nil, nil, rerr
+		}
+		next, perr := st.url.Parse(loc)
+		if perr != nil || next.User != nil || (spec.requireHost && next.Host == "") {
+			cancel()
+			return nil, nil, spec.invalidErr()
+		}
+		if spec.requireHTTP && next.Scheme != "http" && next.Scheme != "https" {
+			cancel()
+			return nil, nil, spec.schemeErr()
+		}
+		if spec.downgradeActive != nil && spec.downgradeActive() && strings.EqualFold(st.url.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
+			cancel()
+			return nil, nil, spec.downgradeErr()
+		}
+		if spec.onHop != nil {
+			st, rerr = spec.onHop(resp.StatusCode, st, next)
+			if rerr != nil {
+				cancel()
+				return nil, nil, rerr
+			}
+		} else {
+			st.url = next
+		}
+	}
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrUpstreamTimeout) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func populateOutboundHeaders(ctx context.Context, dst http.Header, src map[string]string, onTokenLeak func() error) error {
+	var upstreamAuth string
+	for k, v := range src {
+		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if blockedOutboundHeader(ck) || strings.ContainsAny(k+v, "\r\n") {
+			continue
+		}
+		if ck == "X-Upstream-Authorization" {
+			if matchesCallerToken(ctx, v) {
+				return onTokenLeak()
+			}
+			upstreamAuth = v
+			continue
+		}
+		if ck == "Authorization" && matchesCallerToken(ctx, v) {
+			return onTokenLeak()
+		}
+		dst.Set(ck, v)
+	}
+	if upstreamAuth != "" && dst.Get("Authorization") == "" {
+		dst.Set("Authorization", upstreamAuth)
+	}
+	return nil
 }
 
 func (p *Proxy) doWithHeaderTimeout(ctx context.Context, cancel context.CancelFunc, method, target string, header http.Header, body []byte, timeout time.Duration) (*http.Response, bool, error) {
@@ -489,26 +467,10 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 			return nil, Fail(http.StatusBadRequest, "Invalid headers JSON")
 		}
 	}
-	var upstreamAuth string
-	for k, v := range custom {
-		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
-		if blockedOutboundHeader(ck) || strings.ContainsAny(k+v, "\r\n") {
-			continue
-		}
-		if ck == "X-Upstream-Authorization" {
-			if matchesCallerToken(ctx, v) {
-				return nil, Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
-			}
-			upstreamAuth = v
-			continue
-		}
-		if ck == "Authorization" && matchesCallerToken(ctx, v) {
-			return nil, Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
-		}
-		header.Set(ck, v)
-	}
-	if upstreamAuth != "" && header.Get("Authorization") == "" {
-		header.Set("Authorization", upstreamAuth)
+	if err := populateOutboundHeaders(ctx, header, custom, func() error {
+		return Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
+	}); err != nil {
+		return nil, err
 	}
 	if r.Auth != "" {
 		header.Set("Authorization", r.Auth)
@@ -518,36 +480,27 @@ func (p *Proxy) OPDS(ctx context.Context, r OPDSRequest) (*Response, error) {
 	if r.Head {
 		method = http.MethodHead
 	}
-	current := start
-	var resp *http.Response
-	for hop := 0; ; hop++ {
-		var timedOut bool
-		resp, timedOut, err = p.doWithHeaderTimeout(reqCtx, cancel, method, current.String(), header, nil, defaultOPDSHeaderTimout)
-		if timedOut || err != nil {
-			cancel()
-			return nil, failFor(err)
-		}
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
-			break
-		}
-		resp.Body.Close()
-		if hop >= 5 {
-			cancel()
-			return nil, Fail(http.StatusBadRequest, "Too many redirects")
-		}
-		next, err := current.Parse(loc)
-		if err != nil || next.User != nil {
-			cancel()
-			return nil, Fail(http.StatusBadRequest, "Invalid redirect")
-		}
-		if next.Scheme+"://"+next.Host != current.Scheme+"://"+current.Host {
-			// Credentials and custom headers never follow a cross-origin redirect.
-			header = http.Header{}
-			header.Set("User-Agent", opdsUserAgent)
-			header.Set("Accept", "application/atom+xml, application/xml, text/xml, application/json, */*")
-		}
-		current = next
+	resp, _, err := p.doWithRedirects(reqCtx, cancel, hopState{
+		method: method, url: start, header: header,
+	}, redirectSpec{
+		headerTimeout: defaultOPDSHeaderTimout,
+		mapErr:        func(_ bool, e error) error { return failFor(e) },
+		tooManyErr:    func() error { return Fail(http.StatusBadRequest, "Too many redirects") },
+		invalidErr:    func() error { return Fail(http.StatusBadRequest, "Invalid redirect") },
+		onHop: func(_ int, st hopState, next *url.URL) (hopState, error) {
+			if !sameOrigin(st.url, next) {
+				// Credentials and custom headers never follow a cross-origin redirect.
+				nextHeader := http.Header{}
+				nextHeader.Set("User-Agent", opdsUserAgent)
+				nextHeader.Set("Accept", "application/atom+xml, application/xml, text/xml, application/json, */*")
+				st.header = nextHeader
+			}
+			st.url = next
+			return st, nil
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
 	out := &Response{Status: resp.StatusCode, Header: isolate(resp.Header)}
 	// A 401 would make the browser show its own login prompt; Readest answers 403 instead.
@@ -725,26 +678,10 @@ func headerFrom(ctx context.Context, m *map[string]string) (http.Header, error) 
 	if m == nil {
 		return h, nil
 	}
-	var upstreamAuth string
-	for k, v := range *m {
-		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
-		if blockedOutboundHeader(ck) || strings.ContainsAny(k+v, "\r\n") {
-			continue
-		}
-		if ck == "X-Upstream-Authorization" {
-			if matchesCallerToken(ctx, v) {
-				return nil, Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
-			}
-			upstreamAuth = v
-			continue
-		}
-		if ck == "Authorization" && matchesCallerToken(ctx, v) {
-			return nil, Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
-		}
-		h.Set(ck, v)
-	}
-	if upstreamAuth != "" && h.Get("Authorization") == "" {
-		h.Set("Authorization", upstreamAuth)
+	if err := populateOutboundHeaders(ctx, h, *m, func() error {
+		return Fail(http.StatusBadRequest, "Upstream authorization must not match BookRoom access token")
+	}); err != nil {
+		return nil, err
 	}
 	return h, nil
 }
@@ -778,33 +715,30 @@ func (p *Proxy) Kosync(ctx context.Context, serverURL, endpoint, method string, 
 	h.Set("Content-Type", "application/json")
 	data := bodyBytes(body)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	current := &target
-	for hop := 0; ; hop++ {
-		resp, err := p.do(ctx, method, current.String(), h, data)
-		if err != nil {
-			cancel()
-			return nil, failFor(err)
-		}
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
-			return jsonResponse(resp, cancel)
-		}
-		resp.Body.Close()
-		next, err := current.Parse(loc)
-		if err != nil {
-			cancel()
-			return nil, Fail(http.StatusInternalServerError, "Proxy request failed", "invalid redirect")
-		}
-		upgrade := current.Scheme == "http" && next.Scheme == "https" && current.Hostname() == next.Hostname() && next.Port() == ""
-		if hop >= 5 || next.User != nil || (next.Scheme+"://"+next.Host != current.Scheme+"://"+current.Host && !upgrade) {
-			cancel()
-			return nil, Fail(http.StatusInternalServerError, "Proxy request failed", "Redirect destination is not allowed")
-		}
-		if resp.StatusCode == http.StatusSeeOther || (resp.StatusCode <= 302 && method == http.MethodPost) {
-			method, data = http.MethodGet, nil
-		}
-		current = next
+	resp, _, err := p.doWithRedirects(ctx, cancel, hopState{
+		method: method, url: &target, header: h, body: data,
+	}, redirectSpec{
+		mapErr: func(_ bool, e error) error { return failFor(e) },
+		tooManyErr: func() error {
+			return Fail(http.StatusInternalServerError, "Proxy request failed", "Redirect destination is not allowed")
+		},
+		invalidErr: func() error { return Fail(http.StatusInternalServerError, "Proxy request failed", "invalid redirect") },
+		onHop: func(status int, st hopState, next *url.URL) (hopState, error) {
+			upgrade := st.url.Scheme == "http" && next.Scheme == "https" && st.url.Hostname() == next.Hostname() && next.Port() == ""
+			if !sameOrigin(st.url, next) && !upgrade {
+				return hopState{}, Fail(http.StatusInternalServerError, "Proxy request failed", "Redirect destination is not allowed")
+			}
+			if status == http.StatusSeeOther || (status <= 302 && st.method == http.MethodPost) {
+				st.method, st.body = http.MethodGet, nil
+			}
+			st.url = next
+			return st, nil
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
+	return jsonResponse(resp, cancel)
 }
 
 // BookOrbit forwards a BookOrbit KOReader-plugin call; redirects are refused.
@@ -1112,12 +1046,6 @@ func validSearchSourcePath(method, raw string) (rawPath, rawQuery string, hasQue
 	}
 }
 
-func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		normalizeHost(a.Hostname()) == normalizeHost(b.Hostname()) &&
-		effectivePort(a) == effectivePort(b)
-}
-
 func hasAuthHeaders(h http.Header) bool {
 	return h.Get("Authorization") != "" ||
 		h.Get("X-Upstream-Authorization") != "" ||
@@ -1127,26 +1055,10 @@ func hasAuthHeaders(h http.Header) bool {
 
 func copyUpstreamHeaders(ctx context.Context, src map[string]string) (http.Header, error) {
 	h := http.Header{}
-	var upstreamAuth string
-	for k, v := range src {
-		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
-		if blockedOutboundHeader(ck) || strings.ContainsAny(k+v, "\r\n") {
-			continue
-		}
-		if ck == "X-Upstream-Authorization" {
-			if matchesCallerToken(ctx, v) {
-				return nil, apperr.BadRequest("X-Upstream-Authorization must not match BookRoom access token")
-			}
-			upstreamAuth = v
-			continue
-		}
-		if ck == "Authorization" && matchesCallerToken(ctx, v) {
-			return nil, apperr.BadRequest("Authorization must not match BookRoom access token")
-		}
-		h.Set(ck, v)
-	}
-	if upstreamAuth != "" && h.Get("Authorization") == "" {
-		h.Set("Authorization", upstreamAuth)
+	if err := populateOutboundHeaders(ctx, h, src, func() error {
+		return apperr.BadRequest("upstream authorization header must not match BookRoom access token")
+	}); err != nil {
+		return nil, err
 	}
 	return h, nil
 }
@@ -1177,47 +1089,37 @@ func (p *Proxy) FetchBookStream(ctx context.Context, r FetchRequest) (*Response,
 	}
 	hadCreds := hasAuthHeaders(header) || len(r.Headers) > 0
 	reqCtx, cancel := context.WithCancel(ctx)
-	current := start
-	var resp *http.Response
-	for hop := 0; ; hop++ {
-		var timedOut bool
-		resp, timedOut, err = p.doWithHeaderTimeout(reqCtx, cancel, http.MethodGet, current.String(), header, nil, p.importHeaderTimeout())
-		if timedOut || err != nil {
-			cancel()
-			return nil, importErrorFor(err)
-		}
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
-			break
-		}
-		resp.Body.Close()
-		if hop >= 5 {
-			cancel()
-			return nil, apperr.Upstream("upstream exceeded maximum redirects", nil)
-		}
-		next, err := current.Parse(loc)
-		if err != nil || next.Host == "" || next.User != nil {
-			cancel()
-			return nil, apperr.Upstream("upstream returned an invalid redirect", nil)
-		}
-		if next.Scheme != "http" && next.Scheme != "https" {
-			cancel()
-			return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "redirect scheme not allowed")
-		}
-		if strings.EqualFold(current.Scheme, "https") && strings.EqualFold(next.Scheme, "http") && hadCreds {
-			cancel()
-			return nil, apperr.Upstream("refusing credentialed https to http redirect", nil)
-		}
-		if !sameOrigin(current, next) {
-			accept := header.Get("Accept")
-			header = http.Header{}
-			header.Set("User-Agent", importUserAgent)
-			if accept != "" {
-				header.Set("Accept", accept)
+	resp, current, err := p.doWithRedirects(reqCtx, cancel, hopState{
+		method: http.MethodGet, url: start, header: header,
+	}, redirectSpec{
+		headerTimeout:   p.importHeaderTimeout(),
+		mapErr:          func(_ bool, e error) error { return importErrorFor(e) },
+		requireHost:     true,
+		requireHTTP:     true,
+		downgradeActive: func() bool { return hadCreds },
+		tooManyErr:      func() error { return apperr.Upstream("upstream exceeded maximum redirects", nil) },
+		invalidErr:      func() error { return apperr.Upstream("upstream returned an invalid redirect", nil) },
+		schemeErr: func() error {
+			return apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "redirect scheme not allowed")
+		},
+		downgradeErr: func() error { return apperr.Upstream("refusing credentialed https to http redirect", nil) },
+		onHop: func(_ int, st hopState, next *url.URL) (hopState, error) {
+			if !sameOrigin(st.url, next) {
+				accept := st.header.Get("Accept")
+				nextHeader := http.Header{}
+				nextHeader.Set("User-Agent", importUserAgent)
+				if accept != "" {
+					nextHeader.Set("Accept", accept)
+				}
+				st.header = nextHeader
+				hadCreds = false
 			}
-			hadCreds = false
-		}
-		current = next
+			st.url = next
+			return st, nil
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		uerr := upstreamStatusError(resp)
@@ -1384,84 +1286,73 @@ func (p *Proxy) SearchSource(ctx context.Context, r SearchSourceRequest) (*Respo
 	isFileOrCoverGET := r.Method == http.MethodGet && searchSourceDownloadGET.MatchString(rawPath)
 
 	reqCtx, cancel := context.WithCancel(ctx)
-	method := r.Method
-	current := &target
-	var resp *http.Response
-	for hop := 0; ; hop++ {
-		var timedOut bool
-		resp, timedOut, err = p.doWithHeaderTimeout(reqCtx, cancel, method, current.String(), header, data, defaultHeaderTimeout)
-		if timedOut || err != nil {
-			cancel()
-			if errors.Is(err, Blocked) {
-				return nil, Fail(http.StatusBadRequest, strings.TrimPrefix(err.Error(), Blocked.Error()+": "))
+	resp, _, err := p.doWithRedirects(reqCtx, cancel, hopState{
+		method: r.Method, url: &target, header: header, body: data,
+	}, redirectSpec{
+		headerTimeout: defaultHeaderTimeout,
+		rejectPOST:    true,
+		requireHost:   true,
+		requireHTTP:   true,
+		downgradeActive: func() bool {
+			return hadCreds
+		},
+		mapErr: func(timedOut bool, e error) error {
+			if errors.Is(e, Blocked) {
+				return Fail(http.StatusBadRequest, strings.TrimPrefix(e.Error(), Blocked.Error()+": "))
 			}
-			if timedOut || isTimeoutErr(err) {
-				return nil, Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
+			if timedOut || isTimeoutErr(e) {
+				return Fail(http.StatusGatewayTimeout, "Request timeout - the upstream server took too long to respond")
 			}
 			ae := Fail(http.StatusBadGateway, "Failed to reach search source")
-			ae.Err = sanitizeErr(err)
-			return nil, ae
-		}
-		loc := resp.Header.Get("Location")
-		if resp.StatusCode < 300 || resp.StatusCode >= 400 || loc == "" {
-			break
-		}
-		resp.Body.Close()
-		if method == http.MethodPost {
-			cancel()
-			return nil, Fail(http.StatusBadGateway, "Redirects are not allowed for POST requests")
-		}
-		if hop >= 5 {
-			cancel()
-			return nil, Fail(http.StatusBadGateway, "Too many redirects")
-		}
-		next, err := current.Parse(loc)
-		if err != nil || next.Host == "" || next.User != nil {
-			cancel()
-			return nil, Fail(http.StatusBadGateway, "Invalid redirect")
-		}
-		if next.Scheme != "http" && next.Scheme != "https" {
-			cancel()
-			return nil, Fail(http.StatusBadRequest, "Only http and https URLs are allowed")
-		}
-		if strings.EqualFold(current.Scheme, "https") && strings.EqualFold(next.Scheme, "http") && hadCreds {
-			cancel()
-			return nil, Fail(http.StatusBadGateway, "Refusing https to http downgrade redirect with credentials")
-		}
-		nextPath := next.EscapedPath()
-		if basePrefix := strings.TrimRight(base.EscapedPath(), "/"); basePrefix != "" && sameOrigin(base, next) {
-			var trimmed bool
-			nextPath, trimmed = strings.CutPrefix(nextPath, basePrefix)
-			if !trimmed {
-				cancel()
-				return nil, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
+			ae.Err = sanitizeErr(e)
+			return ae
+		},
+		postErr:    func() error { return Fail(http.StatusBadGateway, "Redirects are not allowed for POST requests") },
+		tooManyErr: func() error { return Fail(http.StatusBadGateway, "Too many redirects") },
+		invalidErr: func() error { return Fail(http.StatusBadGateway, "Invalid redirect") },
+		schemeErr:  func() error { return Fail(http.StatusBadRequest, "Only http and https URLs are allowed") },
+		downgradeErr: func() error {
+			return Fail(http.StatusBadGateway, "Refusing https to http downgrade redirect with credentials")
+		},
+		onHop: func(status int, st hopState, next *url.URL) (hopState, error) {
+			nextPath := next.EscapedPath()
+			if basePrefix := strings.TrimRight(base.EscapedPath(), "/"); basePrefix != "" && sameOrigin(base, next) {
+				var trimmed bool
+				nextPath, trimmed = strings.CutPrefix(nextPath, basePrefix)
+				if !trimmed {
+					return hopState{}, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
+				}
 			}
-		}
-		if next.RawQuery != "" {
-			nextPath += "?" + next.RawQuery
-		}
-		normNext, _, _, ok := validSearchSourcePath(http.MethodGet, nextPath)
-		if !ok || (isFileOrCoverGET && !searchSourceDownloadGET.MatchString(normNext)) {
-			cancel()
-			return nil, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
-		}
-		if !sameOrigin(current, next) {
-			rng := header.Get("Range")
-			accept := header.Get("Accept")
-			header = http.Header{}
-			if accept != "" {
-				header.Set("Accept", accept)
+			if next.RawQuery != "" {
+				nextPath += "?" + next.RawQuery
 			}
-			if rng != "" && (method == http.MethodGet || resp.StatusCode == http.StatusSeeOther || resp.StatusCode <= 302) {
-				header.Set("Range", rng)
+			normNext, _, _, ok := validSearchSourcePath(http.MethodGet, nextPath)
+			if !ok || (isFileOrCoverGET && !searchSourceDownloadGET.MatchString(normNext)) {
+				return hopState{}, Fail(http.StatusBadGateway, "Redirect destination is not allowed")
 			}
-			hadCreds = false
-			data = nil
-		}
-		if resp.StatusCode == http.StatusSeeOther || (resp.StatusCode <= 302 && method == http.MethodPost) {
-			method, data = http.MethodGet, nil
-		}
-		current = next
+			if !sameOrigin(st.url, next) {
+				rng := st.header.Get("Range")
+				accept := st.header.Get("Accept")
+				nextHeader := http.Header{}
+				if accept != "" {
+					nextHeader.Set("Accept", accept)
+				}
+				if rng != "" && (st.method == http.MethodGet || status == http.StatusSeeOther || status <= 302) {
+					nextHeader.Set("Range", rng)
+				}
+				st.header = nextHeader
+				hadCreds = false
+				st.body = nil
+			}
+			if status == http.StatusSeeOther || (status <= 302 && st.method == http.MethodPost) {
+				st.method, st.body = http.MethodGet, nil
+			}
+			st.url = next
+			return st, nil
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
 	if r.MaxBytes > 0 && resp.ContentLength > r.MaxBytes {
 		resp.Body.Close()
