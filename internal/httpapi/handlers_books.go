@@ -835,9 +835,9 @@ func (s *Server) DownloadBook(ctx context.Context, r api.DownloadBookRequestObje
 
 func coverCacheControl(v *string, coverHash string) string {
 	if v != nil && *v != "" && coverHash != "" && *v == coverHash {
-		return "public, max-age=31536000, immutable"
+		return "private, max-age=31536000, immutable"
 	}
-	return "public, max-age=300"
+	return "private, max-age=300"
 }
 
 func (s *Server) coverResponse(ctx context.Context, hash string, v *string, w *int) (fileResponse, error) {

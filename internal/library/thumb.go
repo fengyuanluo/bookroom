@@ -14,18 +14,14 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
-	"time"
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 	"golang.org/x/sync/singleflight"
 
 	"bookroom/internal/apperr"
-	"bookroom/internal/store"
 )
 
 const (
@@ -295,28 +291,12 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 		}
 	}
 
-	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
-	if store.IsNotFound(err) {
-		return CoverResult{}, apperr.NotFound("no such book")
-	}
+	origFile, storedHash, err := s.loadWorkCoverMeta(ctx, hash)
 	if err != nil {
 		return CoverResult{}, err
 	}
-	w := row.Work
-	if w.CoverFile == "" {
-		return CoverResult{}, apperr.NotFound("book has no cover")
-	}
 
-	ext := strings.TrimPrefix(filepath.Ext(w.CoverFile), ".")
-	coverPath := s.workCoverPath(w.CoverFile)
-	origFile := File{
-		Path:     coverPath,
-		Name:     "cover." + ext,
-		MIME:     coverMIME(w.CoverFile),
-		Modified: time.UnixMilli(w.UpdatedAt),
-	}
-
-	coverHash, err := s.resolveCoverHash(w.CoverHash, coverPath)
+	coverHash, err := s.resolveCoverHash(storedHash, origFile.Path)
 	if err != nil {
 		return CoverResult{}, err
 	}
@@ -337,7 +317,7 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 		if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 			return ent, nil
 		}
-		ent, err := renderCoverThumbnail(thumbKey, coverPath, bucket)
+		ent, err := renderCoverThumbnail(thumbKey, origFile.Path, bucket)
 		if err != nil {
 			return nil, err
 		}

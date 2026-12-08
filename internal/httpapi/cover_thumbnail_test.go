@@ -120,19 +120,19 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	origResp, origBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover", alice)
 	require.Equal(t, http.StatusOK, origResp.StatusCode)
 	assert.Equal(t, `"`+coverHash+`"`, origResp.Header.Get("ETag"))
-	assert.Equal(t, "public, max-age=300", origResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=300", origResp.Header.Get("Cache-Control"))
 	assert.Equal(t, bigJPEG, origBody)
 
-	// 2. Versioned original (?v=<coverHash>) -> immutable cache.
+	// 2. Versioned original (?v=<coverHash>) -> immutable private cache.
 	verOrigResp, verOrigBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v="+coverHash, alice)
 	require.Equal(t, http.StatusOK, verOrigResp.StatusCode)
-	assert.Equal(t, "public, max-age=31536000, immutable", verOrigResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=31536000, immutable", verOrigResp.Header.Get("Cache-Control"))
 	assert.Equal(t, bigJPEG, verOrigBody)
 
 	// 3. Versioned thumbnail (?v=<coverHash>&w=320) -> 320x480 resized JPEG + immutable + distinct ETag.
 	thumbResp, thumbBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v="+coverHash+"&w=320", alice)
 	require.Equal(t, http.StatusOK, thumbResp.StatusCode)
-	assert.Equal(t, "public, max-age=31536000, immutable", thumbResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=31536000, immutable", thumbResp.Header.Get("Cache-Control"))
 	assert.Equal(t, `"`+coverHash+`-w320"`, thumbResp.Header.Get("ETag"))
 	assert.Equal(t, "image/jpeg", thumbResp.Header.Get("Content-Type"))
 	thumbImg, fmtName, err := image.Decode(bytes.NewReader(thumbBody))
@@ -155,10 +155,10 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	assert.Equal(t, 640, w1000Img.Bounds().Dx())
 	assert.Equal(t, 960, w1000Img.Bounds().Dy())
 
-	// 5. Mismatched ?v= -> serves current image with short public max-age=300 (never immutable).
+	// 5. Mismatched ?v= -> serves current image with short private max-age=300 (never immutable).
 	staleResp, staleBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v=0000000000000000&w=320", alice)
 	require.Equal(t, http.StatusOK, staleResp.StatusCode)
-	assert.Equal(t, "public, max-age=300", staleResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=300", staleResp.Header.Get("Cache-Control"))
 	assert.Equal(t, `"`+coverHash+`-w320"`, staleResp.Header.Get("ETag"))
 	assert.Equal(t, thumbBody, staleBody)
 
@@ -171,7 +171,7 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	)
 	require.Equal(t, http.StatusNotModified, notModResp.StatusCode)
 	assert.Empty(t, notModBody)
-	assert.Equal(t, "public, max-age=31536000, immutable", notModResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=31536000, immutable", notModResp.Header.Get("Cache-Control"))
 
 	// Full-cover ETag MUST NOT 304 a ?w=320 thumbnail request.
 	mismatchETagResp, _ := doReq(
@@ -206,7 +206,7 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	opdsOKResp.Body.Close()
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, opdsOKResp.StatusCode)
-	assert.Equal(t, "public, max-age=31536000, immutable", opdsOKResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=31536000, immutable", opdsOKResp.Header.Get("Cache-Control"))
 	assert.Equal(t, thumbBody, opdsOKBody)
 
 	// 8. Concurrent -race burst across buckets, conditional GETs, and HEAD.
@@ -219,7 +219,7 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 			case 0:
 				r, body := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v="+coverHash+"&w=160", alice)
 				assert.Equal(t, http.StatusOK, r.StatusCode)
-				assert.Equal(t, "public, max-age=31536000, immutable", r.Header.Get("Cache-Control"))
+				assert.Equal(t, "private, max-age=31536000, immutable", r.Header.Get("Cache-Control"))
 				img, _, decErr := image.Decode(bytes.NewReader(body))
 				if assert.NoError(t, decErr) {
 					assert.Equal(t, 160, img.Bounds().Dx())
@@ -261,7 +261,7 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	// Old cover version (?v=<old>) now sees new coverHash mismatch -> non-immutable!
 	oldVerResp, _ := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v="+coverHash+"&w=160", alice)
 	require.Equal(t, http.StatusOK, oldVerResp.StatusCode)
-	assert.Equal(t, "public, max-age=300", oldVerResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=300", oldVerResp.Header.Get("Cache-Control"))
 
 	// 10. Small cover (no upscaling): 120x180 requested at ?w=320 returns original 120x180 image.
 	smallJPEG := encodeTestJPEG(t, 120, 180)
@@ -270,7 +270,7 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	e.expect(e.call("PUT", "/api/v1/books/"+b.Hash+"/cover", e.admin, smallJPEG, "Content-Type", "image/jpeg"), http.StatusOK, nil)
 	smallResp, smallBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover?v="+smallHash+"&w=320", alice)
 	require.Equal(t, http.StatusOK, smallResp.StatusCode)
-	assert.Equal(t, "public, max-age=31536000, immutable", smallResp.Header.Get("Cache-Control"))
+	assert.Equal(t, "private, max-age=31536000, immutable", smallResp.Header.Get("Cache-Control"))
 	assert.Equal(t, `"`+smallHash+`"`, smallResp.Header.Get("ETag"))
 	assert.Equal(t, smallJPEG, smallBody)
 

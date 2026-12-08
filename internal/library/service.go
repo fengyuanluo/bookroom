@@ -940,13 +940,30 @@ func coverMIME(coverFile string) string {
 	return "image/jpeg"
 }
 
-// CoverFile returns the stored cover of the work owning hash.
-func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, error) {
-	res, err := s.CoverRepresentation(ctx, hash, nil)
+func (s *Service) loadWorkCoverMeta(ctx context.Context, hash string) (File, string, error) {
+	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
+	if store.IsNotFound(err) {
+		return File{}, "", apperr.NotFound("no such book")
+	}
 	if err != nil {
 		return File{}, "", err
 	}
-	return res.File, res.CoverHash, nil
+	w := row.Work
+	if w.CoverFile == "" {
+		return File{}, "", apperr.NotFound("book has no cover")
+	}
+	ext := strings.TrimPrefix(filepath.Ext(w.CoverFile), ".")
+	return File{
+		Path:     s.workCoverPath(w.CoverFile),
+		Name:     "cover." + ext,
+		MIME:     coverMIME(w.CoverFile),
+		Modified: time.UnixMilli(w.UpdatedAt),
+	}, w.CoverHash, nil
+}
+
+// CoverFile returns the stored cover metadata of the work owning hash using DB-only state (zero disk I/O).
+func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, error) {
+	return s.loadWorkCoverMeta(ctx, hash)
 }
 
 // CoverMIMEs resolves cover image MIME types for a batch of book hashes (used by OPDS feeds).
