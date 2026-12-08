@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -28,6 +29,20 @@ import (
 
 func (s *Server) ListBooks(ctx context.Context, r api.ListBooksRequestObject) (api.ListBooksResponseObject, error) {
 	p := r.Params
+	_ = p.Stream // BookRoom primary library server always returns application/json (ADR 0016).
+	if p.Sources != nil {
+		var want []string
+		for _, raw := range *p.Sources {
+			for _, part := range strings.Split(raw, ",") {
+				if src := strings.TrimSpace(part); src != "" {
+					want = append(want, src)
+				}
+			}
+		}
+		if len(want) > 0 && !slices.Contains(want, library.LibrarySourceID) {
+			return api.ListBooks200JSONResponse{Items: []api.Book{}, Total: 0}, nil
+		}
+	}
 	lq := library.ListQuery{
 		Q:         deref(p.Q),
 		Precision: p.Precision,
@@ -160,6 +175,9 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 			if strings.TrimSpace(rawName) == "" {
 				part.Close()
 				return nil, apperr.BadRequest("the file part needs a filename")
+			}
+			if hasUnsafeImportPath(rawName) {
+				s.Log.Warn("upload filename contained path traversal or separators; sanitized", "user", u.ID, "filename", rawName)
 			}
 			name := sanitizeFilename(rawName)
 			if _, ok := library.FormatOf(name); !ok {
@@ -321,6 +339,9 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		)
 		if err != nil {
 			resp.Body.Close()
+			if ae, ok := apperr.As(err); ok && ae.Status == http.StatusBadRequest {
+				s.Log.Warn("rejected unsafe upstream import filename", "user", u.ID, "url", sanitizeLogURL(req.Url), "err", ae.Detail)
+			}
 			return nil, err
 		}
 		tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
@@ -611,17 +632,94 @@ func importSeedMetaDigest(m *library.Metadata) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat, mediaType string) (string, error) {
-	raw := ""
-	if contentDisposition != "" {
-		if _, params, err := mime.ParseMediaType(contentDisposition); err == nil {
-			if fn := strings.TrimSpace(params["filename"]); fn != "" {
-				raw = fn
+func hasUnsafeImportPath(raw string) bool {
+	return strings.Contains(raw, "/") ||
+		strings.Contains(raw, `\`) ||
+		strings.Contains(raw, "..") ||
+		strings.ContainsRune(raw, '\x00')
+}
+
+func decodeRFC5987Value(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	v = strings.Trim(v, `"`)
+	parts := strings.SplitN(v, "'", 3)
+	if len(parts) != 3 {
+		return "", false
+	}
+	charset := strings.ToLower(strings.TrimSpace(parts[0]))
+	if charset != "utf-8" && charset != "utf8" && charset != "us-ascii" && charset != "iso-8859-1" {
+		return "", false
+	}
+	unescaped, err := url.PathUnescape(parts[2])
+	if err != nil {
+		return "", false
+	}
+	if charset == "iso-8859-1" {
+		var b strings.Builder
+		b.Grow(len(unescaped))
+		for i := range len(unescaped) {
+			b.WriteRune(rune(unescaped[i]))
+		}
+		return b.String(), true
+	}
+	if !utf8.ValidString(unescaped) {
+		return "", false
+	}
+	return unescaped, true
+}
+
+func parseContentDispositionFilename(cd string) string {
+	cd = strings.TrimSpace(cd)
+	if cd == "" {
+		return ""
+	}
+	// Scan semicolon-separated parameters manually first so RFC 5987 filename* takes precedence
+	// (including ISO-8859-1) and malformed sibling parameters do not silently drop it.
+	var extName, plainName string
+	for _, seg := range strings.Split(cd, ";")[1:] {
+		k, v, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		switch k {
+		case "filename*":
+			if dec, ok := decodeRFC5987Value(v); ok && dec != "" {
+				extName = dec
+			}
+		case "filename":
+			if unq := strings.Trim(v, `"`); unq != "" {
+				plainName = unq
 			}
 		}
 	}
-	if raw == "" && strings.TrimSpace(reqFilename) != "" {
-		raw = strings.TrimSpace(reqFilename)
+	if extName != "" {
+		return extName
+	}
+	if _, params, err := mime.ParseMediaType(cd); err == nil {
+		if fn := strings.TrimSpace(params["filename"]); fn != "" {
+			return fn
+		}
+	}
+	return plainName
+}
+
+func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat, mediaType string) (string, error) {
+	raw := ""
+	if fn := strings.TrimSpace(parseContentDispositionFilename(contentDisposition)); fn != "" {
+		if hasUnsafeImportPath(fn) {
+			return "", apperr.BadRequest("invalid upstream Content-Disposition filename: path traversal or separators are not allowed")
+		}
+		raw = fn
+	}
+	if reqFn := strings.TrimSpace(reqFilename); reqFn != "" {
+		if hasUnsafeImportPath(reqFn) {
+			return "", apperr.BadRequest("invalid import filename: path traversal or separators are not allowed")
+		}
+		if raw == "" {
+			raw = reqFn
+		}
 	}
 	if raw == "" && finalURL != "" {
 		if u, err := url.Parse(finalURL); err == nil {
@@ -630,6 +728,9 @@ func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat,
 				seg = dec
 			}
 			if seg != "" && seg != "." && seg != "/" {
+				if hasUnsafeImportPath(seg) {
+					return "", apperr.BadRequest("invalid import URL filename: path traversal or separators are not allowed")
+				}
 				raw = seg
 			}
 		}

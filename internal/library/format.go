@@ -8,7 +8,9 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -262,18 +264,8 @@ func ValidateBookFile(path string, format Format) error {
 			return apperr.Unsupported("invalid EPUB archive")
 		}
 		defer zr.Close()
-		if len(zr.File) > maxZIPEntries {
-			return apperr.Unsupported("EPUB archive has too many entries")
-		}
-		hasContainer := false
-		for _, entry := range zr.File {
-			if entry.Name == "META-INF/container.xml" && !entry.FileInfo().IsDir() {
-				hasContainer = true
-				break
-			}
-		}
-		if !hasContainer {
-			return apperr.Unsupported("invalid EPUB: missing META-INF/container.xml")
+		if err := validateEPUBArchive(zr); err != nil {
+			return err
 		}
 	case CBZ, FBZ:
 		zr, err := zip.OpenReader(path)
@@ -283,6 +275,15 @@ func ValidateBookFile(path string, format Format) error {
 		defer zr.Close()
 		if len(zr.File) > maxZIPEntries {
 			return apperr.Unsupported("archive has too many entries")
+		}
+		for _, entry := range zr.File {
+			if !validateZipEntryPath(entry.Name) {
+				return apperr.Unsupported("invalid archive entry path")
+			}
+		}
+	case FB2:
+		if looksLikeHTML(head) || looksLikeChallengeHTML(head) || containsActiveHTMLScript(head) {
+			return apperr.Unsupported("FB2 file contains disallowed HTML or script content")
 		}
 	case PDF:
 		if !bytes.Contains(head, []byte("%PDF-")) {
@@ -340,4 +341,127 @@ func isEmptyOrWhitespaceTXT(f *os.File, head []byte) bool {
 			return true
 		}
 	}
+}
+
+var (
+	activeScriptTagRe  = regexp.MustCompile(`(?i)<\s*script(?:[\s>/]|$)`)
+	activeEventAttrRe  = regexp.MustCompile(`(?i)<[a-z][^>]*\s+on(?:abort|afterprint|animation[a-z]*|auxclick|before[a-z]+|blur|canplay[a-z]*|change|click|close|contextmenu|copy|cuechange|cut|dblclick|drag[a-z]*|drop|durationchange|emptied|ended|error|focus[a-z]*|formdata|gotpointercapture|hashchange|input|invalid|key[a-z]+|load[a-z]*|lostpointercapture|message|mouse[a-z]+|offline|online|page[a-z]+|paste|pause|play[a-z]*|pointer[a-z]+|popstate|progress|ratechange|reset|resize|scroll[a-z]*|search|seek[a-z]*|select[a-z]*|slotchange|stalled|storage|submit|suspend|timeupdate|toggle|touch[a-z]+|transition[a-z]+|unload|volumechange|waiting|wheel)\s*=`)
+	activeScriptHrefRe = regexp.MustCompile(`(?i)<[a-z][^>]*\s+(?:href|src|action|xlink:href|formaction)\s*=\s*(?:"\s*|'\s*)?(?:javascript|vbscript|data\s*:\s*text/html)\s*:`)
+)
+
+func containsActiveHTMLScript(b []byte) bool {
+	return activeScriptTagRe.Match(b) || activeEventAttrRe.Match(b) || activeScriptHrefRe.Match(b)
+}
+
+func validateZipEntryPath(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\\') || strings.ContainsRune(name, '\x00') {
+		return false
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(name, "/"), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validateEPUBArchive(zr *zip.ReadCloser) error {
+	if len(zr.File) > maxZIPEntries {
+		return apperr.Unsupported("EPUB archive has too many entries")
+	}
+	files := make(map[string]*zip.File, len(zr.File))
+	for _, entry := range zr.File {
+		if !validateZipEntryPath(entry.Name) {
+			return apperr.Unsupported("invalid EPUB: unsafe archive entry path")
+		}
+		files[entry.Name] = entry
+	}
+	if mt := files["mimetype"]; mt != nil && !mt.FileInfo().IsDir() {
+		rc, err := mt.Open()
+		if err != nil {
+			return apperr.Unsupported("invalid EPUB: unreadable mimetype")
+		}
+		b, err := io.ReadAll(io.LimitReader(rc, 256))
+		rc.Close()
+		if err != nil || strings.TrimSpace(string(b)) != "application/epub+zip" {
+			return apperr.Unsupported("invalid EPUB: invalid mimetype")
+		}
+	}
+	containerFile := files["META-INF/container.xml"]
+	if containerFile == nil || containerFile.FileInfo().IsDir() {
+		return apperr.Unsupported("invalid EPUB: missing META-INF/container.xml")
+	}
+	var c epubContainer
+	if err := decodeXML(containerFile, &c); err != nil {
+		return apperr.Unsupported("invalid EPUB: malformed META-INF/container.xml")
+	}
+	opfPath := ""
+	for _, rf := range c.Rootfiles {
+		if rf.MediaType == "" || rf.MediaType == "application/oebps-package+xml" {
+			opfPath = strings.TrimSpace(rf.FullPath)
+			break
+		}
+	}
+	if opfPath == "" || !validateZipEntryPath(opfPath) {
+		return apperr.Unsupported("invalid EPUB: missing OPF rootfile")
+	}
+	opfPath = path.Clean(opfPath)
+	opfFile := files[opfPath]
+	if opfFile == nil || opfFile.FileInfo().IsDir() {
+		return apperr.Unsupported("invalid EPUB: OPF package entry missing")
+	}
+	var pkg opfPackage
+	if err := decodeXML(opfFile, &pkg); err != nil {
+		return apperr.Unsupported("invalid EPUB: malformed OPF package")
+	}
+
+	activeManifest := map[string]bool{}
+	opfDir := path.Dir(opfPath)
+	for _, it := range pkg.Manifest {
+		mt := strings.ToLower(strings.TrimSpace(it.MediaType))
+		if strings.Contains(mt, "javascript") || strings.Contains(mt, "ecmascript") {
+			return apperr.Unsupported("invalid EPUB: script manifest entries are not allowed")
+		}
+		if mt == "application/xhtml+xml" || mt == "text/html" || mt == "image/svg+xml" {
+			if f := lookupEPUBEntry(files, opfDir, it.Href); f != nil {
+				activeManifest[f.Name] = true
+			}
+		}
+	}
+
+	const maxEPUBInspectEntry = 16 << 20
+	const maxEPUBInspectTotal = 64 << 20
+	var totalRead int64
+	for _, entry := range zr.File {
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		ext := strings.ToLower(path.Ext(entry.Name))
+		if ext == ".js" || ext == ".mjs" {
+			return apperr.Unsupported("invalid EPUB: script files are not allowed")
+		}
+		if !activeManifest[entry.Name] && ext != ".xhtml" && ext != ".html" && ext != ".htm" && ext != ".svg" {
+			continue
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			return apperr.Unsupported("invalid EPUB: unreadable content document")
+		}
+		b, err := io.ReadAll(io.LimitReader(rc, maxEPUBInspectEntry+1))
+		rc.Close()
+		if err != nil {
+			return apperr.Unsupported("invalid EPUB: unreadable content document")
+		}
+		if len(b) > maxEPUBInspectEntry {
+			return apperr.Unsupported("invalid EPUB: content document exceeds inspection limit")
+		}
+		totalRead += int64(len(b))
+		if totalRead > maxEPUBInspectTotal {
+			return apperr.Unsupported("invalid EPUB: archive content exceeds inspection limit")
+		}
+		if containsActiveHTMLScript(b) {
+			return apperr.Unsupported("invalid EPUB: active script or unsafe HTML payload is not allowed")
+		}
+	}
+	return nil
 }

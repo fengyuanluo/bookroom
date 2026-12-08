@@ -43,8 +43,11 @@ DELETE FROM works WHERE id = ?;
 -- name: InsertLibraryBook :exec
 INSERT INTO library_books (
   hash, work_id, format, size, file_name, original_filename, filename_md5,
-  page_count, added_by, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  full_sha256, page_count, added_by, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: SetLibraryBookFullSha256 :exec
+UPDATE library_books SET full_sha256 = ? WHERE hash = ? AND full_sha256 = '';
 
 -- name: GetLibraryBook :one
 SELECT * FROM library_books WHERE hash = ?;
@@ -129,8 +132,12 @@ DELETE FROM user_work_states WHERE user_id = ? AND work_id = ?;
 -- name: EnqueueScrapeJob :exec
 INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
 VALUES (?, 'pending', 0, ?, '', ?)
-ON CONFLICT (work_id) DO UPDATE SET status = 'pending', attempts = 0, next_run_at = excluded.next_run_at,
-  last_error = '', updated_at = excluded.updated_at;
+ON CONFLICT (work_id) DO UPDATE SET
+  status = 'pending',
+  attempts = CASE WHEN scrape_jobs.status IN ('pending', 'failed') THEN scrape_jobs.attempts ELSE 0 END,
+  next_run_at = excluded.next_run_at,
+  last_error = CASE WHEN scrape_jobs.status = 'failed' THEN scrape_jobs.last_error ELSE '' END,
+  updated_at = excluded.updated_at;
 
 -- name: GetScrapeJob :one
 SELECT * FROM scrape_jobs WHERE work_id = ?;

@@ -140,12 +140,12 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, op
 	if _, ok := FormatOf(name); !ok {
 		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
-	tmp, err := s.Spool(r)
+	tmp, sum, _, err := s.spoolDigest(r)
 	if err != nil {
 		return api.Book{}, false, err
 	}
 	defer os.Remove(tmp) // no-op after a successful rename into the library
-	b, created, _, err := s.ingest(ctx, tmp, true, name, opts)
+	b, created, _, err := s.ingestWithDigest(ctx, tmp, true, name, sum, opts)
 	return b, created, err
 }
 
@@ -155,17 +155,23 @@ func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, o
 	if _, ok := FormatOf(name); !ok {
 		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
-	b, created, _, err := s.ingest(ctx, tmpPath, true, name, opts)
+	b, created, _, err := s.ingestWithDigest(ctx, tmpPath, true, name, "", opts)
 	return b, created, err
 }
 
 // Spool copies r into a temporary file, enforcing the upload limit.
 func (s *Service) Spool(r io.Reader) (string, error) {
+	p, _, _, err := s.spoolDigest(r)
+	return p, err
+}
+
+func (s *Service) spoolDigest(r io.Reader) (string, string, int64, error) {
 	f, err := os.CreateTemp(s.tmpDir, "upload-*")
 	if err != nil {
-		return "", err
+		return "", "", 0, err
 	}
-	n, err := io.Copy(f, io.LimitReader(r, s.maxUpload+1))
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, s.maxUpload+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -174,9 +180,9 @@ func (s *Service) Spool(r io.Reader) (string, error) {
 	}
 	if err != nil {
 		os.Remove(f.Name())
-		return "", err
+		return "", "", 0, err
 	}
-	return f.Name(), nil
+	return f.Name(), hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 // IngestFile imports a file that stays where it is: it is hard-linked into the library when possible and
@@ -192,10 +198,10 @@ func (s *Service) IngestFileDetailed(ctx context.Context, path string, opts Inge
 	if _, ok := FormatOf(path); !ok {
 		return api.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(path))
 	}
-	return s.ingest(ctx, path, false, filepath.Base(path), opts)
+	return s.ingestWithDigest(ctx, path, false, filepath.Base(path), "", opts)
 }
 
-func (s *Service) ingest(ctx context.Context, src string, owned bool, name string, opts IngestOptions) (api.Book, bool, bool, error) {
+func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, name, incomingSHA256 string, opts IngestOptions) (api.Book, bool, bool, error) {
 	if opts.WorkID != "" && !IsWorkID(opts.WorkID) {
 		return api.Book{}, false, false, apperr.BadRequest("invalid workId")
 	}
@@ -223,11 +229,17 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 	if opts.ExpectHash != "" && opts.ExpectHash != hash {
 		return api.Book{}, false, false, apperr.BadRequest("file content does not match bookHash")
 	}
+	if incomingSHA256 == "" {
+		incomingSHA256, err = sha256File(src)
+		if err != nil {
+			return api.Book{}, false, false, err
+		}
+	}
 	if existingRow, err := s.st.Q.GetLibraryBookWithWork(ctx, hash); err == nil {
 		if opts.WorkID != "" && existingRow.LibraryBook.WorkID != opts.WorkID {
 			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
 		}
-		return s.completeExistingIngest(ctx, hash, opts)
+		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	} else if !store.IsNotFound(err) {
 		return api.Book{}, false, false, err
 	}
@@ -245,6 +257,7 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		FileName:         hash + "." + format.Ext(),
 		OriginalFilename: name,
 		FilenameMd5:      md5Hex(name),
+		FullSha256:       incomingSHA256,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -313,7 +326,7 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 		if opts.WorkID != "" && existingLB.WorkID != opts.WorkID {
 			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
 		}
-		return s.completeExistingIngest(ctx, hash, opts)
+		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	} else if !store.IsNotFound(err) {
 		return api.Book{}, false, false, err
 	}
@@ -514,7 +527,7 @@ func (s *Service) ingest(ctx context.Context, src string, owned bool, name strin
 	}
 	if alreadyExisted {
 		releaseLocks()
-		return s.completeExistingIngest(ctx, hash, opts)
+		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	}
 	if err := staged.commit(); err != nil {
 		return api.Book{}, false, false, err
@@ -549,7 +562,10 @@ func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.W
 	return ids
 }
 
-func (s *Service) completeExistingIngest(ctx context.Context, hash string, opts IngestOptions) (api.Book, bool, bool, error) {
+func (s *Service) completeExistingIngest(ctx context.Context, hash string, incomingSize int64, incomingSHA256 string, opts IngestOptions) (api.Book, bool, bool, error) {
+	if err := s.verifyExistingFileIntegrity(ctx, hash, incomingSize, incomingSHA256); err != nil {
+		return api.Book{}, false, false, err
+	}
 	if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
 		return api.Book{}, false, false, err
 	}
@@ -571,6 +587,40 @@ func (s *Service) completeExistingIngest(ctx context.Context, hash string, opts 
 	}
 	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
 	return b, false, false, err
+}
+
+func (s *Service) verifyExistingFileIntegrity(ctx context.Context, hash string, incomingSize int64, incomingSHA256 string) error {
+	unlock := s.lock(hash)
+	defer unlock()
+
+	existing, err := s.st.Q.GetLibraryBook(ctx, hash)
+	if store.IsNotFound(err) {
+		return apperr.NotFound("no such book")
+	}
+	if err != nil {
+		return err
+	}
+	if existing.Size != incomingSize {
+		return apperr.Conflict("partial MD5 collision: existing book has different file size")
+	}
+	existingSHA := existing.FullSha256
+	if existingSHA == "" {
+		diskSHA, err := sha256File(s.bookPath(&existing))
+		if err != nil {
+			return err
+		}
+		existingSHA = diskSHA
+		if err := s.st.WQ.SetLibraryBookFullSha256(ctx, db.SetLibraryBookFullSha256Params{
+			FullSha256: existingSHA,
+			Hash:       hash,
+		}); err != nil {
+			return err
+		}
+	}
+	if existingSHA != incomingSHA256 {
+		return apperr.Conflict("partial MD5 collision: existing book has different content")
+	}
+	return nil
 }
 
 // ingestShelfProjectionTx applies `opts.Shelf` during `IngestFile`/`IngestReader`.
@@ -759,8 +809,8 @@ func insertWorkParams(w *db.Work) db.InsertWorkParams {
 func insertBookParams(lb *db.LibraryBook) db.InsertLibraryBookParams {
 	return db.InsertLibraryBookParams{
 		Hash: lb.Hash, WorkID: lb.WorkID, Format: lb.Format, Size: lb.Size, FileName: lb.FileName,
-		OriginalFilename: lb.OriginalFilename, FilenameMd5: lb.FilenameMd5, PageCount: lb.PageCount,
-		AddedBy: lb.AddedBy, CreatedAt: lb.CreatedAt, UpdatedAt: lb.UpdatedAt,
+		OriginalFilename: lb.OriginalFilename, FilenameMd5: lb.FilenameMd5, FullSha256: lb.FullSha256,
+		PageCount: lb.PageCount, AddedBy: lb.AddedBy, CreatedAt: lb.CreatedAt, UpdatedAt: lb.UpdatedAt,
 	}
 }
 

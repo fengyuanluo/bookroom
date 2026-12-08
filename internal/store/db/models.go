@@ -119,6 +119,7 @@ type LibraryBook struct {
 	AddedBy          *string
 	CreatedAt        int64
 	UpdatedAt        int64
+	FullSha256       string
 }
 
 type ProviderState struct {
