@@ -42,14 +42,6 @@ func truthyMs(v *float64) *int64 {
 	return new(int64(*v))
 }
 
-// orNow maps `new Date(x ?? Date.now())`.
-func orNow(v *float64, now int64) *int64 {
-	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
-		return new(now)
-	}
-	return new(int64(*v))
-}
-
 // clampFutureMs maps `new Date(x ?? Date.now())` and clamps timestamps beyond `now + maxSkew`.
 // Comparing as float64 before int64 conversion avoids undefined float->int overflow on huge inputs.
 func clampFutureMs(v *float64, now, maxSkew int64) *int64 {
@@ -204,13 +196,15 @@ func configFromWire(in *model.ReadestConfigIn, userID string, now int64) (db.Boo
 	return c, configOmitted{rsvp: len(in.RsvpPosition) == 0, search: len(in.SearchConfig) == 0, view: len(in.ViewSettings) == 0}
 }
 
-// noteFromWire is transformBookNoteToDB, plus which members were omitted.
+// noteFromWire is transformBookNoteToDB, clamping all incoming clock fields to server skew bounds.
 func noteFromWire(in *model.ReadestNoteIn, userID string, now int64) (db.BookNote, noteOmitted) {
 	n := db.BookNote{
 		UserID: userID, BookHash: in.BookHash, ID: in.Id, MetaHash: in.MetaHash, Type: in.Type, Cfi: in.Cfi,
 		Xpointer0: in.Xpointer0, Xpointer1: in.Xpointer1, Page: in.Page, Text: sanitize(in.Text), Style: in.Style,
 		Color: in.Color, Note: in.Note, Ink: rawJSON(in.Ink), Crosspoint: rawJSON(in.Crosspoint),
-		CreatedAt: orNow(in.CreatedAt, now), UpdatedAt: orNow(in.UpdatedAt, now), DeletedAt: truthyMs(in.DeletedAt),
+		CreatedAt: clampFutureMs(in.CreatedAt, now, maxConfigFutureSkewMs),
+		UpdatedAt: clampFutureMs(in.UpdatedAt, now, maxConfigFutureSkewMs),
+		DeletedAt: clampOptionalFutureMs(in.DeletedAt, now, maxConfigFutureSkewMs),
 	}
 	if !isAbsentOrNull(in.Global) {
 		var g bool
