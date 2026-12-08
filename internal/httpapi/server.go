@@ -177,10 +177,10 @@ func (s *Server) Handler() http.Handler {
 		s.renderError(c, apperr.New(http.StatusMethodNotAllowed, "method-not-allowed", "method not allowed"))
 	})
 	reqLogger := slog.New(redactQueryHandler{next: s.Log.Handler()})
-	r.Use(s.recovery, requestid.New(), sloggin.NewWithConfig(reqLogger, sloggin.Config{
+	r.Use(s.recovery, requestid.New(), captureBaseResponseWriter, sloggin.NewWithConfig(reqLogger, sloggin.Config{
 		WithRequestID: true, DefaultLevel: slog.LevelInfo, ClientErrorLevel: slog.LevelWarn, ServerErrorLevel: slog.LevelError,
 		Filters: []sloggin.Filter{sloggin.IgnorePath("/healthz")},
-	}))
+	}), restoreResponseUnwrap)
 	r.Use(cors.New(s.corsConfig()), s.authenticate, s.limitBody, s.validator())
 	strict := api.NewStrictHandlerWithOptions(s, nil, api.StrictGinServerOptions{
 		RequestErrorHandlerFunc: func(c *gin.Context, err error) {
@@ -245,7 +245,38 @@ func cleanRequestPath(p string) string {
 	return cleaned
 }
 
-const maxBytesCtxKey = "bookroom.maxBytesTooLarge"
+const (
+	maxBytesCtxKey     = "bookroom.maxBytesTooLarge"
+	baseResponseCtxKey = "bookroom.baseResponseWriter"
+)
+
+type unwrapResponseWriter struct {
+	gin.ResponseWriter
+	raw http.ResponseWriter
+}
+
+func (u unwrapResponseWriter) Unwrap() http.ResponseWriter { return u.raw }
+
+func (u unwrapResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := u.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(u.ResponseWriter, r)
+}
+
+func captureBaseResponseWriter(c *gin.Context) {
+	c.Set(baseResponseCtxKey, http.ResponseWriter(c.Writer))
+	c.Next()
+}
+
+func restoreResponseUnwrap(c *gin.Context) {
+	if raw, ok := c.Get(baseResponseCtxKey); ok {
+		if rw, ok := raw.(http.ResponseWriter); ok {
+			c.Writer = unwrapResponseWriter{ResponseWriter: c.Writer, raw: rw}
+		}
+	}
+	c.Next()
+}
 
 type trackedMaxBytesReader struct {
 	rc       io.ReadCloser
@@ -272,7 +303,8 @@ func (r *trackedMaxBytesReader) Close() error {
 func (s *Server) limitBody(c *gin.Context) {
 	cp := canonicalPath(c)
 	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp)
-	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/opds/proxy" || cp == "/api/search-source/proxy"
+	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/opds/proxy" || cp == "/api/search-source/proxy" ||
+		isBookDownload(c.Request.Method, cp)
 	if isLongOp {
 		rc := http.NewResponseController(c.Writer)
 		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
@@ -295,6 +327,13 @@ func (s *Server) limitBody(c *gin.Context) {
 
 func isBookUpload(method, cp string) bool {
 	return method == http.MethodPost && cp == "/api/v1/books"
+}
+
+func isBookDownload(method, cp string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	return cp == "/api/v1/books/:hash/file" || cp == "/opds/books/:hash/file"
 }
 
 func isPutBookCover(method, cp string) bool {

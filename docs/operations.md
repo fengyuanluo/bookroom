@@ -83,7 +83,7 @@ DATA_DIR/
 
 ## 反向代理
 
-签名链接、OPDS 链接需要知道外部地址：推荐直接设置 `BOOKROOM_PUBLIC_URL`，或同时配置 `BOOKROOM_TRUSTED_PROXIES`（例如 `127.0.0.1`）并让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传大文件要放开代理的请求体上限，例如 nginx：
+签名链接、OPDS 链接需要知道外部地址：推荐直接设置 `BOOKROOM_PUBLIC_URL`，或同时配置 `BOOKROOM_TRUSTED_PROXIES`（例如 `127.0.0.1`）并让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传与大文件下载的单个长操作（`POST /api/v1/books`、`/api/storage/objects/{token}`、`POST /api/v1/books/import`、`GET /api/v1/books/{hash}/file`、`GET /opds/books/{hash}/file` 与跨域代理）的读写超时固定延展至 **30 分钟（30m）**（其余路由默认 `WriteTimeout` 为 `60s`）；单次完整传输若超过 30 分钟，客户端可利用下载端点原生支持的 HTTP `Range` 续传。反代侧需同步放开请求体与超时上限，例如 nginx：
 
 ```nginx
 server {
@@ -94,6 +94,8 @@ server {
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_request_buffering off;
+    proxy_read_timeout 1800s;
+    proxy_send_timeout 1800s;
   }
 }
 ```
