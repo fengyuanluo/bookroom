@@ -65,10 +65,10 @@ func TestListRelevanceAllocationBudget(t *testing.T) {
 			}
 		}
 	})
-	if res.AllocsPerOp() > 55000 {
-		t.Fatalf("listRelevance allocs/op = %d, want <= 55000 (regression guard vs pre-opt ~80k; nominal ~47k)", res.AllocsPerOp())
+	if res.AllocsPerOp() > 33000 {
+		t.Fatalf("listRelevance allocs/op = %d, want <= 33000 (regression guard vs pre-opt ~80k; nominal ~26.8k)", res.AllocsPerOp())
 	}
-	if res.AllocedBytesPerOp() > 4500000 {
-		t.Fatalf("listRelevance B/op = %d, want <= 4500000 (regression guard vs pre-opt ~8MB; nominal ~3.4MB)", res.AllocedBytesPerOp())
+	if res.AllocedBytesPerOp() > 3100000 {
+		t.Fatalf("listRelevance B/op = %d, want <= 3100000 (regression guard vs pre-opt ~8MB; nominal ~2.45MB)", res.AllocedBytesPerOp())
 	}
 }

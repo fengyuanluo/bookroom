@@ -122,62 +122,47 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	return lib, user, unshelved
 }
 
-func buildRelevanceExactFilter(rawQuery string) filter {
-	var pf filter
+func buildRelevancePreFilterArms(rawQuery string) []filter {
 	q := strings.TrimSpace(rawQuery)
 	if q == "" {
-		return pf
+		return nil
 	}
-	var parts []string
-	var args []any
+	var arms []filter
+	addArm := func(cond string, args ...any) {
+		var f filter
+		f.add(cond, args...)
+		arms = append(arms, f)
+	}
 
 	if isbn13, ok := protocol.NormalizeISBN(q); ok {
-		parts = append(parts, `(w.isbn != '' AND w.isbn = ?)`)
-		args = append(args, isbn13)
+		addArm(`(w.isbn != '' AND w.isbn = ?)`, isbn13)
 	}
-	if nt := store.NormWorkTitle(q); nt != "" {
-		parts = append(parts, `(w.norm_title != '' AND w.norm_title = ?)`)
-		args = append(args, nt)
+	nt := store.NormWorkTitle(q)
+	if nt != "" {
+		addArm(`(w.norm_title != '' AND w.norm_title = ?)`, nt)
 	}
 	na := store.NormWorkAuthor(q)
 	if na != "" {
-		parts = append(parts, `(w.norm_author != '' AND w.norm_author = ?)`)
-		args = append(args, na)
+		addArm(`(w.norm_author != '' AND w.norm_author = ?)`, na)
 	}
-	parts = append(parts, `w.title = ? COLLATE NOCASE`)
-	args = append(args, q)
+	addArm(`w.title = ? COLLATE NOCASE`, q)
 
-	if ft := relevance.NormalizeTitleForMatch(q); ft != "" && ft != strings.ToLower(q) {
-		parts = append(parts, `(w.norm_title != '' AND w.norm_title = ?)`, `w.title = ? COLLATE NOCASE`)
-		args = append(args, ft, ft)
+	ft := relevance.NormalizeTitleForMatch(q)
+	if ft != "" && ft != strings.ToLower(q) {
+		if ft != nt {
+			addArm(`(w.norm_title != '' AND w.norm_title = ?)`, ft)
+		}
+		addArm(`w.title = ? COLLATE NOCASE`, ft)
 	}
 	if fa := relevance.NormalizeAuthorForMatch([]string{q}); fa != "" && fa != na && fa != strings.ToLower(q) {
-		parts = append(parts, `(w.norm_author != '' AND w.norm_author = ?)`)
-		args = append(args, fa)
+		addArm(`(w.norm_author != '' AND w.norm_author = ?)`, fa)
 	}
 
-	if len(parts) > 0 {
-		pf.add("("+strings.Join(parts, " OR ")+")", args...)
+	addArm(`(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`, q, q+"\U0010ffff")
+	if ft != "" && ft != strings.ToLower(q) {
+		addArm(`(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`, ft, ft+"\U0010ffff")
 	}
-	return pf
-}
-
-func buildRelevancePrefixFilter(rawQuery string) filter {
-	var pf filter
-	q := strings.TrimSpace(rawQuery)
-	if q == "" {
-		return pf
-	}
-	parts := []string{`(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`}
-	args := []any{q, q + "\U0010ffff"}
-
-	if ft := relevance.NormalizeTitleForMatch(q); ft != "" && ft != strings.ToLower(q) {
-		parts = append(parts, `(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`)
-		args = append(args, ft, ft+"\U0010ffff")
-	}
-
-	pf.add("("+strings.Join(parts, " OR ")+")", args...)
-	return pf
+	return arms
 }
 
 // relevanceCandSelectCols projects strictly the columns required by candidateRelevance
@@ -322,20 +307,22 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		baseWhereSQL = " WHERE " + strings.Join(baseWhere, " AND ")
 	}
 
-	// Single unordered probe scan up to maxRelevanceCandidate+1 avoids 20k random index lookups
-	// on rare/zero-hit searches while resolving <= 2000 matches in 1 sequential SQL pass.
-	probeQuery := `SELECT ` + relevanceCandSelectCols + fromJoin + baseWhereSQL + ` LIMIT ?`
-	candRows, err := s.scanRelevanceCandRows(ctx, probeQuery, append(slices.Clone(baseArgs), maxRelevanceCandidate+1), 64)
+	// Single ordered probe scan up to maxRelevanceCandidate+1 returns:
+	// 1. 0 rows -> instant empty return;
+	// 2. <= 2000 rows -> complete candidate set in 1 SQL pass (no COUNT(*));
+	// 3. 2001 rows -> probeRows[:2000] already holds the newest created_at DESC window,
+	//    eliminating the duplicate fallback scan; prepend indexed exact/prefix UNION ALL hits.
+	probeQuery := `SELECT ` + relevanceCandSelectCols + fromJoin + baseWhereSQL + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
+	probeRows, err := s.scanRelevanceCandRows(ctx, probeQuery, append(slices.Clone(baseArgs), maxRelevanceCandidate+1), 64)
 	if err != nil {
 		return model.BookPage{}, err
 	}
-	if len(candRows) == 0 {
+	if len(probeRows) == 0 {
 		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 
-	if len(candRows) > maxRelevanceCandidate {
-		// Multi-stage candidate pre-filtering (SRV-LIB-002): pull indexed exact title/author/ISBN
-		// and title-prefix matches first via a single UNION ALL pass, then newest works by created_at DESC.
+	candRows := probeRows
+	if len(probeRows) > maxRelevanceCandidate {
 		candRows = make([]relevanceCandRow, 0, maxRelevanceCandidate)
 		seen := make(map[string]bool, maxRelevanceCandidate)
 		appendUnique := func(rows []relevanceCandRow) {
@@ -353,13 +340,12 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 
 		var unionParts []string
 		var unionArgs []any
-		for _, pf := range []filter{buildRelevanceExactFilter(lq.Q), buildRelevancePrefixFilter(lq.Q)} {
-			if len(pf.where) == 0 {
-				continue
-			}
+		for _, pf := range buildRelevancePreFilterArms(lq.Q) {
 			pWhere := append(slices.Clone(baseWhere), pf.where...)
+			// Unary '+' on ORDER BY columns prevents SQLite from choosing works_created full-index
+			// scan instead of each arm's B-tree index (works_isbn / works_norm_* / works_title).
 			unionParts = append(unionParts, `SELECT * FROM (SELECT `+relevanceCandSelectCols+fromJoin+
-				` WHERE `+strings.Join(pWhere, " AND ")+` ORDER BY w.created_at DESC, w.id DESC LIMIT ?)`)
+				` WHERE `+strings.Join(pWhere, " AND ")+` ORDER BY +w.created_at DESC, +w.id DESC LIMIT ?)`)
 			unionArgs = append(unionArgs, baseArgs...)
 			unionArgs = append(unionArgs, pf.args...)
 			unionArgs = append(unionArgs, maxRelevanceCandidate)
@@ -373,13 +359,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 			appendUnique(pr)
 		}
 		if len(candRows) < maxRelevanceCandidate {
-			query := `SELECT ` + relevanceCandSelectCols + fromJoin + baseWhereSQL +
-				` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
-			rr, err := s.scanRelevanceCandRows(ctx, query, append(slices.Clone(baseArgs), maxRelevanceCandidate), maxRelevanceCandidate)
-			if err != nil {
-				return model.BookPage{}, err
-			}
-			appendUnique(rr)
+			appendUnique(probeRows[:maxRelevanceCandidate])
 		}
 	}
 
