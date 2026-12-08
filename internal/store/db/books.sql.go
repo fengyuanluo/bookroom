@@ -868,15 +868,24 @@ UPDATE books SET
   progress = ?1,
   updated_at = MAX(COALESCE(updated_at, 0), COALESCE(?2, 0)),
   synced_at = MAX(CAST(?3 AS INTEGER), books.synced_at + 1)
-WHERE user_id = ?4 AND book_hash = ?5 AND deleted_at IS NULL
+WHERE user_id = ?4
+  AND book_hash = ?5
+  AND deleted_at IS NULL
+  AND (
+    updated_at IS NULL
+    OR (?2 IS NOT NULL AND ?2 >= updated_at)
+    OR (CAST(?6 AS INTEGER) = 1 AND progress IS ?7)
+  )
 `
 
 type SetBookProgressIfOlderParams struct {
-	Progress  *string
-	UpdatedAt interface{}
-	SyncedAt  int64
-	UserID    string
-	BookHash  string
+	Progress           *string
+	UpdatedAt          interface{}
+	SyncedAt           int64
+	UserID             string
+	BookHash           string
+	AllowExpectedMatch int64
+	ExpectedProgress   *string
 }
 
 func (q *Queries) SetBookProgressIfOlder(ctx context.Context, arg SetBookProgressIfOlderParams) error {
@@ -886,6 +895,8 @@ func (q *Queries) SetBookProgressIfOlder(ctx context.Context, arg SetBookProgres
 		arg.SyncedAt,
 		arg.UserID,
 		arg.BookHash,
+		arg.AllowExpectedMatch,
+		arg.ExpectedProgress,
 	)
 	return err
 }

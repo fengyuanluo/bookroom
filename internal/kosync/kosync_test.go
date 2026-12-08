@@ -212,3 +212,116 @@ func TestResolveTitleWithoutAuthorMultiEPUBSameWorkVsAmbiguousWorks(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, hashB, linkedDisambig)
 }
+
+func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
+	st, lib, svc, uid := openKosyncEnv(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	workID := "wk_" + strings.Repeat("5", 32)
+	epubHash := strings.Repeat("1", 32)
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		if err := q.InsertWork(ctx, db.InsertWorkParams{
+			ID: workID, PrimaryHash: epubHash, Title: "Dune", Authors: `["Frank Herbert"]`,
+			NormTitle: "dune", NormAuthor: "frankherbert", Tags: "[]", WorkType: "published",
+			LockedFields: "[]", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+			Hash: epubHash, WorkID: workID, Format: "EPUB", Size: 1000, FileName: epubHash + ".epub",
+			OriginalFilename: "dune.epub", FilenameMd5: epubHash, CreatedAt: now, UpdatedAt: now,
+		})
+	}))
+
+	// 1. Readest has +55s clock skew at 10%; KOReader pushes 60% -> MUST advance (not dropped by *cfg.UpdatedAt > now).
+	skewedAt := now + 55_000
+	require.NoError(t, st.WQ.UpsertConfig(ctx, db.UpsertConfigParams{
+		UserID: uid, BookHash: epubHash, Xpointer: new("/body/p[1]"), Progress: new(`[10,100]`),
+		CreatedAt: &now, UpdatedAt: &skewedAt,
+	}))
+	_, err := svc.Put(ctx, uid, api.KosyncProgressIn{
+		Document: epubHash, Progress: "/body/p[60]", Percentage: 0.60,
+		Device: "Tablet", DeviceId: new("tab-1"),
+	})
+	require.NoError(t, err)
+	cfg, err := st.Q.GetConfig(ctx, db.GetConfigParams{UserID: uid, BookHash: epubHash})
+	require.NoError(t, err)
+	assert.Equal(t, "/body/p[60]", *cfg.Xpointer)
+	assert.JSONEq(t, `[60,100]`, *cfg.Progress)
+
+	// 2. Same device ("tab-1") flips backward intentionally to 45% -> allowed & mirrored to Readest.
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+		Document: epubHash, Progress: "/body/p[45]", Percentage: 0.45,
+		Device: "Tablet", DeviceId: new("tab-1"),
+	})
+	require.NoError(t, err)
+	got, err := svc.Get(ctx, uid, epubHash)
+	require.NoError(t, err)
+	assert.Equal(t, "/body/p[45]", *got.Progress)
+	assert.InDelta(t, 0.45, *got.Percentage, 0.001)
+	cfg, err = st.Q.GetConfig(ctx, db.GetConfigParams{UserID: uid, BookHash: epubHash})
+	require.NoError(t, err)
+	assert.Equal(t, "/body/p[45]", *cfg.Xpointer)
+	assert.JSONEq(t, `[45,100]`, *cfg.Progress)
+
+	// 3. Different device ("ereader-2") offline push of 10% MUST NOT rewind 45% backward.
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+		Document: epubHash, Progress: "/body/p[10]", Percentage: 0.10,
+		Device: "Boox", DeviceId: new("ereader-2"),
+	})
+	require.NoError(t, err)
+	got, err = svc.Get(ctx, uid, epubHash)
+	require.NoError(t, err)
+	assert.Equal(t, "/body/p[45]", *got.Progress)
+	assert.InDelta(t, 0.45, *got.Percentage, 0.001)
+
+	// 4. Readest advances to 80% later; offline "tab-1" pushing 35% MUST NOT rewind Readest's 80%.
+	readestLater := *cfg.UpdatedAt + 5000
+	require.NoError(t, st.WQ.UpsertConfig(ctx, db.UpsertConfigParams{
+		UserID: uid, BookHash: epubHash, Xpointer: new("/body/p[80]"), Progress: new(`[80,100]`),
+		CreatedAt: &now, UpdatedAt: &readestLater,
+	}))
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+		Document: epubHash, Progress: "/body/p[35]", Percentage: 0.35,
+		Device: "Tablet", DeviceId: new("tab-1"),
+	})
+	require.NoError(t, err)
+	got, err = svc.Get(ctx, uid, epubHash)
+	require.NoError(t, err)
+	assert.Equal(t, "/body/p[80]", *got.Progress)
+	assert.InDelta(t, 0.80, *got.Percentage, 0.001)
+
+	// 5. Same-device fallback by Device name when DeviceId is empty works on standalone non-XPointer docs too.
+	pdfDoc := "pdf_doc_hash_1234567890"
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "50", Percentage: 0.50, Device: "Kindle"})
+	require.NoError(t, err)
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "20", Percentage: 0.20, Device: "Kobo"})
+	require.NoError(t, err)
+	pdfGot, err := svc.Get(ctx, uid, pdfDoc)
+	require.NoError(t, err)
+	assert.Equal(t, "50", *pdfGot.Progress, "different device name must not rewind")
+	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "40", Percentage: 0.40, Device: "Kindle"})
+	require.NoError(t, err)
+	pdfGot, err = svc.Get(ctx, uid, pdfDoc)
+	require.NoError(t, err)
+	assert.Equal(t, "40", *pdfGot.Progress, "same device name may flip backward")
+
+	// 6. SRV-SYNC-008: deleting the library book cleans up orphaned kosync_progress on Get.
+	shelf := "Fav"
+	_, err = lib.SetState(ctx, uid, epubHash, &shelf, true, nil, false)
+	require.NoError(t, err)
+	require.NoError(t, lib.Delete(ctx, epubHash))
+
+	afterDel, err := svc.Get(ctx, uid, epubHash)
+	require.NoError(t, err)
+	assert.Nil(t, afterDel.Progress, "deleted library book must not serve orphaned kosync progress")
+	_, kpErr := st.Q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: uid, Document: epubHash})
+	assert.True(t, store.IsNotFound(kpErr), "orphaned kosync_progress row must be cleaned up")
+
+	// Standalone KOSync-only document remains unaffected.
+	pdfStill, err := svc.Get(ctx, uid, pdfDoc)
+	require.NoError(t, err)
+	require.NotNil(t, pdfStill.Progress)
+	assert.Equal(t, "40", *pdfStill.Progress)
+}

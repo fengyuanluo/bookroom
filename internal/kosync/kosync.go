@@ -30,6 +30,7 @@ const (
 	readestDevice        = "Readest"
 	readestDeviceID      = "readest"
 	readestPositionScope = "/body"
+	maxFutureSkewMs      = 60_000
 )
 
 // Fail builds a KOSync-style error.
@@ -49,7 +50,27 @@ func validDocument(d string) bool {
 	return d != "" && len(d) <= 128 && !strings.ContainsAny(d, ":/ \t\r\n")
 }
 
+func sameDevice(prev db.KosyncProgress, in api.KosyncProgressIn) bool {
+	inDevID := deref(in.DeviceId)
+	if inDevID != "" {
+		return prev.DeviceID != "" && inDevID == prev.DeviceID
+	}
+	return prev.DeviceID == "" && in.Device == prev.Device
+}
+
+func clampClock(ts *int64, nowMs int64) *int64 {
+	if ts == nil {
+		return nil
+	}
+	if *ts > nowMs+maxFutureSkewMs {
+		return new(nowMs)
+	}
+	return ts
+}
+
 // Put stores a position and mirrors an EPUB XPointer into Readest.
+// Cross-device rewinds are rejected: a different device (or Readest updated further ahead) will not
+// be overwritten by a stale lower percentage, whereas the same device may intentionally flip backward.
 func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressIn) (api.KosyncPutResult, error) {
 	if !validDocument(in.Document) {
 		return api.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
@@ -61,28 +82,94 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
-		stamp := nowMs
-		if prev, err := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document}); err == nil {
-			if prev.Timestamp >= stamp {
-				stamp = prev.Timestamp + 1
-			}
-		} else if !store.IsNotFound(err) {
-			return err
+		prev, prevErr := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document})
+		hasPrev := prevErr == nil
+		if prevErr != nil && !store.IsNotFound(prevErr) {
+			return prevErr
 		}
+		isSame := hasPrev && sameDevice(prev, in)
+		if hasPrev && !isSame && in.Percentage < prev.Percentage {
+			// Different device pushing a smaller percentage: do not rewind progress across devices.
+			return nil
+		}
+
+		stamp := nowMs
+		if hasPrev && prev.Timestamp >= stamp {
+			stamp = prev.Timestamp + 1
+		}
+
+		isXPointer := strings.HasPrefix(in.Progress, readestPositionScope)
+		var bookHash string
+		var newLink bool
+		if isXPointer {
+			var err error
+			bookHash, newLink, err = resolve(ctx, q, userID, in.Document, in.Metadata, true)
+			if err != nil {
+				return err
+			}
+		}
+
+		var cfg db.BookConfig
+		var hasCfg bool
+		var cfgAt *int64
+		var bookAt *int64
+		if bookHash != "" {
+			c, err := q.GetConfig(ctx, db.GetConfigParams{UserID: userID, BookHash: bookHash})
+			if err == nil {
+				cfg = c
+				hasCfg = true
+				cfgAt = clampClock(cfg.UpdatedAt, nowMs)
+			} else if !store.IsNotFound(err) {
+				return err
+			}
+			b, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: bookHash})
+			if err != nil && !store.IsNotFound(err) {
+				return err
+			}
+			var bProg *string
+			if err == nil && b.DeletedAt == nil {
+				bookAt = clampClock(b.UpdatedAt, nowMs)
+				bProg = b.Progress
+			}
+			var cProg *string
+			var cDel *int64
+			if hasCfg {
+				cProg = cfg.Progress
+				cDel = clampClock(cfg.DeletedAt, nowMs)
+			}
+			rPair, _, rAt, hasReadest := library.EffectiveFileReading(bProg, bookAt, cProg, cfgAt, cDel)
+			if hasReadest {
+				readestPct := rPair[0] / rPair[1]
+				if in.Percentage < readestPct {
+					// If Readest holds a higher percentage and this isn't a same-device intentional backward flip
+					// from the exact position we previously mirrored, do not rewind cross-device progress.
+					readestMovedAhead := !hasPrev || newLink || !isSame ||
+						(rAt != nil && *rAt > prev.Timestamp) ||
+						(cfg.Xpointer == nil || *cfg.Xpointer != prev.Progress) ||
+						readestPct > prev.Percentage+0.01
+					if readestMovedAhead {
+						return nil
+					}
+				}
+			}
+			if cfgAt != nil && *cfgAt >= stamp {
+				stamp = *cfgAt + 1
+			}
+			if bookAt != nil && *bookAt >= stamp {
+				stamp = *bookAt + 1
+			}
+		}
+
 		if err := q.UpsertKosyncProgress(ctx, db.UpsertKosyncProgressParams{
 			UserID: userID, Document: in.Document, Progress: in.Progress, Percentage: in.Percentage,
 			Device: in.Device, DeviceID: deref(in.DeviceId), Timestamp: stamp,
 		}); err != nil {
 			return err
 		}
-		if !strings.HasPrefix(in.Progress, readestPositionScope) {
-			return nil // page numbers of fixed-layout books stay KOSync-only
+		if bookHash == "" {
+			return nil
 		}
-		bookHash, newLink, err := resolve(ctx, q, userID, in.Document, in.Metadata, true)
-		if err != nil || bookHash == "" {
-			return err
-		}
-		return mirror(ctx, q, userID, bookHash, newLink, in.Progress, in.Percentage, stamp)
+		return mirror(ctx, q, userID, bookHash, cfg, hasCfg, in.Progress, in.Percentage, stamp)
 	})
 	if err != nil {
 		return api.KosyncPutResult{}, err
@@ -90,19 +177,9 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 	return api.KosyncPutResult{Document: in.Document, Timestamp: now.Unix()}, nil
 }
 
-// mirror writes the XPointer into book_configs unless that would move Readest backwards: when Readest has a
-// page position but no XPointer yet (or the document was just linked), a smaller percentage from a new
-// device does not overwrite it.
-func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink bool, xp string, pct float64, now int64) error {
-	cfg, err := q.GetConfig(ctx, db.GetConfigParams{UserID: userID, BookHash: bookHash})
-	exists := err == nil
-	if err != nil && !store.IsNotFound(err) {
-		return err
-	}
+// mirror writes the XPointer into book_configs and books using the resolved monotonic progress clock.
+func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, cfg db.BookConfig, exists bool, xp string, pct float64, stamp int64) error {
 	stored := parsePages(cfg.Progress)
-	if exists && cfg.DeletedAt == nil && stored != nil && (newLink || cfg.Xpointer == nil || *cfg.Xpointer == "") && pct < stored[0]/stored[1] {
-		return nil
-	}
 	total := float64(percentPages)
 	if stored != nil {
 		total = stored[1]
@@ -112,13 +189,12 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 	if err != nil {
 		return err
 	}
-	if exists && cfg.UpdatedAt != nil && *cfg.UpdatedAt > now {
-		return nil
-	}
 	if !exists {
-		cfg = db.BookConfig{UserID: userID, BookHash: bookHash, CreatedAt: &now}
+		cfg = db.BookConfig{UserID: userID, BookHash: bookHash, CreatedAt: &stamp}
+	} else if cfg.CreatedAt == nil {
+		cfg.CreatedAt = &stamp
 	}
-	cfg.Xpointer, cfg.Progress, cfg.UpdatedAt, cfg.DeletedAt = &xp, new(string(pagesJSON)), &now, nil
+	cfg.Xpointer, cfg.Progress, cfg.UpdatedAt, cfg.DeletedAt = &xp, new(string(pagesJSON)), &stamp, nil
 	if err := q.UpsertConfig(ctx, db.UpsertConfigParams{
 		UserID: cfg.UserID, BookHash: cfg.BookHash, MetaHash: cfg.MetaHash, Location: cfg.Location, Xpointer: cfg.Xpointer,
 		Progress: cfg.Progress, RsvpPosition: cfg.RsvpPosition, SearchConfig: cfg.SearchConfig, ViewSettings: cfg.ViewSettings,
@@ -127,12 +203,12 @@ func mirror(ctx context.Context, q *db.Queries, userID, bookHash string, newLink
 		return err
 	}
 	if err := q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
-		Progress: new(string(pagesJSON)), UpdatedAt: &now, SyncedAt: now, UserID: userID, BookHash: bookHash,
+		Progress: new(string(pagesJSON)), UpdatedAt: &stamp, SyncedAt: stamp, UserID: userID, BookHash: bookHash,
 	}); err != nil {
 		return err
 	}
 	if lb, err := q.GetLibraryBook(ctx, bookHash); err == nil {
-		return library.SyncWorkStateTx(ctx, q, userID, lb.WorkID, now)
+		return library.SyncWorkStateTx(ctx, q, userID, lb.WorkID, stamp)
 	} else if !store.IsNotFound(err) {
 		return err
 	}
@@ -150,17 +226,42 @@ func parsePages(p *string) []float64 {
 	return v
 }
 
-// resolve finds the library book a document stands for: a saved link, the user's book with that hash
+func bookExists(ctx context.Context, q *db.Queries, userID, bookHash string) (live bool, tombstoned bool, err error) {
+	if _, err := q.GetLibraryBook(ctx, bookHash); err == nil {
+		return true, false, nil
+	} else if !store.IsNotFound(err) {
+		return false, false, err
+	}
+	if b, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: bookHash}); err == nil {
+		if b.DeletedAt == nil {
+			return true, false, nil
+		}
+		return false, true, nil
+	} else if !store.IsNotFound(err) {
+		return false, false, err
+	}
+	return false, false, nil
+}
+
+// resolve finds the library book a document stands for: a saved link, the user's live book with that hash
 // (binary checksum mode), the book whose file name hashes to it (file-name mode), or an EPUB with the same
 // title and first author. New links are saved when save is set.
 func resolve(ctx context.Context, q *db.Queries, userID, document string, metadata *map[string]any, save bool) (string, bool, error) {
 	if h, err := q.GetKosyncLink(ctx, db.GetKosyncLinkParams{UserID: userID, Document: document}); err == nil {
-		return h, false, nil
+		live, _, err := bookExists(ctx, q, userID, h)
+		if err != nil {
+			return "", false, err
+		}
+		if live {
+			return h, false, nil
+		}
 	} else if !store.IsNotFound(err) {
 		return "", false, err
 	}
-	if _, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: document}); err == nil {
-		return document, false, nil
+	if b, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: document}); err == nil {
+		if b.DeletedAt == nil {
+			return document, false, nil
+		}
 	} else if !store.IsNotFound(err) {
 		return "", false, err
 	}
@@ -245,10 +346,44 @@ func firstLibraryAuthor(authorsJSON string) string {
 }
 
 // Get returns the newest position: KOSync's own or Readest's XPointer, whichever is newer.
+// If the document resolves or links to a deleted book, orphaned kosync_progress is cleaned up and {} is returned.
 func (s *Service) Get(ctx context.Context, userID, document string) (api.KosyncProgress, error) {
 	var best api.KosyncProgress
 	var bestAt int64 = -1
 	q := s.st.Q
+	if linkHash, err := q.GetKosyncLink(ctx, db.GetKosyncLinkParams{UserID: userID, Document: document}); err == nil {
+		live, _, err := bookExists(ctx, q, userID, linkHash)
+		if err != nil {
+			return best, err
+		}
+		if !live {
+			_ = s.st.WQ.DeleteKosyncLink(ctx, db.DeleteKosyncLinkParams{UserID: userID, Document: document})
+			_ = s.st.WQ.DeleteKosyncProgress(ctx, db.DeleteKosyncProgressParams{UserID: userID, Document: document})
+			return best, nil
+		}
+	} else if !store.IsNotFound(err) {
+		return best, err
+	} else {
+		live, tombstoned, err := bookExists(ctx, q, userID, document)
+		if err != nil {
+			return best, err
+		}
+		if !live {
+			hasCfg := false
+			if !tombstoned {
+				if _, cfgErr := q.GetConfig(ctx, db.GetConfigParams{UserID: userID, BookHash: document}); cfgErr == nil {
+					hasCfg = true
+				} else if !store.IsNotFound(cfgErr) {
+					return best, cfgErr
+				}
+			}
+			if tombstoned || hasCfg {
+				_ = s.st.WQ.DeleteKosyncProgress(ctx, db.DeleteKosyncProgressParams{UserID: userID, Document: document})
+				return best, nil
+			}
+		}
+	}
+
 	if kp, err := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: document}); err == nil {
 		best = api.KosyncProgress{Document: &document, Progress: &kp.Progress, Percentage: &kp.Percentage,
 			Device: &kp.Device, Timestamp: new(kp.Timestamp / 1000)}
@@ -265,13 +400,16 @@ func (s *Service) Get(ctx context.Context, userID, document string) (api.KosyncP
 	}
 	if bookHash != "" {
 		cfg, err := q.GetConfig(ctx, db.GetConfigParams{UserID: userID, BookHash: bookHash})
-		if err == nil && cfg.Xpointer != nil && *cfg.Xpointer != "" && cfg.DeletedAt == nil && cfg.UpdatedAt != nil && *cfg.UpdatedAt > bestAt {
-			pct := 0.0
-			if p := parsePages(cfg.Progress); p != nil {
-				pct = p[0] / p[1]
+		if err == nil && cfg.Xpointer != nil && *cfg.Xpointer != "" && cfg.DeletedAt == nil {
+			cfgAt := clampClock(cfg.UpdatedAt, time.Now().UnixMilli())
+			if cfgAt != nil && *cfgAt > bestAt {
+				pct := 0.0
+				if p := parsePages(cfg.Progress); p != nil {
+					pct = p[0] / p[1]
+				}
+				best = api.KosyncProgress{Document: &document, Progress: cfg.Xpointer, Percentage: &pct,
+					Device: new(readestDevice), DeviceId: new(readestDeviceID), Timestamp: new(*cfgAt / 1000)}
 			}
-			best = api.KosyncProgress{Document: &document, Progress: cfg.Xpointer, Percentage: &pct,
-				Device: new(readestDevice), DeviceId: new(readestDeviceID), Timestamp: new(*cfg.UpdatedAt / 1000)}
 		} else if err != nil && !store.IsNotFound(err) {
 			return best, err
 		}

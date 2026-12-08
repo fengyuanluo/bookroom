@@ -51,14 +51,52 @@ func replicaErr(status int, code, msg string, idx *int) *apperr.Error {
 	return apperr.WithBody(status, api.ReplicaError{Error: msg, Code: api.ReplicaErrorCode(code), OffendingIndex: idx})
 }
 
-// hlcPhysicalMs reads the 13-hex-digit physical part of an HLC.
-func hlcPhysicalMs(h string) (int64, bool) {
-	i := strings.IndexByte(h, '-')
-	if i <= 0 || strings.IndexByte(h[i+1:], '-') < 0 {
+const legacySanitizedHLC = "0000000000000-00000000-legacy"
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// parseHLC validates canonical `<13-hex>-<8-hex>-<device>` HLC strings and returns the physical ms.
+// Strictly lowercase hex guarantees lexicographical comparison matches chronological `(ms, counter)` order.
+func parseHLC(h string) (int64, bool) {
+	if len(h) < 24 || h[13] != '-' || h[22] != '-' {
 		return 0, false
 	}
-	v, err := strconv.ParseInt(h[:i], 16, 64)
-	return v, err == nil
+	if !isLowerHex(h[:13]) || !isLowerHex(h[14:22]) {
+		return 0, false
+	}
+	dev := h[23:]
+	if len(dev) == 0 || len(dev) > 128 {
+		return 0, false
+	}
+	for i := 0; i < len(dev); i++ {
+		b := dev[i]
+		if b <= 0x20 || b == 0x7f {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(h[:13], 16, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// hlcPhysicalMs reads the 13-hex-digit physical part of a canonical HLC.
+func hlcPhysicalMs(h string) (int64, bool) {
+	return parseHLC(h)
+}
+
+func isTrustedHLC(h string, nowMs int64) bool {
+	p, ok := parseHLC(h)
+	return ok && p <= nowMs+hlcSkewTolerance.Milliseconds()
 }
 
 func hlcMax(a, b *string) *string {
@@ -84,25 +122,28 @@ func (e envelope) str(k string) (string, bool) {
 	return s, json.Unmarshal(raw, &s) == nil
 }
 
-// validEnvelope accepts {v, t, s} field envelopes. Top-level string t and s are mandatory so every
-// envelope participates in mergeFields; when v is an encrypted cipher object (carries "alg"), it must
-// carry all five non-empty string fields {c, i, s, alg, h}, matching ForgetKeys.
+// validEnvelope accepts {v, t, s} field envelopes. Top-level canonical HLC `t` and non-empty `s` are
+// mandatory so every envelope participates safely in mergeFields and computeUpdatedAt; when v is an
+// encrypted cipher object (carries "alg"), it must carry all five non-empty string fields {c, i, s, alg, h},
+// matching ForgetKeys.
 func validEnvelope(raw json.RawMessage) bool {
 	var e envelope
 	if json.Unmarshal(raw, &e) != nil || e == nil {
 		return false
 	}
-	vRaw, ok := e["v"]
-	if !ok {
+	if _, ok := e["v"]; !ok {
 		return false
 	}
 	t, tok := e.str("t")
 	s, sok := e.str("s")
-	if !tok || !sok || t == "" || s == "" {
+	if !tok || !sok || s == "" {
+		return false
+	}
+	if _, ok := parseHLC(t); !ok {
 		return false
 	}
 	var v envelope
-	if json.Unmarshal(vRaw, &v) == nil && v != nil {
+	if json.Unmarshal(e["v"], &v) == nil && v != nil {
 		if _, enc := v["alg"]; enc {
 			for _, k := range []string{"c", "i", "s", "alg", "h"} {
 				val, ok := v.str(k)
@@ -118,6 +159,14 @@ func validEnvelope(raw json.RawMessage) bool {
 func validateRow(row *api.ReplicaRow) (string, string) {
 	if row.SchemaVersion < 1 || row.SchemaVersion > 1 {
 		return "SCHEMA_TOO_NEW", fmt.Sprintf("schemaVersion %d out of bounds [1, 1] for kind %s", row.SchemaVersion, row.Kind)
+	}
+	if _, ok := parseHLC(row.UpdatedAtTs); !ok {
+		return "VALIDATION", "malformed updated_at_ts HLC"
+	}
+	if row.DeletedAtTs != nil && *row.DeletedAtTs != "" {
+		if _, ok := parseHLC(*row.DeletedAtTs); !ok {
+			return "VALIDATION", "malformed deleted_at_ts HLC"
+		}
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(row.FieldsJsonb, &fields) != nil || fields == nil {
@@ -179,6 +228,20 @@ func filenameProblem(name string) string {
 	return ""
 }
 
+func fieldsWithinUpperSkew(raw json.RawMessage, nowMs int64) (string, bool) {
+	var fields map[string]envelope
+	if json.Unmarshal(raw, &fields) != nil {
+		return "", false
+	}
+	for k, e := range fields {
+		t, ok := e.str("t")
+		if !ok || !isTrustedHLC(t, nowMs) {
+			return k, false
+		}
+	}
+	return "", true
+}
+
 // Push validates and merges replica rows (crdt_merge_replica, Readest migration 005).
 func (r *Replicas) Push(ctx context.Context, userID string, rows []api.ReplicaRow) ([]api.ReplicaRow, error) {
 	if len(rows) > maxPushBatch {
@@ -206,6 +269,9 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []api.ReplicaRo
 		}
 		if row.DeletedAtTs != nil && *row.DeletedAtTs != "" && !skewOK(*row.DeletedAtTs) {
 			return nil, replicaErr(http.StatusConflict, "CLOCK_SKEW", fmt.Sprintf("row[%d].deleted_at_ts physical time is outside ±%dms of server", i, hlcSkewTolerance.Milliseconds()), idx)
+		}
+		if badField, ok := fieldsWithinUpperSkew(row.FieldsJsonb, nowMs); !ok {
+			return nil, replicaErr(http.StatusConflict, "CLOCK_SKEW", fmt.Sprintf("row[%d] field %q HLC exceeds +%dms server skew", i, badField, hlcSkewTolerance.Milliseconds()), idx)
 		}
 	}
 	out := make([]api.ReplicaRow, 0, len(rows))
@@ -245,34 +311,83 @@ func mergeReplica(ctx context.Context, q *db.Queries, in *api.ReplicaRow, nowMs 
 	})
 }
 
+func sanitizeFieldsMap(rawJSONStr string, nowMs int64) (map[string]json.RawMessage, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(rawJSONStr), &m) != nil || m == nil {
+		return map[string]json.RawMessage{}, true
+	}
+	changed := false
+	for k, raw := range m {
+		var e envelope
+		if json.Unmarshal(raw, &e) != nil || e == nil {
+			delete(m, k)
+			changed = true
+			continue
+		}
+		t, tok := e.str("t")
+		s, sok := e.str("s")
+		if !tok || !isTrustedHLC(t, nowMs) {
+			e["t"], _ = json.Marshal(legacySanitizedHLC)
+			if !sok || s == "" {
+				e["s"], _ = json.Marshal("legacy")
+			}
+			b, _ := json.Marshal(e)
+			m[k] = b
+			changed = true
+		}
+	}
+	return m, changed
+}
+
+// sanitizeReplicaRow repairs legacy malformed or over-skew HLC values stored before HLC validation existed.
+func sanitizeReplicaRow(r *db.Replica, nowMs int64) *db.Replica {
+	out := *r
+	if m, changed := sanitizeFieldsMap(out.FieldsJsonb, nowMs); changed {
+		out.FieldsJsonb = marshalFields(m)
+	}
+	if out.DeletedAtTs != nil && *out.DeletedAtTs != "" && !isTrustedHLC(*out.DeletedAtTs, nowMs) {
+		out.DeletedAtTs = new(legacySanitizedHLC)
+	}
+	if !isTrustedHLC(out.UpdatedAtTs, nowMs) {
+		recomputed := computeUpdatedAt(out.FieldsJsonb, out.DeletedAtTs, nowMs)
+		if !isTrustedHLC(recomputed, nowMs) {
+			recomputed = legacySanitizedHLC
+		}
+		out.UpdatedAtTs = recomputed
+	}
+	return &out
+}
+
 // mergeReplicaRows is the ON CONFLICT branch of crdt_merge_replica.
 func mergeReplicaRows(r, ex *db.Replica, nowMs int64) *db.Replica {
-	out := *r
-	fields := mergeFields(r.FieldsJsonb, ex.FieldsJsonb)
+	sr := sanitizeReplicaRow(r, nowMs)
+	sx := sanitizeReplicaRow(ex, nowMs)
+	out := *sr
+	fields := mergeFields(sr.FieldsJsonb, sx.FieldsJsonb, nowMs)
 	out.FieldsJsonb = fields
-	deleted := hlcMax(r.DeletedAtTs, ex.DeletedAtTs)
+	deleted := hlcMax(sr.DeletedAtTs, sx.DeletedAtTs)
 	out.DeletedAtTs = deleted
 	alive := func(updated string) bool { return deleted == nil || updated > *deleted }
 	switch {
-	case r.Reincarnation == nil && ex.Reincarnation == nil:
+	case sr.Reincarnation == nil && sx.Reincarnation == nil:
 		out.Reincarnation = nil
-	case r.Reincarnation != nil && ex.Reincarnation == nil:
-		out.Reincarnation = keepIf(r.Reincarnation, alive(r.UpdatedAtTs))
-	case r.Reincarnation == nil:
-		out.Reincarnation = keepIf(ex.Reincarnation, alive(ex.UpdatedAtTs))
-	case ex.UpdatedAtTs > r.UpdatedAtTs:
-		out.Reincarnation = keepIf(ex.Reincarnation, alive(ex.UpdatedAtTs))
+	case sr.Reincarnation != nil && sx.Reincarnation == nil:
+		out.Reincarnation = keepIf(sr.Reincarnation, alive(sr.UpdatedAtTs))
+	case sr.Reincarnation == nil:
+		out.Reincarnation = keepIf(sx.Reincarnation, alive(sx.UpdatedAtTs))
+	case sx.UpdatedAtTs > sr.UpdatedAtTs:
+		out.Reincarnation = keepIf(sx.Reincarnation, alive(sx.UpdatedAtTs))
 	default:
-		out.Reincarnation = keepIf(r.Reincarnation, alive(r.UpdatedAtTs))
+		out.Reincarnation = keepIf(sr.Reincarnation, alive(sr.UpdatedAtTs))
 	}
 	switch {
-	case ex.ManifestJsonb == nil:
-	case r.ManifestJsonb == nil, ex.UpdatedAtTs > r.UpdatedAtTs:
-		out.ManifestJsonb = ex.ManifestJsonb
+	case sx.ManifestJsonb == nil:
+	case sr.ManifestJsonb == nil, sx.UpdatedAtTs > sr.UpdatedAtTs:
+		out.ManifestJsonb = sx.ManifestJsonb
 	}
-	out.SchemaVersion = max(r.SchemaVersion, ex.SchemaVersion)
-	updated := hlcMax(&r.UpdatedAtTs, &ex.UpdatedAtTs)
-	out.UpdatedAtTs = *hlcMax(updated, new(computeUpdatedAt(fields, deleted)))
+	out.SchemaVersion = max(sr.SchemaVersion, sx.SchemaVersion)
+	updated := hlcMax(&sr.UpdatedAtTs, &sx.UpdatedAtTs)
+	out.UpdatedAtTs = *hlcMax(updated, new(computeUpdatedAt(fields, deleted, nowMs)))
 	out.ModifiedAt = nowMs
 	return &out
 }
@@ -284,28 +399,33 @@ func keepIf(v *string, ok bool) *string {
 	return nil
 }
 
-// mergeFields is crdt_merge_fields: per field the envelope with the greater HLC `t` wins, ties broken by the
-// greater device id `s`; envelopes without `t` never replace an existing one.
-func mergeFields(local, remote string) string {
-	var l, r map[string]json.RawMessage
-	if json.Unmarshal([]byte(local), &l) != nil || l == nil {
-		l = map[string]json.RawMessage{}
-	}
+// mergeFields is crdt_merge_fields: per field the envelope with the greater canonical HLC `t` wins, ties
+// broken by the greater device id `s`; envelopes with invalid or out-of-skew `t` never overwrite valid ones.
+func mergeFields(local, remote string, nowMs int64) string {
+	l, _ := sanitizeFieldsMap(local, nowMs)
+	var r map[string]json.RawMessage
 	if json.Unmarshal([]byte(remote), &r) != nil {
 		return marshalFields(l)
 	}
 	for k, rEnv := range r {
+		var re envelope
+		if json.Unmarshal(rEnv, &re) != nil || re == nil {
+			continue
+		}
+		rt, rok := re.str("t")
+		if !rok || !isTrustedHLC(rt, nowMs) {
+			continue
+		}
 		lEnv, ok := l[k]
 		if !ok {
 			l[k] = rEnv
 			continue
 		}
-		var le, re envelope
+		var le envelope
 		_ = json.Unmarshal(lEnv, &le)
-		_ = json.Unmarshal(rEnv, &re)
 		lt, lok := le.str("t")
-		rt, rok := re.str("t")
-		if !lok || !rok {
+		if !lok || !isTrustedHLC(lt, nowMs) {
+			l[k] = rEnv
 			continue
 		}
 		if rt > lt {
@@ -326,16 +446,16 @@ func marshalFields(m map[string]json.RawMessage) string {
 	return string(b)
 }
 
-// computeUpdatedAt is crdt_compute_updated_at: the greatest field HLC, at least the deletion HLC.
-func computeUpdatedAt(fields string, deleted *string) string {
+// computeUpdatedAt is crdt_compute_updated_at: the greatest valid, in-skew field HLC, at least the deletion HLC.
+func computeUpdatedAt(fields string, deleted *string, nowMs int64) string {
 	result := "0000000000000-00000000-"
-	if deleted != nil {
+	if deleted != nil && isTrustedHLC(*deleted, nowMs) && *deleted > result {
 		result = *deleted
 	}
 	var m map[string]envelope
 	_ = json.Unmarshal([]byte(fields), &m)
 	for _, e := range m {
-		if t, ok := e.str("t"); ok && t > result {
+		if t, ok := e.str("t"); ok && isTrustedHLC(t, nowMs) && t > result {
 			result = t
 		}
 	}
@@ -389,9 +509,10 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 			}
 		}
 	}
+	nowMs := r.now().UnixMilli()
 	out := make([]api.ReplicaRow, len(rows))
 	for i := range rows {
-		out[i] = replicaRow(&rows[i])
+		out[i] = replicaRow(sanitizeReplicaRow(&rows[i], nowMs))
 	}
 	return out, nil
 }

@@ -50,13 +50,32 @@ func orNow(v *float64, now int64) *int64 {
 	return new(int64(*v))
 }
 
+// clampFutureMs maps `new Date(x ?? Date.now())` and clamps timestamps beyond `now + maxSkew`.
+// Comparing as float64 before int64 conversion avoids undefined float->int overflow on huge inputs.
 func clampFutureMs(v *float64, now, maxSkew int64) *int64 {
-	ms := orNow(v, now)
-	if *ms > now+maxSkew {
-		clamped := now + maxSkew
-		return &clamped
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return new(now)
 	}
-	return ms
+	limit := now + maxSkew
+	if *v >= float64(limit) {
+		return new(limit)
+	}
+	if *v < 0 {
+		return new(int64(0))
+	}
+	return new(int64(*v))
+}
+
+// clampOptionalFutureMs maps nullable JS timestamps (0/null -> nil) and clamps future skew to `now + maxSkew`.
+func clampOptionalFutureMs(v *float64, now, maxSkew int64) *int64 {
+	if v == nil || *v == 0 || math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
+		return nil
+	}
+	limit := now + maxSkew
+	if *v >= float64(limit) {
+		return new(limit)
+	}
+	return new(int64(*v))
 }
 
 // sanitize removes NUL, which Readest strips before Postgres rejects it.
@@ -94,17 +113,18 @@ func jsonText(v any) *string {
 	return new(string(b))
 }
 
-// bookFromWire is transformBookToDB.
+// bookFromWire is transformBookToDB, clamping all incoming clock fields to server skew bounds.
 func bookFromWire(in *api.ReadestBookIn, userID string, now int64) db.Book {
 	b := db.Book{
 		UserID: userID, BookHash: in.Hash, MetaHash: in.MetaHash, Format: str(in.Format),
 		Title: sanitizeStr(in.Title), Author: sanitizeStr(in.Author), GroupID: in.GroupId, GroupName: sanitize(in.GroupName),
-		GroupUpdatedAt: truthyMs(in.GroupUpdatedAt), ReadingStatus: in.ReadingStatus,
-		ReadingStatusUpdatedAt: truthyMs(in.ReadingStatusUpdatedAt), CoverHash: in.CoverHash,
-		CoverUpdatedAt: truthyMs(in.CoverUpdatedAt), SourceTitle: sanitize(in.SourceTitle),
+		GroupUpdatedAt: clampOptionalFutureMs(in.GroupUpdatedAt, now, maxConfigFutureSkewMs), ReadingStatus: in.ReadingStatus,
+		ReadingStatusUpdatedAt: clampOptionalFutureMs(in.ReadingStatusUpdatedAt, now, maxConfigFutureSkewMs), CoverHash: in.CoverHash,
+		CoverUpdatedAt: clampOptionalFutureMs(in.CoverUpdatedAt, now, maxConfigFutureSkewMs), SourceTitle: sanitize(in.SourceTitle),
 		OriginalFilename: sanitize(in.OriginalFilename), Metadata: rawJSON(in.Metadata),
-		MetadataUpdatedAt: truthyMs(in.MetadataUpdatedAt), CreatedAt: orNow(in.CreatedAt, now),
-		UpdatedAt: orNow(in.UpdatedAt, now), DeletedAt: truthyMs(in.DeletedAt), UploadedAt: truthyMs(in.UploadedAt),
+		MetadataUpdatedAt: clampOptionalFutureMs(in.MetadataUpdatedAt, now, maxConfigFutureSkewMs), CreatedAt: clampFutureMs(in.CreatedAt, now, maxConfigFutureSkewMs),
+		UpdatedAt: clampFutureMs(in.UpdatedAt, now, maxConfigFutureSkewMs), DeletedAt: clampOptionalFutureMs(in.DeletedAt, now, maxConfigFutureSkewMs),
+		UploadedAt: clampOptionalFutureMs(in.UploadedAt, now, maxConfigFutureSkewMs),
 	}
 	if in.Tags != nil {
 		b.Tags = jsonText(*in.Tags)

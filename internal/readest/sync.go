@@ -48,14 +48,10 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (api.Reade
 		Books: []api.ReadestBookRow{}, Configs: []api.ReadestConfigRow{}, Notes: []api.ReadestNoteRow{},
 		StatBooks: []api.ReadestStatBook{}, StatPages: []api.ReadestStatPage{},
 	}
-	if p.Since == "" {
-		return res, Fail(http.StatusBadRequest, `"since" query parameter is required`)
+	since, err := parseSinceCursor(p.Since)
+	if err != nil {
+		return res, err
 	}
-	f, err := strconv.ParseFloat(p.Since, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return res, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
-	}
-	since := int64(f)
 	var book, meta any
 	if p.Book != "" {
 		book = p.Book
@@ -295,11 +291,12 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 				if p.TotalPages != nil {
 					row.TotalPages = int64(*p.TotalPages)
 				}
-				if p.DeletedAt != nil {
+				if p.DeletedAt != nil && *p.DeletedAt != "" {
 					if t, ok := parseISO(*p.DeletedAt); ok {
 						row.DeletedAt = &t
 					}
-				} else if p.DeletedAtMs != nil && *p.DeletedAtMs != 0 {
+				}
+				if row.DeletedAt == nil && p.DeletedAtMs != nil && *p.DeletedAtMs != 0 {
 					row.DeletedAt = new(*p.DeletedAtMs)
 				}
 				if err := q.UpsertStatPage(ctx, row); err != nil {
@@ -310,6 +307,33 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequ
 		return nil
 	})
 	return res, err
+}
+
+func parseSinceCursor(raw string) (int64, error) {
+	if raw == "" {
+		return 0, Fail(http.StatusBadRequest, `"since" query parameter is required`)
+	}
+	intPart, fracPart, hasDot := strings.Cut(raw, ".")
+	if intPart == "" || (hasDot && fracPart == "") {
+		return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+	}
+	for i := 0; i < len(intPart); i++ {
+		if intPart[i] < '0' || intPart[i] > '9' {
+			return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+		}
+	}
+	if hasDot {
+		for i := 0; i < len(fracPart); i++ {
+			if fracPart[i] != '0' {
+				return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+			}
+		}
+	}
+	since, err := strconv.ParseInt(intPart, 10, 64)
+	if err != nil || since < 0 {
+		return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+	}
+	return since, nil
 }
 
 func validStatFloat(v, maxVal float64) bool {
@@ -417,7 +441,7 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 			if lw != nil {
 				touchedWorks[lw.Work.ID] = true
 			}
-			stored := server[client.BookHash]
+			stored := sanitizeBookClocks(server[client.BookHash], now, maxConfigFutureSkewMs, true)
 			var write *db.Book
 			if stored == nil || (stored.DeletedAt != nil && client.DeletedAt == nil) {
 				if stored == nil {
@@ -430,7 +454,7 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 					if stored != nil {
 						library.ReconcileRevivedTombstoneProgress(&base, stored, reviveCfgs[client.BookHash])
 					}
-					write = mergeBook(&client, &base)
+					write = mergeBookAt(&client, &base, now)
 					if write != nil {
 						if write.Format == "" {
 							write.Format = lw.LibraryBook.Format
@@ -442,10 +466,10 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 				} else if stored == nil {
 					write = &client
 				} else {
-					write = mergeBook(&client, stored)
+					write = mergeBookAt(&client, stored, now)
 				}
 			} else {
-				write = mergeBook(&client, stored)
+				write = mergeBookAt(&client, stored, now)
 			}
 			outHashes = append(outHashes, client.BookHash)
 			if write == nil {
@@ -503,7 +527,11 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 }
 
 func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.ReadestConfigIn, now int64, touchedWorks map[string]bool, res *api.ReadestPushResponse) error {
-	var written []db.BookConfig
+	type writtenConfig struct {
+		cfg            db.BookConfig
+		hadPriorConfig bool
+	}
+	var written []writtenConfig
 	var changedHashes []string
 	seenChanged := map[string]bool{}
 	markChanged := func(h string) {
@@ -532,12 +560,16 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 			}
 			client, om := configFromWire(&chunk[i], userID, now)
 			stored := server[client.BookHash]
+			hadPrior := stored != nil && stored.DeletedAt == nil
 			var write *db.BookConfig
 			if stored == nil {
 				// A pack-only seed (updatedAt 0) must not outrank the reader's saved position: keep it at 1 ms.
+				// Preserve positive client UpdatedAt (clamped) so stale offline configs cannot outrank newer books.
 				stamp := now
 				if chunk[i].UpdatedAt != nil && *chunk[i].UpdatedAt == 0 && client.TtsPacks != nil {
 					stamp = 1
+				} else if chunk[i].UpdatedAt != nil && *chunk[i].UpdatedAt > 0 && client.UpdatedAt != nil {
+					stamp = *client.UpdatedAt
 				}
 				client.UpdatedAt, client.CreatedAt = new(stamp), new(now)
 				write = &client
@@ -558,16 +590,36 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 			}
 			server[write.BookHash] = write
 			res.Configs = append(res.Configs, configRow(write))
-			written = append(written, *write)
+			written = append(written, writtenConfig{cfg: *write, hadPriorConfig: hadPrior})
 			if _, _, ok := library.ValidProgress2Tuple(write.Progress); ok || write.DeletedAt != nil {
 				markChanged(write.BookHash)
 			}
 		}
 	}
 	// Piggyback reading progress onto the books row so other devices' library views refresh; never
-	// downgrade a newer books row.
+	// downgrade a newer books row backward when config.updated_at < books.updated_at.
+	booksByHash := map[string]*db.Book{}
+	if len(written) > 0 {
+		wHashes := make([]string, 0, len(written))
+		for i := range written {
+			wHashes = append(wHashes, written[i].cfg.BookHash)
+		}
+		uniqW := uniqueStrings(wHashes)
+		for start := 0; start < len(uniqW); start += batch {
+			bRows, err := q.GetBooksByHashes(ctx, db.GetBooksByHashesParams{
+				UserID: userID,
+				Hashes: uniqW[start:min(start+batch, len(uniqW))],
+			})
+			if err != nil {
+				return err
+			}
+			for j := range bRows {
+				booksByHash[bRows[j].BookHash] = &bRows[j]
+			}
+		}
+	}
 	for i := range written {
-		c := &written[i]
+		c := &written[i].cfg
 		if c.DeletedAt != nil || c.Progress == nil || c.UpdatedAt == nil {
 			continue
 		}
@@ -575,8 +627,25 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 		if !ok {
 			continue
 		}
+		var expectedProg *string
+		var allowExpected int64
+		if b := booksByHash[c.BookHash]; b != nil && b.DeletedAt == nil && b.UpdatedAt != nil && *c.UpdatedAt < *b.UpdatedAt {
+			bPair, _, bOK := library.ValidProgress2Tuple(b.Progress)
+			if !bOK || (written[i].hadPriorConfig && p[0]/p[1] > bPair[0]/bPair[1]) {
+				expectedProg = b.Progress
+				allowExpected = 1
+			} else {
+				continue
+			}
+		}
 		if err := q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
-			Progress: jsonText(p), UpdatedAt: c.UpdatedAt, SyncedAt: now, UserID: userID, BookHash: c.BookHash,
+			Progress:           jsonText(p),
+			UpdatedAt:          c.UpdatedAt,
+			SyncedAt:           now,
+			UserID:             userID,
+			BookHash:           c.BookHash,
+			AllowExpectedMatch: allowExpected,
+			ExpectedProgress:   expectedProg,
 		}); err != nil {
 			return err
 		}

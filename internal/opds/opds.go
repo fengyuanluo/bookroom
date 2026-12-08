@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"bookroom/internal/api"
@@ -86,9 +87,75 @@ type Feed struct {
 	Body        []byte
 }
 
+type pageKey struct {
+	userID, feedID, sort, status, tag, q, shelf string
+	page                                        int
+}
+
+type cursorEntry struct {
+	cursor    string
+	expiresAt time.Time
+}
+
+const (
+	opdsCursorTTL      = 30 * time.Minute
+	opdsCursorMaxItems = 4096
+)
+
 // Catalog builds feeds for one user against a base URL such as https://host.
 type Catalog struct {
-	Lib *library.Service
+	Lib     *library.Service
+	mu      sync.Mutex
+	cursors map[pageKey]cursorEntry
+}
+
+func (c *Catalog) cursorKey(userID, feedID string, q BookQuery, page int) pageKey {
+	shelf := ""
+	if q.Shelf != nil {
+		shelf = *q.Shelf
+	}
+	return pageKey{userID: userID, feedID: feedID, sort: q.Sort, status: q.Status, tag: q.Tag, q: q.Q, shelf: shelf, page: page}
+}
+
+func (c *Catalog) lookupCursor(k pageKey) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cursors == nil {
+		return ""
+	}
+	e, ok := c.cursors[k]
+	if !ok {
+		return ""
+	}
+	if time.Now().After(e.expiresAt) {
+		delete(c.cursors, k)
+		return ""
+	}
+	return e.cursor
+}
+
+func (c *Catalog) saveCursor(k pageKey, cur string) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cur == "" {
+		delete(c.cursors, k)
+		return
+	}
+	if c.cursors == nil {
+		c.cursors = make(map[pageKey]cursorEntry)
+	}
+	if len(c.cursors) >= opdsCursorMaxItems {
+		for existingKey, existing := range c.cursors {
+			if now.After(existing.expiresAt) {
+				delete(c.cursors, existingKey)
+			}
+		}
+		if len(c.cursors) >= opdsCursorMaxItems {
+			clear(c.cursors)
+		}
+	}
+	c.cursors[k] = cursorEntry{cursor: cur, expiresAt: now.Add(opdsCursorTTL)}
 }
 
 func escapeURNID(id string) string {
@@ -152,6 +219,7 @@ type BookQuery struct {
 	Sort, Status, Tag, Q string
 	Shelf                *string
 	Page                 int
+	Cursor               string
 }
 
 // Books renders one page of books; self is the feed path with its query (without page).
@@ -174,12 +242,27 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	if q.Sort == "title" {
 		lq.Sort, lq.Desc = "title", false
 	}
-	if q.Page > 1 {
-		lq.Cursor = cursorFor((q.Page - 1) * pageSize)
+	switch {
+	case q.Cursor != "":
+		lq.Cursor = q.Cursor
+	case q.Page > 1:
+		if cached := c.lookupCursor(c.cursorKey(userID, id, q, q.Page)); cached != "" {
+			lq.Cursor = cached
+		} else {
+			lq.Cursor = cursorFor((q.Page - 1) * pageSize)
+		}
 	}
 	page, err := c.Lib.List(ctx, userID, lq)
 	if err != nil {
 		return nil, err
+	}
+	nextCursor := ""
+	if page.NextCursor != nil && *page.NextCursor != "" {
+		nextCursor = *page.NextCursor
+	}
+	c.saveCursor(c.cursorKey(userID, id, q, q.Page+1), nextCursor)
+	if q.Page > 1 && lq.Cursor != "" {
+		c.saveCursor(c.cursorKey(userID, id, q, q.Page), lq.Cursor)
 	}
 	var coverHashes []string
 	for i := range page.Items {
@@ -197,18 +280,29 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	f := newFeed(base, id, title)
 	f.TotalResults, f.ItemsPerPage, f.StartIndex = new(page.Total), pageSize, (q.Page-1)*pageSize+1
 	pageURL := func(n int) string { return withPage(base+self, n) }
+	selfHref := pageURL(q.Page)
+	if q.Cursor != "" {
+		selfHref = withCursor(selfHref, q.Cursor)
+	}
 	last := max(1, (page.Total+pageSize-1)/pageSize)
 	f.Links = append(f.Links,
-		link{Rel: "self", Href: pageURL(q.Page), Type: Acquisition},
+		link{Rel: "self", Href: selfHref, Type: Acquisition},
 		link{Rel: "first", Href: pageURL(1), Type: Acquisition},
 		link{Rel: "last", Href: pageURL(last), Type: Acquisition},
 		link{Rel: "up", Href: up, Type: upType},
 	)
 	if q.Page > 1 {
-		f.Links = append(f.Links, link{Rel: "previous", Href: pageURL(min(q.Page-1, last)), Type: Acquisition})
+		prevPage := min(q.Page-1, last)
+		prevHref := pageURL(prevPage)
+		if prevPage > 1 {
+			if prevCur := c.lookupCursor(c.cursorKey(userID, id, q, prevPage)); prevCur != "" {
+				prevHref = withCursor(prevHref, prevCur)
+			}
+		}
+		f.Links = append(f.Links, link{Rel: "previous", Href: prevHref, Type: Acquisition})
 	}
-	if q.Page < last {
-		f.Links = append(f.Links, link{Rel: "next", Href: pageURL(q.Page + 1), Type: Acquisition})
+	if nextCursor != "" {
+		f.Links = append(f.Links, link{Rel: "next", Href: withCursor(pageURL(q.Page+1), nextCursor), Type: Acquisition})
 	}
 	for i := range page.Items {
 		f.Entries = append(f.Entries, bookEntry(base, &page.Items[i], coverMIMEs[page.Items[i].Hash]))
@@ -216,7 +310,7 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	return f, nil
 }
 
-// cursorFor reuses the library's opaque cursor format for an offset.
+// cursorFor reuses the library's opaque cursor format for an offset fallback.
 func cursorFor(offset int) string {
 	return library.EncodeCursor(offset)
 }
@@ -230,6 +324,17 @@ func withPage(u string, page int) string {
 		sep = "&"
 	}
 	return u + sep + "page=" + strconv.Itoa(page)
+}
+
+func withCursor(u, cursor string) string {
+	if cursor == "" {
+		return u
+	}
+	sep := "?"
+	if strings.Contains(u, "?") {
+		sep = "&"
+	}
+	return u + sep + "cursor=" + url.QueryEscape(cursor)
 }
 
 func bookEntry(base string, b *api.Book, coverType string) entry {
