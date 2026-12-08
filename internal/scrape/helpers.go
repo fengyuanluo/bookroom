@@ -6,13 +6,48 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"bookroom/internal/library"
 )
 
 var (
-	countryCodeRe  = regexp.MustCompile(`\A[a-z]{2}\z`)
 	wikiLanguageRe = regexp.MustCompile(`\A[a-z]{2,12}(-[a-z0-9]{1,8})*\z`)
+	// iso3166Alpha2 is the set of officially assigned lowercase ISO 3166-1 alpha-2 country codes.
+	iso3166Alpha2 = map[string]struct{}{
+		"ad": {}, "ae": {}, "af": {}, "ag": {}, "ai": {}, "al": {}, "am": {}, "ao": {},
+		"aq": {}, "ar": {}, "as": {}, "at": {}, "au": {}, "aw": {}, "ax": {}, "az": {},
+		"ba": {}, "bb": {}, "bd": {}, "be": {}, "bf": {}, "bg": {}, "bh": {}, "bi": {},
+		"bj": {}, "bl": {}, "bm": {}, "bn": {}, "bo": {}, "bq": {}, "br": {}, "bs": {},
+		"bt": {}, "bv": {}, "bw": {}, "by": {}, "bz": {}, "ca": {}, "cc": {}, "cd": {},
+		"cf": {}, "cg": {}, "ch": {}, "ci": {}, "ck": {}, "cl": {}, "cm": {}, "cn": {},
+		"co": {}, "cr": {}, "cu": {}, "cv": {}, "cw": {}, "cx": {}, "cy": {}, "cz": {},
+		"de": {}, "dj": {}, "dk": {}, "dm": {}, "do": {}, "dz": {}, "ec": {}, "ee": {},
+		"eg": {}, "eh": {}, "er": {}, "es": {}, "et": {}, "fi": {}, "fj": {}, "fk": {},
+		"fm": {}, "fo": {}, "fr": {}, "ga": {}, "gb": {}, "gd": {}, "ge": {}, "gf": {},
+		"gg": {}, "gh": {}, "gi": {}, "gl": {}, "gm": {}, "gn": {}, "gp": {}, "gq": {},
+		"gr": {}, "gs": {}, "gt": {}, "gu": {}, "gw": {}, "gy": {}, "hk": {}, "hm": {},
+		"hn": {}, "hr": {}, "ht": {}, "hu": {}, "id": {}, "ie": {}, "il": {}, "im": {},
+		"in": {}, "io": {}, "iq": {}, "ir": {}, "is": {}, "it": {}, "je": {}, "jm": {},
+		"jo": {}, "jp": {}, "ke": {}, "kg": {}, "kh": {}, "ki": {}, "km": {}, "kn": {},
+		"kp": {}, "kr": {}, "kw": {}, "ky": {}, "kz": {}, "la": {}, "lb": {}, "lc": {},
+		"li": {}, "lk": {}, "lr": {}, "ls": {}, "lt": {}, "lu": {}, "lv": {}, "ly": {},
+		"ma": {}, "mc": {}, "md": {}, "me": {}, "mf": {}, "mg": {}, "mh": {}, "mk": {},
+		"ml": {}, "mm": {}, "mn": {}, "mo": {}, "mp": {}, "mq": {}, "mr": {}, "ms": {},
+		"mt": {}, "mu": {}, "mv": {}, "mw": {}, "mx": {}, "my": {}, "mz": {}, "na": {},
+		"nc": {}, "ne": {}, "nf": {}, "ng": {}, "ni": {}, "nl": {}, "no": {}, "np": {},
+		"nr": {}, "nu": {}, "nz": {}, "om": {}, "pa": {}, "pe": {}, "pf": {}, "pg": {},
+		"ph": {}, "pk": {}, "pl": {}, "pm": {}, "pn": {}, "pr": {}, "ps": {}, "pt": {},
+		"pw": {}, "py": {}, "qa": {}, "re": {}, "ro": {}, "rs": {}, "ru": {}, "rw": {},
+		"sa": {}, "sb": {}, "sc": {}, "sd": {}, "se": {}, "sg": {}, "sh": {}, "si": {},
+		"sj": {}, "sk": {}, "sl": {}, "sm": {}, "sn": {}, "so": {}, "sr": {}, "ss": {},
+		"st": {}, "sv": {}, "sx": {}, "sy": {}, "sz": {}, "tc": {}, "td": {}, "tf": {},
+		"tg": {}, "th": {}, "tj": {}, "tk": {}, "tl": {}, "tm": {}, "tn": {}, "to": {},
+		"tr": {}, "tt": {}, "tv": {}, "tw": {}, "tz": {}, "ua": {}, "ug": {}, "um": {},
+		"us": {}, "uy": {}, "uz": {}, "va": {}, "vc": {}, "ve": {}, "vg": {}, "vi": {},
+		"vn": {}, "vu": {}, "wf": {}, "ws": {}, "ye": {}, "yt": {}, "za": {}, "zm": {},
+		"zw": {},
+	}
 )
 
 var langToISO6391 = map[string]string{
@@ -155,10 +190,27 @@ func DedupStrings(in []string) []string {
 
 // ValidCountryCode reports whether s is a lowercase two-letter ISO-3166-1 country code.
 func ValidCountryCode(s string) bool {
-	return countryCodeRe.MatchString(s)
+	_, ok := iso3166Alpha2[s]
+	return ok
 }
 
 // ValidWikiLanguage reports whether s is a safe Wikisource subdomain language tag.
 func ValidWikiLanguage(s string) bool {
 	return wikiLanguageRe.MatchString(s)
+}
+
+// normalizeErrorSummary collapses runs of whitespace/newlines to single spaces and truncates to <= maxLen runes.
+func normalizeErrorSummary(s string, maxLen int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	if maxLen <= 0 || collapsed == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(collapsed) <= maxLen {
+		return collapsed
+	}
+	runes := []rune(collapsed)
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }

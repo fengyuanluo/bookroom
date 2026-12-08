@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,12 +31,20 @@ import (
 )
 
 const (
-	searchConcurrency   = 8
-	perProviderSearch   = 8 * time.Second
-	searchTotalTimeout  = 15 * time.Second
-	perProviderAutoFill = 12 * time.Second
-	perProviderTest     = 15 * time.Second
-	maxAttempts         = 5
+	searchConcurrency        = 8
+	perProviderSearch        = 8 * time.Second
+	searchTotalTimeout       = 15 * time.Second
+	searchWaitSlack          = 250 * time.Millisecond
+	perProviderAutoFill      = 12 * time.Second
+	autoFillTotalBudget      = 60 * time.Second
+	autoFillMaxProviders     = 12
+	perProviderTest          = 15 * time.Second
+	maxAttempts              = 5
+	maxCandidatesPerProvider = 20
+	maxTotalCandidates       = 200
+	maxLastErrorLen          = 240
+	enqueueFailedCooldown    = 5 * time.Minute
+	enqueueRetryCooldown     = 1 * time.Minute
 )
 
 type providerEntry struct {
@@ -197,6 +206,56 @@ type Service struct {
 	http     *http.Client
 	wake     chan struct{}
 	log      *slog.Logger
+
+	// Optional budget overrides used by tests; zero values fall back to package constants.
+	searchTotalBudgetOverride    time.Duration
+	perProviderSearchOverride    time.Duration
+	searchWaitSlackOverride      time.Duration
+	autoFillBudgetOverride       time.Duration
+	perProviderAutoFillOverride  time.Duration
+	autoFillMaxProvidersOverride int
+}
+
+func (s *Service) effectiveSearchTotalTimeout() time.Duration {
+	if s.searchTotalBudgetOverride > 0 {
+		return s.searchTotalBudgetOverride
+	}
+	return searchTotalTimeout
+}
+
+func (s *Service) effectivePerProviderSearch() time.Duration {
+	if s.perProviderSearchOverride > 0 {
+		return s.perProviderSearchOverride
+	}
+	return perProviderSearch
+}
+
+func (s *Service) effectiveSearchWaitSlack() time.Duration {
+	if s.searchWaitSlackOverride > 0 {
+		return s.searchWaitSlackOverride
+	}
+	return searchWaitSlack
+}
+
+func (s *Service) effectiveAutoFillBudget() time.Duration {
+	if s.autoFillBudgetOverride > 0 {
+		return s.autoFillBudgetOverride
+	}
+	return autoFillTotalBudget
+}
+
+func (s *Service) effectivePerProviderAutoFill() time.Duration {
+	if s.perProviderAutoFillOverride > 0 {
+		return s.perProviderAutoFillOverride
+	}
+	return perProviderAutoFill
+}
+
+func (s *Service) effectiveAutoFillMaxProviders() int {
+	if s.autoFillMaxProvidersOverride > 0 {
+		return s.autoFillMaxProvidersOverride
+	}
+	return autoFillMaxProviders
 }
 
 // New builds the service from an explicit slice of providers (intended for tests and custom embedding).
@@ -339,26 +398,29 @@ func (s *Service) pausedUntil(ctx context.Context, id string) time.Time {
 }
 
 func (s *Service) pause(ctx context.Context, q *PauseError, secrets ...string) {
-	if s.st == nil || q == nil {
+	if s.st == nil || q == nil || ctx.Err() != nil {
 		return
 	}
-	now := time.Now().UnixMilli()
-	if err := s.st.WQ.SetProviderPausedUntil(ctx, db.SetProviderPausedUntilParams{
-		Provider: q.Provider, PausedUntil: q.RetryAt.UnixMilli(), UpdatedAt: now,
-	}); err != nil {
-		s.log.Warn("scrape: persist pause", "provider", q.Provider, "err", err)
+	now := time.Now()
+	retryAt := clampRetryAt(now, q.RetryAt)
+	if retryAt.IsZero() {
+		return
 	}
-	s.recordError(ctx, q.Provider, q, secrets...)
+	clamped := *q
+	clamped.RetryAt = retryAt
+	if err := s.st.WQ.SetProviderPausedUntil(ctx, db.SetProviderPausedUntilParams{
+		Provider: clamped.Provider, PausedUntil: clamped.RetryAt.UnixMilli(), UpdatedAt: now.UnixMilli(),
+	}); err != nil {
+		s.log.Warn("scrape: persist pause", "provider", clamped.Provider, "err", err)
+	}
+	s.recordError(ctx, clamped.Provider, &clamped, secrets...)
 }
 
 func (s *Service) recordError(ctx context.Context, id string, err error, secrets ...string) {
-	if s.st == nil || err == nil {
+	if s.st == nil || err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	msg := RedactString(err.Error(), secrets...)
-	if len(msg) > 512 {
-		msg = msg[:512] + "..."
-	}
+	msg := normalizeErrorSummary(RedactString(err.Error(), secrets...), maxLastErrorLen)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
@@ -372,7 +434,7 @@ func (s *Service) recordError(ctx context.Context, id string, err error, secrets
 }
 
 func (s *Service) clearError(ctx context.Context, id string) {
-	if s.st == nil {
+	if s.st == nil || ctx.Err() != nil {
 		return
 	}
 	s.mu.Lock()
@@ -860,7 +922,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	defer cancel()
 
 	start := time.Now()
-	cands, err := probeProv.Search(testCtx, q)
+	cands, err := s.callProviderSearchSafely(testCtx, probeProv, id, q, secrets...)
 	if err != nil {
 		return api.TestMetadataProviderResponse{
 			ProviderId: id,
@@ -885,7 +947,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	top := cands[0]
 	fetchDetail := req.FetchDetail == nil || *req.FetchDetail
 	if fetchDetail && top.ProviderID != "" {
-		full, gerr := probeProv.Get(testCtx, top.ProviderID)
+		full, gerr := s.callProviderGetSafely(testCtx, probeProv, id, top.ProviderID, secrets...)
 		if gerr != nil {
 			diag := classifyDiagnosis(gerr, secrets...)
 			hint := "Search returned candidates, but Get(" + top.ProviderID + ") failed"
@@ -930,6 +992,28 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 			Message:  fmt.Sprintf("returned %d candidate(s)", len(cands)),
 		},
 	}, nil
+}
+
+func (s *Service) callProviderSearchSafely(ctx context.Context, p Provider, id string, q Query, secrets ...string) (cands []Candidate, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("scrape: provider probe search panic", "provider", id, "panic", r, "stack", string(debug.Stack()))
+			cands = nil
+			err = fmt.Errorf("%s: panic: %s", id, normalizeErrorSummary(RedactString(fmt.Sprint(r), secrets...), maxLastErrorLen))
+		}
+	}()
+	return p.Search(ctx, q)
+}
+
+func (s *Service) callProviderGetSafely(ctx context.Context, p Provider, id, providerID string, secrets ...string) (cand Candidate, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("scrape: provider probe get panic", "provider", id, "panic", r, "stack", string(debug.Stack()))
+			cand = Candidate{}
+			err = fmt.Errorf("%s: panic: %s", id, normalizeErrorSummary(RedactString(fmt.Sprint(r), secrets...), maxLastErrorLen))
+		}
+	}()
+	return p.Get(ctx, providerID)
 }
 
 func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
@@ -1027,7 +1111,7 @@ func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, sec
 	return res
 }
 
-// Search queries every usable source (or one) concurrently and returns scored candidates.
+// Search queries every usable source (or one) concurrently in priority rank order and returns scored candidates.
 func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery) (api.CandidateList, error) {
 	cur, _, err := s.lib.Metadata(ctx, hash)
 	if err != nil {
@@ -1064,6 +1148,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		filterProvider = *mq.Provider
 	}
 
+	states := s.loadStatesMap(ctx)
 	entries := s.snapshotEntries()
 	type activeTask struct {
 		entry *providerEntry
@@ -1088,13 +1173,16 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 				continue
 			}
 		}
-		if until := s.pausedUntil(ctx, e.desc.ID); time.Now().Before(until) {
-			res.Errors = append(res.Errors, api.ProviderError{
-				Provider: e.desc.ID,
-				Message:  "paused until the quota window rolls over or the source answers again",
-				RetryAt:  &until,
-			})
-			continue
+		if row, ok := states[e.desc.ID]; ok && row.PausedUntil > 0 {
+			until := time.UnixMilli(row.PausedUntil)
+			if time.Now().Before(until) {
+				res.Errors = append(res.Errors, api.ProviderError{
+					Provider: e.desc.ID,
+					Message:  "paused until the quota window rolls over or the source answers again",
+					RetryAt:  &until,
+				})
+				continue
+			}
 		}
 		pq := q
 		if e.isWebnovelOnly() || (targetWorkType == api.WorkTypeWebnovel && e.supportsWorkType(api.WorkTypeWebnovel)) {
@@ -1107,6 +1195,9 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 	}
 
 	totalTasks := len(tasks)
+	if totalTasks == 0 {
+		return res, nil
+	}
 	for i := range tasks {
 		tasks[i].rank = i
 	}
@@ -1116,58 +1207,189 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		priority int
 		id       string
 	}
+	dedupAndCapProvider := func(in []scoredCandidate, limit int) []scoredCandidate {
+		if len(in) == 0 {
+			return nil
+		}
+		slices.SortStableFunc(in, func(a, b scoredCandidate) int {
+			return cmp.Compare(b.cand.Score, a.cand.Score)
+		})
+		seenPID := make(map[string]struct{}, len(in))
+		seenISBN := make(map[string]struct{}, len(in))
+		seenTitle := make(map[string]struct{}, len(in))
+		out := make([]scoredCandidate, 0, min(len(in), limit))
+		for _, item := range in {
+			if item.cand.ProviderID != "" {
+				if _, dup := seenPID[item.cand.ProviderID]; dup {
+					continue
+				}
+			}
+			if item.cand.ISBN != "" {
+				if _, dup := seenISBN[item.cand.ISBN]; dup {
+					continue
+				}
+			}
+			titleKey := normalizedTitleAuthorKey(item.cand.Title, item.cand.Authors)
+			if item.cand.ISBN == "" && titleKey != "" {
+				if _, dup := seenTitle[titleKey]; dup {
+					continue
+				}
+			}
+			if item.cand.ProviderID != "" {
+				seenPID[item.cand.ProviderID] = struct{}{}
+			}
+			if item.cand.ISBN != "" {
+				seenISBN[item.cand.ISBN] = struct{}{}
+			}
+			if titleKey != "" {
+				seenTitle[titleKey] = struct{}{}
+			}
+			out = append(out, item)
+			if len(out) >= limit {
+				break
+			}
+		}
+		return out
+	}
+
 	var (
-		mu     sync.Mutex
-		scored []scoredCandidate
-		wg     sync.WaitGroup
-		sem    = make(chan struct{}, searchConcurrency)
+		mu       sync.Mutex
+		scored   []scoredCandidate
+		errList  = slices.Clone(res.Errors)
+		finished = make([]bool, totalTasks)
+		wg       sync.WaitGroup
 	)
 
-	searchCtx, searchCancel := context.WithTimeout(ctx, searchTotalTimeout)
+	totalTimeout := s.effectiveSearchTotalTimeout()
+	perProvTimeout := s.effectivePerProviderSearch()
+	searchCtx, searchCancel := context.WithTimeout(ctx, totalTimeout)
 	defer searchCancel()
 
-	for _, t := range tasks {
-		wg.Add(1)
-		go func(task activeTask) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-searchCtx.Done():
-				return
-			}
-			defer func() { <-sem }()
-
-			pCtx, cancel := context.WithTimeout(searchCtx, perProviderSearch)
-			defer cancel()
-
-			found, err := task.entry.provider.Search(pCtx, task.query)
-			secrets := task.entry.secrets()
-			if err != nil {
-				err = RedactError(err, secrets...)
-				pe := providerError(ctx, s, task.entry.desc.ID, err, secrets...)
-				mu.Lock()
-				res.Errors = append(res.Errors, pe)
-				mu.Unlock()
-				return
-			}
-			s.clearError(ctx, task.entry.desc.ID)
-
-			prio := task.entry.effectivePriority()
-			supportsISBN := task.entry.desc.Capabilities.ISBN
+	runTask := func(task activeTask) {
+		defer func() {
 			mu.Lock()
-			for i := range found {
-				if found[i].Provider == "" {
-					found[i].Provider = task.entry.desc.ID
-				}
-				found[i].Score = scoreWithRank(&found[i], task.query, supportsISBN, task.rank, totalTasks)
-				scored = append(scored, scoredCandidate{cand: found[i], priority: prio, id: task.entry.desc.ID})
-			}
+			finished[task.rank] = true
 			mu.Unlock()
-		}(t)
-	}
-	wg.Wait()
+		}()
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Error("scrape: provider search panic", "provider", task.entry.desc.ID, "rank", task.rank, "panic", r, "stack", string(debug.Stack()))
+				secrets := task.entry.secrets()
+				panicErr := fmt.Errorf("%s: panic: %v", task.entry.desc.ID, r)
+				s.recordError(ctx, task.entry.desc.ID, panicErr, secrets...)
+				mu.Lock()
+				errList = append(errList, api.ProviderError{
+					Provider: task.entry.desc.ID,
+					Message:  normalizeErrorSummary(RedactString(panicErr.Error(), secrets...), maxLastErrorLen),
+				})
+				mu.Unlock()
+			}
+		}()
 
-	slices.SortStableFunc(scored, func(a, b scoredCandidate) int {
+		pCtx, cancel := context.WithTimeout(searchCtx, perProvTimeout)
+		defer cancel()
+
+		found, err := task.entry.provider.Search(pCtx, task.query)
+		secrets := task.entry.secrets()
+		if err != nil {
+			err = RedactError(err, secrets...)
+			pe := providerError(ctx, s, task.entry.desc.ID, err, secrets...)
+			mu.Lock()
+			errList = append(errList, pe)
+			mu.Unlock()
+			return
+		}
+		s.clearError(ctx, task.entry.desc.ID)
+
+		prio := task.entry.effectivePriority()
+		supportsISBN := task.entry.desc.Capabilities.ISBN
+		providerCands := make([]scoredCandidate, 0, len(found))
+		for i := range found {
+			if found[i].Provider == "" {
+				found[i].Provider = task.entry.desc.ID
+			}
+			found[i].Score = scoreWithRank(&found[i], task.query, supportsISBN, task.rank, totalTasks)
+			providerCands = append(providerCands, scoredCandidate{cand: found[i], priority: prio, id: task.entry.desc.ID})
+		}
+		providerCands = dedupAndCapProvider(providerCands, maxCandidatesPerProvider)
+		if len(providerCands) > 0 {
+			mu.Lock()
+			scored = append(scored, providerCands...)
+			mu.Unlock()
+		}
+	}
+
+	workerCount := min(searchConcurrency, totalTasks)
+	taskCh := make(chan activeTask)
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for task := range taskCh {
+				runTask(task)
+			}
+		}()
+	}
+
+	dispatchedCount := 0
+dispatchLoop:
+	for _, t := range tasks {
+		select {
+		case taskCh <- t:
+			dispatchedCount++
+		case <-searchCtx.Done():
+			break dispatchLoop
+		}
+	}
+	close(taskCh)
+
+	if dispatchedCount < totalTasks {
+		for _, t := range tasks[dispatchedCount:] {
+			s.log.Warn("scrape: provider not scheduled before search deadline",
+				"provider", t.entry.desc.ID, "rank", t.rank, "total_tasks", totalTasks)
+		}
+		mu.Lock()
+		for _, t := range tasks[dispatchedCount:] {
+			errList = append(errList, api.ProviderError{
+				Provider: t.entry.desc.ID,
+				Message:  "not_scheduled: search budget exhausted before provider could be dispatched",
+			})
+		}
+		mu.Unlock()
+	}
+
+	workersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(workersDone)
+	}()
+
+	select {
+	case <-workersDone:
+	case <-searchCtx.Done():
+		grace := time.NewTimer(s.effectiveSearchWaitSlack())
+		select {
+		case <-workersDone:
+			grace.Stop()
+		case <-grace.C:
+			s.log.Warn("scrape: hard timeout reached with stalled providers", "timeout", totalTimeout)
+		}
+	}
+
+	mu.Lock()
+	for i := 0; i < dispatchedCount; i++ {
+		if !finished[i] {
+			errList = append(errList, api.ProviderError{
+				Provider: tasks[i].entry.desc.ID,
+				Message:  fmt.Sprintf("timeout: provider exceeded %s search budget", totalTimeout),
+			})
+		}
+	}
+	scoredCopy := slices.Clone(scored)
+	res.Errors = slices.Clone(errList)
+	mu.Unlock()
+
+	slices.SortStableFunc(scoredCopy, func(a, b scoredCandidate) int {
 		if c := cmp.Compare(b.cand.Score, a.cand.Score); c != 0 {
 			return c
 		}
@@ -1176,19 +1398,56 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		}
 		return cmp.Compare(a.id, b.id)
 	})
-	for i := range scored {
-		res.Candidates = append(res.Candidates, toAPI(&scored[i].cand))
+	if len(scoredCopy) > maxTotalCandidates {
+		scoredCopy = scoredCopy[:maxTotalCandidates]
+	}
+	for i := range scoredCopy {
+		res.Candidates = append(res.Candidates, toAPI(&scoredCopy[i].cand))
 	}
 	return res, nil
 }
 
+func normalizedTitleAuthorKey(title string, authors []string) string {
+	nt := normalize(title)
+	if nt == "" {
+		return ""
+	}
+	if len(authors) == 0 {
+		return nt
+	}
+	normAuthors := make([]string, 0, len(authors))
+	for _, a := range authors {
+		na := store.NormWorkAuthor(a)
+		if na == "" {
+			na = normalize(a)
+		}
+		if na != "" {
+			normAuthors = append(normAuthors, na)
+		}
+	}
+	if len(normAuthors) == 0 {
+		return nt
+	}
+	slices.Sort(normAuthors)
+	return nt + "::" + strings.Join(normAuthors, ",")
+}
+
 func providerError(ctx context.Context, s *Service, id string, err error, secrets ...string) api.ProviderError {
 	err = RedactError(err, secrets...)
-	pe := api.ProviderError{Provider: id, Message: err.Error()}
+	pe := api.ProviderError{
+		Provider: id,
+		Message:  normalizeErrorSummary(err.Error(), maxLastErrorLen),
+	}
 	var qe *PauseError
 	if errors.As(err, &qe) {
-		s.pause(ctx, qe, secrets...)
-		pe.RetryAt = &qe.RetryAt
+		clamped := *qe
+		clamped.RetryAt = clampRetryAt(time.Now(), qe.RetryAt)
+		if !clamped.RetryAt.IsZero() {
+			s.pause(ctx, &clamped, secrets...)
+			pe.RetryAt = &clamped.RetryAt
+		} else {
+			s.recordError(ctx, id, err, secrets...)
+		}
 	} else {
 		s.recordError(ctx, id, err, secrets...)
 	}
@@ -1219,8 +1478,14 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 		err = RedactError(err, secrets...)
 		var qe *PauseError
 		if errors.As(err, &qe) {
-			s.pause(ctx, qe, secrets...)
-			return api.Book{}, rateLimitedError(qe)
+			clamped := *qe
+			clamped.RetryAt = clampRetryAt(time.Now(), qe.RetryAt)
+			if !clamped.RetryAt.IsZero() {
+				s.pause(ctx, &clamped, secrets...)
+				return api.Book{}, rateLimitedError(&clamped)
+			}
+			s.recordError(ctx, entry.desc.ID, err, secrets...)
+			return api.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
 		}
 		s.recordError(ctx, entry.desc.ID, err, secrets...)
 		return api.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
@@ -1292,7 +1557,7 @@ func (s *Service) fetchCover(ctx context.Context, p Provider, u string) ([]byte,
 	return b, ext
 }
 
-// Enqueue schedules automatic gap filling now.
+// Enqueue schedules automatic gap filling now while guarding against resetting attempts in tight failure loops.
 func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, error) {
 	if !s.lib.AutoScrape() {
 		return api.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
@@ -1302,6 +1567,44 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, erro
 		return api.ScrapeJob{}, err
 	}
 	now := time.Now()
+	if s.st != nil {
+		existing, getErr := s.st.Q.GetScrapeJob(ctx, workID)
+		if getErr == nil {
+			updatedAt := time.UnixMilli(existing.UpdatedAt)
+			if (existing.Status == string(api.Failed) || existing.Attempts >= maxAttempts) && now.Sub(updatedAt) < enqueueFailedCooldown {
+				return api.ScrapeJob{}, apperr.Conflict("metadata scrape job recently failed repeatedly; retry later")
+			}
+			if existing.Attempts > 0 {
+				if now.Sub(updatedAt) < enqueueRetryCooldown {
+					nextRun := time.UnixMilli(existing.NextRunAt)
+					return api.ScrapeJob{
+						Hash:      hash,
+						WorkId:    &workID,
+						Status:    api.ScrapeJobStatus(existing.Status),
+						NextRunAt: &nextRun,
+					}, nil
+				}
+				nextAttempts := existing.Attempts
+				if existing.Status == string(api.Failed) || nextAttempts >= maxAttempts {
+					nextAttempts = maxAttempts - 1
+				}
+				if err := s.st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
+					WorkID:    workID,
+					Status:    string(api.Pending),
+					Attempts:  nextAttempts,
+					NextRunAt: now.UnixMilli(),
+					LastError: existing.LastError,
+					UpdatedAt: now.UnixMilli(),
+				}); err != nil {
+					return api.ScrapeJob{}, err
+				}
+				s.Wake()
+				return api.ScrapeJob{Hash: hash, WorkId: &workID, Status: api.Pending, NextRunAt: &now}, nil
+			}
+		} else if !store.IsNotFound(getErr) {
+			return api.ScrapeJob{}, getErr
+		}
+	}
 	if err := s.st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: workID, NextRunAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}); err != nil {
 		return api.ScrapeJob{}, err
 	}
@@ -1329,7 +1632,7 @@ func (s *Service) Run(ctx context.Context) {
 	for {
 		job, err := s.st.Q.NextDueScrapeJob(ctx, time.Now().UnixMilli())
 		if err == nil {
-			s.process(ctx, job)
+			s.processSafely(ctx, job)
 		} else if !store.IsNotFound(err) && ctx.Err() == nil {
 			s.log.Error("scrape: next job", "err", err)
 		}
@@ -1346,6 +1649,15 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
+func (s *Service) processSafely(ctx context.Context, job db.ScrapeJob) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("scrape: worker process panic", "work_id", job.WorkID, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	s.process(ctx, job)
+}
+
 func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	status, err := s.autoFill(ctx, job.WorkID)
 	now := time.Now()
@@ -1353,11 +1665,15 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	var qe *PauseError
 	switch {
 	case errors.As(err, &qe):
-		upd.Status, upd.NextRunAt = string(api.Pending), qe.RetryAt.UnixMilli()
-		upd.LastError = err.Error()
+		retryAt := clampRetryAt(now, qe.RetryAt)
+		if retryAt.IsZero() {
+			retryAt = now.Add(time.Minute)
+		}
+		upd.Status, upd.NextRunAt = string(api.Pending), retryAt.UnixMilli()
+		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
 	case err != nil:
 		upd.Attempts++
-		upd.LastError = err.Error()
+		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
 		if upd.Attempts >= maxAttempts {
 			upd.Status = string(api.Failed)
 		} else {
@@ -1377,11 +1693,14 @@ func hasCoreGaps(cur library.Metadata, hasCover bool) bool {
 	return cur.Description == "" || cur.Publisher == "" || cur.Language == "" || len(cur.Authors) == 0 || !hasCover
 }
 
-// autoFill cascades through enabled sources in priority order, filling empty, unlocked fields
-// from exact matches (ISBN for published/non-webnovel books; title+author for web novels).
+// autoFill cascades through enabled sources in priority order within a bounded total budget and attempt cap,
+// filling empty, unlocked fields from exact matches (ISBN for published/non-webnovel books; title+author for web novels).
 // Webnovel and published sources are never mixed.
 func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
-	cur, hasCover, err := s.lib.WorkMetadata(ctx, workID)
+	fillCtx, fillCancel := context.WithTimeout(ctx, s.effectiveAutoFillBudget())
+	defer fillCancel()
+
+	cur, hasCover, err := s.lib.WorkMetadata(fillCtx, workID)
 	if ae, ok := apperr.As(err); ok && ae.Status == http.StatusNotFound {
 		return string(api.Done), nil // deleted meanwhile
 	}
@@ -1393,14 +1712,21 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	var lastErr error
 	matched := false
 	attemptedHealthy := 0
+	attemptedTotal := 0
+	maxProviders := s.effectiveAutoFillMaxProviders()
+	perProvTimeout := s.effectivePerProviderAutoFill()
 	wait := func(pe *PauseError) {
 		if paused == nil || pe.RetryAt.Before(paused.RetryAt) {
 			paused = pe
 		}
 	}
 
+	states := s.loadStatesMap(fillCtx)
 	entries := s.snapshotEntries()
 	for _, e := range entries {
+		if fillCtx.Err() != nil || attemptedTotal >= maxProviders {
+			break
+		}
 		if ok, _ := e.effectiveEnabled(); !ok {
 			continue
 		}
@@ -1423,21 +1749,32 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			continue
 		}
 
-		if until := s.pausedUntil(ctx, e.desc.ID); time.Now().Before(until) {
-			wait(&PauseError{Provider: e.desc.ID, RetryAt: until})
-			continue
+		if row, ok := states[e.desc.ID]; ok && row.PausedUntil > 0 {
+			until := time.UnixMilli(row.PausedUntil)
+			if time.Now().Before(until) {
+				wait(&PauseError{Provider: e.desc.ID, RetryAt: until})
+				continue
+			}
 		}
 
-		pCtx, cancel := context.WithTimeout(ctx, perProviderAutoFill)
-		done, err := s.fillFrom(pCtx, e, workID, q, webnovel, hasCover)
+		attemptedTotal++
+		pCtx, cancel := context.WithTimeout(fillCtx, perProvTimeout)
+		done, err := s.runFillFrom(pCtx, e, workID, q, webnovel, hasCover)
 		cancel()
 		secrets := e.secrets()
 		var pe *PauseError
 		switch {
 		case errors.As(err, &pe):
 			pe = RedactError(pe, secrets...).(*PauseError)
-			s.pause(ctx, pe, secrets...)
-			wait(pe)
+			clamped := *pe
+			clamped.RetryAt = clampRetryAt(time.Now(), pe.RetryAt)
+			if !clamped.RetryAt.IsZero() {
+				s.pause(ctx, &clamped, secrets...)
+				wait(&clamped)
+			} else {
+				s.recordError(ctx, e.desc.ID, pe, secrets...)
+				lastErr = pe
+			}
 		case err != nil:
 			attemptedHealthy++
 			err = RedactError(err, secrets...)
@@ -1448,7 +1785,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			attemptedHealthy++
 			matched = true
 			s.clearError(ctx, e.desc.ID)
-			if updated, cov, werr := s.lib.WorkMetadata(ctx, workID); werr == nil {
+			if updated, cov, werr := s.lib.WorkMetadata(fillCtx, workID); werr == nil {
 				cur, hasCover = updated, cov
 			}
 			if !hasCoreGaps(cur, hasCover) {
@@ -1469,7 +1806,34 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	if lastErr != nil {
 		return "", lastErr
 	}
+	if fillCtx.Err() != nil {
+		return "", fillCtx.Err()
+	}
 	return string(api.NoMatch), nil
+}
+
+func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
+	type result struct {
+		done bool
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				s.log.Error("scrape: provider autofill panic", "provider", e.desc.ID, "work_id", workID, "panic", r, "stack", string(debug.Stack()))
+				ch <- result{err: fmt.Errorf("%s: panic: %v", e.desc.ID, r)}
+			}
+		}()
+		done, err := s.fillFrom(ctx, e, workID, q, webnovel, hasCover)
+		ch <- result{done: done, err: err}
+	}()
+	select {
+	case r := <-ch:
+		return r.done, r.err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // fillFrom asks one source and applies its first exact match; done reports whether something matched.
