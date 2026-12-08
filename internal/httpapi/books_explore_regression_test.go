@@ -247,8 +247,8 @@ func TestExploreParamsANDLimitWorkTypeAndPageBounds(t *testing.T) {
 	e.expect(e.call("GET", "/api/v1/explore/books?sourceId=library&page=1000001", e.admin, nil), 400, nil)
 }
 
-// regression: SEC-P1-4, BE-P2-1, BE-P2-5, BE-P3-1 — trusted proxies, logout scope, stats tz, OPDS proxy query, web fallback.
-func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
+// regression: SEC-P1-4 — trusted proxy validation and rejected malformed X-Forwarded-Host headers.
+func TestTrustedProxiesAndForwardedHostValidation(t *testing.T) {
 	e := newEnv(t)
 
 	var up struct {
@@ -271,7 +271,11 @@ func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
 		assert.NotContains(t, up.UploadURL, "evil.com", badHost)
 		assert.NotContains(t, up.UploadURL, "a.com", badHost)
 	}
+}
 
+// regression: BE-P2-1 — GoTrue logout validates scope and revokes refresh tokens.
+func TestGotrueLogoutScopeValidationAndRevocation(t *testing.T) {
+	e := newEnv(t)
 	var sess struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
@@ -280,10 +284,17 @@ func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
 	e.expect(e.call("POST", "/auth/v1/logout?scope=bogus", sess.AccessToken, nil), 400, nil)
 	e.expect(e.call("POST", "/auth/v1/logout?scope=local", sess.AccessToken, nil), 204, nil)
 	e.expect(e.call("POST", "/auth/v1/token?grant_type=refresh_token", "", map[string]string{"refresh_token": sess.RefreshToken}), 401, nil)
+}
 
+// regression: BE-P2-5 — reading stats validate IANA tz parameter.
+func TestStatsBooksTimezoneValidation(t *testing.T) {
+	e := newEnv(t)
 	e.expect(e.call("GET", "/api/v1/stats/books?tz=Asia/Shanghai", e.admin, nil), 200, nil)
 	e.expect(e.call("GET", "/api/v1/stats/books?tz=Mars/Base", e.admin, nil), 400, nil)
+}
 
+// regression: BE-P3-1 — OPDS proxy selects exact url parameter when unrelated foo_url query params are present.
+func TestOPDSProxyQueryParamSelection(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/atom+xml")
 		_, _ = io.WriteString(w, `<feed><title>OK</title></feed>`)
@@ -292,7 +303,11 @@ func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
 	pxEnv := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	body := pxEnv.expect(pxEnv.call("GET", "/api/opds/proxy?foo_url=http://ignored.invalid&url="+url.QueryEscape(upstream.URL+"/feed"), pxEnv.admin, nil), 200, nil)
 	assert.Equal(t, `<feed><title>OK</title></feed>`, string(body))
+}
 
+// regression: BE-P3-1 — SPA WebDir serves index.html for frontend routes and 404 for unknown /opds subpaths.
+func TestSPAWebDirFallbackRouting(t *testing.T) {
+	e := newEnv(t)
 	web := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>spa</html>"), 0o644))
 	e.deps.Cfg.WebDir = web

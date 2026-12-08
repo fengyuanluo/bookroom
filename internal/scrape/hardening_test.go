@@ -25,7 +25,6 @@ import (
 	"bookroom/internal/library"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
-	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
 
@@ -588,19 +587,9 @@ func TestCountryCodeISO3166Allowlist(t *testing.T) {
 		ID: "appletest", Name: "AppleTest", WorkType: model.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
 		SettingsSchema: []SettingField{{Key: "country", Label: "Country", Type: "string"}},
 	})
-	entry := &providerEntry{
-		desc:  desc,
-		envFn: EnvLookupFunc(nil),
-		factory: func(RuntimeConfig) (Provider, error) {
-			return &stubProvider{id: "appletest", workType: model.WorkTypePublished}, nil
-		},
-	}
-	require.NoError(t, entry.rebuild())
-	svc := &Service{
-		st: st, lib: lib, entries: []*providerEntry{entry}, envFn: EnvLookupFunc(nil),
-		interval: time.Millisecond, http: newCoverClient(), wake: make(chan struct{}, 1),
-		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), &describableStub{
+		stubProvider: &stubProvider{id: "appletest", workType: model.WorkTypePublished, desc: &desc},
+	})
 
 	_, err := svc.UpdateProvider(ctx, "appletest", model.UpdateMetadataProviderRequest{
 		Settings: json.RawMessage(`{"country":"xx"}`),
@@ -654,5 +643,4 @@ func TestErrorBodyNormalizedAndTruncatedTo240(t *testing.T) {
 	assert.NotContains(t, row.LastError, "\r")
 	assert.NotContains(t, row.LastError, "\t")
 	assert.LessOrEqual(t, utf8.RuneCountInString(row.LastError), 240)
-	_ = db.ProviderState(row)
 }
