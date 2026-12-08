@@ -100,19 +100,19 @@ sequenceDiagram
 ## 并发与性能
 
 - 写操作全部走单连接写池，事务以 `BEGIN IMMEDIATE` 开始，不会在事务中途升级锁；读操作走独立读池，WAL 下与写并发。
-- 列表用键集分页（`FROM works w LEFT JOIN user_work_states u`，零 `GROUP BY`，游标里是排序列值和作品 ID `w`），索引覆盖每种排序，页内按 `work_id IN (...)` 批量水合 `files[]`；计数把作品过滤和用户状态过滤分开，默认列表不必把每部作品都与用户行连接。重复作品扫描采用单趟 $O(N)$ 哈希分桶与并查集，严禁 $O(N^2)$ 两两字符串比较。启动和每小时执行 `PRAGMA optimize`，导入后也执行，保证规划器选中部分索引。
-- 两万本书的实测（Xeon E5-2673 v3，`make bench`）：
+- 列表用键集分页（`FROM works w LEFT JOIN user_work_states u`，零 `GROUP BY`，游标里是排序列值和作品 ID `w`），索引覆盖每种排序，页内按 `work_id IN (...)` 批量水合 `files[]`；计数把作品过滤和用户状态过滤分开，默认列表不必把每部作品都与用户行连接。相关性搜索（`listRelevance`）使用单趟 `LIMIT 2001` 探针配合 9 列精简投影（无书单/阅读状态过滤时跳过 `user_work_states` 连接），超过 2,000 命中时通过 `works_norm_title` / `works_norm_author`（迁移 `00012`）/ `works_isbn` / `works_title` 索引执行单次 `UNION ALL` 精确+前缀提升，并复用 `Service` 级 `relevance.Scorer`（`PrepareQuery`/`ScorePrepared`）与 `Store.QueryRead` 语句缓存，在排序分页裁出本页 `<= 50` 条后再按 `w.id IN (...)` 批量水合完整作品与用户状态。重复作品扫描采用单趟 $O(N)$ 哈希分桶与并查集，严禁 $O(N^2)$ 两两字符串比较。启动和每小时执行 `PRAGMA optimize`，导入后也执行，保证规划器选中部分索引。
+- 两万本书的实测（AMD EPYC 9575F，`GOMAXPROCS=4`，`make bench` `-benchtime 50x` 三轮中位值）：
 
 | 操作 | 耗时 |
 |---|---|
-| 列表首页 / 按书名 / 第 300 页（键集） | ≈ 2 ms |
-| 两字中文搜索 | ≈ 10 ms |
-| 罕见词搜索（全表 LIKE） | ≈ 26 ms |
-| 按书单 / 按标签 | ≈ 4 / 9 ms |
-| 书单树 | ≈ 8 ms |
-| Readest 分页拉取 500 本 | ≈ 6 ms |
-| Readest 一次推送 100 本 | ≈ 23 ms |
-| 新设备一次拉全量 2 万本（含 JSON 编码） | ≈ 550 ms |
+| 列表首页 / 按书名 / 第 300 页（键集） | ≈ 1.5 ms（`1.50 / 1.49 / 1.52 ms`） |
+| 两字中文相关性搜索（2 万命中取 2 千打分水合 50 条） | ≈ 24.5 ms（`3.36 MB`, `46.9k allocs`） |
+| 罕见词搜索 / 发现罕见词（全表 LIKE 单趟探针） | ≈ 8.4 ms（`~50 KB`, `317 allocs`） |
+| 按书单 / 按标签 | ≈ 3.2 / 7.4 ms |
+| 书单树 | ≈ 0.6 ms |
+| Readest 分页拉取 500 本 | ≈ 2.4 ms |
+| Readest 一次推送 100 本 | ≈ 16.3 ms |
+| 新设备一次拉全量 2 万本（含 JSON 编码） | ≈ 323 ms |
 
 ## 安全
 
