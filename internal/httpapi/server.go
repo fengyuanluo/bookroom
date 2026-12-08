@@ -719,7 +719,7 @@ func (s *Server) serveWeb(r *gin.Engine) {
 		c.Header("Cross-Origin-Embedder-Policy", "require-corp")
 		c.Header("X-Content-Type-Options", "nosniff")
 		for _, candidate := range []string{clean, clean + ".html", filepath.Join(clean, "index.html")} {
-			if serveSafeWebFile(c, realRoot, candidate) {
+			if serveSafeWebFile(c, p, realRoot, candidate) {
 				return
 			}
 		}
@@ -727,7 +727,7 @@ func (s *Server) serveWeb(r *gin.Engine) {
 			s.renderError(c, apperr.NotFound("no such file"))
 			return
 		}
-		if serveSafeWebFile(c, realRoot, filepath.Join(realRoot, "index.html")) {
+		if serveSafeWebFile(c, p, realRoot, filepath.Join(realRoot, "index.html")) {
 			return
 		}
 		s.renderError(c, apperr.NotFound("no such file"))
@@ -749,7 +749,16 @@ func hasDotSegment(p string) bool {
 	return false
 }
 
-func serveSafeWebFile(c *gin.Context, realRoot, candidate string) bool {
+func webAssetCacheControl(reqPath, relSlash string) string {
+	if strings.HasPrefix(reqPath, "/_next/static/") &&
+		strings.HasPrefix(relSlash, "_next/static/") &&
+		!strings.EqualFold(path.Ext(relSlash), ".html") {
+		return "public, max-age=31536000, immutable"
+	}
+	return "no-cache"
+}
+
+func serveSafeWebFile(c *gin.Context, reqPath, realRoot, candidate string) bool {
 	if realRoot == "" {
 		return false
 	}
@@ -765,11 +774,13 @@ func serveSafeWebFile(c *gin.Context, realRoot, candidate string) bool {
 	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return false
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+	relSlash := filepath.ToSlash(rel)
+	for _, seg := range strings.Split(relSlash, "/") {
 		if strings.HasPrefix(seg, ".") {
 			return false
 		}
 	}
+	c.Header("Cache-Control", webAssetCacheControl(reqPath, relSlash))
 	c.File(realTarget)
 	return true
 }
