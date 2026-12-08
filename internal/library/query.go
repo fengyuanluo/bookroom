@@ -9,6 +9,10 @@ import (
 	"strings"
 	"time"
 
+	sdkhash "github.com/fengyuanluo/bookroom-sdk/hash"
+	"github.com/fengyuanluo/bookroom-sdk/protocol"
+	"github.com/fengyuanluo/bookroom-sdk/relevance"
+
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/store"
@@ -230,14 +234,23 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 
 func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles []api.BookFile, u *workUserRow) api.Book {
 	wid := w.ID
+	authors := decodeList(w.Authors)
+	wk := protocol.ComputeWorkKey(protocol.WorkKeyInput{
+		Title:       w.Title,
+		Authors:     authors,
+		ISBN:        w.Isbn,
+		SeriesIndex: w.SeriesIndex,
+		FallbackID:  w.ID,
+	})
 	b := api.Book{
 		WorkId:           &wid,
+		WorkKey:          &wk,
 		Hash:             rep.Hash,
 		Format:           api.BookFormat(rep.Format),
 		Size:             rep.Size,
 		OriginalFilename: nonEmpty(rep.OriginalFilename),
 		Title:            w.Title,
-		Authors:          decodeList(w.Authors),
+		Authors:          authors,
 		Tags:             decodeList(w.Tags),
 		WorkType:         api.WorkType(w.WorkType),
 		HasCover:         w.CoverFile != "",
@@ -253,6 +266,10 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		Isbn:             nonEmpty(w.Isbn),
 		MetadataSource:   nonEmpty(w.MetadataSource),
 		Files:            &apiFiles,
+	}
+	if sdkhash.IsValidBookHash(rep.Hash) {
+		v := rep.Hash
+		b.VerifiedPartialMd5 = &v
 	}
 	if rep.PageCount != nil {
 		b.PageCount = new(int(*rep.PageCount))
@@ -414,6 +431,9 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	if lq.Impossible {
 		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
+	if hasQuery && lq.precisionEnabled() && !queryHasSearchSignal(lq.Q) {
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+	}
 
 	lib, user, unshelved := buildListFilters(lq)
 
@@ -421,10 +441,16 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, unshelved, total, false)
+	if total == 0 {
+		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+	}
+	if hasQuery && lq.precisionEnabled() {
+		return s.listKeysetPrecision(ctx, userID, lq, cur, key, keyset, &lib, &user, total)
+	}
+	return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, total, false)
 }
 
-func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, unshelved bool, total int, rankPage bool) (api.BookPage, error) {
+func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, total int, rankPage bool) (api.BookPage, error) {
 	dir, cmpOp := " ASC", ">"
 	if lq.Desc {
 		dir, cmpOp = " DESC", "<"
@@ -482,6 +508,9 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 	if err != nil {
 		return api.BookPage{}, err
 	}
+	if strings.TrimSpace(lq.Q) != "" {
+		items = scoreFilterAndRankBooks(lq.Q, items, false, rankPage)
+	}
 	out := api.BookPage{Items: items, Total: total}
 	if more {
 		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
@@ -496,16 +525,293 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 		}
 		out.NextCursor = new(next.encode())
 	}
-	if strings.TrimSpace(lq.Q) != "" {
-		rawCount := len(out.Items)
-		out.Items = scoreFilterAndRankBooks(lq.Q, out.Items, lq.precisionEnabled(), rankPage)
-		if !more && cur.Offset == 0 && !keyset {
-			out.Total = len(out.Items)
-		} else if dropped := rawCount - len(out.Items); dropped > 0 {
-			out.Total = max(len(out.Items), out.Total-dropped)
+	return out, nil
+}
+
+// listKeysetPrecision pushes precision=true relevance filtering BEFORE pagination so pages never return
+// empty 0-item slices with drifting totals when SQL LIKE matches BucketNone rows (SRV-LIB-003/004).
+func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, sqlTotal int) (api.BookPage, error) {
+	dir, cmpOp := " ASC", ">"
+	if lq.Desc {
+		dir, cmpOp = " DESC", "<"
+	}
+
+	// For candidate sets within maxRelevanceCandidate, score and filter all rows first so total is exact and
+	// deterministic across every page.
+	if sqlTotal <= maxRelevanceCandidate {
+		base := filter{args: []any{userID}}
+		base.where = append(base.where, lib.where...)
+		base.args = append(base.args, lib.args...)
+		base.where = append(base.where, user.where...)
+		base.args = append(base.args, user.args...)
+		where := ""
+		if len(base.where) > 0 {
+			where = " WHERE " + strings.Join(base.where, " AND ")
+		}
+		query := `SELECT ` + workUserSelectCols + workUserJoin +
+			where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ?`
+		rows, err := s.st.R.QueryContext(ctx, query, append(base.args, maxRelevanceCandidate)...)
+		if err != nil {
+			return api.BookPage{}, err
+		}
+		defer rows.Close()
+
+		type matchedWork struct {
+			work   db.Work
+			state  workUserRow
+			detail relevance.ScoreBreakdown
+		}
+		matched := make([]matchedWork, 0, min(sqlTotal, maxRelevanceCandidate))
+		for rows.Next() {
+			w, u, err := scanWorkWithState(rows)
+			if err != nil {
+				return api.BookPage{}, err
+			}
+			detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&w))
+			if detail.Bucket == relevance.BucketNone {
+				continue
+			}
+			matched = append(matched, matchedWork{work: w, state: u, detail: detail})
+		}
+		if err := rows.Err(); err != nil {
+			return api.BookPage{}, err
+		}
+		if err := rows.Close(); err != nil {
+			return api.BookPage{}, err
+		}
+
+		filteredTotal := len(matched)
+		start := 0
+		if keyset {
+			start = filteredTotal
+			for i := range matched {
+				if workAfterKeysetCursor(&matched[i].work, lq.Sort, lq.Desc, cur) {
+					start = i
+					break
+				}
+			}
+		} else {
+			start = min(cur.Offset, filteredTotal)
+		}
+		end := min(start+lq.Limit, filteredTotal)
+		more := end < filteredTotal
+
+		pageWorks := make([]db.Work, 0, end-start)
+		pageStates := make([]workUserRow, 0, end-start)
+		for i := start; i < end; i++ {
+			pageWorks = append(pageWorks, matched[i].work)
+			pageStates = append(pageStates, matched[i].state)
+		}
+		items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
+		if err != nil {
+			return api.BookPage{}, err
+		}
+		for i := range items {
+			attachRelevanceScore(&items[i], matched[start+i].detail)
+		}
+		out := api.BookPage{Items: items, Total: filteredTotal}
+		if more && len(pageWorks) > 0 {
+			last := pageWorks[len(pageWorks)-1]
+			next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
+			if key.value != nil {
+				next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
+				switch v := key.value(&last).(type) {
+				case int64:
+					next.Num = &v
+				case string:
+					next.Str = v
+				}
+			}
+			out.NextCursor = new(next.encode())
+		}
+		return out, nil
+	}
+
+	// Large candidate set (> maxRelevanceCandidate): stream ordered batches in SQL until Limit+1 precision matches
+	// are collected, keeping total fixed at sqlTotal (never drifting per page).
+	batchSize := max(lq.Limit*2, 128)
+	if batchSize > 500 {
+		batchSize = 500
+	}
+	type matchedWork struct {
+		work   db.Work
+		state  workUserRow
+		detail relevance.ScoreBreakdown
+	}
+	collected := make([]matchedWork, 0, lq.Limit+1)
+	curBatch := cur
+	useKeyset := keyset
+	sqlOffset := cur.Offset
+
+	for len(collected) < lq.Limit+1 {
+		page := filter{args: []any{userID}}
+		page.where = append(page.where, lib.where...)
+		page.args = append(page.args, lib.args...)
+		page.where = append(page.where, user.where...)
+		page.args = append(page.args, user.args...)
+		if useKeyset {
+			var v any = curBatch.Str
+			if curBatch.Num != nil {
+				v = *curBatch.Num
+			}
+			page.add(fmt.Sprintf("(%s, w.id) %s (%s, ?)", key.keyCol, cmpOp, key.argExpr), v, curBatch.WorkID)
+		}
+		where := ""
+		if len(page.where) > 0 {
+			where = " WHERE " + strings.Join(page.where, " AND ")
+		}
+		query := `SELECT ` + workUserSelectCols + workUserJoin +
+			where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ? OFFSET ?`
+		offsetArg := 0
+		if !useKeyset {
+			offsetArg = sqlOffset
+		}
+		rows, err := s.st.R.QueryContext(ctx, query, append(page.args, batchSize, offsetArg)...)
+		if err != nil {
+			return api.BookPage{}, err
+		}
+
+		fetched := 0
+		var lastRaw db.Work
+		for rows.Next() {
+			fetched++
+			w, u, err := scanWorkWithState(rows)
+			if err != nil {
+				rows.Close()
+				return api.BookPage{}, err
+			}
+			lastRaw = w
+			if len(collected) < lq.Limit+1 {
+				detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&w))
+				if detail.Bucket != relevance.BucketNone {
+					collected = append(collected, matchedWork{work: w, state: u, detail: detail})
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return api.BookPage{}, err
+		}
+		if err := rows.Close(); err != nil {
+			return api.BookPage{}, err
+		}
+		if fetched < batchSize {
+			break
+		}
+		if key.value != nil {
+			useKeyset = true
+			curBatch = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: lastRaw.ID}
+			switch v := key.value(&lastRaw).(type) {
+			case int64:
+				curBatch.Num = &v
+			case string:
+				curBatch.Str = v
+			}
+		} else {
+			sqlOffset += fetched
 		}
 	}
+
+	more := len(collected) > lq.Limit
+	if more {
+		collected = collected[:lq.Limit]
+	}
+	pageWorks := make([]db.Work, len(collected))
+	pageStates := make([]workUserRow, len(collected))
+	for i := range collected {
+		pageWorks[i] = collected[i].work
+		pageStates[i] = collected[i].state
+	}
+	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
+	if err != nil {
+		return api.BookPage{}, err
+	}
+	for i := range items {
+		attachRelevanceScore(&items[i], collected[i].detail)
+	}
+	outTotal := sqlTotal
+	if !more && cur.Offset == 0 && !keyset {
+		outTotal = len(items)
+	}
+	out := api.BookPage{Items: items, Total: outTotal}
+	if more && len(pageWorks) > 0 {
+		last := pageWorks[len(pageWorks)-1]
+		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
+		if key.value != nil {
+			next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
+			switch v := key.value(&last).(type) {
+			case int64:
+				next.Num = &v
+			case string:
+				next.Str = v
+			}
+		}
+		out.NextCursor = new(next.encode())
+	}
 	return out, nil
+}
+
+func workAfterKeysetCursor(w *db.Work, sort string, desc bool, cur cursor) bool {
+	var cmpVal int
+	switch sort {
+	case "added":
+		var num int64
+		if cur.Num != nil {
+			num = *cur.Num
+		}
+		if w.CreatedAt < num {
+			cmpVal = -1
+		} else if w.CreatedAt > num {
+			cmpVal = 1
+		}
+	case "updated":
+		var num int64
+		if cur.Num != nil {
+			num = *cur.Num
+		}
+		if w.UpdatedAt < num {
+			cmpVal = -1
+		} else if w.UpdatedAt > num {
+			cmpVal = 1
+		}
+	case "title":
+		cmpVal = compareASCIIFold(w.Title, cur.Str)
+	case "author":
+		cmpVal = compareASCIIFold(w.Authors, cur.Str)
+	}
+	if cmpVal == 0 {
+		cmpVal = strings.Compare(w.ID, cur.WorkID)
+	}
+	if desc {
+		return cmpVal < 0
+	}
+	return cmpVal > 0
+}
+
+func compareASCIIFold(a, b string) int {
+	n := min(len(a), len(b))
+	for i := 0; i < n; i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca < cb {
+			return -1
+		}
+		if ca > cb {
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
 }
 
 // count counts matching works without unnecessary joins:

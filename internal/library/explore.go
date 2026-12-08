@@ -13,6 +13,7 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
 
@@ -25,13 +26,58 @@ const (
 	LibrarySourceGroup = "Library"
 
 	maxExploreKindItems   = 12
-	maxRelevanceCandidate = 500
+	maxRelevanceCandidate = 2000
+	maxKindIDLen          = 512
 )
+
+func queryHasSearchSignal(rawQuery string) bool {
+	if relevance.NormalizeTitleForMatch(rawQuery) != "" {
+		return true
+	}
+	_, ok := protocol.NormalizeISBN(rawQuery)
+	return ok
+}
+
+func appendTokenMatchClause(lib *filter, tok string) {
+	like := "%" + escapeLike(tok) + "%"
+	parts := []string{
+		`w.title LIKE ? ESCAPE '\'`,
+		`w.authors LIKE ? ESCAPE '\'`,
+		`w.series LIKE ? ESCAPE '\'`,
+		`w.tags LIKE ? ESCAPE '\'`,
+	}
+	args := []any{like, like, like, like}
+	if isbn13, ok := protocol.NormalizeISBN(tok); ok {
+		parts = append(parts, `w.isbn = ?`)
+		args = append(args, isbn13)
+	}
+	if folded := relevance.NormalizeTitleForMatch(tok); folded != "" && folded != strings.ToLower(tok) {
+		flike := "%" + escapeLike(folded) + "%"
+		parts = append(parts,
+			`w.title LIKE ? ESCAPE '\'`,
+			`w.authors LIKE ? ESCAPE '\'`,
+			`w.series LIKE ? ESCAPE '\'`,
+			`w.tags LIKE ? ESCAPE '\'`,
+		)
+		args = append(args, flike, flike, flike, flike)
+	}
+	lib.add("("+strings.Join(parts, " OR ")+")", args...)
+}
 
 func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	if q := strings.TrimSpace(lq.Q); q != "" {
-		like := "%" + escapeLike(q) + "%"
-		lib.add(`(w.title LIKE ? ESCAPE '\' OR w.authors LIKE ? ESCAPE '\' OR w.series LIKE ? ESCAPE '\' OR w.tags LIKE ? ESCAPE '\')`, like, like, like, like)
+		tokens := strings.Fields(q)
+		if lq.precisionEnabled() && len(tokens) > 1 {
+			sorted := slices.Clone(tokens)
+			slices.SortFunc(sorted, func(a, b string) int {
+				return cmp.Compare(len(b), len(a))
+			})
+			for _, tok := range sorted {
+				appendTokenMatchClause(&lib, tok)
+			}
+		} else {
+			appendTokenMatchClause(&lib, q)
+		}
 	}
 	var tags []string
 	seenTag := map[string]bool{}
@@ -76,6 +122,85 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	return lib, user, unshelved
 }
 
+func buildRelevanceExactFilter(rawQuery string) filter {
+	var pf filter
+	q := strings.TrimSpace(rawQuery)
+	if q == "" {
+		return pf
+	}
+	var parts []string
+	var args []any
+
+	if isbn13, ok := protocol.NormalizeISBN(q); ok {
+		parts = append(parts, `w.isbn = ?`)
+		args = append(args, isbn13)
+	}
+	if nt := store.NormWorkTitle(q); nt != "" {
+		parts = append(parts, `w.norm_title = ?`)
+		args = append(args, nt)
+	}
+	if na := store.NormWorkAuthor(q); na != "" {
+		parts = append(parts, `w.norm_author = ?`)
+		args = append(args, na)
+	}
+	parts = append(parts, `w.title = ? COLLATE NOCASE`)
+	args = append(args, q)
+
+	if ft := relevance.NormalizeTitleForMatch(q); ft != "" && ft != strings.ToLower(q) {
+		parts = append(parts, `w.norm_title = ?`, `w.title = ? COLLATE NOCASE`)
+		args = append(args, ft, ft)
+	}
+
+	if len(parts) > 0 {
+		pf.add("("+strings.Join(parts, " OR ")+")", args...)
+	}
+	return pf
+}
+
+func buildRelevancePrefixFilter(rawQuery string) filter {
+	var pf filter
+	q := strings.TrimSpace(rawQuery)
+	if q == "" {
+		return pf
+	}
+	parts := []string{`(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`}
+	args := []any{q, q + "\U0010ffff"}
+
+	if ft := relevance.NormalizeTitleForMatch(q); ft != "" && ft != strings.ToLower(q) {
+		parts = append(parts, `(w.title COLLATE NOCASE >= ? AND w.title COLLATE NOCASE < ?)`)
+		args = append(args, ft, ft+"\U0010ffff")
+	}
+
+	pf.add("("+strings.Join(parts, " OR ")+")", args...)
+	return pf
+}
+
+func (s *Service) scanRelevanceRows(ctx context.Context, query string, args []any, capHint int) ([]db.Work, []workUserRow, error) {
+	rows, err := s.st.R.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	candWorks := make([]db.Work, 0, capHint)
+	candStates := make([]workUserRow, 0, capHint)
+	for rows.Next() {
+		w, u, err := scanWorkWithState(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		candWorks = append(candWorks, w)
+		candStates = append(candStates, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	return candWorks, candStates, nil
+}
+
 func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
 	cur, err := decodeCursor(lq.Cursor)
 	if err != nil {
@@ -84,86 +209,137 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	if lq.Limit <= 0 || lq.Limit > 500 {
 		lq.Limit = 50
 	}
-	if lq.Impossible {
-		if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
-			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-		}
+	if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
+		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+	}
+	if lq.Impossible || (lq.precisionEnabled() && !queryHasSearchSignal(lq.Q)) {
 		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
 	lib, user, unshelved := buildListFilters(lq)
-	total, err := s.count(ctx, userID, &lib, &user, unshelved)
+	sqlTotal, err := s.count(ctx, userID, &lib, &user, unshelved)
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	// Avoid unbounded in-memory scans on huge libraries; fall back to keyset SQL ordering when broad,
-	// while still scoring/ranking (and precision-filtering) the returned page in memory.
-	if total > maxRelevanceCandidate {
-		if cur.Sort == "relevance" {
-			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-		}
-		lq.Sort = "added"
-		if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
-			return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-		}
-		key := sortKeys[lq.Sort]
-		keyset := cur.WorkID != ""
-		return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, unshelved, total, true)
-	}
-	if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
-		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-	}
-	if total == 0 {
+	if sqlTotal == 0 {
 		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
 	}
 
-	page := filter{args: []any{userID}}
-	page.where = append(page.where, lib.where...)
-	page.args = append(page.args, lib.args...)
-	page.where = append(page.where, user.where...)
-	page.args = append(page.args, user.args...)
-	where := ""
-	if len(page.where) > 0 {
-		where = " WHERE " + strings.Join(page.where, " AND ")
-	}
-	query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` LIMIT ?`
-	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, maxRelevanceCandidate)...)
-	if err != nil {
-		return api.BookPage{}, err
-	}
-	defer rows.Close()
+	base := filter{args: []any{userID}}
+	base.where = append(base.where, lib.where...)
+	base.args = append(base.args, lib.args...)
+	base.where = append(base.where, user.where...)
+	base.args = append(base.args, user.args...)
 
-	candWorks := make([]db.Work, 0, total)
-	candStates := make([]workUserRow, 0, total)
-	for rows.Next() {
-		w, u, err := scanWorkWithState(rows)
+	var candWorks []db.Work
+	var candStates []workUserRow
+
+	if sqlTotal <= maxRelevanceCandidate {
+		where := ""
+		if len(base.where) > 0 {
+			where = " WHERE " + strings.Join(base.where, " AND ")
+		}
+		query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` LIMIT ?`
+		candWorks, candStates, err = s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), sqlTotal)
 		if err != nil {
 			return api.BookPage{}, err
 		}
-		candWorks = append(candWorks, w)
-		candStates = append(candStates, u)
-	}
-	if err := rows.Err(); err != nil {
-		return api.BookPage{}, err
-	}
-	if err := rows.Close(); err != nil {
-		return api.BookPage{}, err
+	} else {
+		// Multi-stage candidate pre-filtering (SRV-LIB-002): pull indexed exact title/author/ISBN matches first,
+		// then indexed title-prefix matches, then remaining matches up to window size so exact matches never get
+		// drowned out by >2000 prefix fillers.
+		seen := make(map[string]bool, maxRelevanceCandidate)
+		appendUnique := func(w []db.Work, st []workUserRow) {
+			for i := range w {
+				if seen[w[i].ID] {
+					continue
+				}
+				seen[w[i].ID] = true
+				candWorks = append(candWorks, w[i])
+				candStates = append(candStates, st[i])
+				if len(candWorks) >= maxRelevanceCandidate {
+					break
+				}
+			}
+		}
+
+		for _, pf := range []filter{buildRelevanceExactFilter(lq.Q), buildRelevancePrefixFilter(lq.Q)} {
+			if len(candWorks) >= maxRelevanceCandidate || len(pf.where) == 0 {
+				continue
+			}
+			pWhere := append(slices.Clone(base.where), pf.where...)
+			pArgs := append(slices.Clone(base.args), pf.args...)
+			query := `SELECT ` + workUserSelectCols + workUserJoin +
+				` WHERE ` + strings.Join(pWhere, " AND ") + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
+			pw, ps, err := s.scanRelevanceRows(ctx, query, append(pArgs, maxRelevanceCandidate), 64)
+			if err != nil {
+				return api.BookPage{}, err
+			}
+			appendUnique(pw, ps)
+		}
+		if len(candWorks) < maxRelevanceCandidate {
+			where := ""
+			if len(base.where) > 0 {
+				where = " WHERE " + strings.Join(base.where, " AND ")
+			}
+			query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
+			rw, rs, err := s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), maxRelevanceCandidate)
+			if err != nil {
+				return api.BookPage{}, err
+			}
+			appendUnique(rw, rs)
+		}
 	}
 
-	candidates, err := s.hydrateWorks(ctx, userID, candWorks, candStates, lq.Format, "", false)
+	type scoredWork struct {
+		work   db.Work
+		state  workUserRow
+		detail relevance.ScoreBreakdown
+	}
+	prec := lq.precisionEnabled()
+	scored := make([]scoredWork, 0, len(candWorks))
+	for i := range candWorks {
+		detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&candWorks[i]))
+		if prec && detail.Bucket == relevance.BucketNone {
+			continue
+		}
+		scored = append(scored, scoredWork{
+			work:   candWorks[i],
+			state:  candStates[i],
+			detail: detail,
+		})
+	}
+	slices.SortStableFunc(scored, func(a, b scoredWork) int {
+		if c := cmp.Compare(b.detail.Bucket, a.detail.Bucket); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.detail.Score, a.detail.Score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.work.CreatedAt, a.work.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.work.ID, b.work.ID)
+	})
+
+	total := len(scored)
+	start := min(cur.Offset, total)
+	end := min(start+lq.Limit, total)
+	pageWorks := make([]db.Work, 0, end-start)
+	pageStates := make([]workUserRow, 0, end-start)
+	for i := start; i < end; i++ {
+		pageWorks = append(pageWorks, scored[i].work)
+		pageStates = append(pageStates, scored[i].state)
+	}
+	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 	if err != nil {
 		return api.BookPage{}, err
 	}
-	ranked := scoreFilterAndRankBooks(lq.Q, candidates, lq.precisionEnabled(), true)
-
-	start := min(cur.Offset, len(ranked))
-	end := min(start+lq.Limit, len(ranked))
-	items := slices.Clone(ranked[start:end])
-	if items == nil {
-		items = []api.Book{}
+	for i := range items {
+		attachRelevanceScore(&items[i], scored[start+i].detail)
 	}
-	out := api.BookPage{Items: items, Total: len(ranked)}
-	if end < len(ranked) {
+	out := api.BookPage{Items: items, Total: total}
+	if end < total {
 		out.NextCursor = new((cursor{Offset: end, Sort: "relevance", Desc: lq.Desc}).encode())
 	}
 	return out, nil
@@ -172,6 +348,37 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 type scoredBook struct {
 	book   api.Book
 	detail relevance.ScoreBreakdown
+}
+
+func attachRelevanceScore(b *api.Book, detail relevance.ScoreBreakdown) {
+	score := detail.Score
+	b.Score = &score
+	if detail.Bucket > 0 {
+		tier := int(detail.Bucket)
+		b.MatchTier = &tier
+	}
+}
+
+func workRelevanceCandidate(w *db.Work) relevance.Candidate {
+	var desc string
+	if w.Series != "" {
+		desc = w.Series
+	}
+	if w.Description != "" {
+		if desc != "" {
+			desc += "\n" + w.Description
+		} else {
+			desc = w.Description
+		}
+	}
+	return relevance.Candidate{
+		Title:       w.Title,
+		Authors:     decodeList(w.Authors),
+		ISBN:        w.Isbn,
+		Description: desc,
+		Tags:        decodeList(w.Tags),
+		HasCover:    w.CoverFile != "",
+	}
 }
 
 func bookRelevanceCandidate(b api.Book) relevance.Candidate {
@@ -186,9 +393,14 @@ func bookRelevanceCandidate(b api.Book) relevance.Candidate {
 			desc = *b.Description
 		}
 	}
+	var isbn string
+	if b.Isbn != nil {
+		isbn = *b.Isbn
+	}
 	return relevance.Candidate{
 		Title:       b.Title,
 		Authors:     b.Authors,
+		ISBN:        isbn,
 		Description: desc,
 		Tags:        b.Tags,
 		HasCover:    b.HasCover,
@@ -590,7 +802,10 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 // DecodeExploreKindID applies an explore kindId preset onto lq.
 // When recursiveSet is false and kindId selects a non-empty shelf, Recursive defaults to true so
 // clicking a parent shelf node in explore surfaces books from its sub-shelves too.
-func DecodeExploreKindID(kindID string, lq *ListQuery, recursiveSet bool) error {
+func DecodeExploreKindID(kindID string, lq *ListQuery, _ bool) error {
+	if len(kindID) > maxKindIDLen {
+		return apperr.BadRequest("kindId too long")
+	}
 	if kindID == "" || kindID == "all" || strings.HasPrefix(kindID, "section:") {
 		return nil
 	}
@@ -612,12 +827,13 @@ func DecodeExploreKindID(kindID string, lq *ListQuery, recursiveSet bool) error 
 		}
 		lq.Status = val
 	case "shelf":
-		s := val
+		s := NormalizeShelf(val)
 		lq.Shelf = &s
-		if val != "" && !recursiveSet {
+		if s != "" {
 			lq.Recursive = true
 		}
 	case "tag":
+		val = strings.TrimSpace(val)
 		if val == "" {
 			return apperr.BadRequest("empty tag kindId")
 		}

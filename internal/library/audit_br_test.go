@@ -74,15 +74,17 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 		return nil
 	}))
 
-	// Fallback query on >500 matches returns "added" keyset cursor (`w`) and paginates smoothly.
+	// On 502 matches (> 500), relevance sorting & cursor pagination continue seamlessly without dropping to added.
 	p1, err := svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 300})
 	require.NoError(t, err)
 	assert.Len(t, p1.Items, 300)
+	assert.Equal(t, 502, p1.Total)
 	require.NotNil(t, p1.NextCursor)
 
 	p2, err := svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 300, Cursor: *p1.NextCursor})
 	require.NoError(t, err)
 	assert.Len(t, p2.Items, 202)
+	assert.Equal(t, 502, p2.Total)
 	assert.Nil(t, p2.NextCursor)
 
 	// Legacy `h` cursor is explicitly rejected with 400 Bad Request ([R1-10]).
@@ -92,9 +94,13 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 
-	// Relevance offset cursor for a <=500 subset cannot be used once the set exceeds 500 matches.
+	// Relevance offset cursor for a 502-match set paginates consistently, while mismatched sort cursor is rejected 400.
 	relCur := (cursor{Offset: 50, Sort: "relevance", Desc: true}).encode()
-	_, err = svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 50, Cursor: relCur})
+	pOff, err := svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "relevance", Desc: true, Limit: 50, Cursor: relCur})
+	require.NoError(t, err)
+	assert.Len(t, pOff.Items, 50)
+	assert.Equal(t, 502, pOff.Total)
+	_, err = svc.List(ctx, uid, ListQuery{Q: "Target", Sort: "title", Desc: true, Limit: 50, Cursor: relCur})
 	ae, ok = apperr.As(err)
 	require.True(t, ok)
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
@@ -143,13 +149,21 @@ func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
 		return nil
 	}))
 
-	// >500 fallback page still applies bucketed relevance ranking + derivative demotion within the batch.
+	// >500 matches rank across the full candidate window: exact match ranks #1, and demoted derivative sinks below all 501 prefix matches.
 	page, err := svc.List(ctx, uid, ListQuery{Q: "Target", Desc: true, Limit: 10})
 	require.NoError(t, err)
 	require.Len(t, page.Items, 10)
-	assert.Equal(t, exactHash, page.Items[0].Hash, "exact match must rank first in >500 fallback batch")
-	assert.Equal(t, derivHash, page.Items[9].Hash, "demoted derivative must sink below prefix matches in >500 fallback batch")
+	assert.Equal(t, 503, page.Total)
+	assert.Equal(t, exactHash, page.Items[0].Hash, "exact match must rank first across >500 matches")
+	for _, it := range page.Items {
+		assert.NotEqual(t, derivHash, it.Hash, "demoted derivative must sink below all 501 prefix matches")
+	}
 	require.NotNil(t, page.NextCursor)
+
+	tailPage, err := svc.List(ctx, uid, ListQuery{Q: "Target", Desc: true, Limit: 10, Cursor: (cursor{Offset: 500, Sort: "relevance", Desc: true}).encode()})
+	require.NoError(t, err)
+	require.Len(t, tailPage.Items, 3)
+	assert.Equal(t, derivHash, tailPage.Items[2].Hash, "demoted derivative must land at the very end below all prefix matches")
 
 	// >500 junk-author matches are filtered out on the batch when precision is true, preserved when false.
 	junkPrec, err := svc.List(ctx, uid, ListQuery{Q: "未知", Limit: 10})

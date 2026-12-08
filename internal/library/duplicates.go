@@ -13,6 +13,7 @@ import (
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
 
@@ -76,6 +77,7 @@ type dupEdgeKind int
 
 const (
 	dupEdgeNone dupEdgeKind = iota
+	dupEdgeAuthorless
 	dupEdgeEditionTitle
 	dupEdgeTitleAuthor
 	dupEdgeISBN
@@ -287,10 +289,12 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		return api.DuplicateWorkGroupPage{Items: []api.DuplicateWorkGroup{}, Total: 0}, nil
 	}
 
-	// 3. Populate the 3 O(N) volume-disambiguated hash bucket maps.
+	// 3. Populate O(N) volume-disambiguated hash bucket maps, including an authorless
+	//    (title + series + volume) bucket so authorless duplicates appear in preview without unsafe auto-ingest merging.
 	isbnBuckets := make(map[string][]int)
 	taBuckets := make(map[string][]int, len(nodes))
 	edBuckets := make(map[string][]int, len(nodes))
+	tsBuckets := make(map[string][]int)
 	edBucketHasEditionDiff := make(map[string]bool)
 
 	for i := range nodes {
@@ -309,6 +313,17 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 			if nd.cleanEdTitle != nd.normTitle {
 				edBucketHasEditionDiff[k] = true
 			}
+		}
+		if nd.normAuthor == "" && nd.normTitle != "" {
+			edTitle := nd.normTitle
+			if mightContainEditionKeyword(nd.title) {
+				if ce := CleanEditionTitle(nd.title); ce != "" {
+					edTitle = ce
+				}
+			}
+			normSeries := store.FoldAlnumNFKC(nd.series)
+			k := "ts:" + edTitle + "\x00" + normSeries + "|" + nd.volBucket
+			tsBuckets[k] = append(tsBuckets[k], i)
 		}
 	}
 	for k := range edBuckets {
@@ -330,10 +345,14 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 			for _, idx := range idxs {
 				matchedRep := -1
 				for _, r := range reps {
-					if dupNodesCompatible(&nodes[r], &nodes[idx]) {
-						matchedRep = r
-						break
+					if !dupNodesCompatible(&nodes[r], &nodes[idx]) {
+						continue
 					}
+					if baseKind == dupEdgeAuthorless && nodes[r].isbn != "" && nodes[idx].isbn != "" && nodes[r].isbn != nodes[idx].isbn {
+						continue
+					}
+					matchedRep = r
+					break
 				}
 				if matchedRep == -1 {
 					reps = append(reps, idx)
@@ -352,6 +371,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	linkBucket(isbnBuckets, dupEdgeISBN)
 	linkBucket(taBuckets, dupEdgeTitleAuthor)
 	linkBucket(edBuckets, dupEdgeEditionTitle)
+	linkBucket(tsBuckets, dupEdgeAuthorless)
 
 	// 4. Collect connected components of size >= 2.
 	compMap := map[int][]int{}
