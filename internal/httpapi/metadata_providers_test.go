@@ -22,6 +22,7 @@ import (
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/opds"
 	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
@@ -46,7 +47,7 @@ type richStubProvider struct {
 
 func (p *richStubProvider) ID() string                    { return p.desc.ID }
 func (p *richStubProvider) Name() string                  { return p.desc.Name }
-func (p *richStubProvider) WorkType() api.WorkType        { return p.desc.WorkType }
+func (p *richStubProvider) WorkType() model.WorkType      { return p.desc.WorkType }
 func (p *richStubProvider) Descriptor() scrape.Descriptor { return p.desc }
 
 func (p *richStubProvider) Enabled() (bool, string) {
@@ -96,8 +97,8 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 			ID:               "alpha",
 			Name:             "Alpha Source",
 			Description:      "Primary published source",
-			WorkType:         api.WorkTypePublished,
-			WorkTypes:        []api.WorkType{api.WorkTypePublished},
+			WorkType:         model.WorkTypePublished,
+			WorkTypes:        []model.WorkType{model.WorkTypePublished},
 			Languages:        []string{"en", "zh"},
 			DefaultPriority:  10,
 			DefaultEnabled:   true,
@@ -119,7 +120,7 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 			return []scrape.Candidate{{
 				Provider:   "alpha",
 				ProviderID: "a-1",
-				Metadata:   library.Metadata{Title: q.Title, Authors: []string{"Frank Herbert"}, WorkType: api.WorkTypePublished},
+				Metadata:   library.Metadata{Title: q.Title, Authors: []string{"Frank Herbert"}, WorkType: model.WorkTypePublished},
 			}}, nil
 		},
 	}
@@ -129,8 +130,8 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 			ID:               "beta",
 			Name:             "Beta Source",
 			Description:      "Secondary published source",
-			WorkType:         api.WorkTypePublished,
-			WorkTypes:        []api.WorkType{api.WorkTypePublished},
+			WorkType:         model.WorkTypePublished,
+			WorkTypes:        []model.WorkType{model.WorkTypePublished},
 			Languages:        []string{"en"},
 			DefaultPriority:  20,
 			DefaultEnabled:   true,
@@ -143,7 +144,7 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 			return []scrape.Candidate{{
 				Provider:   "beta",
 				ProviderID: "b-1",
-				Metadata:   library.Metadata{Title: q.Title, Authors: []string{"Frank Herbert"}, WorkType: api.WorkTypePublished},
+				Metadata:   library.Metadata{Title: q.Title, Authors: []string{"Frank Herbert"}, WorkType: model.WorkTypePublished},
 			}}, nil
 		},
 	}
@@ -152,8 +153,8 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 		desc: scrape.Descriptor{
 			ID:               "needauth",
 			Name:             "Needs Auth",
-			WorkType:         api.WorkTypePublished,
-			WorkTypes:        []api.WorkType{api.WorkTypePublished},
+			WorkType:         model.WorkTypePublished,
+			WorkTypes:        []model.WorkType{model.WorkTypePublished},
 			DefaultPriority:  30,
 			DefaultEnabled:   false,
 			DefaultRateLimit: 1.0,
@@ -172,8 +173,8 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 		desc: scrape.Descriptor{
 			ID:               "webonly",
 			Name:             "Webnovel Only",
-			WorkType:         api.WorkTypeWebnovel,
-			WorkTypes:        []api.WorkType{api.WorkTypeWebnovel},
+			WorkType:         model.WorkTypeWebnovel,
+			WorkTypes:        []model.WorkType{model.WorkTypeWebnovel},
 			DefaultPriority:  40,
 			DefaultEnabled:   true,
 			DefaultRateLimit: 2.0,
@@ -185,7 +186,7 @@ func TestMetadataProvidersAdminLifecycleAndAuthz(t *testing.T) {
 			return []scrape.Candidate{{
 				Provider:   "webonly",
 				ProviderID: "wn-1",
-				Metadata:   library.Metadata{Title: q.Title, Authors: []string{q.Author}, WorkType: api.WorkTypeWebnovel},
+				Metadata:   library.Metadata{Title: q.Title, Authors: []string{q.Author}, WorkType: model.WorkTypeWebnovel},
 			}}, nil
 		},
 	}
@@ -352,8 +353,8 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 		desc: scrape.Descriptor{
 			ID:               "probeprov",
 			Name:             "Probe Provider",
-			WorkType:         api.WorkTypePublished,
-			WorkTypes:        []api.WorkType{api.WorkTypePublished},
+			WorkType:         model.WorkTypePublished,
+			WorkTypes:        []model.WorkType{model.WorkTypePublished},
 			DefaultPriority:  10,
 			DefaultEnabled:   true,
 			DefaultRateLimit: 5,
@@ -369,7 +370,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 					Provider:   "probeprov",
 					ProviderID: "rec-1",
 					CoverURL:   coverSrv.URL + "/ok-cover.png",
-					Metadata:   library.Metadata{Title: q.Title, Authors: []string{q.Author}, WorkType: api.WorkTypePublished},
+					Metadata:   library.Metadata{Title: q.Title, Authors: []string{q.Author}, WorkType: model.WorkTypePublished},
 				}}, nil
 			case modeEmpty:
 				return nil, nil
@@ -392,7 +393,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 					Title:       "Dune",
 					Authors:     []string{"Frank Herbert"},
 					Description: "Arrakis.",
-					WorkType:    api.WorkTypePublished,
+					WorkType:    model.WorkTypePublished,
 				},
 			}, nil
 		},
@@ -402,7 +403,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 		desc: scrape.Descriptor{
 			ID:           "unconfigured",
 			Name:         "Unconfigured",
-			WorkType:     api.WorkTypePublished,
+			WorkType:     model.WorkTypePublished,
 			RequiresAuth: true,
 			AuthEnvVars:  []string{"BOOKROOM_TEST_MISSING_TOKEN"},
 			RiskLevel:    scrape.RiskOfficial,
@@ -414,7 +415,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 		desc: scrape.Descriptor{
 			ID:             "disabledprov",
 			Name:           "Disabled Provider",
-			WorkType:       api.WorkTypePublished,
+			WorkType:       model.WorkTypePublished,
 			DefaultEnabled: false,
 			RiskLevel:      scrape.RiskScraping,
 		},
@@ -524,6 +525,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 }
 
 func TestMetadataProvidersSecurityHardening(t *testing.T) {
+	useFastHashParams(t)
 	ctx := context.Background()
 	dir := t.TempDir()
 	cfg := &config.Config{

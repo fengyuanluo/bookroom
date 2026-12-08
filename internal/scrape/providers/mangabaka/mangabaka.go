@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -19,8 +18,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "mangabaka",
 	Name:             "MangaBaka",
 	Description:      "MangaBaka aggregated manga and light novel metadata API",
-	WorkType:         api.WorkTypeComic,
-	WorkTypes:        []api.WorkType{api.WorkTypeComic, api.WorkTypePublished},
+	WorkType:         model.WorkTypeComic,
+	WorkTypes:        []model.WorkType{model.WorkTypeComic, model.WorkTypePublished},
 	Languages:        []string{"global", "ja", "en"},
 	DefaultPriority:  140,
 	DefaultEnabled:   true,
@@ -71,7 +70,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -130,9 +129,9 @@ func (s *mbSeries) coverURL() string {
 func (s *mbSeries) candidate(base string) scrape.Candidate {
 	idStr := strconv.Itoa(s.ID)
 	title := firstNonEmpty(s.Title, s.RomanizedTitle, s.NativeTitle)
-	wt := api.WorkTypeComic
+	wt := model.WorkTypeComic
 	if strings.Contains(strings.ToLower(s.Type), "novel") {
-		wt = api.WorkTypePublished
+		wt = model.WorkTypePublished
 	}
 	srcURL := s.CanonicalURL
 	if srcURL == "" && s.ID > 0 {
@@ -149,10 +148,10 @@ func (s *mbSeries) candidate(base string) scrape.Candidate {
 		ProviderID: idStr,
 		CoverURL:   s.coverURL(),
 		SourceURL:  srcURL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       title,
 			Authors:     dedupStrings(s.Authors, s.Artists),
-			Description: library.StripHTML(s.Description),
+			Description: model.StripHTML(s.Description),
 			Published:   published,
 			Language:    s.OriginalLanguage,
 			Tags:        capStrings(dedupStrings(s.Genres, s.Tags), 15),

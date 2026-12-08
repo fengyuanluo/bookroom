@@ -25,15 +25,15 @@ func (s *Server) ReadestPull(ctx context.Context, r api.ReadestPullRequestObject
 	c := ginCtx(ctx)
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
-	return api.ReadestPull200JSONResponse(res), nil
+	return api.ReadestPull200JSONResponse(modelReadestPullResponseToAPI(res)), nil
 }
 
 func (s *Server) ReadestPush(ctx context.Context, r api.ReadestPushRequestObject) (api.ReadestPushResponseObject, error) {
-	res, err := s.Sync.Push(rc(ctx), currentUser(ctx), *r.Body)
+	res, err := s.Sync.Push(rc(ctx), currentUser(ctx), apiReadestPushRequestToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestPush200JSONResponse(res), nil
+	return api.ReadestPush200JSONResponse(modelReadestPushResponseToAPI(res)), nil
 }
 
 func (s *Server) ReadestPullReplicas(ctx context.Context, r api.ReadestPullReplicasRequestObject) (api.ReadestPullReplicasResponseObject, error) {
@@ -41,26 +41,28 @@ func (s *Server) ReadestPullReplicas(ctx context.Context, r api.ReadestPullRepli
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestPullReplicas200JSONResponse{Rows: rows}, nil
+	return api.ReadestPullReplicas200JSONResponse{Rows: modelReplicaRowsToAPI(rows)}, nil
 }
 
 func (s *Server) ReadestPostReplicas(ctx context.Context, r api.ReadestPostReplicasRequestObject) (api.ReadestPostReplicasResponseObject, error) {
 	uid := currentUser(ctx).ID
 	if r.Body.Cursors != nil {
-		results, err := s.Replicas.PullBatch(rc(ctx), uid, *r.Body.Cursors)
+		results, err := s.Replicas.PullBatch(rc(ctx), uid, apiReplicaCursorsToModel(*r.Body.Cursors))
 		if err != nil {
 			return nil, err
 		}
-		return api.ReadestPostReplicas200JSONResponse{Results: &results}, nil
+		apiResults := modelReplicaPullResultsToAPI(results)
+		return api.ReadestPostReplicas200JSONResponse{Results: &apiResults}, nil
 	}
 	if r.Body.Rows == nil {
 		return nil, readest.Fail(http.StatusBadRequest, "body.rows must be an array")
 	}
-	rows, err := s.Replicas.Push(rc(ctx), uid, *r.Body.Rows)
+	rows, err := s.Replicas.Push(rc(ctx), uid, apiReplicaRowsToModel(*r.Body.Rows))
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestPostReplicas200JSONResponse{Rows: &rows}, nil
+	apiRows := modelReplicaRowsToAPI(rows)
+	return api.ReadestPostReplicas200JSONResponse{Rows: &apiRows}, nil
 }
 
 func (s *Server) ReadestListReplicaKeys(ctx context.Context, _ api.ReadestListReplicaKeysRequestObject) (api.ReadestListReplicaKeysResponseObject, error) {
@@ -68,7 +70,7 @@ func (s *Server) ReadestListReplicaKeys(ctx context.Context, _ api.ReadestListRe
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestListReplicaKeys200JSONResponse{Rows: rows}, nil
+	return api.ReadestListReplicaKeys200JSONResponse{Rows: modelReplicaKeysToAPI(rows)}, nil
 }
 
 func (s *Server) ReadestCreateReplicaKey(ctx context.Context, r api.ReadestCreateReplicaKeyRequestObject) (api.ReadestCreateReplicaKeyResponseObject, error) {
@@ -76,7 +78,7 @@ func (s *Server) ReadestCreateReplicaKey(ctx context.Context, r api.ReadestCreat
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestCreateReplicaKey201JSONResponse{Row: row}, nil
+	return api.ReadestCreateReplicaKey201JSONResponse{Row: modelReplicaKeyToAPI(row)}, nil
 }
 
 func (s *Server) ReadestForgetReplicaKeys(ctx context.Context, _ api.ReadestForgetReplicaKeysRequestObject) (api.ReadestForgetReplicaKeysResponseObject, error) {
@@ -87,27 +89,27 @@ func (s *Server) ReadestForgetReplicaKeys(ctx context.Context, _ api.ReadestForg
 }
 
 func (s *Server) ReadestPullVocabulary(ctx context.Context, r api.ReadestPullVocabularyRequestObject) (api.ReadestPullVocabularyResponseObject, error) {
-	rows, err := s.Vocabulary.Pull(rc(ctx), currentUser(ctx).ID, r.Params)
+	rows, err := s.Vocabulary.Pull(rc(ctx), currentUser(ctx).ID, apiReadestPullVocabularyParamsToModel(r.Params))
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestPullVocabulary200JSONResponse{Rows: rows}, nil
+	return api.ReadestPullVocabulary200JSONResponse{Rows: modelVocabularyRowsToAPI(rows)}, nil
 }
 
 func (s *Server) ReadestPushVocabulary(ctx context.Context, r api.ReadestPushVocabularyRequestObject) (api.ReadestPushVocabularyResponseObject, error) {
-	res, err := s.Vocabulary.Push(rc(ctx), currentUser(ctx).ID, *r.Body)
+	res, err := s.Vocabulary.Push(rc(ctx), currentUser(ctx).ID, apiVocabularyPushRequestToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.ReadestPushVocabulary200JSONResponse(res), nil
+	return api.ReadestPushVocabulary200JSONResponse(modelVocabularyPushResponseToAPI(res)), nil
 }
 
 func (s *Server) StorageUploadUrl(ctx context.Context, r api.StorageUploadUrlRequestObject) (api.StorageUploadUrlResponseObject, error) {
-	res, err := s.Storage.UploadURL(rc(ctx), currentUser(ctx), *r.Body, s.baseURL(ctx))
+	res, err := s.Storage.UploadURL(rc(ctx), currentUser(ctx), apiUploadUrlRequestToModel(*r.Body), s.baseURL(ctx))
 	if err != nil {
 		return nil, err
 	}
-	return api.StorageUploadUrl200JSONResponse(res), nil
+	return api.StorageUploadUrl200JSONResponse(modelUploadUrlResponseToAPI(res)), nil
 }
 
 // rawFileKey reproduces Readest's tolerance for unencoded '&' and '+' in fileKey (pages/api/storage/download.ts).
@@ -168,7 +170,7 @@ func (s *Server) StorageList(ctx context.Context, r api.StorageListRequestObject
 	if err != nil {
 		return nil, err
 	}
-	return api.StorageList200JSONResponse(res), nil
+	return api.StorageList200JSONResponse(modelStorageListResponseToAPI(res)), nil
 }
 
 func (s *Server) StorageDelete(ctx context.Context, r api.StorageDeleteRequestObject) (api.StorageDeleteResponseObject, error) {

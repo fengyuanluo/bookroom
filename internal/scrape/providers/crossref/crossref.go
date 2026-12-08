@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -19,8 +18,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "crossref",
 	Name:             "Crossref",
 	Description:      "Crossref academic monographs, conference proceedings, and DOI metadata",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeDocument},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeDocument},
 	Languages:        []string{"global", "en"},
 	DefaultPriority:  270,
 	DefaultEnabled:   false,
@@ -85,7 +84,7 @@ func New(enabled bool, contact string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -190,7 +189,7 @@ func workToCandidate(w crWork, preferredISBN string) scrape.Candidate {
 	if len(w.Subtitle) > 0 && strings.TrimSpace(w.Subtitle[0]) != "" && c.Title != "" {
 		c.Title += ": " + strings.TrimSpace(w.Subtitle[0])
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Authors = extractAuthors(w.Author)
 	if len(c.Authors) == 0 {
 		c.Authors = extractAuthors(w.Editor)
@@ -198,7 +197,7 @@ func workToCandidate(w crWork, preferredISBN string) scrape.Candidate {
 	c.Publisher = strings.TrimSpace(w.Publisher)
 	c.Published = formatDateParts(w.PublishedPrint, w.Published, w.PublishedOnline, w.Issued)
 	c.Language = strings.TrimSpace(w.Language)
-	c.Description = library.StripHTML(w.Abstract)
+	c.Description = model.StripHTML(w.Abstract)
 	c.ISBN = scrape.PickISBN(w.ISBN, preferredISBN)
 	c.Tags = scrape.DedupStrings(w.Subject)
 	return c

@@ -9,8 +9,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -20,8 +19,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "googlebooks",
 	Name:             "Google Books",
 	Description:      "Google Books API v1 bibliographic metadata and cover search",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"en", "zh", "ja", "de", "fr", "es"},
 	DefaultPriority:  10,
 	DefaultEnabled:   true,
@@ -85,7 +84,7 @@ func New(key string) *Provider {
 
 func (g *Provider) ID() string                    { return descriptor.ID }
 func (g *Provider) Name() string                  { return descriptor.Name }
-func (g *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (g *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (g *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (g *Provider) ResetPause()                   { g.c.ResetPause() }
 
@@ -163,12 +162,12 @@ func (v *googleVolume) candidate(preferredISBN string) scrape.Candidate {
 	}
 	c.Title = title
 	c.Authors, c.Publisher, c.Published = vi.Authors, vi.Publisher, vi.PublishedDate
-	c.Description, c.Language, c.Tags, c.WorkType = library.StripHTML(vi.Description), vi.Language, vi.Categories, api.WorkTypePublished
+	c.Description, c.Language, c.Tags, c.WorkType = model.StripHTML(vi.Description), vi.Language, vi.Categories, model.WorkTypePublished
 	if vi.PageCount > 0 {
 		c.PageCount = new(vi.PageCount)
 	}
 	for _, id := range vi.IndustryIdentifiers {
-		isbn, ok := library.NormalizeISBN(id.Identifier)
+		isbn, ok := model.NormalizeISBN(id.Identifier)
 		if !ok {
 			continue
 		}

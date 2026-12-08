@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -62,7 +62,7 @@ func TestXiaoshuohubTokenSearchTagsAndQuota(t *testing.T) {
 	cands, err := x.Search(ctx, scrape.Query{Title: "凡人修仙传", Author: "忘语"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
-	assert.Equal(t, api.WorkTypeWebnovel, cands[0].WorkType)
+	assert.Equal(t, model.WorkTypeWebnovel, cands[0].WorkType)
 	assert.Equal(t, "已改编影视…", cands[0].Description)
 
 	full, err := x.Get(ctx, "549460")
@@ -72,12 +72,12 @@ func TestXiaoshuohubTokenSearchTagsAndQuota(t *testing.T) {
 	require.NotNil(t, full.Webnovel)
 	assert.Equal(t, int64(7183000), *full.Webnovel.WordCount)
 	assert.Equal(t, 2451, *full.Webnovel.ChapterCount)
-	assert.Equal(t, api.Completed, *full.Webnovel.Status)
+	assert.Equal(t, model.WebnovelStatusCompleted, *full.Webnovel.Status)
 
 	// Published book with null word_count/chapter_count and "出版" category is classified as WorkTypePublished.
 	pub, err := x.Get(ctx, "683164")
 	require.NoError(t, err)
-	assert.Equal(t, api.WorkTypePublished, pub.WorkType)
+	assert.Equal(t, model.WorkTypePublished, pub.WorkType)
 	assert.Nil(t, pub.Webnovel)
 	assert.Equal(t, []string{"科幻", "科幻出版"}, pub.Tags)
 

@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -22,8 +21,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "litres",
 	Name:             "LitRes (Литрес)",
 	Description:      "LitRes Russian e-book catalog (api.litres.ru)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"ru"},
 	DefaultPriority:  340,
 	DefaultEnabled:   false,
@@ -77,7 +76,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -188,11 +187,11 @@ func (p *Provider) artToCandidate(a litresArt) scrape.Candidate {
 		CoverURL:   p.resolveURL(a.CoverURL),
 	}
 	c.Title = title
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Language = strings.TrimSpace(a.LanguageCode)
 	c.Publisher = parsePublisher(a.Publisher)
-	c.Description = library.StripHTML(a.HTMLAnnotation)
-	if n, ok := library.NormalizeISBN(a.ISBN); ok {
+	c.Description = model.StripHTML(a.HTMLAnnotation)
+	if n, ok := model.NormalizeISBN(a.ISBN); ok {
 		c.ISBN = n
 	}
 	c.Published = firstDate(a.PublicationDate, a.DateWrittenAt, a.AvailableFrom)

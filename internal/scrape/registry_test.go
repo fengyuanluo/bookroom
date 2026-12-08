@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/config"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 	_ "bookroom/internal/scrape/all"
 	"bookroom/internal/store"
@@ -100,7 +100,7 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 
 	provs := svc.Providers(ctx)
 	require.Len(t, provs, 28)
-	byID := map[string]api.MetadataProvider{}
+	byID := map[string]model.MetadataProviderInfo{}
 	for _, p := range provs {
 		byID[p.Id] = p
 	}
@@ -122,13 +122,13 @@ func TestBuildFromRegistryAndHotRebuild(t *testing.T) {
 	assert.False(t, byID["weread"].Enabled, "weread requires token")
 
 	// Admin enables douban and updates openlibrary contact -> hot rebuilds provider instances.
-	updDouban, err := svc.UpdateProvider(ctx, "douban", api.UpdateMetadataProviderRequest{
+	updDouban, err := svc.UpdateProvider(ctx, "douban", model.UpdateMetadataProviderRequest{
 		Enabled: json.RawMessage(`true`),
 	})
 	require.NoError(t, err)
 	assert.True(t, updDouban.Enabled)
 
-	updOL, err := svc.UpdateProvider(ctx, "openlibrary", api.UpdateMetadataProviderRequest{
+	updOL, err := svc.UpdateProvider(ctx, "openlibrary", model.UpdateMetadataProviderRequest{
 		Settings:  json.RawMessage(`{"contact":"admin@example.com"}`),
 		RateLimit: json.RawMessage(`3`),
 	})

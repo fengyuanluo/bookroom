@@ -13,8 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -24,8 +23,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "ndl",
 	Name:             "国立国会図書館 NDL Search",
 	Description:      "National Diet Library of Japan SRU dcndl XML bibliographic search (strict 1 req/s)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeDocument},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeDocument},
 	Languages:        []string{"ja"},
 	DefaultPriority:  220,
 	DefaultEnabled:   false,
@@ -82,7 +81,7 @@ func New(enabled bool, base string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -171,7 +170,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	var cql string
-	if isbn, ok := library.NormalizeISBN(id); ok {
+	if isbn, ok := model.NormalizeISBN(id); ok {
 		cql = fmt.Sprintf(`isbn="%s"`, isbn)
 	} else {
 		cql = fmt.Sprintf(`anywhere="%s"`, cleanCQL(id))
@@ -187,7 +186,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 }
 
 func buildCQL(q scrape.Query) string {
-	if isbn, ok := library.NormalizeISBN(q.ISBN); ok {
+	if isbn, ok := model.NormalizeISBN(q.ISBN); ok {
 		return fmt.Sprintf(`isbn="%s"`, isbn)
 	}
 	title := cleanCQL(q.Title)
@@ -274,7 +273,7 @@ func (b *bibResource) candidate() scrape.Candidate {
 		Provider:  descriptor.ID,
 		SourceURL: sourceURL,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 
 	for _, t := range b.Titles {
 		if v := t.val(); v != "" {
@@ -318,7 +317,7 @@ func (b *bibResource) candidate() scrape.Candidate {
 			continue
 		}
 		if strings.HasSuffix(id.Datatype, "/ISBN") {
-			if isbn, ok := library.NormalizeISBN(val); ok && c.ISBN == "" {
+			if isbn, ok := model.NormalizeISBN(val); ok && c.ISBN == "" {
 				c.ISBN = isbn
 			}
 		} else if strings.HasSuffix(id.Datatype, "/NDLBibID") && ndlID == "" {

@@ -14,9 +14,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/fengyuanluo/bookroom-sdk/hash"
 	"github.com/nwaples/rardecode/v2"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 )
 
@@ -24,17 +26,17 @@ import (
 type Format string
 
 const (
-	EPUB Format = "EPUB"
-	PDF  Format = "PDF"
-	MOBI Format = "MOBI"
-	AZW  Format = "AZW"
-	AZW3 Format = "AZW3"
-	CBZ  Format = "CBZ"
-	CBR  Format = "CBR"
-	FB2  Format = "FB2"
-	FBZ  Format = "FBZ"
-	TXT  Format = "TXT"
-	MD   Format = "MD"
+	EPUB Format = Format(model.BookFormatEPUB)
+	PDF  Format = Format(model.BookFormatPDF)
+	MOBI Format = Format(model.BookFormatMOBI)
+	AZW  Format = Format(model.BookFormatAZW)
+	AZW3 Format = Format(model.BookFormatAZW3)
+	CBZ  Format = Format(model.BookFormatCBZ)
+	CBR  Format = Format(model.BookFormatCBR)
+	FB2  Format = Format(model.BookFormatFB2)
+	FBZ  Format = Format(model.BookFormatFBZ)
+	TXT  Format = Format(model.BookFormatTXT)
+	MD   Format = Format(model.BookFormatMD)
 )
 
 var formatByExt = map[string]Format{
@@ -42,38 +44,20 @@ var formatByExt = map[string]Format{
 	"fb2": FB2, "fbz": FBZ, "txt": TXT, "md": MD,
 }
 
-// formatPriorityRank defines the authoritative primary-file format preference order:
-// EPUB > AZW3 > MOBI > AZW > FB2 > FBZ > CBZ > PDF > TXT > MD > CBR.
-var formatPriorityRank = map[Format]int{
-	EPUB: 0,
-	AZW3: 1,
-	MOBI: 2,
-	AZW:  3,
-	FB2:  4,
-	FBZ:  5,
-	CBZ:  6,
-	PDF:  7,
-	TXT:  8,
-	MD:   9,
-	CBR:  10,
-}
-
 var supportedFormats = []Format{EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD}
 
 // SupportedFormats returns all supported book formats in canonical display order.
 func SupportedFormats() []Format { return slices.Clone(supportedFormats) }
 
-// FormatPriority returns the priority rank of format f (smaller is higher priority).
+// FormatPriority returns the priority rank of format f (smaller is higher priority),
+// delegating to bookroom-sdk/hash.FormatPriority as the single ecosystem SSoT.
 func FormatPriority(f Format) int {
-	if r, ok := formatPriorityRank[Format(strings.ToUpper(string(f)))]; ok {
-		return r
-	}
-	return 100
+	return hash.FormatPriority(model.BookFormat(f))
 }
 
 // CompareFormats orders formats by primary-edition preference (`EPUB > AZW3 > MOBI > AZW > ... > TXT > MD > CBR`).
 func CompareFormats(a, b Format) int {
-	return cmp.Compare(FormatPriority(a), FormatPriority(b))
+	return hash.CompareFormats(model.BookFormat(a), model.BookFormat(b))
 }
 
 // CompareFormatPaths compares two file paths by their book format priority, breaking ties lexicographically.

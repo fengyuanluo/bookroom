@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -67,7 +67,7 @@ func TestMirrorUpdatesWorkStateProgress(t *testing.T) {
 
 	// Push KOReader EPUB XPointer progress by binary hash: mirror must update book_configs, books, AND user_work_states.
 	xp := "/body/DocFragment[4]/body/p[12]"
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document:   epubHash,
 		Progress:   xp,
 		Percentage: 0.42,
@@ -121,7 +121,7 @@ func TestResolveTitleWithoutAuthorMultiEPUBSameWorkVsAmbiguousWorks(t *testing.T
 	// 1. LibraryBooksByTitle without author: 2 EPUBs in the SAME work (distinctWorkIDs == 1) -> picks primary epubPinned!
 	docLib := "doc_hyperion_lib"
 	metaNoAuthor := map[string]any{"title": "Hyperion"}
-	_, err := svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err := svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document:   docLib,
 		Progress:   "/body/DocFragment[2]/body/p[1]",
 		Percentage: 0.25,
@@ -141,7 +141,7 @@ func TestResolveTitleWithoutAuthorMultiEPUBSameWorkVsAmbiguousWorks(t *testing.T
 	require.NoError(t, err)
 
 	docUser := "doc_hyperion_user"
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document:   docUser,
 		Progress:   "/body/DocFragment[3]/body/p[5]",
 		Percentage: 0.50,
@@ -187,7 +187,7 @@ func TestResolveTitleWithoutAuthorMultiEPUBSameWorkVsAmbiguousWorks(t *testing.T
 
 	docAmbig := "doc_poem_ambig"
 	metaAmbig := map[string]any{"title": "Poem"}
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document:   docAmbig,
 		Progress:   "/body/DocFragment[1]/body/p[1]",
 		Percentage: 0.10,
@@ -200,7 +200,7 @@ func TestResolveTitleWithoutAuthorMultiEPUBSameWorkVsAmbiguousWorks(t *testing.T
 
 	// Supplying the author disambiguates between the two works.
 	metaWithAuthor := map[string]any{"title": "Poem", "authors": "Shelley"}
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document:   docAmbig,
 		Progress:   "/body/DocFragment[1]/body/p[2]",
 		Percentage: 0.15,
@@ -240,7 +240,7 @@ func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
 		UserID: uid, BookHash: epubHash, Xpointer: new("/body/p[1]"), Progress: new(`[10,100]`),
 		CreatedAt: &now, UpdatedAt: &skewedAt,
 	}))
-	_, err := svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err := svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document: epubHash, Progress: "/body/p[60]", Percentage: 0.60,
 		Device: "Tablet", DeviceId: new("tab-1"),
 	})
@@ -251,7 +251,7 @@ func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
 	assert.JSONEq(t, `[60,100]`, *cfg.Progress)
 
 	// 2. Same device ("tab-1") flips backward intentionally to 45% -> allowed & mirrored to Readest.
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document: epubHash, Progress: "/body/p[45]", Percentage: 0.45,
 		Device: "Tablet", DeviceId: new("tab-1"),
 	})
@@ -266,7 +266,7 @@ func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
 	assert.JSONEq(t, `[45,100]`, *cfg.Progress)
 
 	// 3. Different device ("ereader-2") offline push of 10% MUST NOT rewind 45% backward.
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document: epubHash, Progress: "/body/p[10]", Percentage: 0.10,
 		Device: "Boox", DeviceId: new("ereader-2"),
 	})
@@ -282,7 +282,7 @@ func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
 		UserID: uid, BookHash: epubHash, Xpointer: new("/body/p[80]"), Progress: new(`[80,100]`),
 		CreatedAt: &now, UpdatedAt: &readestLater,
 	}))
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
 		Document: epubHash, Progress: "/body/p[35]", Percentage: 0.35,
 		Device: "Tablet", DeviceId: new("tab-1"),
 	})
@@ -294,14 +294,14 @@ func TestKosyncCrossDeviceRewindProtectionAndSameDeviceFlip(t *testing.T) {
 
 	// 5. Same-device fallback by Device name when DeviceId is empty works on standalone non-XPointer docs too.
 	pdfDoc := "pdf_doc_hash_1234567890"
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "50", Percentage: 0.50, Device: "Kindle"})
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{Document: pdfDoc, Progress: "50", Percentage: 0.50, Device: "Kindle"})
 	require.NoError(t, err)
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "20", Percentage: 0.20, Device: "Kobo"})
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{Document: pdfDoc, Progress: "20", Percentage: 0.20, Device: "Kobo"})
 	require.NoError(t, err)
 	pdfGot, err := svc.Get(ctx, uid, pdfDoc)
 	require.NoError(t, err)
 	assert.Equal(t, "50", *pdfGot.Progress, "different device name must not rewind")
-	_, err = svc.Put(ctx, uid, api.KosyncProgressIn{Document: pdfDoc, Progress: "40", Percentage: 0.40, Device: "Kindle"})
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{Document: pdfDoc, Progress: "40", Percentage: 0.40, Device: "Kindle"})
 	require.NoError(t, err)
 	pdfGot, err = svc.Get(ctx, uid, pdfDoc)
 	require.NoError(t, err)

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -44,77 +44,77 @@ func workByIDInTx(ctx context.Context, q *db.Queries, workID string) (db.Work, e
 }
 
 // UpdateMetadata applies a user edit to the work owning hash; every field present is written and locked.
-func (s *Service) UpdateMetadata(ctx context.Context, userID, hash string, p api.BookMetadataPatch) (api.Book, error) {
+func (s *Service) UpdateMetadata(ctx context.Context, userID, hash string, p model.BookMetadataPatch) (model.Book, error) {
 	m := Metadata{}
-	var fields []api.MetadataField
-	add := func(f api.MetadataField) { fields = append(fields, f) }
+	var fields []model.MetadataField
+	add := func(f model.MetadataField) { fields = append(fields, f) }
 	if p.Title != nil {
 		if strings.TrimSpace(*p.Title) == "" {
-			return api.Book{}, apperr.BadRequest("title cannot be empty")
+			return model.Book{}, apperr.BadRequest("title cannot be empty")
 		}
 		m.Title = strings.TrimSpace(*p.Title)
-		add(api.MetadataFieldTitle)
+		add(model.MetadataFieldTitle)
 	}
 	if p.Authors != nil {
 		m.Authors = *p.Authors
-		add(api.MetadataFieldAuthors)
+		add(model.MetadataFieldAuthors)
 	}
 	if p.Series != nil {
 		m.Series = strings.TrimSpace(*p.Series)
-		add(api.MetadataFieldSeries)
+		add(model.MetadataFieldSeries)
 	}
 	if p.SeriesIndex != nil {
 		m.SeriesIndex = p.SeriesIndex
-		add(api.MetadataFieldSeriesIndex)
+		add(model.MetadataFieldSeriesIndex)
 	}
 	if p.Description != nil {
 		m.Description = *p.Description
-		add(api.MetadataFieldDescription)
+		add(model.MetadataFieldDescription)
 	}
 	if p.Publisher != nil {
 		m.Publisher = *p.Publisher
-		add(api.MetadataFieldPublisher)
+		add(model.MetadataFieldPublisher)
 	}
 	if p.Published != nil {
 		m.Published = *p.Published
-		add(api.MetadataFieldPublished)
+		add(model.MetadataFieldPublished)
 	}
 	if p.Language != nil {
 		m.Language = *p.Language
-		add(api.MetadataFieldLanguage)
+		add(model.MetadataFieldLanguage)
 	}
 	if p.Isbn != nil {
 		if *p.Isbn != "" {
 			isbn, ok := NormalizeISBN(*p.Isbn)
 			if !ok {
-				return api.Book{}, apperr.BadRequest("invalid ISBN")
+				return model.Book{}, apperr.BadRequest("invalid ISBN")
 			}
 			m.ISBN = isbn
 		}
-		add(api.MetadataFieldIsbn)
+		add(model.MetadataFieldIsbn)
 	}
 	if p.Tags != nil {
 		m.Tags = *p.Tags
-		add(api.MetadataFieldTags)
+		add(model.MetadataFieldTags)
 	}
 	if p.WorkType != nil {
 		m.WorkType = *p.WorkType
-		add(api.MetadataFieldWorkType)
+		add(model.MetadataFieldWorkType)
 	}
 	if len(fields) == 0 {
-		return api.Book{}, apperr.BadRequest("no fields to update")
+		return model.Book{}, apperr.BadRequest("no fields to update")
 	}
 	if _, err := s.saveMetadataByHash(ctx, hash, &m, fields, applyLock, ""); err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return s.GetByHash(ctx, userID, hash)
 }
 
 // SetLocks replaces the locked field set of the work owning hash.
-func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []api.MetadataField) (api.Book, error) {
+func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []model.MetadataField) (model.Book, error) {
 	for _, f := range fields {
 		if !ValidField(f) {
-			return api.Book{}, apperr.BadRequest("unknown field " + string(f))
+			return model.Book{}, apperr.BadRequest("unknown field " + string(f))
 		}
 	}
 	for {
@@ -122,9 +122,9 @@ func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []ap
 		if lb0, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
 			preWorkID = lb0.WorkID
 		} else if store.IsNotFound(err) {
-			return api.Book{}, apperr.NotFound("no such book")
+			return model.Book{}, apperr.NotFound("no such book")
 		} else if err != nil {
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 
 		unlock := s.lockMany(hash, preWorkID)
@@ -145,7 +145,7 @@ func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []ap
 			continue
 		}
 		if err != nil {
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 		return s.GetByHash(ctx, userID, hash)
 	}
@@ -153,19 +153,19 @@ func (s *Service) SetLocks(ctx context.Context, userID, hash string, fields []ap
 
 // SetCover sets (overwrites and locks) the cover image of the work owning hash, propagating the new cover
 // hash to all Readest `books` rows of the work (`PUT /api/v1/books/{hash}/cover`).
-func (s *Service) SetCover(ctx context.Context, userID, hash string, data []byte) (api.Book, error) {
+func (s *Service) SetCover(ctx context.Context, userID, hash string, data []byte) (model.Book, error) {
 	if len(data) == 0 {
-		return api.Book{}, apperr.BadRequest("empty cover image")
+		return model.Book{}, apperr.BadRequest("empty cover image")
 	}
 	if len(data) > maxCoverBytes {
-		return api.Book{}, apperr.TooLarge("cover exceeds 10 MiB")
+		return model.Book{}, apperr.TooLarge("cover exceeds 10 MiB")
 	}
 	ext := SniffImage(data)
 	if ext == "" {
-		return api.Book{}, apperr.Unsupported("unsupported cover image format")
+		return model.Book{}, apperr.Unsupported("unsupported cover image format")
 	}
-	if _, err := s.saveMetadataByHash(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []api.MetadataField{api.MetadataFieldCover}, applyLock, ""); err != nil {
-		return api.Book{}, err
+	if _, err := s.saveMetadataByHash(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []model.MetadataField{model.MetadataFieldCover}, applyLock, ""); err != nil {
+		return model.Book{}, err
 	}
 	return s.GetByHash(ctx, userID, hash)
 }
@@ -173,15 +173,15 @@ func (s *Service) SetCover(ctx context.Context, userID, hash string, data []byte
 // DeleteCover deletes the cover image of the work owning hash, locks `cover`, clears `cover_hash = NULL`
 // across all Readest `books` rows of the work (`cover_mode = -1`), and removes the disk file strictly after
 // Tx commit while still holding the work shard lock (`DELETE /api/v1/books/{hash}/cover`).
-func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (api.Book, error) {
+func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (model.Book, error) {
 	for {
 		var preWorkID string
 		if lb0, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
 			preWorkID = lb0.WorkID
 		} else if store.IsNotFound(err) {
-			return api.Book{}, apperr.NotFound("no such book")
+			return model.Book{}, apperr.NotFound("no such book")
 		} else if err != nil {
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 
 		unlock := s.lockMany(hash, preWorkID)
@@ -200,7 +200,7 @@ func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (api.Boo
 			now := time.Now().UnixMilli()
 			w.CoverFile = ""
 			w.CoverHash = ""
-			w.LockedFields = encodeFields(append(decodeFields(w.LockedFields), api.MetadataFieldCover))
+			w.LockedFields = encodeFields(append(decodeFields(w.LockedFields), model.MetadataFieldCover))
 			w.UpdatedAt = now
 			if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&w)); err != nil {
 				return err
@@ -213,7 +213,7 @@ func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (api.Boo
 		}
 		if err != nil {
 			unlock()
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 		if oldCoverPath != "" {
 			os.Remove(oldCoverPath)
@@ -230,7 +230,7 @@ func (s *Service) SetCoverIfMissing(ctx context.Context, hash string, data []byt
 	if ext == "" || len(data) > maxCoverBytes {
 		return false, nil
 	}
-	written, err := s.saveMetadataByHash(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []api.MetadataField{api.MetadataFieldCover}, applyFillIfEmpty, "")
+	written, err := s.saveMetadataByHash(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []model.MetadataField{model.MetadataFieldCover}, applyFillIfEmpty, "")
 	if err != nil {
 		return false, err
 	}
@@ -262,17 +262,17 @@ func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata,
 		} else {
 			fill.ISBN = ""
 		}
-		if fill.Webnovel != nil && (fill.WorkType == "" || fill.WorkType == api.WorkTypeUnknown) {
-			fill.WorkType = api.WorkTypeWebnovel
+		if fill.Webnovel != nil && (fill.WorkType == "" || fill.WorkType == model.WorkTypeUnknown) {
+			fill.WorkType = model.WorkTypeWebnovel
 		}
 	}
 	if len(cover) > 0 && coverExt != "" && len(fill.Cover) == 0 {
 		fill.Cover = cover
 		fill.CoverExt = coverExt
 	}
-	var chosen []api.MetadataField
+	var chosen []model.MetadataField
 	for _, f := range AllFields {
-		if fill.has(f) {
+		if hasField(&fill, f) {
 			chosen = append(chosen, f)
 		}
 	}
@@ -285,7 +285,7 @@ func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata,
 
 // ApplyMetadata writes scraped metadata to the work owning hash. With lock (a user picked the candidate)
 // the chosen fields overwrite and are locked; without lock only empty, unlocked fields are filled.
-func (s *Service) ApplyMetadata(ctx context.Context, hash string, m *Metadata, fields []api.MetadataField, lock bool, source string) ([]api.MetadataField, error) {
+func (s *Service) ApplyMetadata(ctx context.Context, hash string, m *Metadata, fields []model.MetadataField, lock bool, source string) ([]model.MetadataField, error) {
 	chosen := selectPresentFields(m, fields)
 	mode := applyFill
 	if lock {
@@ -295,7 +295,7 @@ func (s *Service) ApplyMetadata(ctx context.Context, hash string, m *Metadata, f
 }
 
 // ApplyWorkMetadata writes scraped metadata directly to workID (used by the background work-keyed scraper).
-func (s *Service) ApplyWorkMetadata(ctx context.Context, workID string, m *Metadata, fields []api.MetadataField, lock bool, source string) ([]api.MetadataField, error) {
+func (s *Service) ApplyWorkMetadata(ctx context.Context, workID string, m *Metadata, fields []model.MetadataField, lock bool, source string) ([]model.MetadataField, error) {
 	if !IsWorkID(workID) {
 		return nil, apperr.NotFound("no such work")
 	}
@@ -311,14 +311,14 @@ func (s *Service) ApplyWorkMetadata(ctx context.Context, workID string, m *Metad
 	}, m, chosen, mode, source)
 }
 
-func selectPresentFields(m *Metadata, fields []api.MetadataField) []api.MetadataField {
+func selectPresentFields(m *Metadata, fields []model.MetadataField) []model.MetadataField {
 	if len(fields) == 0 {
 		fields = AllFields
 	}
-	var chosen []api.MetadataField
-	seen := make(map[api.MetadataField]bool, len(fields))
+	var chosen []model.MetadataField
+	seen := make(map[model.MetadataField]bool, len(fields))
 	for _, f := range fields {
-		if !seen[f] && m.has(f) {
+		if !seen[f] && hasField(m, f) {
 			seen[f] = true
 			chosen = append(chosen, f)
 		}
@@ -327,15 +327,15 @@ func selectPresentFields(m *Metadata, fields []api.MetadataField) []api.Metadata
 }
 
 // writable filters fields by the apply mode against w.
-func writable(w *db.Work, fields []api.MetadataField, mode applyMode) []api.MetadataField {
+func writable(w *db.Work, fields []model.MetadataField, mode applyMode) []model.MetadataField {
 	if mode != applyFill && mode != applyFillIfEmpty {
 		return fields
 	}
-	var locked []api.MetadataField
+	var locked []model.MetadataField
 	if mode == applyFill {
 		locked = decodeFields(w.LockedFields)
 	}
-	var out []api.MetadataField
+	var out []model.MetadataField
 	for _, f := range fields {
 		if (mode == applyFillIfEmpty || !slices.Contains(locked, f)) && empty(w, f) {
 			out = append(out, f)
@@ -346,7 +346,7 @@ func writable(w *db.Work, fields []api.MetadataField, mode applyMode) []api.Meta
 
 // saveMetadataByHash locks both `hash` and its owning `workID` in canonical shard order across the DB
 // transaction and `staged.commit()`, retrying if `MoveFile`/`MergeWorks` concurrently reassigned `hash`.
-func (s *Service) saveMetadataByHash(ctx context.Context, hash string, m *Metadata, fields []api.MetadataField, mode applyMode, source string) ([]api.MetadataField, error) {
+func (s *Service) saveMetadataByHash(ctx context.Context, hash string, m *Metadata, fields []model.MetadataField, mode applyMode, source string) ([]model.MetadataField, error) {
 	for {
 		var preWorkID string
 		if lb0, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
@@ -377,8 +377,8 @@ func (s *Service) saveMetadataByHash(ctx context.Context, hash string, m *Metada
 // saveMetadataLocked reads the work row inside a write transaction (eliminating lost updates against
 // ApplyReadestEdit), applies the writable fields, persists and propagates them, and only replaces/removes
 // superseded cover files on disk after the transaction commits while the caller holds the work lock.
-func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Queries) (db.Work, error), m *Metadata, fields []api.MetadataField, mode applyMode, source string) ([]api.MetadataField, error) {
-	var written []api.MetadataField
+func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Queries) (db.Work, error), m *Metadata, fields []model.MetadataField, mode applyMode, source string) ([]model.MetadataField, error) {
+	var written []model.MetadataField
 	var staged *stagedCover
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		w, err := loadWork(q)
@@ -386,14 +386,14 @@ func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Qu
 			return err
 		}
 		written = writable(&w, fields, mode)
-		extraWebnovel := m.Webnovel != nil && w.Webnovel == nil && w.WorkType == string(api.WorkTypeWebnovel) &&
-			(mode == applyLock || !slices.Contains(decodeFields(w.LockedFields), api.MetadataFieldWorkType))
+		extraWebnovel := m.Webnovel != nil && w.Webnovel == nil && w.WorkType == string(model.WorkTypeWebnovel) &&
+			(mode == applyLock || !slices.Contains(decodeFields(w.LockedFields), model.MetadataFieldWorkType))
 		if len(written) == 0 && !extraWebnovel {
 			return nil
 		}
 		coverMode := int64(0)
 		for _, f := range written {
-			if f == api.MetadataFieldCover {
+			if f == model.MetadataFieldCover {
 				sc, err := s.stageCover(&w, m.Cover, m.CoverExt)
 				if err != nil {
 					return err
@@ -408,8 +408,8 @@ func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Qu
 			b, _ := json.Marshal(m.Webnovel)
 			w.Webnovel = new(string(b))
 		}
-		if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(api.WorkTypeUnknown)) {
-			w.WorkType = string(api.WorkTypePublished)
+		if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)) {
+			w.WorkType = string(model.WorkTypePublished)
 		}
 		refreshWorkNorms(&w)
 		if mode == applyLock {
@@ -556,30 +556,30 @@ func ApplyReadestEdit(ctx context.Context, q *db.Queries, hash, userID string, e
 	}
 
 	before := w
-	var changed []api.MetadataField
-	check := func(f api.MetadataField, differs bool, present bool) {
+	var changed []model.MetadataField
+	check := func(f model.MetadataField, differs bool, present bool) {
 		if present && differs {
 			set(&w, &m, f)
 			changed = append(changed, f)
 		}
 	}
 
-	check(api.MetadataFieldTitle, m.Title != before.Title, m.Title != "")
-	check(api.MetadataFieldAuthors, encodeList(m.Authors) != before.Authors, true)
-	check(api.MetadataFieldTags, encodeList(m.Tags) != before.Tags, e.Tags != nil)
+	check(model.MetadataFieldTitle, m.Title != before.Title, m.Title != "")
+	check(model.MetadataFieldAuthors, encodeList(m.Authors) != before.Authors, true)
+	check(model.MetadataFieldTags, encodeList(m.Tags) != before.Tags, e.Tags != nil)
 	if len(rawMD) > 0 {
-		check(api.MetadataFieldDescription, m.Description != before.Description, hasKey("description"))
-		check(api.MetadataFieldPublisher, m.Publisher != before.Publisher, hasKey("publisher"))
-		check(api.MetadataFieldPublished, m.Published != before.Published, hasKey("published"))
-		check(api.MetadataFieldLanguage, m.Language != before.Language, hasKey("language") && langValid)
-		check(api.MetadataFieldSeries, m.Series != before.Series, hasKey("series"))
-		check(api.MetadataFieldSeriesIndex, !float64PtrEq(m.SeriesIndex, before.SeriesIndex), hasKey("seriesIndex"))
-		check(api.MetadataFieldIsbn, m.ISBN != before.Isbn, hasKey("isbn") && isbnValid)
+		check(model.MetadataFieldDescription, m.Description != before.Description, hasKey("description"))
+		check(model.MetadataFieldPublisher, m.Publisher != before.Publisher, hasKey("publisher"))
+		check(model.MetadataFieldPublished, m.Published != before.Published, hasKey("published"))
+		check(model.MetadataFieldLanguage, m.Language != before.Language, hasKey("language") && langValid)
+		check(model.MetadataFieldSeries, m.Series != before.Series, hasKey("series"))
+		check(model.MetadataFieldSeriesIndex, !float64PtrEq(m.SeriesIndex, before.SeriesIndex), hasKey("seriesIndex"))
+		check(model.MetadataFieldIsbn, m.ISBN != before.Isbn, hasKey("isbn") && isbnValid)
 		// Clearing Series automatically clears orphaned SeriesIndex even when seriesIndex was omitted.
 		if hasKey("series") && w.Series == "" && w.SeriesIndex != nil {
 			w.SeriesIndex = nil
-			if !slices.Contains(changed, api.MetadataFieldSeriesIndex) {
-				changed = append(changed, api.MetadataFieldSeriesIndex)
+			if !slices.Contains(changed, model.MetadataFieldSeriesIndex) {
+				changed = append(changed, model.MetadataFieldSeriesIndex)
 			}
 		}
 	}
@@ -598,8 +598,8 @@ func ApplyReadestEdit(ctx context.Context, q *db.Queries, hash, userID string, e
 		}
 		return nil
 	}
-	if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(api.WorkTypeUnknown)) {
-		w.WorkType = string(api.WorkTypePublished)
+	if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)) {
+		w.WorkType = string(model.WorkTypePublished)
 	}
 	refreshWorkNorms(&w)
 	w.LockedFields = encodeFields(append(decodeFields(w.LockedFields), changed...))

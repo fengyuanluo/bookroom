@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -34,6 +34,7 @@ func openReadestStore(t *testing.T) (*store.Store, auth.User, string) {
 	return st, auth.User{ID: "u1", Username: "reader"}, dir
 }
 
+// regression: invalid stat_pages filtering and future clock skew clamping on book_configs.
 func TestPushFiltersInvalidStatPagesAndClampsConfigFutureSkew(t *testing.T) {
 	st, user, _ := openReadestStore(t)
 	ctx := context.Background()
@@ -46,8 +47,8 @@ func TestPushFiltersInvalidStatPagesAndClampsConfigFutureSkew(t *testing.T) {
 	validTP := 200.0
 	invalidTP := -1.0
 
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		StatPages: &[]api.ReadestStatPage{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		StatPages: &[]model.ReadestStatPage{
 			{BookHash: "b1", Page: neg, StartTime: 1000, Duration: 10},
 			{BookHash: "b1", Page: 1, StartTime: neg, Duration: 10},
 			{BookHash: "b1", Page: 1, StartTime: 1000, Duration: neg},
@@ -70,15 +71,16 @@ func TestPushFiltersInvalidStatPagesAndClampsConfigFutureSkew(t *testing.T) {
 	now := time.Now().UnixMilli()
 	wayFuture := float64(now + 10*365*86400*1000)
 	nearFuture := float64(now + 2000)
-	clamped, _ := configFromWire(&api.ReadestConfigIn{BookHash: "b1", UpdatedAt: &wayFuture}, user.ID, now)
+	clamped, _ := configFromWire(&model.ReadestConfigIn{BookHash: "b1", UpdatedAt: &wayFuture}, user.ID, now)
 	require.NotNil(t, clamped.UpdatedAt)
 	assert.Equal(t, now+maxConfigFutureSkewMs, *clamped.UpdatedAt)
 
-	preserved, _ := configFromWire(&api.ReadestConfigIn{BookHash: "b1", UpdatedAt: &nearFuture}, user.ID, now)
+	preserved, _ := configFromWire(&model.ReadestConfigIn{BookHash: "b1", UpdatedAt: &nearFuture}, user.ID, now)
 	require.NotNil(t, preserved.UpdatedAt)
 	assert.Equal(t, int64(nearFuture), *preserved.UpdatedAt)
 }
 
+// regression: concurrent storage Put/Delete consistency between DB stored flag and disk object.
 func TestStorageConcurrentPutDeleteConsistency(t *testing.T) {
 	st, user, dir := openReadestStore(t)
 	ctx := context.Background()

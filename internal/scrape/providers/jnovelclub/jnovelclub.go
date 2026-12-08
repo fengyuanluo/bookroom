@@ -6,8 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -17,8 +16,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "jnovelclub",
 	Name:             "J-Novel Club",
 	Description:      "J-Novel Club official light novel and manga catalog API",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeComic},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeComic},
 	Languages:        []string{"en", "ja"},
 	DefaultPriority:  250,
 	DefaultEnabled:   false,
@@ -69,7 +68,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -156,9 +155,9 @@ func extractAuthors(creators []jncCreator) []string {
 }
 
 func (s *jncSeries) candidate() scrape.Candidate {
-	wt := api.WorkTypePublished
+	wt := model.WorkTypePublished
 	if strings.EqualFold(s.Type, "MANGA") {
-		wt = api.WorkTypeComic
+		wt = model.WorkTypeComic
 	}
 	desc := s.Description
 	if desc == "" {
@@ -177,9 +176,9 @@ func (s *jncSeries) candidate() scrape.Candidate {
 		ProviderID: s.ID,
 		CoverURL:   s.Cover.bestURL(),
 		SourceURL:  srcURL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       s.Title,
-			Description: library.StripHTML(desc),
+			Description: model.StripHTML(desc),
 			Publisher:   "J-Novel Club",
 			Published:   trimISODate(s.Created),
 			Language:    "en",
@@ -212,15 +211,15 @@ func (v *jncVolume) candidate() scrape.Candidate {
 		ProviderID: v.ID,
 		CoverURL:   v.Cover.bestURL(),
 		SourceURL:  srcURL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       v.Title,
 			Authors:     extractAuthors(v.Creators),
 			SeriesIndex: idx,
-			Description: library.StripHTML(desc),
+			Description: model.StripHTML(desc),
 			Publisher:   "J-Novel Club",
 			Published:   pub,
 			Language:    "en",
-			WorkType:    api.WorkTypePublished,
+			WorkType:    model.WorkTypePublished,
 		},
 	}
 }

@@ -56,7 +56,7 @@ func (s *Server) PutBookCover(ctx context.Context, r api.PutBookCoverRequestObje
 	if err != nil {
 		return nil, err
 	}
-	return api.PutBookCover200JSONResponse(b), nil
+	return api.PutBookCover200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) DeleteBookCover(ctx context.Context, r api.DeleteBookCoverRequestObject) (api.DeleteBookCoverResponseObject, error) {
@@ -64,7 +64,7 @@ func (s *Server) DeleteBookCover(ctx context.Context, r api.DeleteBookCoverReque
 	if err != nil {
 		return nil, err
 	}
-	return api.DeleteBookCover200JSONResponse(b), nil
+	return api.DeleteBookCover200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) MoveBook(ctx context.Context, r api.MoveBookRequestObject) (api.MoveBookResponseObject, error) {
@@ -76,7 +76,7 @@ func (s *Server) MoveBook(ctx context.Context, r api.MoveBookRequestObject) (api
 	if err != nil {
 		return nil, err
 	}
-	return api.MoveBook200JSONResponse(b), nil
+	return api.MoveBook200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) GetWork(ctx context.Context, r api.GetWorkRequestObject) (api.GetWorkResponseObject, error) {
@@ -84,7 +84,7 @@ func (s *Server) GetWork(ctx context.Context, r api.GetWorkRequestObject) (api.G
 	if err != nil {
 		return nil, err
 	}
-	return api.GetWork200JSONResponse(b), nil
+	return api.GetWork200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) DeleteWork(ctx context.Context, r api.DeleteWorkRequestObject) (api.DeleteWorkResponseObject, error) {
@@ -102,7 +102,7 @@ func (s *Server) SetWorkPrimaryFile(ctx context.Context, r api.SetWorkPrimaryFil
 	if err != nil {
 		return nil, err
 	}
-	return api.SetWorkPrimaryFile200JSONResponse(b), nil
+	return api.SetWorkPrimaryFile200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) ListDuplicateWorks(ctx context.Context, r api.ListDuplicateWorksRequestObject) (api.ListDuplicateWorksResponseObject, error) {
@@ -114,16 +114,16 @@ func (s *Server) ListDuplicateWorks(ctx context.Context, r api.ListDuplicateWork
 	if err != nil {
 		return nil, err
 	}
-	return api.ListDuplicateWorks200JSONResponse(page), nil
+	return api.ListDuplicateWorks200JSONResponse(modelDuplicatePageToAPI(page)), nil
 }
 
 func (s *Server) MergeWorks(ctx context.Context, r api.MergeWorksRequestObject) (api.MergeWorksResponseObject, error) {
 	if r.Body == nil {
 		return nil, apperr.BadRequest("missing request body")
 	}
-	resp, err := s.Lib.MergeWorks(rc(ctx), currentUser(ctx).ID, r.Body.Merges)
+	resp, err := s.Lib.MergeWorks(rc(ctx), currentUser(ctx).ID, apiMergeWorksItemsToModel(r.Body.Merges))
 	if err != nil {
 		return nil, err
 	}
-	return api.MergeWorks200JSONResponse(resp), nil
+	return api.MergeWorks200JSONResponse(modelMergeWorksResponseToAPI(resp)), nil
 }

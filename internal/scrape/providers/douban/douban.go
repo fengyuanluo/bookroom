@@ -16,8 +16,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -30,8 +29,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "douban",
 	Name:             "豆瓣读书 (scraping, opt-in)",
 	Description:      "Douban Books HTML scraper (opt-in only; subject to anti-bot protection)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"zh"},
 	DefaultPriority:  900,
 	DefaultEnabled:   false,
@@ -91,7 +90,7 @@ func New(enabled bool) *Provider {
 
 func (d *Provider) ID() string                    { return descriptor.ID }
 func (d *Provider) Name() string                  { return descriptor.Name }
-func (d *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (d *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (d *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (d *Provider) ResetPause()                   { d.c.ResetPause() }
 
@@ -193,7 +192,7 @@ func (d *Provider) subjectSuggest(ctx context.Context, term string) ([]scrape.Ca
 			continue
 		}
 		c := scrape.Candidate{Provider: descriptor.ID, ProviderID: r.ID, SourceURL: r.URL, CoverURL: r.Pic}
-		c.Title, c.Published, c.WorkType = r.Title, r.Year, api.WorkTypePublished
+		c.Title, c.Published, c.WorkType = r.Title, r.Year, model.WorkTypePublished
 		if r.AuthorName != "" {
 			c.Authors = []string{r.AuthorName}
 		}
@@ -248,7 +247,7 @@ func (d *Provider) searchMobileISBN(ctx context.Context, isbn string) ([]scrape.
 			CoverURL:   cover,
 		}
 		c.Title = title
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 		out = append(out, c)
 	})
 	return out, nil
@@ -333,7 +332,7 @@ func normalizeCoverAttr(raw string) string {
 // ParseDoc parses a Douban book detail page into a Candidate.
 func ParseDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: id, SourceURL: base + "/subject/" + id + "/"}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(doc.Find(`span[property="v:itemreviewed"]`).First().Text())
 	if href, ok := doc.Find("#mainpic a.nbg").First().Attr("href"); ok {
 		c.CoverURL = normalizeCoverAttr(href)
@@ -344,7 +343,7 @@ func ParseDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 	// #info is a flat list of "label: value" lines separated by <br> or <br/>.
 	info, _ := doc.Find("#info").Html()
 	for _, line := range doubanBRRe.Split(info, -1) {
-		cleaned := strings.Join(strings.Fields(library.StripHTML(line)), " ")
+		cleaned := strings.Join(strings.Fields(model.StripHTML(line)), " ")
 		m := doubanInfoLine.FindStringSubmatch(cleaned)
 		if m == nil {
 			continue
@@ -366,7 +365,7 @@ func ParseDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 				c.PageCount = new(n)
 			}
 		case "ISBN":
-			if isbn, ok := library.NormalizeISBN(val); ok {
+			if isbn, ok := model.NormalizeISBN(val); ok {
 				c.ISBN = isbn
 			}
 		case "丛书":

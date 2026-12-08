@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -50,7 +50,7 @@ func seed(b *testing.B, n int) (*Service, string) {
 				NormTitle:    store.NormWorkTitle(title),
 				NormAuthor:   store.NormWorkAuthorsJSON(authors),
 				Tags:         fmt.Sprintf(`["tag%d"]`, i%50),
-				WorkType:     string(api.WorkTypeUnknown),
+				WorkType:     string(model.WorkTypeUnknown),
 				LockedFields: "[]",
 				CreatedAt:    now + int64(i),
 				UpdatedAt:    now + int64(i),

@@ -32,9 +32,15 @@ import (
 	"bookroom/internal/store"
 )
 
-func init() {
-	// Fast hashes keep the suite quick; production uses argon2id.DefaultParams.
-	auth.HashParams = &argon2id.Params{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}
+var testFastHashParams = &argon2id.Params{Memory: 1024, Iterations: 1, Parallelism: 1, SaltLength: 16, KeyLength: 32}
+
+// useFastHashParams scopes lightweight Argon2id parameters to the current test and restores
+// auth.HashParams via t.Cleanup so package init never mutates global state permanently.
+func useFastHashParams(t *testing.T) {
+	t.Helper()
+	prev := auth.HashParams
+	auth.HashParams = testFastHashParams
+	t.Cleanup(func() { auth.HashParams = prev })
 }
 
 type env struct {
@@ -53,6 +59,7 @@ type envOptions struct {
 
 func newEnv(t *testing.T, opts ...envOptions) *env {
 	t.Helper()
+	useFastHashParams(t)
 	var o envOptions
 	if len(opts) > 0 {
 		o = opts[0]

@@ -6,8 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -17,8 +16,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "mangaupdates",
 	Name:             "MangaUpdates",
 	Description:      "MangaUpdates (Baka-Updates) REST API v1 manga and light novel metadata",
-	WorkType:         api.WorkTypeComic,
-	WorkTypes:        []api.WorkType{api.WorkTypeComic, api.WorkTypePublished},
+	WorkType:         model.WorkTypeComic,
+	WorkTypes:        []model.WorkType{model.WorkTypeComic, model.WorkTypePublished},
 	Languages:        []string{"en", "ja"},
 	DefaultPriority:  240,
 	DefaultEnabled:   false,
@@ -69,7 +68,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -160,9 +159,9 @@ func (s *muSeries) candidate() scrape.Candidate {
 		cover = s.Image.URL.Thumb
 	}
 
-	wt := api.WorkTypeComic
+	wt := model.WorkTypeComic
 	if strings.Contains(strings.ToLower(s.Type), "novel") {
-		wt = api.WorkTypePublished
+		wt = model.WorkTypePublished
 	}
 
 	return scrape.Candidate{
@@ -170,10 +169,10 @@ func (s *muSeries) candidate() scrape.Candidate {
 		ProviderID: strconv.FormatInt(s.SeriesID, 10),
 		CoverURL:   cover,
 		SourceURL:  s.URL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       s.Title,
 			Authors:     authors,
-			Description: library.StripHTML(s.Description),
+			Description: model.StripHTML(s.Description),
 			Publisher:   publisher,
 			Published:   strings.TrimSpace(s.Year),
 			Tags:        tags,

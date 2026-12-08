@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -48,7 +48,7 @@ func TestMangaBakaSearchAndGet(t *testing.T) {
 	assert.Equal(t, "1997-07-22", c.Published)
 	assert.Equal(t, "ja", c.Language)
 	assert.Equal(t, "https://images.mangabaka.dev/cover.jpg", c.CoverURL)
-	assert.Equal(t, api.WorkTypeComic, c.WorkType)
+	assert.Equal(t, model.WorkTypeComic, c.WorkType)
 	assert.Equal(t, []string{"action", "adventure", "Pirates"}, c.Tags)
 
 	got, err := p.Get(context.Background(), "377")
@@ -56,7 +56,7 @@ func TestMangaBakaSearchAndGet(t *testing.T) {
 	assert.Equal(t, "377", got.ProviderID)
 	assert.Equal(t, "1997", got.Published)
 	assert.Equal(t, "https://cdn.mangabaka.dev/x350.jpg", got.CoverURL)
-	assert.Equal(t, api.WorkTypePublished, got.WorkType)
+	assert.Equal(t, model.WorkTypePublished, got.WorkType)
 
 	_, err = p.Get(context.Background(), "999999")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)

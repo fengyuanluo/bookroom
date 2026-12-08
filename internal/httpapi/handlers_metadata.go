@@ -12,19 +12,19 @@ func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadat
 	if r.Body != nil {
 		q = *r.Body
 	}
-	res, err := s.Scrape.Search(rc(ctx), r.Hash, q)
+	res, err := s.Scrape.Search(rc(ctx), r.Hash, apiMetadataQueryToModel(q))
 	if err != nil {
 		return nil, err
 	}
-	return api.SearchBookMetadata200JSONResponse(res), nil
+	return api.SearchBookMetadata200JSONResponse(modelCandidateListToAPI(res)), nil
 }
 
 func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataRequestObject) (api.ApplyBookMetadataResponseObject, error) {
-	b, err := s.Scrape.Apply(rc(ctx), currentUser(ctx).ID, r.Hash, *r.Body)
+	b, err := s.Scrape.Apply(rc(ctx), currentUser(ctx).ID, r.Hash, apiApplyMetadataRequestToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.ApplyBookMetadata200JSONResponse(b), nil
+	return api.ApplyBookMetadata200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) RefreshBookMetadata(ctx context.Context, r api.RefreshBookMetadataRequestObject) (api.RefreshBookMetadataResponseObject, error) {
@@ -35,11 +35,11 @@ func (s *Server) RefreshBookMetadata(ctx context.Context, r api.RefreshBookMetad
 	if err != nil {
 		return nil, err
 	}
-	return api.RefreshBookMetadata202JSONResponse(job), nil
+	return api.RefreshBookMetadata202JSONResponse(modelScrapeJobToAPI(job)), nil
 }
 
 func (s *Server) ListMetadataProviders(ctx context.Context, _ api.ListMetadataProvidersRequestObject) (api.ListMetadataProvidersResponseObject, error) {
-	items := s.Scrape.Providers(rc(ctx))
+	items := modelMetadataProvidersToAPI(s.Scrape.Providers(rc(ctx)))
 	if items == nil {
 		items = []api.MetadataProvider{}
 	}
@@ -50,10 +50,11 @@ func (s *Server) ReorderMetadataProviders(ctx context.Context, r api.ReorderMeta
 	if r.Body == nil {
 		return nil, apperr.BadRequest("missing request body")
 	}
-	items, err := s.Scrape.ReorderProviders(rc(ctx), r.Body.ProviderIds)
+	raw, err := s.Scrape.ReorderProviders(rc(ctx), r.Body.ProviderIds)
 	if err != nil {
 		return nil, err
 	}
+	items := modelMetadataProvidersToAPI(raw)
 	if items == nil {
 		items = []api.MetadataProvider{}
 	}
@@ -64,11 +65,11 @@ func (s *Server) UpdateMetadataProvider(ctx context.Context, r api.UpdateMetadat
 	if r.Body == nil {
 		return nil, apperr.BadRequest("missing request body")
 	}
-	mp, err := s.Scrape.UpdateProvider(rc(ctx), r.ProviderId, *r.Body)
+	mp, err := s.Scrape.UpdateProvider(rc(ctx), r.ProviderId, apiUpdateMetadataProviderToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.UpdateMetadataProvider200JSONResponse(mp), nil
+	return api.UpdateMetadataProvider200JSONResponse(modelMetadataProviderToAPI(mp)), nil
 }
 
 func (s *Server) ClearMetadataProviderPause(ctx context.Context, r api.ClearMetadataProviderPauseRequestObject) (api.ClearMetadataProviderPauseResponseObject, error) {
@@ -76,7 +77,7 @@ func (s *Server) ClearMetadataProviderPause(ctx context.Context, r api.ClearMeta
 	if err != nil {
 		return nil, err
 	}
-	return api.ClearMetadataProviderPause200JSONResponse(mp), nil
+	return api.ClearMetadataProviderPause200JSONResponse(modelMetadataProviderToAPI(mp)), nil
 }
 
 func (s *Server) TestMetadataProvider(ctx context.Context, r api.TestMetadataProviderRequestObject) (api.TestMetadataProviderResponseObject, error) {
@@ -84,9 +85,9 @@ func (s *Server) TestMetadataProvider(ctx context.Context, r api.TestMetadataPro
 	if r.Body != nil {
 		req = *r.Body
 	}
-	res, err := s.Scrape.TestProvider(rc(ctx), r.ProviderId, req)
+	res, err := s.Scrape.TestProvider(rc(ctx), r.ProviderId, apiTestMetadataProviderToModel(req))
 	if err != nil {
 		return nil, err
 	}
-	return api.TestMetadataProvider200JSONResponse(res), nil
+	return api.TestMetadataProvider200JSONResponse(modelTestMetadataProviderResponseToAPI(res)), nil
 }

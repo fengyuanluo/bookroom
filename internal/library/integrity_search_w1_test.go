@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
@@ -241,7 +241,7 @@ func TestAuthorlessDuplicateScanWithoutAutoMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, dups.Total)
 	require.Len(t, dups.Items, 1)
-	assert.Equal(t, api.Medium, dups.Items[0].Confidence)
+	assert.Equal(t, model.ConfidenceMedium, dups.Items[0].Confidence)
 	assert.True(t, strings.HasPrefix(dups.Items[0].Key, "ts:"))
 	require.Len(t, dups.Items[0].Works, 3)
 
@@ -329,7 +329,7 @@ func TestEnqueueScrapeJobPreservesAttemptsOnPendingAndFailed(t *testing.T) {
 	// Seed job in pending with attempts=3, enqueue again -> attempts stays 3.
 	require.NoError(t, st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: wid, NextRunAt: now, UpdatedAt: now}))
 	require.NoError(t, st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
-		WorkID: wid, Status: string(api.Pending), Attempts: 3, NextRunAt: now + 1000, LastError: "err3", UpdatedAt: now,
+		WorkID: wid, Status: string(model.ScrapeJobPending), Attempts: 3, NextRunAt: now + 1000, LastError: "err3", UpdatedAt: now,
 	}))
 	require.NoError(t, st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: wid, NextRunAt: now + 2000, UpdatedAt: now + 2000}))
 	job, err := st.Q.GetScrapeJob(ctx, wid)
@@ -338,7 +338,7 @@ func TestEnqueueScrapeJobPreservesAttemptsOnPendingAndFailed(t *testing.T) {
 
 	// Mark job failed with attempts=5, enqueue again -> attempts stays 5 and last_error preserved.
 	require.NoError(t, st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
-		WorkID: wid, Status: string(api.Failed), Attempts: 5, NextRunAt: now + 3000, LastError: "upstream 500", UpdatedAt: now + 3000,
+		WorkID: wid, Status: string(model.ScrapeJobFailed), Attempts: 5, NextRunAt: now + 3000, LastError: "upstream 500", UpdatedAt: now + 3000,
 	}))
 	require.NoError(t, st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: wid, NextRunAt: now + 4000, UpdatedAt: now + 4000}))
 	job, err = st.Q.GetScrapeJob(ctx, wid)
@@ -348,7 +348,7 @@ func TestEnqueueScrapeJobPreservesAttemptsOnPendingAndFailed(t *testing.T) {
 
 	// Mark job done with attempts=2, enqueue again -> attempts resets to 0.
 	require.NoError(t, st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
-		WorkID: wid, Status: string(api.Done), Attempts: 2, NextRunAt: now + 5000, LastError: "", UpdatedAt: now + 5000,
+		WorkID: wid, Status: string(model.ScrapeJobDone), Attempts: 2, NextRunAt: now + 5000, LastError: "", UpdatedAt: now + 5000,
 	}))
 	require.NoError(t, st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: wid, NextRunAt: now + 6000, UpdatedAt: now + 6000}))
 	job, err = st.Q.GetScrapeJob(ctx, wid)

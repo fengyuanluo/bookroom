@@ -11,8 +11,8 @@ import (
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/fengyuanluo/bookroom-sdk/relevance"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -201,28 +201,28 @@ func (s *Service) scanRelevanceRows(ctx context.Context, query string, args []an
 	return candWorks, candStates, nil
 }
 
-func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
+func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery) (model.BookPage, error) {
 	cur, err := decodeCursor(lq.Cursor)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if lq.Limit <= 0 || lq.Limit > 500 {
 		lq.Limit = 50
 	}
 	if cur.WorkID != "" || (cur.Sort != "" && (cur.Sort != "relevance" || cur.Desc != lq.Desc)) {
-		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		return model.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
 	if lq.Impossible || (lq.precisionEnabled() && !queryHasSearchSignal(lq.Q)) {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 
 	lib, user, unshelved := buildListFilters(lq)
 	sqlTotal, err := s.count(ctx, userID, &lib, &user, unshelved)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if sqlTotal == 0 {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 
 	base := filter{args: []any{userID}}
@@ -242,7 +242,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` LIMIT ?`
 		candWorks, candStates, err = s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), sqlTotal)
 		if err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 	} else {
 		// Multi-stage candidate pre-filtering (SRV-LIB-002): pull indexed exact title/author/ISBN matches first,
@@ -273,7 +273,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 				` WHERE ` + strings.Join(pWhere, " AND ") + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
 			pw, ps, err := s.scanRelevanceRows(ctx, query, append(pArgs, maxRelevanceCandidate), 64)
 			if err != nil {
-				return api.BookPage{}, err
+				return model.BookPage{}, err
 			}
 			appendUnique(pw, ps)
 		}
@@ -285,7 +285,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 			query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
 			rw, rs, err := s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), maxRelevanceCandidate)
 			if err != nil {
-				return api.BookPage{}, err
+				return model.BookPage{}, err
 			}
 			appendUnique(rw, rs)
 		}
@@ -333,12 +333,12 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	}
 	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	for i := range items {
 		attachRelevanceScore(&items[i], scored[start+i].detail)
 	}
-	out := api.BookPage{Items: items, Total: total}
+	out := model.BookPage{Items: items, Total: total}
 	if end < total {
 		out.NextCursor = new((cursor{Offset: end, Sort: "relevance", Desc: lq.Desc}).encode())
 	}
@@ -346,11 +346,11 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 }
 
 type scoredBook struct {
-	book   api.Book
+	book   model.Book
 	detail relevance.ScoreBreakdown
 }
 
-func attachRelevanceScore(b *api.Book, detail relevance.ScoreBreakdown) {
+func attachRelevanceScore(b *model.Book, detail relevance.ScoreBreakdown) {
 	score := detail.Score
 	b.Score = &score
 	if detail.Bucket > 0 {
@@ -381,7 +381,7 @@ func workRelevanceCandidate(w *db.Work) relevance.Candidate {
 	}
 }
 
-func bookRelevanceCandidate(b api.Book) relevance.Candidate {
+func bookRelevanceCandidate(b model.Book) relevance.Candidate {
 	var desc string
 	if b.Series != nil && *b.Series != "" {
 		desc = *b.Series
@@ -407,7 +407,7 @@ func bookRelevanceCandidate(b api.Book) relevance.Candidate {
 	}
 }
 
-func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortByRelevance bool) []api.Book {
+func scoreFilterAndRankBooks(rawQuery string, books []model.Book, precision, sortByRelevance bool) []model.Book {
 	if len(books) == 0 || strings.TrimSpace(rawQuery) == "" {
 		return books
 	}
@@ -449,7 +449,7 @@ func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortB
 			return cmp.Compare(a.book.Hash, b.book.Hash)
 		})
 	}
-	out := make([]api.Book, len(scored))
+	out := make([]model.Book, len(scored))
 	for i := range scored {
 		out[i] = scored[i].book
 	}
@@ -458,8 +458,8 @@ func scoreFilterAndRankBooks(rawQuery string, books []api.Book, precision, sortB
 
 // ExploreFacets captures live library work counts used to populate explore kinds and filter groups.
 type ExploreFacets struct {
-	Shelves   []api.Shelf
-	Tags      []api.Tag
+	Shelves   []model.ShelfNode
+	Tags      []model.TagCount
 	Formats   map[string]int
 	WorkTypes map[string]int
 	Statuses  map[string]int
@@ -541,23 +541,23 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 }
 
 // ExploreCatalog builds the unified explore catalog response for the primary BookRoom library.
-func (s *Service) ExploreCatalog(ctx context.Context, userID string) (api.ExploreCatalogResponse, error) {
+func (s *Service) ExploreCatalog(ctx context.Context, userID string) (model.ExploreCatalogResponse, error) {
 	facets, err := s.ExploreFacets(ctx, userID)
 	if err != nil {
-		return api.ExploreCatalogResponse{}, err
+		return model.ExploreCatalogResponse{}, err
 	}
 	kinds := BuildExploreKinds(facets)
 	filters := BuildExploreFilters(facets)
 	group := LibrarySourceGroup
-	return api.ExploreCatalogResponse{
+	return model.ExploreCatalogResponse{
 		ProtocolVersion: protocol.ProtocolVersion,
-		Mode:            api.ExploreModeLibrary,
-		Sources: []api.ExploreSource{
+		Mode:            model.ExploreModeLibrary,
+		Sources: []model.ExploreSource{
 			{
 				Id:       LibrarySourceID,
 				Name:     LibrarySourceName,
 				Group:    &group,
-				Kind:     api.SubSourceKindLibrary,
+				Kind:     model.SubSourceKindLibrary,
 				HasKinds: true,
 				Kinds:    &kinds,
 			},
@@ -567,7 +567,7 @@ func (s *Service) ExploreCatalog(ctx context.Context, userID string) (api.Explor
 }
 
 // ExploreKinds builds the primary library's explore kinds laid out via bookroom-sdk/explore.CalculateFlexRows.
-func (s *Service) ExploreKinds(ctx context.Context, userID string) ([]api.ExploreKind, error) {
+func (s *Service) ExploreKinds(ctx context.Context, userID string) ([]model.ExploreKind, error) {
 	facets, err := s.ExploreFacets(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -576,7 +576,7 @@ func (s *Service) ExploreKinds(ctx context.Context, userID string) ([]api.Explor
 }
 
 // BuildExploreKinds constructs 6-column flex-laid-out ExploreKind items from live library facets.
-func BuildExploreKinds(facets ExploreFacets) []api.ExploreKind {
+func BuildExploreKinds(facets ExploreFacets) []model.ExploreKind {
 	sectionStyle := func() *protocol.FlexChildStyle {
 		st := explore.DefaultFlexChildStyle()
 		st.LayoutFlexBasisPercent = 1
@@ -603,7 +603,7 @@ func BuildExploreKinds(facets ExploreFacets) []api.ExploreKind {
 			ID: "section:shelves", Title: "Shelves", Type: protocol.ExploreKindSection, Style: sectionStyle(),
 		})
 		shelves := slices.Clone(facets.Shelves)
-		slices.SortFunc(shelves, func(a, b api.Shelf) int {
+		slices.SortFunc(shelves, func(a, b model.ShelfNode) int {
 			if c := cmp.Compare(b.TotalCount, a.TotalCount); c != 0 {
 				return c
 			}
@@ -626,7 +626,7 @@ func BuildExploreKinds(facets ExploreFacets) []api.ExploreKind {
 			ID: "section:tags", Title: "Tags", Type: protocol.ExploreKindSection, Style: sectionStyle(),
 		})
 		tags := slices.Clone(facets.Tags)
-		slices.SortFunc(tags, func(a, b api.Tag) int {
+		slices.SortFunc(tags, func(a, b model.TagCount) int {
 			if c := cmp.Compare(b.Count, a.Count); c != 0 {
 				return c
 			}
@@ -655,18 +655,18 @@ func BuildExploreKinds(facets ExploreFacets) []api.ExploreKind {
 		}
 	}
 
-	out := make([]api.ExploreKind, len(protoKinds))
+	out := make([]model.ExploreKind, len(protoKinds))
 	for i, k := range protoKinds {
 		out[i] = toAPIExploreKind(k)
 	}
 	return out
 }
 
-func toAPIExploreKind(k protocol.ExploreKind) api.ExploreKind {
-	out := api.ExploreKind{
+func toAPIExploreKind(k protocol.ExploreKind) model.ExploreKind {
+	out := model.ExploreKind{
 		Id:    k.ID,
 		Title: k.Title,
-		Type:  api.ExploreKindType(k.Type),
+		Type:  model.ExploreKindType(k.Type),
 	}
 	if k.DisplayName != "" {
 		out.DisplayName = new(k.DisplayName)
@@ -696,7 +696,7 @@ func toAPIExploreKind(k protocol.ExploreKind) api.ExploreKind {
 		out.FilterValue = new(k.FilterValue)
 	}
 	if k.Style != nil {
-		st := api.FlexChildStyle{
+		st := model.FlexChildStyle{
 			LayoutFlexGrow:         k.Style.LayoutFlexGrow,
 			LayoutFlexShrink:       k.Style.LayoutFlexShrink,
 			LayoutFlexBasisPercent: k.Style.LayoutFlexBasisPercent,
@@ -719,7 +719,7 @@ func toAPIExploreKind(k protocol.ExploreKind) api.ExploreKind {
 }
 
 // BuildExploreFilters creates structured facet filter groups populated from live library counts.
-func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
+func BuildExploreFilters(facets ExploreFacets) []model.ExploreFilterGroup {
 	optCount := func(n int) *int {
 		if n <= 0 {
 			return nil
@@ -727,9 +727,9 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 		return new(n)
 	}
 
-	shelfOpts := make([]api.ExploreFilterOption, 0, len(facets.Shelves))
+	shelfOpts := make([]model.ExploreFilterOption, 0, len(facets.Shelves))
 	for _, sh := range facets.Shelves {
-		shelfOpts = append(shelfOpts, api.ExploreFilterOption{
+		shelfOpts = append(shelfOpts, model.ExploreFilterOption{
 			Value: sh.Path,
 			Label: sh.Path,
 			Count: optCount(sh.TotalCount),
@@ -737,25 +737,25 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 	}
 
 	tags := slices.Clone(facets.Tags)
-	slices.SortFunc(tags, func(a, b api.Tag) int {
+	slices.SortFunc(tags, func(a, b model.TagCount) int {
 		if c := cmp.Compare(b.Count, a.Count); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Name, b.Name)
 	})
-	tagOpts := make([]api.ExploreFilterOption, 0, len(tags))
+	tagOpts := make([]model.ExploreFilterOption, 0, len(tags))
 	for _, tg := range tags {
-		tagOpts = append(tagOpts, api.ExploreFilterOption{
+		tagOpts = append(tagOpts, model.ExploreFilterOption{
 			Value: tg.Name,
 			Label: tg.Name,
 			Count: optCount(tg.Count),
 		})
 	}
 
-	formatOpts := make([]api.ExploreFilterOption, 0, len(supportedFormats))
+	formatOpts := make([]model.ExploreFilterOption, 0, len(supportedFormats))
 	for _, f := range supportedFormats {
 		if cnt := facets.Formats[string(f)]; cnt > 0 {
-			formatOpts = append(formatOpts, api.ExploreFilterOption{
+			formatOpts = append(formatOpts, model.ExploreFilterOption{
 				Value: string(f),
 				Label: string(f),
 				Count: optCount(cnt),
@@ -763,22 +763,22 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 		}
 	}
 
-	statusOpts := []api.ExploreFilterOption{
-		{Value: string(api.Unread), Label: "Unread", Count: optCount(facets.Statuses[string(api.Unread)])},
-		{Value: string(api.Reading), Label: "Reading", Count: optCount(facets.Statuses[string(api.Reading)])},
-		{Value: string(api.Finished), Label: "Finished", Count: optCount(facets.Statuses[string(api.Finished)])},
-		{Value: string(api.Abandoned), Label: "Abandoned", Count: optCount(facets.Statuses[string(api.Abandoned)])},
+	statusOpts := []model.ExploreFilterOption{
+		{Value: string(model.ReadingStatusUnread), Label: "Unread", Count: optCount(facets.Statuses[string(model.ReadingStatusUnread)])},
+		{Value: string(model.ReadingStatusReading), Label: "Reading", Count: optCount(facets.Statuses[string(model.ReadingStatusReading)])},
+		{Value: string(model.ReadingStatusFinished), Label: "Finished", Count: optCount(facets.Statuses[string(model.ReadingStatusFinished)])},
+		{Value: string(model.ReadingStatusAbandoned), Label: "Abandoned", Count: optCount(facets.Statuses[string(model.ReadingStatusAbandoned)])},
 	}
 
-	workTypeOpts := []api.ExploreFilterOption{
-		{Value: string(api.WorkTypePublished), Label: "Published", Count: optCount(facets.WorkTypes[string(api.WorkTypePublished)])},
-		{Value: string(api.WorkTypeWebnovel), Label: "Webnovel", Count: optCount(facets.WorkTypes[string(api.WorkTypeWebnovel)])},
-		{Value: string(api.WorkTypeComic), Label: "Comic", Count: optCount(facets.WorkTypes[string(api.WorkTypeComic)])},
-		{Value: string(api.WorkTypeDocument), Label: "Document", Count: optCount(facets.WorkTypes[string(api.WorkTypeDocument)])},
-		{Value: string(api.WorkTypeUnknown), Label: "Unknown", Count: optCount(facets.WorkTypes[string(api.WorkTypeUnknown)])},
+	workTypeOpts := []model.ExploreFilterOption{
+		{Value: string(model.WorkTypePublished), Label: "Published", Count: optCount(facets.WorkTypes[string(model.WorkTypePublished)])},
+		{Value: string(model.WorkTypeWebnovel), Label: "Webnovel", Count: optCount(facets.WorkTypes[string(model.WorkTypeWebnovel)])},
+		{Value: string(model.WorkTypeComic), Label: "Comic", Count: optCount(facets.WorkTypes[string(model.WorkTypeComic)])},
+		{Value: string(model.WorkTypeDocument), Label: "Document", Count: optCount(facets.WorkTypes[string(model.WorkTypeDocument)])},
+		{Value: string(model.WorkTypeUnknown), Label: "Unknown", Count: optCount(facets.WorkTypes[string(model.WorkTypeUnknown)])},
 	}
 
-	sortOpts := []api.ExploreFilterOption{
+	sortOpts := []model.ExploreFilterOption{
 		{Value: "added", Label: "Recently Added"},
 		{Value: "updated", Label: "Recently Updated"},
 		{Value: "title", Label: "Title"},
@@ -789,7 +789,7 @@ func BuildExploreFilters(facets ExploreFacets) []api.ExploreFilterGroup {
 
 	selectType := "select"
 	sortType := "sort"
-	return []api.ExploreFilterGroup{
+	return []model.ExploreFilterGroup{
 		{Key: "shelf", Label: "Shelf", Type: &selectType, Options: shelfOpts},
 		{Key: "tag", Label: "Tag", Type: &selectType, Options: tagOpts},
 		{Key: "format", Label: "Format", Type: &selectType, Options: formatOpts},
@@ -822,7 +822,7 @@ func DecodeExploreKindID(kindID string, lq *ListQuery, _ bool) error {
 		}
 		lq.Sort = val
 	case "status":
-		if !api.ReadingStatus(val).Valid() {
+		if !model.IsValidReadingStatus(val) {
 			return apperr.BadRequest("unknown status kindId")
 		}
 		lq.Status = val
@@ -848,7 +848,7 @@ func DecodeExploreKindID(kindID string, lq *ListQuery, _ bool) error {
 		}
 		lq.Format = string(f)
 	case "workType":
-		if !api.WorkType(val).Valid() {
+		if !model.IsValidWorkType(val) {
 			return apperr.BadRequest("unknown workType kindId")
 		}
 		lq.WorkType = val

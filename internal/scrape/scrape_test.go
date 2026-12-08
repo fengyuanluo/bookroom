@@ -19,9 +19,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/testutil"
 )
@@ -54,7 +54,7 @@ func TestMatchingAndScoring(t *testing.T) {
 	// but MUST still be penalized if candidate returns a conflicting ISBN.
 	noISBNCap := scoreWithRank(&Candidate{Metadata: candMeta("三体", "刘慈欣")}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, false, 0, 2)
 	assert.GreaterOrEqual(t, noISBNCap, 70)
-	conflictISBN := scoreWithRank(&Candidate{Metadata: library.Metadata{Title: "三体", Authors: []string{"刘慈欣"}, ISBN: "9780000000000"}}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, false, 0, 2)
+	conflictISBN := scoreWithRank(&Candidate{Metadata: model.Metadata{Title: "三体", Authors: []string{"刘慈欣"}, ISBN: "9780000000000"}}, Query{ISBN: c.ISBN, Title: "三体", Author: "刘慈欣"}, false, 0, 2)
 	assert.Less(t, conflictISBN, 60)
 
 	// Priority weight (0..4) + cover (10) = 14 must never outweigh exact author match (15).
@@ -67,13 +67,13 @@ func TestMatchingAndScoring(t *testing.T) {
 	assert.Equal(t, 100, noQueryAuthor)
 }
 
-func candMeta(title, author string) library.Metadata {
-	return library.Metadata{Title: title, Authors: []string{author}}
+func candMeta(title, author string) model.Metadata {
+	return model.Metadata{Title: title, Authors: []string{author}}
 }
 
 type stubProvider struct {
 	id         string
-	workType   api.WorkType
+	workType   model.WorkType
 	desc       *Descriptor
 	coverHdrs  func(*url.URL) http.Header
 	resetCount atomic.Int32
@@ -81,10 +81,10 @@ type stubProvider struct {
 	get        func(context.Context, string) (Candidate, error)
 }
 
-func (p *stubProvider) ID() string              { return p.id }
-func (p *stubProvider) Name() string            { return p.id }
-func (p *stubProvider) WorkType() api.WorkType  { return p.workType }
-func (p *stubProvider) Enabled() (bool, string) { return true, "" }
+func (p *stubProvider) ID() string               { return p.id }
+func (p *stubProvider) Name() string             { return p.id }
+func (p *stubProvider) WorkType() model.WorkType { return p.workType }
+func (p *stubProvider) Enabled() (bool, string)  { return true, "" }
 func (p *stubProvider) Search(ctx context.Context, q Query) ([]Candidate, error) {
 	return p.search(ctx, q)
 }
@@ -129,18 +129,18 @@ func TestAutoFillContinuesPastNonPauseErrorAndFetchCoverSSRF(t *testing.T) {
 	defer coverSrv.Close()
 
 	failing := &stubProvider{
-		id: "p1", workType: api.WorkTypePublished,
+		id: "p1", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) { return nil, errors.New("HTTP 500 boom") },
 		get:    func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	healthy := &stubProvider{
-		id: "p2", workType: api.WorkTypePublished,
+		id: "p2", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "p2", ProviderID: "ok1", Metadata: library.Metadata{Title: "TBP", ISBN: isbn, Publisher: "Tor"}}}, nil
+			return []Candidate{{Provider: "p2", ProviderID: "ok1", Metadata: model.Metadata{Title: "TBP", ISBN: isbn, Publisher: "Tor"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
 			return Candidate{Provider: "p2", ProviderID: "ok1", CoverURL: coverSrv.URL + "/c.png",
-				Metadata: library.Metadata{Title: "TBP", Description: "Filled by second provider"}}, nil
+				Metadata: model.Metadata{Title: "TBP", Description: "Filled by second provider"}}, nil
 		},
 	}
 
@@ -159,7 +159,7 @@ func TestAutoFillContinuesPastNonPauseErrorAndFetchCoverSSRF(t *testing.T) {
 	require.NotNil(t, b.WorkId)
 	status, err := svc.autoFill(ctx, *b.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Done), status)
+	assert.Equal(t, string(model.ScrapeJobDone), status)
 	md, hasCover, err := lib.Metadata(ctx, b.Hash)
 	require.NoError(t, err)
 	assert.Equal(t, "Filled by second provider", md.Description)
@@ -188,28 +188,28 @@ func TestAutoFillCascadesCoreGapsAndDoesNotLoopOnSinglePausedProvider(t *testing
 	require.NoError(t, err)
 
 	pPaused := &stubProvider{
-		id: "p_paused", workType: api.WorkTypePublished,
+		id: "p_paused", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			return nil, &PauseError{Provider: "p_paused", RetryAt: time.Now().Add(time.Hour), StatusCode: 429}
 		},
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	pPartial := &stubProvider{
-		id: "p_partial", workType: api.WorkTypePublished,
+		id: "p_partial", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "p_partial", ProviderID: "1", Metadata: library.Metadata{Title: "TBP", ISBN: isbn}}}, nil
+			return []Candidate{{Provider: "p_partial", ProviderID: "1", Metadata: model.Metadata{Title: "TBP", ISBN: isbn}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "p_partial", ProviderID: "1", Metadata: library.Metadata{Title: "TBP", Publisher: "Tor"}}, nil
+			return Candidate{Provider: "p_partial", ProviderID: "1", Metadata: model.Metadata{Title: "TBP", Publisher: "Tor"}}, nil
 		},
 	}
 	pCompleter := &stubProvider{
-		id: "p_completer", workType: api.WorkTypePublished,
+		id: "p_completer", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "p_completer", ProviderID: "2", Metadata: library.Metadata{Title: "TBP", ISBN: isbn}}}, nil
+			return []Candidate{{Provider: "p_completer", ProviderID: "2", Metadata: model.Metadata{Title: "TBP", ISBN: isbn}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "p_completer", ProviderID: "2", Metadata: library.Metadata{
+			return Candidate{Provider: "p_completer", ProviderID: "2", Metadata: model.Metadata{
 				Title: "TBP", Description: "Cascaded description", Language: "en",
 			}}, nil
 		},
@@ -218,7 +218,7 @@ func TestAutoFillCascadesCoreGapsAndDoesNotLoopOnSinglePausedProvider(t *testing
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pPaused, pPartial, pCompleter)
 	status, err := svc.autoFill(ctx, *b.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Done), status, "match succeeds even though p_paused was paused")
+	assert.Equal(t, string(model.ScrapeJobDone), status, "match succeeds even though p_paused was paused")
 
 	md, _, err := lib.Metadata(ctx, b.Hash)
 	require.NoError(t, err)
@@ -231,14 +231,14 @@ func TestAutoFillCascadesCoreGapsAndDoesNotLoopOnSinglePausedProvider(t *testing
 	b2, _, err := lib.IngestFile(ctx, p2, library.IngestOptions{})
 	require.NoError(t, err)
 	pMiss := &stubProvider{
-		id: "p_miss", workType: api.WorkTypePublished,
+		id: "p_miss", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) { return nil, nil },
 		get:    func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	svc2 := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pPaused, pMiss)
 	status2, err := svc2.autoFill(ctx, *b2.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.NoMatch), status2)
+	assert.Equal(t, string(model.ScrapeJobNoMatch), status2)
 }
 
 func TestPausedProvider429PersistsAndBlocksApply(t *testing.T) {
@@ -255,7 +255,7 @@ func TestPausedProvider429PersistsAndBlocksApply(t *testing.T) {
 
 	var getCalls atomic.Int32
 	pausedProv := &stubProvider{
-		id: "paused-prov", workType: api.WorkTypePublished,
+		id: "paused-prov", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) { return nil, nil },
 		get: func(context.Context, string) (Candidate, error) {
 			getCalls.Add(1)
@@ -263,7 +263,7 @@ func TestPausedProvider429PersistsAndBlocksApply(t *testing.T) {
 		},
 	}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pausedProv)
-	req := api.ApplyMetadataRequest{Provider: "paused-prov", ProviderId: "1"}
+	req := model.ApplyMetadataRequest{Provider: "paused-prov", ProviderId: "1"}
 	_, err = svc.Apply(ctx, "u1", b.Hash, req)
 	ae, ok := apperr.As(err)
 	require.True(t, ok)
@@ -293,13 +293,13 @@ func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
 
 	var webnovelCalls atomic.Int32
 	wn := &stubProvider{
-		id: "wn", workType: api.WorkTypeWebnovel,
+		id: "wn", workType: model.WorkTypeWebnovel,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			webnovelCalls.Add(1)
-			return []Candidate{{Provider: "wn", ProviderID: "1", Metadata: library.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}}, nil
+			return []Candidate{{Provider: "wn", ProviderID: "1", Metadata: model.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "wn", ProviderID: "1", Metadata: library.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}, nil
+			return Candidate{Provider: "wn", ProviderID: "1", Metadata: model.Metadata{Title: "ComicWork", Authors: []string{"Artist"}, Description: "WN"}}, nil
 		},
 	}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), wn)
@@ -309,7 +309,7 @@ func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, http.StatusConflict, ae.Status)
 
-	_, err = lib.ApplyMetadata(ctx, b.Hash, &library.Metadata{WorkType: api.WorkTypeComic}, []api.MetadataField{api.MetadataFieldWorkType}, true, "")
+	_, err = lib.ApplyMetadata(ctx, b.Hash, &model.Metadata{WorkType: model.WorkTypeComic}, []model.MetadataField{model.MetadataFieldWorkType}, true, "")
 	require.NoError(t, err)
 	require.NotNil(t, b.WorkId)
 	_, err = svc.autoFill(ctx, *b.WorkId)
@@ -321,10 +321,10 @@ func TestEnqueueDisabledAndAutoFillWorkTypeGuard(t *testing.T) {
 	require.NoError(t, err)
 	wn.search = func(context.Context, Query) ([]Candidate, error) {
 		webnovelCalls.Add(1)
-		return []Candidate{{Provider: "wn", ProviderID: "2", Metadata: library.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}}, nil
+		return []Candidate{{Provider: "wn", ProviderID: "2", Metadata: model.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}}, nil
 	}
 	wn.get = func(context.Context, string) (Candidate, error) {
-		return Candidate{Provider: "wn", ProviderID: "2", Metadata: library.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}, nil
+		return Candidate{Provider: "wn", ProviderID: "2", Metadata: model.Metadata{Title: "WebWork", Authors: []string{"Author"}, Description: "WN"}}, nil
 	}
 	require.NotNil(t, b2.WorkId)
 	_, err = svc.autoFill(ctx, *b2.WorkId)
@@ -354,12 +354,12 @@ func TestEnqueueAndWorkQueueMultiFormat(t *testing.T) {
 	assert.Equal(t, workID, *tb.WorkId)
 
 	prov := &stubProvider{
-		id: "pub", workType: api.WorkTypePublished,
+		id: "pub", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "pub", ProviderID: "m1", Metadata: library.Metadata{Title: "MultiBook", ISBN: "9780765382030"}}}, nil
+			return []Candidate{{Provider: "pub", ProviderID: "m1", Metadata: model.Metadata{Title: "MultiBook", ISBN: "9780765382030"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "pub", ProviderID: "m1", Metadata: library.Metadata{Title: "MultiBook", Description: "Work-level scraped summary", Publisher: "PubHouse"}}, nil
+			return Candidate{Provider: "pub", ProviderID: "m1", Metadata: model.Metadata{Title: "MultiBook", Description: "Work-level scraped summary", Publisher: "PubHouse"}}, nil
 		},
 	}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), prov)
@@ -369,7 +369,7 @@ func TestEnqueueAndWorkQueueMultiFormat(t *testing.T) {
 	assert.Equal(t, tb.Hash, job.Hash)
 	require.NotNil(t, job.WorkId)
 	assert.Equal(t, workID, *job.WorkId)
-	assert.Equal(t, api.Pending, job.Status)
+	assert.Equal(t, model.ScrapeJobPending, job.Status)
 
 	_, err = svc.Enqueue(ctx, strings.Repeat("0", 32))
 	ae, ok := apperr.As(err)
@@ -383,7 +383,7 @@ func TestEnqueueAndWorkQueueMultiFormat(t *testing.T) {
 
 	storedJob, err := st.Q.GetScrapeJob(ctx, workID)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Done), storedJob.Status)
+	assert.Equal(t, string(model.ScrapeJobDone), storedJob.Status)
 
 	gotEPUB, err := lib.GetByHash(ctx, "", eb.Hash)
 	require.NoError(t, err)
@@ -478,27 +478,27 @@ func TestSearchPreservesTitleOnISBNQueryAndSupportsWorkTypes(t *testing.T) {
 
 	var gotQuery Query
 	pub := &describableStub{stubProvider: &stubProvider{
-		id: "pub1", workType: api.WorkTypePublished,
+		id: "pub1", workType: model.WorkTypePublished,
 		desc: &Descriptor{
-			ID: "pub1", Name: "Pub1", WorkType: api.WorkTypePublished,
-			WorkTypes:       []api.WorkType{api.WorkTypePublished, api.WorkTypeComic},
+			ID: "pub1", Name: "Pub1", WorkType: model.WorkTypePublished,
+			WorkTypes:       []model.WorkType{model.WorkTypePublished, model.WorkTypeComic},
 			DefaultPriority: 10, DefaultEnabled: true, DefaultRateLimit: 10,
 		},
 		search: func(_ context.Context, q Query) ([]Candidate, error) {
 			gotQuery = q
-			return []Candidate{{Provider: "pub1", ProviderID: "1", Metadata: library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: q.ISBN}}}, nil
+			return []Candidate{{Provider: "pub1", ProviderID: "1", Metadata: model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: q.ISBN}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}}
 	wn := &describableStub{stubProvider: &stubProvider{
-		id: "wn1", workType: api.WorkTypeWebnovel,
+		id: "wn1", workType: model.WorkTypeWebnovel,
 		desc: &Descriptor{
-			ID: "wn1", Name: "WN1", WorkType: api.WorkTypeWebnovel,
-			WorkTypes:       []api.WorkType{api.WorkTypeWebnovel},
+			ID: "wn1", Name: "WN1", WorkType: model.WorkTypeWebnovel,
+			WorkTypes:       []model.WorkType{model.WorkTypeWebnovel},
 			DefaultPriority: 20, DefaultEnabled: true, DefaultRateLimit: 10,
 		},
 		search: func(_ context.Context, q Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "wn1", ProviderID: "w1", Metadata: library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}}}, nil
+			return []Candidate{{Provider: "wn1", ProviderID: "w1", Metadata: model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}}
@@ -506,7 +506,7 @@ func TestSearchPreservesTitleOnISBNQueryAndSupportsWorkTypes(t *testing.T) {
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pub, wn)
 
 	// Passing only mq.Isbn must NOT wipe cur.Title and cur.Author!
-	res, err := svc.Search(ctx, b.Hash, api.MetadataQuery{Isbn: new("9780441172719"), WorkType: new(api.WorkTypeComic)})
+	res, err := svc.Search(ctx, b.Hash, model.MetadataQuery{Isbn: new("9780441172719"), WorkType: new(model.WorkTypeComic)})
 	require.NoError(t, err)
 	assert.Equal(t, "Dune", gotQuery.Title)
 	assert.Equal(t, "Frank Herbert", gotQuery.Author)
@@ -515,7 +515,7 @@ func TestSearchPreservesTitleOnISBNQueryAndSupportsWorkTypes(t *testing.T) {
 	assert.Equal(t, "pub1", res.Candidates[0].Provider)
 
 	// Overriding WorkType to webnovel routes only to webnovel sources.
-	res2, err := svc.Search(ctx, b.Hash, api.MetadataQuery{WorkType: new(api.WorkTypeWebnovel)})
+	res2, err := svc.Search(ctx, b.Hash, model.MetadataQuery{WorkType: new(model.WorkTypeWebnovel)})
 	require.NoError(t, err)
 	require.Len(t, res2.Candidates, 1)
 	assert.Equal(t, "wn1", res2.Candidates[0].Provider)
@@ -541,7 +541,7 @@ func TestCoverHeadersAndCrossHostRedirectStripping(t *testing.T) {
 
 	prov := &describableStub{
 		stubProvider: &stubProvider{
-			id: "douban", workType: api.WorkTypePublished,
+			id: "douban", workType: model.WorkTypePublished,
 			desc: &Descriptor{ID: "douban", Name: "Douban"},
 			coverHdrs: func(u *url.URL) http.Header {
 				return http.Header{
@@ -578,9 +578,9 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 	require.NoError(t, err)
 
 	pAuth := &describableStub{stubProvider: &stubProvider{
-		id: "authprov", workType: api.WorkTypePublished,
+		id: "authprov", workType: model.WorkTypePublished,
 		desc: &Descriptor{
-			ID: "authprov", Name: "AuthProv", WorkType: api.WorkTypePublished,
+			ID: "authprov", Name: "AuthProv", WorkType: model.WorkTypePublished,
 			DefaultPriority: 10, DefaultEnabled: true, DefaultRateLimit: 1,
 			RequiresAuth: true, AuthEnvVars: []string{"BOOKROOM_AUTHPROV_KEY"},
 			SettingsSchema: []SettingField{
@@ -592,25 +592,25 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 		get:    func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}}
 	pFree := &describableStub{stubProvider: &stubProvider{
-		id: "freeprov", workType: api.WorkTypePublished,
+		id: "freeprov", workType: model.WorkTypePublished,
 		desc: &Descriptor{
-			ID: "freeprov", Name: "FreeProv", WorkType: api.WorkTypePublished,
+			ID: "freeprov", Name: "FreeProv", WorkType: model.WorkTypePublished,
 			DefaultPriority: 20, DefaultEnabled: true, DefaultRateLimit: 2,
 			SettingsSchema: []SettingField{{Key: "contact", Label: "Contact", Type: "string"}},
 			SampleQuery:    Query{Title: "Dune"},
 		},
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "freeprov", ProviderID: "d1", Metadata: library.Metadata{Title: "Dune"}}}, nil
+			return []Candidate{{Provider: "freeprov", ProviderID: "d1", Metadata: model.Metadata{Title: "Dune"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "freeprov", ProviderID: "d1", Metadata: library.Metadata{Title: "Dune", Description: "Spice"}}, nil
+			return Candidate{Provider: "freeprov", ProviderID: "d1", Metadata: model.Metadata{Title: "Dune", Description: "Spice"}}, nil
 		},
 	}}
 
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), pAuth, pFree)
 
 	// Secret write in settings -> 400.
-	_, err = svc.UpdateProvider(ctx, "authprov", api.UpdateMetadataProviderRequest{
+	_, err = svc.UpdateProvider(ctx, "authprov", model.UpdateMetadataProviderRequest{
 		Settings: json.RawMessage(`{"apiKey":"raw-secret"}`),
 	})
 	ae, ok := apperr.As(err)
@@ -618,7 +618,7 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 
 	// Force-enable unconfigured auth provider -> 409.
-	_, err = svc.UpdateProvider(ctx, "authprov", api.UpdateMetadataProviderRequest{
+	_, err = svc.UpdateProvider(ctx, "authprov", model.UpdateMetadataProviderRequest{
 		Enabled: json.RawMessage(`true`),
 	})
 	ae, ok = apperr.As(err)
@@ -626,21 +626,21 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, ae.Status)
 
 	// TestProbe on unconfigured authprov -> missing_credentials.
-	probeResp, err := svc.TestProvider(ctx, "authprov", api.TestMetadataProviderRequest{})
+	probeResp, err := svc.TestProvider(ctx, "authprov", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeResp.Ok)
-	assert.Equal(t, api.ProviderDiagnosisCategoryMissingCredentials, probeResp.Diagnosis.Category)
+	assert.Equal(t, model.ProviderDiagnosisMissingCredentials, probeResp.Diagnosis.Category)
 
 	// TestProbe on freeprov -> ok with TopCandidate.
-	probeOK, err := svc.TestProvider(ctx, "freeprov", api.TestMetadataProviderRequest{})
+	probeOK, err := svc.TestProvider(ctx, "freeprov", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.True(t, probeOK.Ok)
-	assert.Equal(t, api.ProviderDiagnosisCategoryOk, probeOK.Diagnosis.Category)
+	assert.Equal(t, model.ProviderDiagnosisOk, probeOK.Diagnosis.Category)
 	require.NotNil(t, probeOK.TopCandidate)
 	assert.Equal(t, "Spice", *probeOK.TopCandidate.Description)
 
 	// UpdateProvider priority & settings, then reset via null.
-	updated, err := svc.UpdateProvider(ctx, "freeprov", api.UpdateMetadataProviderRequest{
+	updated, err := svc.UpdateProvider(ctx, "freeprov", model.UpdateMetadataProviderRequest{
 		Priority:  json.RawMessage(`5`),
 		RateLimit: json.RawMessage(`4.5`),
 		Settings:  json.RawMessage(`{"contact":"ops@example.com"}`),
@@ -779,11 +779,11 @@ type httpBackedTestProvider struct {
 	c    *HTTPClient
 }
 
-func (p *httpBackedTestProvider) ID() string              { return p.id }
-func (p *httpBackedTestProvider) Name() string            { return p.id }
-func (p *httpBackedTestProvider) WorkType() api.WorkType  { return api.WorkTypePublished }
-func (p *httpBackedTestProvider) Enabled() (bool, string) { return true, "" }
-func (p *httpBackedTestProvider) ResetPause()             { p.c.ResetPause() }
+func (p *httpBackedTestProvider) ID() string               { return p.id }
+func (p *httpBackedTestProvider) Name() string             { return p.id }
+func (p *httpBackedTestProvider) WorkType() model.WorkType { return model.WorkTypePublished }
+func (p *httpBackedTestProvider) Enabled() (bool, string)  { return true, "" }
+func (p *httpBackedTestProvider) ResetPause()              { p.c.ResetPause() }
 func (p *httpBackedTestProvider) Search(ctx context.Context, q Query) ([]Candidate, error) {
 	var out struct {
 		Title string `json:"title"`
@@ -791,10 +791,10 @@ func (p *httpBackedTestProvider) Search(ctx context.Context, q Query) ([]Candida
 	if err := p.c.GetJSON(ctx, p.base+"/search", nil, &out); err != nil {
 		return nil, err
 	}
-	return []Candidate{{Provider: p.id, ProviderID: "1", Metadata: library.Metadata{Title: out.Title}}}, nil
+	return []Candidate{{Provider: p.id, ProviderID: "1", Metadata: model.Metadata{Title: out.Title}}}, nil
 }
 func (p *httpBackedTestProvider) Get(ctx context.Context, id string) (Candidate, error) {
-	return Candidate{Provider: p.id, ProviderID: id, Metadata: library.Metadata{Title: "Dune"}}, nil
+	return Candidate{Provider: p.id, ProviderID: id, Metadata: model.Metadata{Title: "Dune"}}, nil
 }
 
 func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
@@ -831,7 +831,7 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 	desc := normalizeDescriptor(Descriptor{
 		ID:               "isoprov",
 		Name:             "IsoProv",
-		WorkType:         api.WorkTypePublished,
+		WorkType:         model.WorkTypePublished,
 		DefaultPriority:  10,
 		DefaultEnabled:   true,
 		DefaultRateLimit: 10,
@@ -853,13 +853,13 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 
 	// 1. TestProvider hits 429: must diagnose RateLimited WITHOUT polluting live c.until or DB state.
 	status.Store(http.StatusTooManyRequests)
-	probeRes, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
+	probeRes, err := svc.TestProvider(ctx, "isoprov", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeRes.Ok)
-	assert.Equal(t, api.ProviderDiagnosisCategoryRateLimited, probeRes.Diagnosis.Category)
+	assert.Equal(t, model.ProviderDiagnosisRateLimited, probeRes.Diagnosis.Category)
 
 	status.Store(http.StatusOK)
-	searchRes, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{Provider: new("isoprov")})
+	searchRes, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{Provider: new("isoprov")})
 	require.NoError(t, err)
 	assert.Empty(t, searchRes.Errors, "live Search must not be blocked by TestProvider 429")
 	require.Len(t, searchRes.Candidates, 1)
@@ -870,15 +870,15 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 
 	// 2. Live Search hits 429 (pausing live client & DB), then upstream recovers -> TestProvider still succeeds!
 	status.Store(http.StatusTooManyRequests)
-	pausedRes, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{Provider: new("isoprov")})
+	pausedRes, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{Provider: new("isoprov")})
 	require.NoError(t, err)
 	require.Len(t, pausedRes.Errors, 1)
 
 	status.Store(http.StatusOK)
-	probeWhilePaused, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
+	probeWhilePaused, err := svc.TestProvider(ctx, "isoprov", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.True(t, probeWhilePaused.Ok, "isolated TestProvider must probe independently even while live provider is paused")
-	assert.Equal(t, api.ProviderDiagnosisCategoryOk, probeWhilePaused.Diagnosis.Category)
+	assert.Equal(t, model.ProviderDiagnosisOk, probeWhilePaused.Diagnosis.Category)
 }
 
 func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {
@@ -897,25 +897,25 @@ func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {
 	require.NoError(t, err)
 
 	badISBNProv := &stubProvider{
-		id: "bad-isbn", workType: api.WorkTypePublished,
+		id: "bad-isbn", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "bad-isbn", ProviderID: "1", Metadata: library.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
+			return []Candidate{{Provider: "bad-isbn", ProviderID: "1", Metadata: model.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "bad-isbn", ProviderID: "1", Metadata: library.Metadata{
-				Title: "Wrong Edition", Description: "Should NOT be written", ISBN: "9780000000002", WorkType: api.WorkTypePublished,
+			return Candidate{Provider: "bad-isbn", ProviderID: "1", Metadata: model.Metadata{
+				Title: "Wrong Edition", Description: "Should NOT be written", ISBN: "9780000000002", WorkType: model.WorkTypePublished,
 			}}, nil
 		},
 	}
 	// Published book: Get returns WorkTypeWebnovel -> rejected.
 	badWorkTypeProv := &stubProvider{
-		id: "bad-wt", workType: api.WorkTypePublished,
+		id: "bad-wt", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "bad-wt", ProviderID: "2", Metadata: library.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
+			return []Candidate{{Provider: "bad-wt", ProviderID: "2", Metadata: model.Metadata{Title: "Way of Kings", ISBN: isbn}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "bad-wt", ProviderID: "2", Metadata: library.Metadata{
-				Title: "Way of Kings", Description: "Webnovel leakage", ISBN: isbn, WorkType: api.WorkTypeWebnovel,
+			return Candidate{Provider: "bad-wt", ProviderID: "2", Metadata: model.Metadata{
+				Title: "Way of Kings", Description: "Webnovel leakage", ISBN: isbn, WorkType: model.WorkTypeWebnovel,
 			}}, nil
 		},
 	}
@@ -923,7 +923,7 @@ func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), badISBNProv, badWorkTypeProv)
 	status, err := svc.autoFill(ctx, *bkPub.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.NoMatch), status)
+	assert.Equal(t, string(model.ScrapeJobNoMatch), status)
 	md, _, err := lib.Metadata(ctx, bkPub.Hash)
 	require.NoError(t, err)
 	assert.Empty(t, md.Description)
@@ -932,35 +932,35 @@ func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {
 	epWN := testutil.WriteEPUB(t, dir, "wn.epub", testutil.EPUB{Title: "凡人修仙传", Author: "忘语"})
 	bkWN, _, err := lib.IngestFile(ctx, epWN, library.IngestOptions{})
 	require.NoError(t, err)
-	_, err = lib.ApplyMetadata(ctx, bkWN.Hash, &library.Metadata{WorkType: api.WorkTypeWebnovel}, []api.MetadataField{api.MetadataFieldWorkType}, true, "")
+	_, err = lib.ApplyMetadata(ctx, bkWN.Hash, &model.Metadata{WorkType: model.WorkTypeWebnovel}, []model.MetadataField{model.MetadataFieldWorkType}, true, "")
 	require.NoError(t, err)
 
 	wnMismatchAuthor := &stubProvider{
-		id: "wn-bad-auth", workType: api.WorkTypeWebnovel,
+		id: "wn-bad-auth", workType: model.WorkTypeWebnovel,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: library.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
+			return []Candidate{{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: model.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: library.Metadata{
-				Title: "凡人修仙传", Authors: []string{"冒牌作者"}, Description: "Bad author", WorkType: api.WorkTypeWebnovel,
+			return Candidate{Provider: "wn-bad-auth", ProviderID: "w1", Metadata: model.Metadata{
+				Title: "凡人修仙传", Authors: []string{"冒牌作者"}, Description: "Bad author", WorkType: model.WorkTypeWebnovel,
 			}}, nil
 		},
 	}
 	wnPublished := &stubProvider{
-		id: "wn-pub", workType: api.WorkTypeWebnovel,
+		id: "wn-pub", workType: model.WorkTypeWebnovel,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "wn-pub", ProviderID: "w2", Metadata: library.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
+			return []Candidate{{Provider: "wn-pub", ProviderID: "w2", Metadata: model.Metadata{Title: "凡人修仙传", Authors: []string{"忘语"}}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
-			return Candidate{Provider: "wn-pub", ProviderID: "w2", Metadata: library.Metadata{
-				Title: "凡人修仙传", Authors: []string{"忘语"}, Description: "Published edition", WorkType: api.WorkTypePublished,
+			return Candidate{Provider: "wn-pub", ProviderID: "w2", Metadata: model.Metadata{
+				Title: "凡人修仙传", Authors: []string{"忘语"}, Description: "Published edition", WorkType: model.WorkTypePublished,
 			}}, nil
 		},
 	}
 	svcWN := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), wnMismatchAuthor, wnPublished)
 	statusWN, err := svcWN.autoFill(ctx, *bkWN.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.NoMatch), statusWN)
+	assert.Equal(t, string(model.ScrapeJobNoMatch), statusWN)
 	mdWN, _, err := lib.Metadata(ctx, bkWN.Hash)
 	require.NoError(t, err)
 	assert.Empty(t, mdWN.Description)
@@ -980,10 +980,10 @@ func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
 		if failFactory {
 			return nil, errors.New("factory rejected config")
 		}
-		return &stubProvider{id: "cfgprov", workType: api.WorkTypePublished}, nil
+		return &stubProvider{id: "cfgprov", workType: model.WorkTypePublished}, nil
 	}
 	desc := normalizeDescriptor(Descriptor{
-		ID: "cfgprov", Name: "CfgProv", WorkType: api.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
+		ID: "cfgprov", Name: "CfgProv", WorkType: model.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
 		SettingsSchema: []SettingField{
 			{Key: "country", Label: "Country", Type: "string"},
 			{Key: "language", Label: "Language", Type: "string"},
@@ -999,7 +999,7 @@ func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
 	}
 
 	for _, badCountry := range []string{"US", "usa", "u1", "us/.."} {
-		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+		_, err := svc.UpdateProvider(ctx, "cfgprov", model.UpdateMetadataProviderRequest{
 			Settings: json.RawMessage(fmt.Sprintf(`{"country":%q}`, badCountry)),
 		})
 		ae, ok := apperr.As(err)
@@ -1007,7 +1007,7 @@ func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, ae.Status)
 	}
 	for _, badLang := range []string{"EN", "x@169.254.169.254/?", "zh/../../x", "zh_cn"} {
-		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+		_, err := svc.UpdateProvider(ctx, "cfgprov", model.UpdateMetadataProviderRequest{
 			Settings: json.RawMessage(fmt.Sprintf(`{"language":%q}`, badLang)),
 		})
 		ae, ok := apperr.As(err)
@@ -1015,7 +1015,7 @@ func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, ae.Status)
 	}
 	for _, badURL := range []string{"http://127.0.0.1:8080", "http://169.254.169.254/latest", "http://localhost:8080", "https://user:pass@example.com"} {
-		_, err := svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+		_, err := svc.UpdateProvider(ctx, "cfgprov", model.UpdateMetadataProviderRequest{
 			Settings: json.RawMessage(fmt.Sprintf(`{"baseUrl":%q}`, badURL)),
 		})
 		ae, ok := apperr.As(err)
@@ -1023,14 +1023,14 @@ func TestUpdateProviderValidationAndAtomicRebuild(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, ae.Status)
 	}
 
-	_, err = svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+	_, err = svc.UpdateProvider(ctx, "cfgprov", model.UpdateMetadataProviderRequest{
 		Settings: json.RawMessage(fmt.Sprintf(`{"country":%q}`, strings.Repeat("a", 513))),
 	})
 	require.Error(t, err)
 
 	// Factory error must abort BEFORE persisting to SQLite.
 	failFactory = true
-	_, err = svc.UpdateProvider(ctx, "cfgprov", api.UpdateMetadataProviderRequest{
+	_, err = svc.UpdateProvider(ctx, "cfgprov", model.UpdateMetadataProviderRequest{
 		Settings: json.RawMessage(`{"country":"jp"}`),
 	})
 	require.Error(t, err)

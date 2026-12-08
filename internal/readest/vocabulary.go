@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -59,7 +59,7 @@ type vocabEntry struct {
 func (e vocabEntry) deleted() bool { return e.deletedAt != nil && *e.deletedAt != 0 }
 
 // Pull returns the rows changed after (sinceTs, sinceID), oldest first.
-func (v *Vocabulary) Pull(ctx context.Context, userID string, p api.ReadestPullVocabularyParams) ([]api.VocabularyRow, error) {
+func (v *Vocabulary) Pull(ctx context.Context, userID string, p model.ReadestPullVocabularyParams) ([]model.VocabularyRow, error) {
 	since := int64(-1)
 	if ts := deref(p.SinceTs); ts != "" {
 		t, err := time.Parse(time.RFC3339Nano, ts)
@@ -78,7 +78,7 @@ func (v *Vocabulary) Pull(ctx context.Context, userID string, p api.ReadestPullV
 	if err != nil {
 		return nil, err
 	}
-	out := make([]api.VocabularyRow, 0, len(rows))
+	out := make([]model.VocabularyRow, 0, len(rows))
 	for _, r := range rows {
 		e, err := entryFromStored(r)
 		if err != nil {
@@ -91,8 +91,8 @@ func (v *Vocabulary) Pull(ctx context.Context, userID string, p api.ReadestPullV
 
 // Push merges each well-formed row with the stored one and returns the merged rows. A malformed row is skipped
 // and reported rather than failing the batch, so one bad word can't block every later push from a device.
-func (v *Vocabulary) Push(ctx context.Context, userID string, body api.VocabularyPushRequest) (api.VocabularyPushResponse, error) {
-	res := api.VocabularyPushResponse{Rows: []api.VocabularyRow{}, Rejected: []string{}}
+func (v *Vocabulary) Push(ctx context.Context, userID string, body model.VocabularyPushRequest) (model.VocabularyPushResponse, error) {
+	res := model.VocabularyPushResponse{Rows: []model.VocabularyRow{}, Rejected: []string{}}
 	if len(body.Rows) > vocabMaxPushRows {
 		return res, Fail(http.StatusRequestEntityTooLarge, "at most "+strconv.Itoa(vocabMaxPushRows)+" rows")
 	}
@@ -154,14 +154,14 @@ func (v *Vocabulary) Push(ctx context.Context, userID string, body api.Vocabular
 	return res, err
 }
 
-func vocabRow(userID string, e vocabEntry, updatedAt int64) api.VocabularyRow {
+func vocabRow(userID string, e vocabEntry, updatedAt int64) model.VocabularyRow {
 	occurrences := make([]json.RawMessage, len(e.occurrences))
 	for i, o := range e.occurrences {
 		occurrences[i] = o.raw
 	}
-	return api.VocabularyRow{
+	return model.VocabularyRow{
 		UserId: userID, Id: e.id, Lang: e.lang, WordKey: e.key, Word: e.word,
-		State: api.VocabularyRowState(e.state), Hint: nonEmptyPtr(&e.hint), Occurrences: occurrences,
+		State: model.VocabularyRowState(e.state), Hint: nonEmptyPtr(&e.hint), Occurrences: occurrences,
 		CreatedAt: e.createdAt, ModifiedAt: e.modifiedAt, DeletedAt: e.deletedAt,
 		UpdatedAt: time.UnixMilli(updatedAt).UTC().Format(vocabCursorFormat),
 	}

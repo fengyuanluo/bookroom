@@ -8,8 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -24,8 +23,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "mangadex",
 	Name:             "MangaDex",
 	Description:      "MangaDex public API v5 multi-language manga metadata and covers",
-	WorkType:         api.WorkTypeComic,
-	WorkTypes:        []api.WorkType{api.WorkTypeComic},
+	WorkType:         model.WorkTypeComic,
+	WorkTypes:        []model.WorkType{model.WorkTypeComic},
 	Languages:        []string{"global", "ja", "en", "zh"},
 	DefaultPriority:  230,
 	DefaultEnabled:   false,
@@ -78,7 +77,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -142,7 +141,7 @@ func pickLocalized(primary map[string]string, alts []map[string]string) string {
 
 func (m *mdManga) candidate(uploadsBase string) scrape.Candidate {
 	title := pickLocalized(m.Attributes.Title, m.Attributes.AltTitles)
-	desc := library.StripHTML(pickLocalized(m.Attributes.Description, nil))
+	desc := model.StripHTML(pickLocalized(m.Attributes.Description, nil))
 
 	var authors []string
 	seenAuthors := map[string]struct{}{}
@@ -206,14 +205,14 @@ func (m *mdManga) candidate(uploadsBase string) scrape.Candidate {
 		ProviderID: m.ID,
 		CoverURL:   coverURL,
 		SourceURL:  "https://mangadex.org/title/" + m.ID,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       title,
 			Authors:     authors,
 			Description: desc,
 			Published:   published,
 			Language:    m.Attributes.OriginalLanguage,
 			Tags:        tags,
-			WorkType:    api.WorkTypeComic,
+			WorkType:    model.WorkTypeComic,
 		},
 	}
 }

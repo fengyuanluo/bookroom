@@ -8,8 +8,7 @@ import (
 	"net/http"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -24,8 +23,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "weread",
 	Name:             "微信读书 WeRead",
 	Description:      "WeRead official Agent API for Chinese published books and web novels (requires personal wrk- token)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeWebnovel},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeWebnovel},
 	Languages:        []string{"zh"},
 	DefaultPriority:  110,
 	DefaultEnabled:   true,
@@ -101,7 +100,7 @@ func New(enabled bool, base, token string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -313,7 +312,7 @@ func (b *wrBook) candidate(scope int) scrape.Candidate {
 		c.Authors = []string{a}
 	}
 
-	if isbn, ok := library.NormalizeISBN(b.ISBN); ok {
+	if isbn, ok := model.NormalizeISBN(b.ISBN); ok {
 		c.ISBN = isbn
 	}
 	c.Publisher = strings.TrimSpace(b.Publisher)
@@ -331,7 +330,7 @@ func (b *wrBook) candidate(scope int) scrape.Candidate {
 	if desc == "" {
 		desc = b.Description
 	}
-	c.Description = strings.TrimSpace(library.StripHTML(desc))
+	c.Description = strings.TrimSpace(model.StripHTML(desc))
 
 	if b.Category != "" {
 		c.Tags = append(c.Tags, strings.TrimSpace(b.Category))
@@ -347,8 +346,8 @@ func (b *wrBook) candidate(scope int) scrape.Candidate {
 		words = b.WordCount
 	}
 	if c.ISBN == "" && scope == scopeWeb {
-		c.WorkType = api.WorkTypeWebnovel
-		info := &api.WebnovelInfo{}
+		c.WorkType = model.WorkTypeWebnovel
+		info := &model.WebnovelInfo{}
 		if sourceURL != "" {
 			info.SourceUrl = new(sourceURL)
 		}
@@ -357,7 +356,7 @@ func (b *wrBook) candidate(scope int) scrape.Candidate {
 		}
 		c.Webnovel = info
 	} else {
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 	}
 	c.Language = "zh"
 	return c

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 )
 
@@ -114,7 +114,7 @@ func jsonText(v any) *string {
 }
 
 // bookFromWire is transformBookToDB, clamping all incoming clock fields to server skew bounds.
-func bookFromWire(in *api.ReadestBookIn, userID string, now int64) db.Book {
+func bookFromWire(in *model.ReadestBookIn, userID string, now int64) db.Book {
 	b := db.Book{
 		UserID: userID, BookHash: in.Hash, MetaHash: in.MetaHash, Format: str(in.Format),
 		Title: sanitizeStr(in.Title), Author: sanitizeStr(in.Author), GroupID: in.GroupId, GroupName: sanitize(in.GroupName),
@@ -193,7 +193,7 @@ func deletedAtFromExtra(extra map[string]any, now int64) *int64 {
 }
 
 // configFromWire is transformBookConfigToDB, plus which opaque members were omitted.
-func configFromWire(in *api.ReadestConfigIn, userID string, now int64) (db.BookConfig, configOmitted) {
+func configFromWire(in *model.ReadestConfigIn, userID string, now int64) (db.BookConfig, configOmitted) {
 	c := db.BookConfig{
 		UserID: userID, BookHash: in.BookHash, MetaHash: in.MetaHash, Location: in.Location, Xpointer: in.Xpointer,
 		Progress: rawJSON(in.Progress), RsvpPosition: rawJSON(in.RsvpPosition), SearchConfig: rawJSON(in.SearchConfig),
@@ -205,7 +205,7 @@ func configFromWire(in *api.ReadestConfigIn, userID string, now int64) (db.BookC
 }
 
 // noteFromWire is transformBookNoteToDB, plus which members were omitted.
-func noteFromWire(in *api.ReadestNoteIn, userID string, now int64) (db.BookNote, noteOmitted) {
+func noteFromWire(in *model.ReadestNoteIn, userID string, now int64) (db.BookNote, noteOmitted) {
 	n := db.BookNote{
 		UserID: userID, BookHash: in.BookHash, ID: in.Id, MetaHash: in.MetaHash, Type: in.Type, Cfi: in.Cfi,
 		Xpointer0: in.Xpointer0, Xpointer1: in.Xpointer1, Page: in.Page, Text: sanitize(in.Text), Style: in.Style,
@@ -228,8 +228,8 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
-func bookRow(b *db.Book) api.ReadestBookRow {
-	r := api.ReadestBookRow{
+func bookRow(b *db.Book) model.ReadestBookRow {
+	r := model.ReadestBookRow{
 		UserId: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
 		SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author, GroupId: b.GroupID,
 		GroupName: b.GroupName, GroupUpdatedAt: isoMillis(b.GroupUpdatedAt), ReadingStatus: b.ReadingStatus,
@@ -256,8 +256,8 @@ func bookRow(b *db.Book) api.ReadestBookRow {
 	return r
 }
 
-func configRow(c *db.BookConfig) api.ReadestConfigRow {
-	return api.ReadestConfigRow{
+func configRow(c *db.BookConfig) model.ReadestConfigRow {
+	return model.ReadestConfigRow{
 		UserId: c.UserID, BookHash: c.BookHash, MetaHash: c.MetaHash, Location: c.Location, Xpointer: c.Xpointer,
 		Progress: c.Progress, RsvpPosition: c.RsvpPosition, SearchConfig: c.SearchConfig, ViewSettings: c.ViewSettings,
 		TtsPacks: c.TtsPacks, CreatedAt: isoMillis(c.CreatedAt), UpdatedAt: isoMillis(c.UpdatedAt),
@@ -265,8 +265,8 @@ func configRow(c *db.BookConfig) api.ReadestConfigRow {
 	}
 }
 
-func noteRow(n *db.BookNote) api.ReadestNoteRow {
-	r := api.ReadestNoteRow{
+func noteRow(n *db.BookNote) model.ReadestNoteRow {
+	r := model.ReadestNoteRow{
 		UserId: n.UserID, BookHash: n.BookHash, MetaHash: n.MetaHash, Id: n.ID, Type: n.Type, Cfi: n.Cfi,
 		Xpointer0: n.Xpointer0, Xpointer1: n.Xpointer1, Page: n.Page, Text: n.Text, Style: n.Style, Color: n.Color,
 		Note: n.Note, CreatedAt: isoMillis(n.CreatedAt), UpdatedAt: isoMillis(n.UpdatedAt), DeletedAt: isoMillis(n.DeletedAt),
@@ -284,8 +284,8 @@ func noteRow(n *db.BookNote) api.ReadestNoteRow {
 	return r
 }
 
-func statBookRow(b *db.StatBook) api.ReadestStatBook {
-	r := api.ReadestStatBook{
+func statBookRow(b *db.StatBook) model.ReadestStatBook {
+	r := model.ReadestStatBook{
 		UserId: new(b.UserID), BookHash: b.BookHash, Title: new(b.Title), Authors: new(b.Authors),
 		UpdatedAt: isoMillis(&b.UpdatedAt), UpdatedAtMs: new(b.UpdatedAt),
 	}
@@ -295,8 +295,8 @@ func statBookRow(b *db.StatBook) api.ReadestStatBook {
 	return r
 }
 
-func statPageRow(p *db.StatPage) api.ReadestStatPage {
-	r := api.ReadestStatPage{
+func statPageRow(p *db.StatPage) model.ReadestStatPage {
+	r := model.ReadestStatPage{
 		UserId: new(p.UserID), BookHash: p.BookHash, Page: float64(p.Page), StartTime: float64(p.StartTime),
 		Duration: float64(p.Duration), TotalPages: new(float64(p.TotalPages)), UpdatedAt: isoMillis(&p.UpdatedAt),
 		UpdatedAtMs: new(p.UpdatedAt),

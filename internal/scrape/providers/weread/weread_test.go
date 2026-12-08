@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -65,7 +65,7 @@ func TestWeReadSearchFallbackAndGet(t *testing.T) {
 	cands, err := p.Search(ctx, scrape.Query{Title: "三体"})
 	require.NoError(t, err)
 	require.Len(t, cands, 1)
-	assert.Equal(t, api.WorkTypePublished, cands[0].WorkType)
+	assert.Equal(t, model.WorkTypePublished, cands[0].WorkType)
 	assert.Equal(t, "9787536692930", cands[0].ISBN)
 	assert.Equal(t, "2008-01-01", cands[0].Published)
 	assert.Equal(t, "zh", cands[0].Language)
@@ -76,7 +76,7 @@ func TestWeReadSearchFallbackAndGet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []int{10, 16}, scopes)
 	require.Len(t, wn, 1)
-	assert.Equal(t, api.WorkTypeWebnovel, wn[0].WorkType)
+	assert.Equal(t, model.WorkTypeWebnovel, wn[0].WorkType)
 	require.NotNil(t, wn[0].Webnovel)
 	assert.Equal(t, int64(4460000), *wn[0].Webnovel.WordCount)
 	assert.Equal(t, "蒸汽与机械", wn[0].Description)

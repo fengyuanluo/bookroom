@@ -10,8 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -24,8 +23,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "comicvine",
 	Name:             "Comic Vine",
 	Description:      "Comic Vine REST API comic volume and issue metadata",
-	WorkType:         api.WorkTypeComic,
-	WorkTypes:        []api.WorkType{api.WorkTypeComic},
+	WorkType:         model.WorkTypeComic,
+	WorkTypes:        []model.WorkType{model.WorkTypeComic},
 	Languages:        []string{"en"},
 	DefaultPriority:  260,
 	DefaultEnabled:   true,
@@ -88,7 +87,7 @@ func New(key string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -157,7 +156,7 @@ func (r *cvRecord) candidate() scrape.Candidate {
 			}
 		}
 	}
-	desc := library.StripHTML(r.Description)
+	desc := model.StripHTML(r.Description)
 	if desc == "" {
 		desc = strings.TrimSpace(r.Deck)
 	}
@@ -197,7 +196,7 @@ func (r *cvRecord) candidate() scrape.Candidate {
 		ProviderID: pid,
 		CoverURL:   r.Image.bestURL(),
 		SourceURL:  r.SiteDetailURL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       title,
 			Authors:     authors,
 			Series:      series,
@@ -205,7 +204,7 @@ func (r *cvRecord) candidate() scrape.Candidate {
 			Publisher:   publisher,
 			Published:   published,
 			Language:    "en",
-			WorkType:    api.WorkTypeComic,
+			WorkType:    model.WorkTypeComic,
 		},
 	}
 }

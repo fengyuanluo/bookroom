@@ -5,127 +5,107 @@ import (
 	"slices"
 	"strings"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
 
 // Metadata is a set of descriptive fields from any source: the file itself, a user edit or a scrape.
-type Metadata struct {
-	Title       string
-	Authors     []string
-	Series      string
-	SeriesIndex *float64
-	Description string
-	Publisher   string
-	Published   string
-	Language    string
-	ISBN        string
-	Tags        []string
-	PageCount   *int
-	WorkType    api.WorkType
-	Webnovel    *api.WebnovelInfo
-	Cover       []byte // image bytes, when the source provides one
-	CoverExt    string // jpg, png, gif or webp
-}
+type Metadata = model.Metadata
 
 // AllFields lists every metadata field in display order.
-var AllFields = []api.MetadataField{
-	api.MetadataFieldTitle, api.MetadataFieldAuthors, api.MetadataFieldSeries, api.MetadataFieldSeriesIndex,
-	api.MetadataFieldDescription, api.MetadataFieldPublisher, api.MetadataFieldPublished,
-	api.MetadataFieldLanguage, api.MetadataFieldIsbn, api.MetadataFieldTags, api.MetadataFieldCover, api.MetadataFieldWorkType,
-}
+var AllFields = model.AllMetadataFields
 
 // has reports whether m carries a value for f.
-func (m *Metadata) has(f api.MetadataField) bool {
+func hasField(m *Metadata, f model.MetadataField) bool {
 	switch f {
-	case api.MetadataFieldTitle:
+	case model.MetadataFieldTitle:
 		return m.Title != ""
-	case api.MetadataFieldAuthors:
+	case model.MetadataFieldAuthors:
 		return len(m.Authors) > 0
-	case api.MetadataFieldSeries:
+	case model.MetadataFieldSeries:
 		return m.Series != ""
-	case api.MetadataFieldSeriesIndex:
+	case model.MetadataFieldSeriesIndex:
 		return m.SeriesIndex != nil
-	case api.MetadataFieldDescription:
+	case model.MetadataFieldDescription:
 		return m.Description != ""
-	case api.MetadataFieldPublisher:
+	case model.MetadataFieldPublisher:
 		return m.Publisher != ""
-	case api.MetadataFieldPublished:
+	case model.MetadataFieldPublished:
 		return m.Published != ""
-	case api.MetadataFieldLanguage:
+	case model.MetadataFieldLanguage:
 		return m.Language != ""
-	case api.MetadataFieldIsbn:
+	case model.MetadataFieldIsbn:
 		return m.ISBN != ""
-	case api.MetadataFieldTags:
+	case model.MetadataFieldTags:
 		return len(m.Tags) > 0
-	case api.MetadataFieldCover:
+	case model.MetadataFieldCover:
 		return len(m.Cover) > 0
-	case api.MetadataFieldWorkType:
-		return m.WorkType != "" && m.WorkType != api.WorkTypeUnknown
+	case model.MetadataFieldWorkType:
+		return m.WorkType != "" && m.WorkType != model.WorkTypeUnknown
 	}
 	return false
 }
 
 // empty reports whether the work row has no value for f.
-func empty(w *db.Work, f api.MetadataField) bool {
+func empty(w *db.Work, f model.MetadataField) bool {
 	switch f {
-	case api.MetadataFieldTitle:
+	case model.MetadataFieldTitle:
 		return w.Title == ""
-	case api.MetadataFieldAuthors:
+	case model.MetadataFieldAuthors:
 		return w.Authors == "" || w.Authors == "[]"
-	case api.MetadataFieldSeries:
+	case model.MetadataFieldSeries:
 		return w.Series == ""
-	case api.MetadataFieldSeriesIndex:
+	case model.MetadataFieldSeriesIndex:
 		return w.SeriesIndex == nil
-	case api.MetadataFieldDescription:
+	case model.MetadataFieldDescription:
 		return w.Description == ""
-	case api.MetadataFieldPublisher:
+	case model.MetadataFieldPublisher:
 		return w.Publisher == ""
-	case api.MetadataFieldPublished:
+	case model.MetadataFieldPublished:
 		return w.Published == ""
-	case api.MetadataFieldLanguage:
+	case model.MetadataFieldLanguage:
 		return w.Language == ""
-	case api.MetadataFieldIsbn:
+	case model.MetadataFieldIsbn:
 		return w.Isbn == ""
-	case api.MetadataFieldTags:
+	case model.MetadataFieldTags:
 		return w.Tags == "" || w.Tags == "[]"
-	case api.MetadataFieldCover:
+	case model.MetadataFieldCover:
 		return w.CoverFile == ""
-	case api.MetadataFieldWorkType:
-		return w.WorkType == "" || w.WorkType == string(api.WorkTypeUnknown)
+	case model.MetadataFieldWorkType:
+		return w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)
 	}
 	return false
 }
 
 // set copies field f from m into the work row (cover bytes are written by the caller).
-func set(w *db.Work, m *Metadata, f api.MetadataField) {
+func set(w *db.Work, m *Metadata, f model.MetadataField) {
 	switch f {
-	case api.MetadataFieldTitle:
+	case model.MetadataFieldTitle:
 		w.Title = m.Title
 		w.NormTitle = store.NormWorkTitle(w.Title)
-	case api.MetadataFieldAuthors:
+	case model.MetadataFieldAuthors:
 		w.Authors = encodeList(m.Authors)
 		w.NormAuthor = store.NormWorkAuthorsJSON(w.Authors)
-	case api.MetadataFieldSeries:
+	case model.MetadataFieldSeries:
 		w.Series = m.Series
-	case api.MetadataFieldSeriesIndex:
+	case model.MetadataFieldSeriesIndex:
 		w.SeriesIndex = m.SeriesIndex
-	case api.MetadataFieldDescription:
+	case model.MetadataFieldDescription:
 		w.Description = m.Description
-	case api.MetadataFieldPublisher:
+	case model.MetadataFieldPublisher:
 		w.Publisher = m.Publisher
-	case api.MetadataFieldPublished:
+	case model.MetadataFieldPublished:
 		w.Published = m.Published
-	case api.MetadataFieldLanguage:
+	case model.MetadataFieldLanguage:
 		w.Language = m.Language
-	case api.MetadataFieldIsbn:
+	case model.MetadataFieldIsbn:
 		w.Isbn = m.ISBN
-	case api.MetadataFieldTags:
+	case model.MetadataFieldTags:
 		w.Tags = encodeList(m.Tags)
-	case api.MetadataFieldWorkType:
+	case model.MetadataFieldWorkType:
 		w.WorkType = string(m.WorkType)
-		if m.WorkType == api.WorkTypeWebnovel && m.Webnovel != nil {
+		if m.WorkType == model.WorkTypeWebnovel && m.Webnovel != nil {
 			b, _ := json.Marshal(m.Webnovel)
 			w.Webnovel = new(string(b))
 		}
@@ -176,22 +156,22 @@ func decodeList(s string) []string {
 	return out
 }
 
-func decodeFields(s string) []api.MetadataField {
-	var out []api.MetadataField
+func decodeFields(s string) []model.MetadataField {
+	var out []model.MetadataField
 	if json.Unmarshal([]byte(s), &out) != nil || out == nil {
-		return []api.MetadataField{}
+		return []model.MetadataField{}
 	}
 	return out
 }
 
-func encodeFields(fs []api.MetadataField) string {
+func encodeFields(fs []model.MetadataField) string {
 	slices.Sort(fs)
 	fs = slices.Compact(fs)
 	b, _ := json.Marshal(fs)
 	return string(b)
 }
 
-func fieldStrings(fs []api.MetadataField) []string {
+func fieldStrings(fs []model.MetadataField) []string {
 	out := make([]string, len(fs))
 	for i, f := range fs {
 		out[i] = string(f)
@@ -200,4 +180,4 @@ func fieldStrings(fs []api.MetadataField) []string {
 }
 
 // ValidField reports whether f is a known metadata field.
-func ValidField(f api.MetadataField) bool { return slices.Contains(AllFields, f) }
+func ValidField(f model.MetadataField) bool { return model.IsValidMetadataField(f) }

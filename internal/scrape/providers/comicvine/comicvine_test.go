@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -63,7 +63,7 @@ func TestComicVineSearchGetAndErrorCodes(t *testing.T) {
 	assert.Equal(t, "796", cands[0].ProviderID)
 	assert.Equal(t, "DC Comics", cands[0].Publisher)
 	assert.Equal(t, "1940", cands[0].Published)
-	assert.Equal(t, api.WorkTypeComic, cands[0].WorkType)
+	assert.Equal(t, model.WorkTypeComic, cands[0].WorkType)
 
 	got, err := p.Get(context.Background(), "796")
 	require.NoError(t, err)

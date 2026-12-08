@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// regression: adversarial path allowlist validation for search-source proxy.
 func TestSearchSourcePathAllowlistAdversarial(t *testing.T) {
 	allowed := []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/books"},
@@ -77,6 +78,7 @@ func TestSearchSourcePathAllowlistAdversarial(t *testing.T) {
 	}
 }
 
+// regression: SRV-PROXY-003, BR-20 — redirect validation and sanitized proxy error payloads.
 func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 	var cdnGotAuth string
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +169,7 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 	assert.Equal(t, "EPUBDATA", string(raw))
 	assert.Empty(t, cdnGotAuth, "Authorization must be stripped on cross-origin CDN redirect")
 
-	// SRV-PROXY-003: cover/file redirects to non-download paths (same-origin or cross-origin) are refused with 502.
+	// regression: SRV-PROXY-003 — cover/file redirects to non-download paths are refused with 502.
 	for _, badCover := range []string{"/api/v1/books/evil:1/cover", "/api/v1/books/evil:2/cover"} {
 		_, err = p.SearchSource(context.Background(), SearchSourceRequest{
 			ServerURL: src.URL,
@@ -195,7 +197,7 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close()
 
-	// BR-20: net.Error.Timeout maps to 504; non-timeout dial error omits internal details from client JSON body while sanitizing ae.Err.
+	// regression: BR-20 — net.Error.Timeout maps to 504; dial error omits raw details from JSON body.
 	tErr := &url.Error{Op: "Get", URL: "https://internal.host:9999/cb?token=secret", Err: &net.OpError{Op: "dial", Err: timeoutNetErr{}}}
 	ae := failFor(tErr)
 	assert.Equal(t, http.StatusGatewayTimeout, ae.Status)
@@ -218,6 +220,7 @@ func (timeoutNetErr) Error() string   { return "i/o timeout" }
 func (timeoutNetErr) Timeout() bool   { return true }
 func (timeoutNetErr) Temporary() bool { return true }
 
+// regression: OPDS streaming idle timeout reset, XML size limits, and stream flag.
 func TestOPDSStreamingHeaderTimeoutXMLSizeAndStreamFlag(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -298,8 +301,8 @@ func (r *eofReaderWithDelay) Read(p []byte) (int, error) {
 
 func (r *eofReaderWithDelay) Close() error { return nil }
 
+// regression: idleReadCloser preserves io.EOF and doWithHeaderTimeout race safety.
 func TestIdleReadCloserPreservesEOFAndHeaderTimeoutRace(t *testing.T) {
-	// If timer fires after/during an io.EOF read, idleReadCloser must NOT turn io.EOF into ErrUpstreamTimeout.
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rc := &idleReadCloser{

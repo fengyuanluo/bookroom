@@ -23,9 +23,9 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"bookroom/internal/api"
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -213,15 +213,15 @@ func (s *Storage) objectURL(baseURL, token string) string {
 }
 
 // UploadURL issues a signed PUT URL.
-func (s *Storage) UploadURL(ctx context.Context, user auth.User, req api.UploadUrlRequest, baseURL string) (api.UploadUrlResponse, error) {
+func (s *Storage) UploadURL(ctx context.Context, user auth.User, req model.UploadUrlRequest, baseURL string) (model.UploadUrlResponse, error) {
 	if !SafeObjectKeyName(req.FileName) {
-		return api.UploadUrlResponse{}, Fail(http.StatusBadRequest, "Invalid fileName")
+		return model.UploadUrlResponse{}, Fail(http.StatusBadRequest, "Invalid fileName")
 	}
 	if req.FileSize <= 0 || req.FileSize > math.MaxInt64/2 {
-		return api.UploadUrlResponse{}, Fail(http.StatusBadRequest, "Invalid fileSize")
+		return model.UploadUrlResponse{}, Fail(http.StatusBadRequest, "Invalid fileSize")
 	}
 	if maxUpload := s.lib.MaxUpload(); maxUpload > 0 && req.FileSize > maxUpload {
-		return api.UploadUrlResponse{}, Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
+		return model.UploadUrlResponse{}, Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
 	}
 	fileName := req.FileName
 	if req.Temp != nil && *req.Temp || req.Media != nil && *req.Media != "" {
@@ -235,20 +235,20 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req api.UploadU
 			UserID: user.ID, FileKey: fileKey, BookHash: nonEmptyPtr(req.BookHash), ReplicaKind: nonEmptyPtr(req.ReplicaKind),
 			ReplicaID: nonEmptyPtr(req.ReplicaId), FileSize: req.FileSize, CreatedAt: now, UpdatedAt: now,
 		}); err != nil {
-			return api.UploadUrlResponse{}, err
+			return model.UploadUrlResponse{}, err
 		}
 	} else if req.BookHash != nil && *req.BookHash != "" && *req.BookHash != hash {
-		return api.UploadUrlResponse{}, Fail(http.StatusBadRequest, "bookHash does not match fileName")
+		return model.UploadUrlResponse{}, Fail(http.StatusBadRequest, "bookHash does not match fileName")
 	}
 	token, err := s.sign(user.ID, fileKey, "put", req.FileSize, signedURLTTL)
 	if err != nil {
-		return api.UploadUrlResponse{}, err
+		return model.UploadUrlResponse{}, err
 	}
 	usage, err := s.st.Q.StorageUsage(ctx, user.ID)
 	if err != nil {
-		return api.UploadUrlResponse{}, err
+		return model.UploadUrlResponse{}, err
 	}
-	res := api.UploadUrlResponse{UploadUrl: s.objectURL(baseURL, token), FileKey: &fileKey, Usage: &usage, Quota: new(unlimitedQuota)}
+	res := model.UploadUrlResponse{UploadUrl: s.objectURL(baseURL, token), FileKey: &fileKey, Usage: &usage, Quota: new(unlimitedQuota)}
 	if fileName != req.FileName {
 		dl, err := s.sign(user.ID, fileKey, "get", 0, 72*time.Hour)
 		if err != nil {
@@ -553,7 +553,7 @@ type ListParams struct {
 }
 
 // List lists the user's objects; filtering by bookHash also includes the library file and cover of that book.
-func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.StorageListResponse, error) {
+func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model.StorageListResponse, error) {
 	if p.Page < 1 {
 		p.Page = 1
 	}
@@ -580,12 +580,12 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 	}
 	var total int
 	if err := s.st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE "+where, args...).Scan(&total); err != nil {
-		return api.StorageListResponse{}, err
+		return model.StorageListResponse{}, err
 	}
 	rows, err := s.st.R.QueryContext(ctx, fmt.Sprintf("SELECT user_id, file_key, book_hash, replica_kind, replica_id, file_size, stored, created_at, updated_at FROM files WHERE %s ORDER BY %s %s LIMIT ? OFFSET ?", where, col, dir),
 		append(args, p.PageSize, (p.Page-1)*p.PageSize)...)
 	if err != nil {
-		return api.StorageListResponse{}, err
+		return model.StorageListResponse{}, err
 	}
 	defer rows.Close()
 	files := map[string]db.File{}
@@ -593,13 +593,13 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 	for rows.Next() {
 		var f db.File
 		if err := rows.Scan(&f.UserID, &f.FileKey, &f.BookHash, &f.ReplicaKind, &f.ReplicaID, &f.FileSize, &f.Stored, &f.CreatedAt, &f.UpdatedAt); err != nil {
-			return api.StorageListResponse{}, err
+			return model.StorageListResponse{}, err
 		}
 		files[f.FileKey] = f
 		order = append(order, f.FileKey)
 	}
 	if err := rows.Err(); err != nil {
-		return api.StorageListResponse{}, err
+		return model.StorageListResponse{}, err
 	}
 	// Every other file of the same book or replica comes along (Readest groups them in its UI).
 	seenHash, seenRep := map[string]bool{}, map[string]bool{}
@@ -627,20 +627,20 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 		if err := absorb(s.st.Q.StoredFilesByBookHashes(ctx, db.StoredFilesByBookHashesParams{
 			UserID: user.ID, Hashes: hashes[start:min(start+batch, len(hashes))],
 		})); err != nil {
-			return api.StorageListResponse{}, err
+			return model.StorageListResponse{}, err
 		}
 	}
 	for start := 0; start < len(replicaIDs); start += batch {
 		if err := absorb(s.st.Q.StoredFilesByReplicaIDs(ctx, db.StoredFilesByReplicaIDsParams{
 			UserID: user.ID, Ids: replicaIDs[start:min(start+batch, len(replicaIDs))],
 		})); err != nil {
-			return api.StorageListResponse{}, err
+			return model.StorageListResponse{}, err
 		}
 	}
-	res := api.StorageListResponse{Files: []api.StorageFile{}, Page: p.Page, PageSize: p.PageSize}
+	res := model.StorageListResponse{Files: []model.StorageFile{}, Page: p.Page, PageSize: p.PageSize}
 	for _, k := range order {
 		f := files[k]
-		res.Files = append(res.Files, api.StorageFile{FileKey: f.FileKey, FileSize: f.FileSize, BookHash: f.BookHash,
+		res.Files = append(res.Files, model.StorageFile{FileKey: f.FileKey, FileSize: f.FileSize, BookHash: f.BookHash,
 			ReplicaKind: f.ReplicaKind, ReplicaId: f.ReplicaID, CreatedAt: *isoMillis(&f.CreatedAt), UpdatedAt: *isoMillis(&f.UpdatedAt)})
 	}
 	if p.BookHash != "" {
@@ -654,7 +654,7 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 					total++
 					if p.Page == 1 {
 						created := bf.Modified.UnixMilli()
-						res.Files = append(res.Files, api.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
+						res.Files = append(res.Files, model.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
 							CreatedAt: *isoMillis(&created), UpdatedAt: *isoMillis(&created)})
 					}
 				}
@@ -671,7 +671,7 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (api.S
 								size = st.Size()
 							}
 							mod := cf.Modified.UnixMilli()
-							res.Files = append(res.Files, api.StorageFile{FileKey: coverKey,
+							res.Files = append(res.Files, model.StorageFile{FileKey: coverKey,
 								FileSize: size, BookHash: &p.BookHash, CreatedAt: *isoMillis(&mod), UpdatedAt: *isoMillis(&mod)})
 						}
 					}

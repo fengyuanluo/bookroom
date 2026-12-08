@@ -23,6 +23,7 @@ import (
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/proxy"
 	"bookroom/internal/stats"
 )
@@ -71,7 +72,7 @@ func (s *Server) ListBooks(ctx context.Context, r api.ListBooksRequestObject) (a
 	if err != nil {
 		return nil, err
 	}
-	return api.ListBooks200JSONResponse(page), nil
+	return api.ListBooks200JSONResponse(modelBookPageToAPI(page)), nil
 }
 
 const maxImportCoverBytes = 10 << 20
@@ -210,9 +211,9 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 		return nil, err
 	}
 	if created {
-		return api.UploadBook201JSONResponse(book), nil
+		return api.UploadBook201JSONResponse(modelBookToAPI(book)), nil
 	}
-	return api.UploadBook200JSONResponse(book), nil
+	return api.UploadBook200JSONResponse(modelBookToAPI(book)), nil
 }
 
 type importResult struct {
@@ -295,7 +296,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 			if err != nil {
 				return nil, err
 			}
-			return api.ImportBook200JSONResponse(book), nil
+			return api.ImportBook200JSONResponse(modelBookToAPI(book)), nil
 		}
 	}
 
@@ -397,9 +398,9 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		return nil, err
 	}
 	if res.created && res.claimed.CompareAndSwap(false, true) {
-		return api.ImportBook201JSONResponse(book), nil
+		return api.ImportBook201JSONResponse(modelBookToAPI(book)), nil
 	}
-	return api.ImportBook200JSONResponse(book), nil
+	return api.ImportBook200JSONResponse(modelBookToAPI(book)), nil
 }
 
 func importAuthScope(hdrs map[string]string) string {
@@ -539,7 +540,7 @@ func validateAndConvertImportMetadata(im *api.ImportBookMetadata) (*library.Meta
 	if im.WorkType != nil && *im.WorkType != "" && !im.WorkType.Valid() {
 		return nil, apperr.BadRequest("invalid workType")
 	}
-	var wn *api.WebnovelInfo
+	var wn *model.WebnovelInfo
 	if im.Webnovel != nil {
 		cp := *im.Webnovel
 		if cp.Status != nil {
@@ -555,7 +556,7 @@ func validateAndConvertImportMetadata(im *api.ImportBookMetadata) (*library.Meta
 		if cp.ChapterCount != nil && *cp.ChapterCount < 0 {
 			return nil, apperr.BadRequest("webnovel.chapterCount must be >= 0")
 		}
-		wn = &cp
+		wn = apiWebnovelToModel(&cp)
 	}
 	m := &library.Metadata{
 		Title:       deref(im.Title),
@@ -575,7 +576,7 @@ func validateAndConvertImportMetadata(im *api.ImportBookMetadata) (*library.Meta
 		m.Tags = *im.Tags
 	}
 	if im.WorkType != nil && *im.WorkType != "" {
-		m.WorkType = *im.WorkType
+		m.WorkType = model.WorkType(*im.WorkType)
 	}
 	return m, nil
 }
@@ -595,7 +596,7 @@ func importSeedMetaDigest(m *library.Metadata) string {
 		Language    string            `json:"l,omitempty"`
 		ISBN        string            `json:"i,omitempty"`
 		Tags        []string          `json:"tg,omitempty"`
-		WorkType    api.WorkType      `json:"wt,omitempty"`
+		WorkType    model.WorkType    `json:"wt,omitempty"`
 		Webnovel    *api.WebnovelInfo `json:"wn,omitempty"`
 	}
 	cleanSlice := func(in []string) []string {
@@ -619,9 +620,9 @@ func importSeedMetaDigest(m *library.Metadata) string {
 		ISBN:        strings.TrimSpace(m.ISBN),
 		Tags:        cleanSlice(m.Tags),
 		WorkType:    m.WorkType,
-		Webnovel:    m.Webnovel,
+		Webnovel:    modelWebnovelToAPI(m.Webnovel),
 	}
-	if cm.WorkType == api.WorkTypeUnknown {
+	if cm.WorkType == model.WorkTypeUnknown {
 		cm.WorkType = ""
 	}
 	b, err := json.Marshal(cm)
@@ -825,15 +826,15 @@ func (s *Server) GetBook(ctx context.Context, r api.GetBookRequestObject) (api.G
 	if err != nil {
 		return nil, err
 	}
-	return api.GetBook200JSONResponse(b), nil
+	return api.GetBook200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) UpdateBookMetadata(ctx context.Context, r api.UpdateBookMetadataRequestObject) (api.UpdateBookMetadataResponseObject, error) {
-	b, err := s.Lib.UpdateMetadata(rc(ctx), currentUser(ctx).ID, r.Hash, *r.Body)
+	b, err := s.Lib.UpdateMetadata(rc(ctx), currentUser(ctx).ID, r.Hash, apiBookMetadataPatchToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.UpdateBookMetadata200JSONResponse(b), nil
+	return api.UpdateBookMetadata200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) DeleteBook(ctx context.Context, r api.DeleteBookRequestObject) (api.DeleteBookResponseObject, error) {
@@ -894,15 +895,15 @@ func (s *Server) UpdateBookState(ctx context.Context, r api.UpdateBookStateReque
 	if err != nil {
 		return nil, err
 	}
-	return api.UpdateBookState200JSONResponse(b), nil
+	return api.UpdateBookState200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) SetMetadataLocks(ctx context.Context, r api.SetMetadataLocksRequestObject) (api.SetMetadataLocksResponseObject, error) {
-	b, err := s.Lib.SetLocks(rc(ctx), currentUser(ctx).ID, r.Hash, r.Body.Fields)
+	b, err := s.Lib.SetLocks(rc(ctx), currentUser(ctx).ID, r.Hash, apiMetadataFieldsToModel(r.Body.Fields))
 	if err != nil {
 		return nil, err
 	}
-	return api.SetMetadataLocks200JSONResponse(b), nil
+	return api.SetMetadataLocks200JSONResponse(modelBookToAPI(b)), nil
 }
 
 func (s *Server) ListShelves(ctx context.Context, _ api.ListShelvesRequestObject) (api.ListShelvesResponseObject, error) {
@@ -910,7 +911,7 @@ func (s *Server) ListShelves(ctx context.Context, _ api.ListShelvesRequestObject
 	if err != nil {
 		return nil, err
 	}
-	return api.ListShelves200JSONResponse{Items: items}, nil
+	return api.ListShelves200JSONResponse{Items: modelShelvesToAPI(items)}, nil
 }
 
 func (s *Server) RenameShelf(ctx context.Context, r api.RenameShelfRequestObject) (api.RenameShelfResponseObject, error) {
@@ -926,11 +927,11 @@ func (s *Server) ListTags(ctx context.Context, _ api.ListTagsRequestObject) (api
 	if err != nil {
 		return nil, err
 	}
-	return api.ListTags200JSONResponse{Items: items}, nil
+	return api.ListTags200JSONResponse{Items: modelTagsToAPI(items)}, nil
 }
 
 func (s *Server) GetStatsSummary(ctx context.Context, r api.GetStatsSummaryRequestObject) (api.GetStatsSummaryResponseObject, error) {
-	rng, err := stats.NewRange(r.Params.From, r.Params.To, r.Params.Tz)
+	rng, err := stats.NewRange(datePtrToTimePtr(r.Params.From), datePtrToTimePtr(r.Params.To), r.Params.Tz)
 	if err != nil {
 		return nil, err
 	}
@@ -938,11 +939,11 @@ func (s *Server) GetStatsSummary(ctx context.Context, r api.GetStatsSummaryReque
 	if err != nil {
 		return nil, err
 	}
-	return api.GetStatsSummary200JSONResponse(out), nil
+	return api.GetStatsSummary200JSONResponse(modelStatsSummaryToAPI(out)), nil
 }
 
 func (s *Server) GetStatsDaily(ctx context.Context, r api.GetStatsDailyRequestObject) (api.GetStatsDailyResponseObject, error) {
-	rng, err := stats.NewRange(r.Params.From, r.Params.To, r.Params.Tz)
+	rng, err := stats.NewRange(datePtrToTimePtr(r.Params.From), datePtrToTimePtr(r.Params.To), r.Params.Tz)
 	if err != nil {
 		return nil, err
 	}
@@ -950,11 +951,11 @@ func (s *Server) GetStatsDaily(ctx context.Context, r api.GetStatsDailyRequestOb
 	if err != nil {
 		return nil, err
 	}
-	return api.GetStatsDaily200JSONResponse(out), nil
+	return api.GetStatsDaily200JSONResponse(modelDailyStatsToAPI(out)), nil
 }
 
 func (s *Server) GetStatsBooks(ctx context.Context, r api.GetStatsBooksRequestObject) (api.GetStatsBooksResponseObject, error) {
-	rng, err := stats.NewRange(r.Params.From, r.Params.To, r.Params.Tz)
+	rng, err := stats.NewRange(datePtrToTimePtr(r.Params.From), datePtrToTimePtr(r.Params.To), r.Params.Tz)
 	if err != nil {
 		return nil, err
 	}
@@ -966,7 +967,7 @@ func (s *Server) GetStatsBooks(ctx context.Context, r api.GetStatsBooksRequestOb
 	if err != nil {
 		return nil, err
 	}
-	return api.GetStatsBooks200JSONResponse(out), nil
+	return api.GetStatsBooks200JSONResponse(modelBookStatsToAPI(out)), nil
 }
 
 func deref[T ~string](s *T) string {

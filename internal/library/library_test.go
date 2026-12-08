@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -235,7 +235,7 @@ func TestPropagatePreservesUserCoverOnNonCoverEdit(t *testing.T) {
 	}))
 
 	// Non-cover metadata edit must not clear the user's cover_hash or touch cover_updated_at.
-	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Title: new("Renamed")})
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, model.BookMetadataPatch{Title: new("Renamed")})
 	require.NoError(t, err)
 	after, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
 	require.NoError(t, err)
@@ -257,7 +257,7 @@ func TestPropagatePreservesUserCoverOnNonCoverEdit(t *testing.T) {
 
 	// Subsequent non-cover edit must NOT advance cover_updated_at.
 	time.Sleep(5 * time.Millisecond)
-	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Description: new("New desc")})
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, model.BookMetadataPatch{Description: new("New desc")})
 	require.NoError(t, err)
 	after2, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: b.Hash})
 	require.NoError(t, err)
@@ -272,7 +272,7 @@ func TestApplyReadestEditSeriesIndexAndPartialMetadata(t *testing.T) {
 	})
 	b, _, err := svc.IngestFile(ctx, p, IngestOptions{AddedBy: uid})
 	require.NoError(t, err)
-	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Publisher: new("Chilton")})
+	_, err = svc.UpdateMetadata(ctx, uid, b.Hash, model.BookMetadataPatch{Publisher: new("Chilton")})
 	require.NoError(t, err)
 
 	// Partial metadata edit carrying only seriesIndex must update & lock seriesIndex without erasing description/publisher.
@@ -289,7 +289,7 @@ func TestApplyReadestEditSeriesIndexAndPartialMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got.SeriesIndex)
 	assert.InDelta(t, 2.5, *got.SeriesIndex, 0)
-	assert.Contains(t, got.LockedFields, string(api.MetadataFieldSeriesIndex))
+	assert.Contains(t, got.LockedFields, string(model.MetadataFieldSeriesIndex))
 	require.NotNil(t, got.Description)
 	assert.Equal(t, "Keep me", *got.Description, "omitted description key must not be cleared")
 	require.NotNil(t, got.Publisher)
@@ -307,7 +307,7 @@ func TestConcurrentUpdateMetadataAndReadestEditNoLostUpdates(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, err := svc.UpdateMetadata(ctx, uid, b.Hash, api.BookMetadataPatch{Title: new("TitleFromAPI")})
+		_, err := svc.UpdateMetadata(ctx, uid, b.Hash, model.BookMetadataPatch{Title: new("TitleFromAPI")})
 		assert.NoError(t, err)
 	}()
 	go func() {
@@ -328,9 +328,9 @@ func TestConcurrentUpdateMetadataAndReadestEditNoLostUpdates(t *testing.T) {
 	assert.Equal(t, []string{"tag-from-readest"}, got.Tags)
 	require.NotNil(t, got.Publisher)
 	assert.Equal(t, "PubFromReadest", *got.Publisher)
-	assert.Contains(t, got.LockedFields, string(api.MetadataFieldTitle))
-	assert.Contains(t, got.LockedFields, string(api.MetadataFieldTags))
-	assert.Contains(t, got.LockedFields, string(api.MetadataFieldPublisher))
+	assert.Contains(t, got.LockedFields, string(model.MetadataFieldTitle))
+	assert.Contains(t, got.LockedFields, string(model.MetadataFieldTags))
+	assert.Contains(t, got.LockedFields, string(model.MetadataFieldPublisher))
 }
 
 func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {
@@ -429,7 +429,7 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	require.NotNil(t, got.State.Shelf)
 	assert.Equal(t, "必读", *got.State.Shelf)
 	require.NotNil(t, got.State.ReadingStatus)
-	assert.Equal(t, api.ReadingStatus("abandoned"), *got.State.ReadingStatus)
+	assert.Equal(t, model.ReadingStatus("abandoned"), *got.State.ReadingStatus)
 
 	// Tombstone bob's books row (as Readest delete does, followed by SyncWorkStateTx): b1 must stay searchable in List with empty state.
 	delAt := time.Now().UnixMilli() + 50
@@ -458,7 +458,7 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	assert.NotNil(t, stillDead.DeletedAt)
 
 	// Updating shared metadata while tombstoned, then reviving via SetState refreshes metadata and clears stale status.
-	_, err = svc.UpdateMetadata(ctx, uid, b1.Hash, api.BookMetadataPatch{Title: new("Big Catalog Book v2")})
+	_, err = svc.UpdateMetadata(ctx, uid, b1.Hash, model.BookMetadataPatch{Title: new("Big Catalog Book v2")})
 	require.NoError(t, err)
 	newShelf := "重读"
 	revived, err := svc.SetState(ctx, "u2", b1.Hash, &newShelf, true, nil, false)
@@ -492,7 +492,7 @@ func TestSaveMetadataPreservesOldCoverOnTxFailure(t *testing.T) {
 	// Cancelled context makes Tx fail; old cover must stay intact and no .part file left behind.
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = svc.ApplyMetadata(cctx, b.Hash, &Metadata{Cover: []byte{0xFF, 0xD8, 0xFF, 0xE0}, CoverExt: "jpg"}, []api.MetadataField{api.MetadataFieldCover}, true, "test")
+	_, err = svc.ApplyMetadata(cctx, b.Hash, &Metadata{Cover: []byte{0xFF, 0xD8, 0xFF, 0xE0}, CoverExt: "jpg"}, []model.MetadataField{model.MetadataFieldCover}, true, "test")
 	require.Error(t, err)
 
 	afterBytes, err := os.ReadFile(origFile.Path)
@@ -530,14 +530,14 @@ func TestValidateBookFileAndEnsureUserBook(t *testing.T) {
 	require.NotNil(t, b2.State.Shelf)
 	assert.Equal(t, "Fiction", *b2.State.Shelf)
 	require.NotNil(t, b2.State.ReadingStatus)
-	assert.Equal(t, api.ReadingStatus("reading"), *b2.State.ReadingStatus)
+	assert.Equal(t, model.ReadingStatus("reading"), *b2.State.ReadingStatus)
 
 	b3, err := svc.EnsureUserBook(ctx, uid, b.Hash, "", "", true)
 	require.NoError(t, err)
 	require.NotNil(t, b3.State.Shelf)
 	assert.Equal(t, "Fiction", *b3.State.Shelf, "live row must preserve shelf when empty shelf passed")
 	require.NotNil(t, b3.State.ReadingStatus)
-	assert.Equal(t, api.ReadingStatus("reading"), *b3.State.ReadingStatus, "live row must preserve status")
+	assert.Equal(t, model.ReadingStatus("reading"), *b3.State.ReadingStatus, "live row must preserve status")
 
 	// Future tombstone clock is strictly beaten by EnsureUserBook revival.
 	futureDel := time.Now().Add(time.Hour).UnixMilli()
@@ -610,11 +610,11 @@ func TestDeferScrapeWakeAndTXTValidation(t *testing.T) {
 }
 
 func TestBuildExploreKindsLayoutAndDecode(t *testing.T) {
-	var shelves []api.Shelf
-	var tags []api.Tag
+	var shelves []model.ShelfNode
+	var tags []model.TagCount
 	for i := range 15 {
-		shelves = append(shelves, api.Shelf{Path: fmt.Sprintf("Shelf/%02d", i), TotalCount: 20 - i})
-		tags = append(tags, api.Tag{Name: fmt.Sprintf("Tag%02d", i), Count: 20 - i})
+		shelves = append(shelves, model.ShelfNode{Path: fmt.Sprintf("Shelf/%02d", i), TotalCount: 20 - i})
+		tags = append(tags, model.TagCount{Name: fmt.Sprintf("Tag%02d", i), Count: 20 - i})
 	}
 	kinds := BuildExploreKinds(ExploreFacets{Shelves: shelves, Tags: tags})
 	// Browse (1 section + 6 items) + Shelves (1 section + 12 top) + Tags (1 section + 12 top) = 33 items.
@@ -627,7 +627,7 @@ func TestBuildExploreKindsLayoutAndDecode(t *testing.T) {
 		span := *k.Style.Span
 		assert.GreaterOrEqual(t, span, 1)
 		assert.LessOrEqual(t, span, 6)
-		if k.Type == api.ExploreKindTypeSection {
+		if k.Type == model.ExploreKindTypeSection {
 			assert.Equal(t, 0, rowSum, "section header must start on a fresh row")
 			assert.Equal(t, 6, span)
 			continue

@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 )
 
 // Media types of the two OPDS feed kinds.
@@ -337,7 +337,7 @@ func withCursor(u, cursor string) string {
 	return u + sep + "cursor=" + url.QueryEscape(cursor)
 }
 
-func bookEntry(base string, b *api.Book, coverType string) entry {
+func bookEntry(base string, b *model.Book, coverType string) entry {
 	entryID := escapeURNID("book:" + b.Hash)
 	if b.WorkId != nil && *b.WorkId != "" {
 		entryID = escapeURNID("work:" + *b.WorkId)
@@ -366,7 +366,7 @@ func bookEntry(base string, b *api.Book, coverType string) entry {
 		e.Summary = &text{Type: "text", Value: truncate(*b.Description, 2000)}
 	}
 	if b.Files != nil && len(*b.Files) > 0 {
-		counts := make(map[api.BookFormat]int, len(*b.Files))
+		counts := make(map[model.BookFormat]int, len(*b.Files))
 		for _, f := range *b.Files {
 			counts[f.Format]++
 		}
@@ -405,7 +405,7 @@ func bookEntry(base string, b *api.Book, coverType string) entry {
 	return e
 }
 
-func mediaType(f api.BookFormat) string {
+func mediaType(f model.BookFormat) string {
 	mt := library.Format(f).MIME()
 	if i := strings.IndexByte(mt, ';'); i >= 0 {
 		mt = mt[:i]

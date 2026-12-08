@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -25,8 +24,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "fantlab",
 	Name:             "FantLab (Лаборатория Фантастики)",
 	Description:      "Russian speculative fiction and fantasy bibliographic database (api.fantlab.ru)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"ru"},
 	DefaultPriority:  330,
 	DefaultEnabled:   false,
@@ -81,7 +80,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -139,7 +138,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 			SourceURL:  fmt.Sprintf("%s/work%s", p.WebBase, pid),
 		}
 		c.Title = title
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 		c.Authors = splitCSV(firstNonEmpty(m.AllAutorRusName, m.AllAutorName), ",")
 		if m.Year > 0 {
 			c.Published = strconv.Itoa(m.Year)
@@ -216,7 +215,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		CoverURL:   p.resolveURL(res.Image),
 	}
 	c.Title = title
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Language = strings.TrimSpace(res.LangCode)
 	c.Description = cleanBBCode(res.WorkDescription)
 	if res.WorkYear > 0 {
@@ -245,7 +244,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 			}
 			if c.ISBN == "" && ed.ISBN != "" {
 				for _, part := range strings.Split(ed.ISBN, ",") {
-					if n, ok := library.NormalizeISBN(part); ok {
+					if n, ok := model.NormalizeISBN(part); ok {
 						c.ISBN = n
 						break
 					}

@@ -23,9 +23,9 @@ import (
 	"time"
 	"unicode"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -137,8 +137,8 @@ func (e *providerEntry) effectiveEnabled() (bool, string) {
 	return e.desc.DefaultEnabled, ""
 }
 
-func (e *providerEntry) supportsWorkType(wt api.WorkType) bool {
-	if wt == "" || wt == api.WorkTypeUnknown {
+func (e *providerEntry) supportsWorkType(wt model.WorkType) bool {
+	if wt == "" || wt == model.WorkTypeUnknown {
 		return true
 	}
 	if len(e.desc.WorkTypes) > 0 {
@@ -152,12 +152,12 @@ func (e *providerEntry) supportsWorkType(wt api.WorkType) bool {
 
 func (e *providerEntry) isWebnovelOnly() bool {
 	if len(e.desc.WorkTypes) > 0 {
-		return len(e.desc.WorkTypes) == 1 && e.desc.WorkTypes[0] == api.WorkTypeWebnovel
+		return len(e.desc.WorkTypes) == 1 && e.desc.WorkTypes[0] == model.WorkTypeWebnovel
 	}
 	if e.provider != nil {
-		return e.provider.WorkType() == api.WorkTypeWebnovel
+		return e.provider.WorkType() == model.WorkTypeWebnovel
 	}
-	return e.desc.WorkType == api.WorkTypeWebnovel
+	return e.desc.WorkType == model.WorkTypeWebnovel
 }
 
 func (e *providerEntry) buildRuntimeConfig(enabled *bool, rateLimit *float64, settings map[string]string) RuntimeConfig {
@@ -287,7 +287,7 @@ func New(st *store.Store, lib *library.Service, interval time.Duration, log *slo
 				ID:               p.ID(),
 				Name:             p.Name(),
 				WorkType:         p.WorkType(),
-				WorkTypes:        []api.WorkType{p.WorkType()},
+				WorkTypes:        []model.WorkType{p.WorkType()},
 				DefaultPriority:  (i + 1) * 10,
 				DefaultEnabled:   ok,
 				DefaultRateLimit: 1,
@@ -453,10 +453,10 @@ func (s *Service) clearError(ctx context.Context, id string) {
 }
 
 // Providers lists every source sorted by effective priority ASC, ID ASC with full descriptor and runtime state.
-func (s *Service) Providers(ctx context.Context) []api.MetadataProvider {
+func (s *Service) Providers(ctx context.Context) []model.MetadataProviderInfo {
 	states := s.loadStatesMap(ctx)
 	entries := s.snapshotEntries()
-	out := make([]api.MetadataProvider, 0, len(entries))
+	out := make([]model.MetadataProviderInfo, 0, len(entries))
 	for _, e := range entries {
 		row, hasRow := states[e.desc.ID]
 		out = append(out, e.toAPI(row, hasRow))
@@ -479,7 +479,7 @@ func (s *Service) loadStatesMap(ctx context.Context) map[string]db.ProviderState
 	return states
 }
 
-func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataProvider {
+func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) model.MetadataProviderInfo {
 	ok, reason := e.effectiveEnabled()
 	prio := e.effectivePriority()
 	defPrio := e.desc.DefaultPriority
@@ -488,11 +488,11 @@ func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataPro
 	configured := e.isConfigured()
 	rl := e.effectiveRateLimit()
 	defRL := e.desc.DefaultRateLimit
-	risk := api.MetadataProviderRiskLevel(e.desc.RiskLevel)
+	risk := model.MetadataProviderRiskLevel(e.desc.RiskLevel)
 
 	wtCopy := slices.Clone(e.desc.WorkTypes)
 	if wtCopy == nil {
-		wtCopy = []api.WorkType{}
+		wtCopy = []model.WorkType{}
 	}
 	langCopy := slices.Clone(e.desc.Languages)
 	if langCopy == nil {
@@ -502,16 +502,16 @@ func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataPro
 	if authCopy == nil {
 		authCopy = []string{}
 	}
-	caps := api.ProviderCapabilities{
+	caps := model.ProviderCapabilities{
 		Isbn:        e.desc.Capabilities.ISBN,
 		TitleAuthor: e.desc.Capabilities.TitleAuthor,
 		Cover:       e.desc.Capabilities.Cover,
 		Series:      e.desc.Capabilities.Series,
 		Webnovel:    e.desc.Capabilities.Webnovel,
 	}
-	schema := make([]api.ProviderSettingField, 0, len(e.desc.SettingsSchema))
+	schema := make([]model.ProviderSettingField, 0, len(e.desc.SettingsSchema))
 	for _, f := range e.desc.SettingsSchema {
-		sf := api.ProviderSettingField{
+		sf := model.ProviderSettingField{
 			Key:    f.Key,
 			Label:  f.Label,
 			Type:   f.Type,
@@ -533,7 +533,7 @@ func (e *providerEntry) toAPI(row db.ProviderState, hasRow bool) api.MetadataPro
 		settingsOut = map[string]string{}
 	}
 
-	mp := api.MetadataProvider{
+	mp := model.MetadataProviderInfo{
 		Id:               e.desc.ID,
 		Name:             e.desc.Name,
 		WorkType:         e.desc.WorkType,
@@ -586,13 +586,13 @@ func isJSONNull(raw json.RawMessage) bool {
 
 // UpdateProvider validates and persists runtime configuration overrides for provider id,
 // rebuilding its active instance without storing secrets in SQLite.
-func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateMetadataProviderRequest) (api.MetadataProvider, error) {
+func (s *Service) UpdateProvider(ctx context.Context, id string, req model.UpdateMetadataProviderRequest) (model.MetadataProviderInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	entry, ok := s.findEntryLocked(id)
 	if !ok {
-		return api.MetadataProvider{}, apperr.NotFound("unknown provider " + id)
+		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
 	}
 
 	nextEnabled := entry.enabledOverride
@@ -602,7 +602,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 		} else {
 			var b bool
 			if err := json.Unmarshal(req.Enabled, &b); err != nil {
-				return api.MetadataProvider{}, apperr.BadRequest("enabled must be a boolean or null")
+				return model.MetadataProviderInfo{}, apperr.BadRequest("enabled must be a boolean or null")
 			}
 			nextEnabled = &b
 		}
@@ -615,7 +615,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 		} else {
 			var p int
 			if err := json.Unmarshal(req.Priority, &p); err != nil || p < 1 || p > 10000 {
-				return api.MetadataProvider{}, apperr.BadRequest("priority must be an integer between 1 and 10000")
+				return model.MetadataProviderInfo{}, apperr.BadRequest("priority must be an integer between 1 and 10000")
 			}
 			nextPriority = &p
 		}
@@ -628,7 +628,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 		} else {
 			var rl float64
 			if err := json.Unmarshal(req.RateLimit, &rl); err != nil || math.IsNaN(rl) || math.IsInf(rl, 0) || rl <= 0 || rl > 50 {
-				return api.MetadataProvider{}, apperr.BadRequest("rateLimit must be > 0 and <= 50")
+				return model.MetadataProviderInfo{}, apperr.BadRequest("rateLimit must be > 0 and <= 50")
 			}
 			nextRate = &rl
 		}
@@ -641,7 +641,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 		} else {
 			var patch map[string]*string
 			if err := json.Unmarshal(req.Settings, &patch); err != nil || patch == nil {
-				return api.MetadataProvider{}, apperr.BadRequest("settings must be an object of string or null values")
+				return model.MetadataProviderInfo{}, apperr.BadRequest("settings must be an object of string or null values")
 			}
 			schemaByKey := map[string]SettingField{}
 			for _, f := range entry.desc.SettingsSchema {
@@ -660,29 +660,29 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 						envHint = strings.Join(entry.desc.AuthEnvVars, ", ")
 					}
 					if envHint != "" {
-						return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite; set %s in the environment", k, envHint))
+						return model.MetadataProviderInfo{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite; set %s in the environment", k, envHint))
 					}
-					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite", k))
+					return model.MetadataProviderInfo{}, apperr.BadRequest(fmt.Sprintf("setting %q is a secret and cannot be stored in SQLite", k))
 				}
 				if !inSchema {
-					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("unknown setting %q for provider %s", k, id))
+					return model.MetadataProviderInfo{}, apperr.BadRequest(fmt.Sprintf("unknown setting %q for provider %s", k, id))
 				}
 				if val == nil || *val == "" {
 					delete(nextSettings, k)
 					continue
 				}
 				if len(*val) > 512 {
-					return api.MetadataProvider{}, apperr.BadRequest(fmt.Sprintf("setting %q exceeds maximum length of 512", k))
+					return model.MetadataProviderInfo{}, apperr.BadRequest(fmt.Sprintf("setting %q exceeds maximum length of 512", k))
 				}
 				if strings.EqualFold(k, "country") && !ValidCountryCode(*val) {
-					return api.MetadataProvider{}, apperr.BadRequest("country must be a two-letter lowercase ISO country code")
+					return model.MetadataProviderInfo{}, apperr.BadRequest("country must be a two-letter lowercase ISO country code")
 				}
 				if strings.EqualFold(k, "language") && !ValidWikiLanguage(*val) {
-					return api.MetadataProvider{}, apperr.BadRequest("language must be a valid lowercase language tag")
+					return model.MetadataProviderInfo{}, apperr.BadRequest("language must be a valid lowercase language tag")
 				}
 				if strings.EqualFold(k, "baseUrl") {
 					if err := validateBaseURL(*val); err != nil {
-						return api.MetadataProvider{}, apperr.BadRequest(err.Error())
+						return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
 					}
 				}
 				nextSettings[k] = *val
@@ -694,7 +694,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 	}
 
 	if nextEnabled != nil && *nextEnabled && entry.desc.RequiresAuth && !entry.isConfigured() {
-		return api.MetadataProvider{}, apperr.Conflict(fmt.Sprintf("%s requires credentials (%s) before it can be enabled", id, strings.Join(entry.desc.AuthEnvVars, ", ")))
+		return model.MetadataProviderInfo{}, apperr.Conflict(fmt.Sprintf("%s requires credentials (%s) before it can be enabled", id, strings.Join(entry.desc.AuthEnvVars, ", ")))
 	}
 
 	var nextProv Provider
@@ -702,7 +702,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 		var err error
 		nextProv, err = entry.factory(entry.buildRuntimeConfig(nextEnabled, nextRate, nextSettings))
 		if err != nil {
-			return api.MetadataProvider{}, apperr.BadRequest(err.Error())
+			return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
 		}
 	}
 
@@ -710,7 +710,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 	if len(nextSettings) > 0 {
 		b, err := json.Marshal(nextSettings)
 		if err != nil {
-			return api.MetadataProvider{}, err
+			return model.MetadataProviderInfo{}, err
 		}
 		settingsJSON = string(b)
 	}
@@ -738,7 +738,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 			SettingsJson: settingsJSON,
 			UpdatedAt:    time.Now().UnixMilli(),
 		}); err != nil {
-			return api.MetadataProvider{}, err
+			return model.MetadataProviderInfo{}, err
 		}
 	}
 
@@ -749,7 +749,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 	if nextProv != nil {
 		entry.provider = nextProv
 	} else if err := entry.rebuild(); err != nil {
-		return api.MetadataProvider{}, err
+		return model.MetadataProviderInfo{}, err
 	}
 	s.sortEntriesLocked()
 
@@ -764,7 +764,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req api.UpdateM
 }
 
 // ReorderProviders sets sequential priorities (10, 20, ...) for the given provider IDs.
-func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]api.MetadataProvider, error) {
+func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]model.MetadataProviderInfo, error) {
 	if len(ids) == 0 {
 		return nil, apperr.BadRequest("providerIds must not be empty")
 	}
@@ -808,7 +808,7 @@ func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]api.Met
 	s.sortEntriesLocked()
 
 	states := s.loadStatesMap(ctx)
-	out := make([]api.MetadataProvider, 0, len(s.entries))
+	out := make([]model.MetadataProviderInfo, 0, len(s.entries))
 	for _, e := range s.entries {
 		row, hasRow := states[e.desc.ID]
 		out = append(out, e.toAPI(row, hasRow))
@@ -817,20 +817,20 @@ func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]api.Met
 }
 
 // ClearPause clears any persisted and in-memory pause/cooldown state for provider id.
-func (s *Service) ClearPause(ctx context.Context, id string) (api.MetadataProvider, error) {
+func (s *Service) ClearPause(ctx context.Context, id string) (model.MetadataProviderInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	entry, ok := s.findEntryLocked(id)
 	if !ok {
-		return api.MetadataProvider{}, apperr.NotFound("unknown provider " + id)
+		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
 	}
 	if s.st != nil {
 		if err := s.st.WQ.ClearProviderPause(ctx, db.ClearProviderPauseParams{
 			UpdatedAt: time.Now().UnixMilli(),
 			Provider:  id,
 		}); err != nil {
-			return api.MetadataProvider{}, err
+			return model.MetadataProviderInfo{}, err
 		}
 	}
 	if pr, ok := entry.provider.(PauseResetter); ok {
@@ -849,17 +849,17 @@ func (s *Service) ClearPause(ctx context.Context, id string) (api.MetadataProvid
 }
 
 // TestProvider runs a non-mutating diagnostic probe against provider id (without writing library or state).
-func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetadataProviderRequest) (api.TestMetadataProviderResponse, error) {
+func (s *Service) TestProvider(ctx context.Context, id string, req model.TestMetadataProviderRequest) (model.TestMetadataProviderResponse, error) {
 	entry, ok := s.snapshotEntry(id)
 	if !ok {
-		return api.TestMetadataProviderResponse{}, apperr.NotFound("unknown provider " + id)
+		return model.TestMetadataProviderResponse{}, apperr.NotFound("unknown provider " + id)
 	}
 
 	var q Query
 	if req.Isbn != nil && *req.Isbn != "" {
-		isbn, valid := library.NormalizeISBN(*req.Isbn)
+		isbn, valid := model.NormalizeISBN(*req.Isbn)
 		if !valid {
-			return api.TestMetadataProviderResponse{}, apperr.BadRequest("invalid ISBN")
+			return model.TestMetadataProviderResponse{}, apperr.BadRequest("invalid ISBN")
 		}
 		q.ISBN = isbn
 	}
@@ -886,11 +886,11 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	secrets := entry.secrets()
 	if entry.desc.RequiresAuth && !entry.isConfigured() {
 		hint := "Set " + strings.Join(entry.desc.AuthEnvVars, ", ") + " in the server environment."
-		return api.TestMetadataProviderResponse{
+		return model.TestMetadataProviderResponse{
 			ProviderId: id,
 			Ok:         false,
-			Diagnosis: api.ProviderDiagnosis{
-				Category: api.ProviderDiagnosisCategoryMissingCredentials,
+			Diagnosis: model.ProviderDiagnosis{
+				Category: model.ProviderDiagnosisMissingCredentials,
 				Message:  missingCredentialsReason(entry.desc),
 				Hint:     &hint,
 			},
@@ -898,11 +898,11 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	}
 	if enabled, reason := entry.effectiveEnabled(); !enabled {
 		hint := "Enable the provider via PATCH /api/v1/metadata/providers/" + id
-		return api.TestMetadataProviderResponse{
+		return model.TestMetadataProviderResponse{
 			ProviderId: id,
 			Ok:         false,
-			Diagnosis: api.ProviderDiagnosis{
-				Category: api.ProviderDiagnosisCategoryDisabled,
+			Diagnosis: model.ProviderDiagnosis{
+				Category: model.ProviderDiagnosisDisabled,
 				Message:  cmp.Or(reason, "provider is disabled"),
 				Hint:     &hint,
 			},
@@ -913,7 +913,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	if entry.factory != nil {
 		isolated, err := entry.factory(entry.buildRuntimeConfig(entry.enabledOverride, entry.rateLimitOverride, entry.settings))
 		if err != nil {
-			return api.TestMetadataProviderResponse{}, apperr.BadRequest(err.Error())
+			return model.TestMetadataProviderResponse{}, apperr.BadRequest(err.Error())
 		}
 		probeProv = isolated
 	}
@@ -924,7 +924,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	start := time.Now()
 	cands, err := s.callProviderSearchSafely(testCtx, probeProv, id, q, secrets...)
 	if err != nil {
-		return api.TestMetadataProviderResponse{
+		return model.TestMetadataProviderResponse{
 			ProviderId: id,
 			Ok:         false,
 			DurationMs: time.Since(start).Milliseconds(),
@@ -932,13 +932,13 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 		}, nil
 	}
 	if len(cands) == 0 {
-		return api.TestMetadataProviderResponse{
+		return model.TestMetadataProviderResponse{
 			ProviderId:     id,
 			Ok:             false,
 			DurationMs:     time.Since(start).Milliseconds(),
 			CandidateCount: 0,
-			Diagnosis: api.ProviderDiagnosis{
-				Category: api.ProviderDiagnosisCategoryNoResults,
+			Diagnosis: model.ProviderDiagnosis{
+				Category: model.ProviderDiagnosisNoResults,
 				Message:  "provider returned 0 candidates for the probe query",
 			},
 		}, nil
@@ -952,7 +952,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 			diag := classifyDiagnosis(gerr, secrets...)
 			hint := "Search returned candidates, but Get(" + top.ProviderID + ") failed"
 			diag.Hint = &hint
-			return api.TestMetadataProviderResponse{
+			return model.TestMetadataProviderResponse{
 				ProviderId:     id,
 				Ok:             false,
 				DurationMs:     time.Since(start).Milliseconds(),
@@ -975,20 +975,20 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 	}
 	apiTop := toAPI(&top)
 
-	var coverProbe *api.CoverProbeResult
+	var coverProbe *model.CoverProbeResult
 	if req.ProbeCover != nil && *req.ProbeCover && top.CoverURL != "" {
 		coverProbe = s.probeCover(testCtx, probeProv, top.CoverURL, secrets...)
 	}
 
-	return api.TestMetadataProviderResponse{
+	return model.TestMetadataProviderResponse{
 		ProviderId:     id,
 		Ok:             true,
 		DurationMs:     time.Since(start).Milliseconds(),
 		CandidateCount: len(cands),
 		TopCandidate:   &apiTop,
 		CoverProbe:     coverProbe,
-		Diagnosis: api.ProviderDiagnosis{
-			Category: api.ProviderDiagnosisCategoryOk,
+		Diagnosis: model.ProviderDiagnosis{
+			Category: model.ProviderDiagnosisOk,
 			Message:  fmt.Sprintf("returned %d candidate(s)", len(cands)),
 		},
 	}, nil
@@ -1016,11 +1016,11 @@ func (s *Service) callProviderGetSafely(ctx context.Context, p Provider, id, pro
 	return p.Get(ctx, providerID)
 }
 
-func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
+func classifyDiagnosis(err error, secrets ...string) model.ProviderDiagnosis {
 	msg := RedactString(err.Error(), secrets...)
 	var ae *AuthError
 	if errors.As(err, &ae) {
-		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryAuthFailed, Message: msg}
+		diag := model.ProviderDiagnosis{Category: model.ProviderDiagnosisAuthFailed, Message: msg}
 		if ae.StatusCode > 0 {
 			diag.HttpStatus = new(ae.StatusCode)
 		}
@@ -1029,7 +1029,7 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	}
 	var abe *AntiBotError
 	if errors.As(err, &abe) {
-		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryAntibotChallenge, Message: msg}
+		diag := model.ProviderDiagnosis{Category: model.ProviderDiagnosisAntibotChallenge, Message: msg}
 		if abe.StatusCode > 0 {
 			diag.HttpStatus = new(abe.StatusCode)
 		}
@@ -1039,9 +1039,9 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	var pe *PauseError
 	if errors.As(err, &pe) {
 		if strings.HasPrefix(pe.Reason, "unreachable") {
-			return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNetworkError, Message: msg}
+			return model.ProviderDiagnosis{Category: model.ProviderDiagnosisNetworkError, Message: msg}
 		}
-		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryRateLimited, Message: msg}
+		diag := model.ProviderDiagnosis{Category: model.ProviderDiagnosisRateLimited, Message: msg}
 		if pe.StatusCode > 0 {
 			diag.HttpStatus = new(pe.StatusCode)
 		}
@@ -1049,25 +1049,25 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	}
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
-		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryUpstreamHttpError, Message: msg}
+		diag := model.ProviderDiagnosis{Category: model.ProviderDiagnosisUpstreamHTTPError, Message: msg}
 		if ue.StatusCode > 0 {
 			diag.HttpStatus = new(ue.StatusCode)
 		}
 		return diag
 	}
 	if errors.Is(err, ErrNotFound) {
-		return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNoResults, Message: msg}
+		return model.ProviderDiagnosis{Category: model.ProviderDiagnosisNoResults, Message: msg}
 	}
 	var synJSON *json.SyntaxError
 	var synXML *xml.SyntaxError
 	if errors.As(err, &synJSON) || errors.As(err, &synXML) || strings.Contains(strings.ToLower(msg), "decode") {
-		return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryDecodeError, Message: msg}
+		return model.ProviderDiagnosis{Category: model.ProviderDiagnosisDecodeError, Message: msg}
 	}
-	return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNetworkError, Message: msg}
+	return model.ProviderDiagnosis{Category: model.ProviderDiagnosisNetworkError, Message: msg}
 }
 
-func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, secrets ...string) *api.CoverProbeResult {
-	res := &api.CoverProbeResult{Url: rawURL, Ok: false}
+func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, secrets ...string) *model.CoverProbeResult {
+	res := &model.CoverProbeResult{Url: rawURL, Ok: false}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || !validCoverURL(parsed) {
 		res.Error = new("invalid cover URL")
@@ -1112,10 +1112,10 @@ func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, sec
 }
 
 // Search queries every usable source (or one) concurrently in priority rank order and returns scored candidates.
-func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery) (api.CandidateList, error) {
+func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuery) (model.CandidateList, error) {
 	cur, _, err := s.lib.Metadata(ctx, hash)
 	if err != nil {
-		return api.CandidateList{}, err
+		return model.CandidateList{}, err
 	}
 	q := Query{Title: cur.Title, ISBN: cur.ISBN}
 	if len(cur.Authors) > 0 {
@@ -1131,9 +1131,9 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		if *mq.Isbn == "" {
 			q.ISBN = ""
 		} else {
-			isbn, ok := library.NormalizeISBN(*mq.Isbn)
+			isbn, ok := model.NormalizeISBN(*mq.Isbn)
 			if !ok {
-				return api.CandidateList{}, apperr.BadRequest("invalid ISBN")
+				return model.CandidateList{}, apperr.BadRequest("invalid ISBN")
 			}
 			q.ISBN = isbn
 		}
@@ -1156,7 +1156,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		query Query
 	}
 	var tasks []activeTask
-	res := api.CandidateList{Candidates: []api.MetadataCandidate{}, Errors: []api.ProviderError{}}
+	res := model.CandidateList{Candidates: []model.MetadataCandidate{}, Errors: []model.ProviderError{}}
 
 	for _, e := range entries {
 		if filterProvider != "" && e.desc.ID != filterProvider {
@@ -1165,18 +1165,18 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 		if ok, _ := e.effectiveEnabled(); !ok {
 			continue
 		}
-		if filterProvider == "" && targetWorkType != "" && targetWorkType != api.WorkTypeUnknown {
-			if targetWorkType == api.WorkTypeWebnovel && !e.supportsWorkType(api.WorkTypeWebnovel) {
+		if filterProvider == "" && targetWorkType != "" && targetWorkType != model.WorkTypeUnknown {
+			if targetWorkType == model.WorkTypeWebnovel && !e.supportsWorkType(model.WorkTypeWebnovel) {
 				continue
 			}
-			if targetWorkType != api.WorkTypeWebnovel && e.isWebnovelOnly() {
+			if targetWorkType != model.WorkTypeWebnovel && e.isWebnovelOnly() {
 				continue
 			}
 		}
 		if row, ok := states[e.desc.ID]; ok && row.PausedUntil > 0 {
 			until := time.UnixMilli(row.PausedUntil)
 			if time.Now().Before(until) {
-				res.Errors = append(res.Errors, api.ProviderError{
+				res.Errors = append(res.Errors, model.ProviderError{
 					Provider: e.desc.ID,
 					Message:  "paused until the quota window rolls over or the source answers again",
 					RetryAt:  &until,
@@ -1185,7 +1185,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 			}
 		}
 		pq := q
-		if e.isWebnovelOnly() || (targetWorkType == api.WorkTypeWebnovel && e.supportsWorkType(api.WorkTypeWebnovel)) {
+		if e.isWebnovelOnly() || (targetWorkType == model.WorkTypeWebnovel && e.supportsWorkType(model.WorkTypeWebnovel)) {
 			pq.ISBN = "" // web-novel queries have no ISBNs
 		}
 		if pq.ISBN == "" && pq.Title == "" {
@@ -1278,7 +1278,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq api.MetadataQuery)
 				panicErr := fmt.Errorf("%s: panic: %v", task.entry.desc.ID, r)
 				s.recordError(ctx, task.entry.desc.ID, panicErr, secrets...)
 				mu.Lock()
-				errList = append(errList, api.ProviderError{
+				errList = append(errList, model.ProviderError{
 					Provider: task.entry.desc.ID,
 					Message:  normalizeErrorSummary(RedactString(panicErr.Error(), secrets...), maxLastErrorLen),
 				})
@@ -1350,7 +1350,7 @@ dispatchLoop:
 		}
 		mu.Lock()
 		for _, t := range tasks[dispatchedCount:] {
-			errList = append(errList, api.ProviderError{
+			errList = append(errList, model.ProviderError{
 				Provider: t.entry.desc.ID,
 				Message:  "not_scheduled: search budget exhausted before provider could be dispatched",
 			})
@@ -1379,7 +1379,7 @@ dispatchLoop:
 	mu.Lock()
 	for i := 0; i < dispatchedCount; i++ {
 		if !finished[i] {
-			errList = append(errList, api.ProviderError{
+			errList = append(errList, model.ProviderError{
 				Provider: tasks[i].entry.desc.ID,
 				Message:  fmt.Sprintf("timeout: provider exceeded %s search budget", totalTimeout),
 			})
@@ -1432,9 +1432,9 @@ func normalizedTitleAuthorKey(title string, authors []string) string {
 	return nt + "::" + strings.Join(normAuthors, ",")
 }
 
-func providerError(ctx context.Context, s *Service, id string, err error, secrets ...string) api.ProviderError {
+func providerError(ctx context.Context, s *Service, id string, err error, secrets ...string) model.ProviderError {
 	err = RedactError(err, secrets...)
-	pe := api.ProviderError{
+	pe := model.ProviderError{
 		Provider: id,
 		Message:  normalizeErrorSummary(err.Error(), maxLastErrorLen),
 	}
@@ -1455,24 +1455,24 @@ func providerError(ctx context.Context, s *Service, id string, err error, secret
 }
 
 // Apply fetches a candidate, downloads its cover and writes the chosen fields, locked.
-func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyMetadataRequest) (api.Book, error) {
+func (s *Service) Apply(ctx context.Context, userID, hash string, req model.ApplyMetadataRequest) (model.Book, error) {
 	entry, ok := s.snapshotEntry(req.Provider)
 	if !ok {
-		return api.Book{}, apperr.BadRequest("unknown provider " + req.Provider)
+		return model.Book{}, apperr.BadRequest("unknown provider " + req.Provider)
 	}
 	if ok, reason := entry.effectiveEnabled(); !ok {
-		return api.Book{}, apperr.BadRequest(entry.desc.ID + " is disabled: " + reason)
+		return model.Book{}, apperr.BadRequest(entry.desc.ID + " is disabled: " + reason)
 	}
 	if _, _, err := s.lib.Metadata(ctx, hash); err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	if until := s.pausedUntil(ctx, entry.desc.ID); time.Now().Before(until) {
-		return api.Book{}, rateLimitedError(&PauseError{Provider: entry.desc.ID, RetryAt: until})
+		return model.Book{}, rateLimitedError(&PauseError{Provider: entry.desc.ID, RetryAt: until})
 	}
 	c, err := entry.provider.Get(ctx, req.ProviderId)
 	secrets := entry.secrets()
 	if errors.Is(err, ErrNotFound) {
-		return api.Book{}, apperr.NotFound("the source has no record " + req.ProviderId)
+		return model.Book{}, apperr.NotFound("the source has no record " + req.ProviderId)
 	}
 	if err != nil {
 		err = RedactError(err, secrets...)
@@ -1482,21 +1482,21 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 			clamped.RetryAt = clampRetryAt(time.Now(), qe.RetryAt)
 			if !clamped.RetryAt.IsZero() {
 				s.pause(ctx, &clamped, secrets...)
-				return api.Book{}, rateLimitedError(&clamped)
+				return model.Book{}, rateLimitedError(&clamped)
 			}
 			s.recordError(ctx, entry.desc.ID, err, secrets...)
-			return api.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
+			return model.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
 		}
 		s.recordError(ctx, entry.desc.ID, err, secrets...)
-		return api.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
+		return model.Book{}, apperr.Upstream(entry.desc.Name+" failed", err)
 	}
 	s.clearError(ctx, entry.desc.ID)
 
-	var fields []api.MetadataField
+	var fields []model.MetadataField
 	if req.Fields != nil {
 		fields = *req.Fields
 	}
-	wantCover := len(fields) == 0 || slices.Contains(fields, api.MetadataFieldCover)
+	wantCover := len(fields) == 0 || slices.Contains(fields, model.MetadataFieldCover)
 	if wantCover && c.CoverURL != "" {
 		c.Cover, c.CoverExt = s.fetchCover(ctx, entry.provider, c.CoverURL)
 	}
@@ -1504,7 +1504,7 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req api.ApplyM
 		c.WorkType = entry.provider.WorkType()
 	}
 	if _, err := s.lib.ApplyMetadata(ctx, hash, &c.Metadata, fields, true, entry.desc.ID+":"+c.ProviderID); err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return s.lib.Get(ctx, userID, hash)
 }
@@ -1558,58 +1558,58 @@ func (s *Service) fetchCover(ctx context.Context, p Provider, u string) ([]byte,
 }
 
 // Enqueue schedules automatic gap filling now while guarding against resetting attempts in tight failure loops.
-func (s *Service) Enqueue(ctx context.Context, hash string) (api.ScrapeJob, error) {
+func (s *Service) Enqueue(ctx context.Context, hash string) (model.ScrapeJob, error) {
 	if !s.lib.AutoScrape() {
-		return api.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
+		return model.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
 	}
 	workID, err := s.lib.WorkIDForHash(ctx, hash)
 	if err != nil {
-		return api.ScrapeJob{}, err
+		return model.ScrapeJob{}, err
 	}
 	now := time.Now()
 	if s.st != nil {
 		existing, getErr := s.st.Q.GetScrapeJob(ctx, workID)
 		if getErr == nil {
 			updatedAt := time.UnixMilli(existing.UpdatedAt)
-			if (existing.Status == string(api.Failed) || existing.Attempts >= maxAttempts) && now.Sub(updatedAt) < enqueueFailedCooldown {
-				return api.ScrapeJob{}, apperr.Conflict("metadata scrape job recently failed repeatedly; retry later")
+			if (existing.Status == string(model.ScrapeJobFailed) || existing.Attempts >= maxAttempts) && now.Sub(updatedAt) < enqueueFailedCooldown {
+				return model.ScrapeJob{}, apperr.Conflict("metadata scrape job recently failed repeatedly; retry later")
 			}
 			if existing.Attempts > 0 {
 				if now.Sub(updatedAt) < enqueueRetryCooldown {
 					nextRun := time.UnixMilli(existing.NextRunAt)
-					return api.ScrapeJob{
+					return model.ScrapeJob{
 						Hash:      hash,
 						WorkId:    &workID,
-						Status:    api.ScrapeJobStatus(existing.Status),
+						Status:    model.ScrapeJobStatus(existing.Status),
 						NextRunAt: &nextRun,
 					}, nil
 				}
 				nextAttempts := existing.Attempts
-				if existing.Status == string(api.Failed) || nextAttempts >= maxAttempts {
+				if existing.Status == string(model.ScrapeJobFailed) || nextAttempts >= maxAttempts {
 					nextAttempts = maxAttempts - 1
 				}
 				if err := s.st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
 					WorkID:    workID,
-					Status:    string(api.Pending),
+					Status:    string(model.ScrapeJobPending),
 					Attempts:  nextAttempts,
 					NextRunAt: now.UnixMilli(),
 					LastError: existing.LastError,
 					UpdatedAt: now.UnixMilli(),
 				}); err != nil {
-					return api.ScrapeJob{}, err
+					return model.ScrapeJob{}, err
 				}
 				s.Wake()
-				return api.ScrapeJob{Hash: hash, WorkId: &workID, Status: api.Pending, NextRunAt: &now}, nil
+				return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}, nil
 			}
 		} else if !store.IsNotFound(getErr) {
-			return api.ScrapeJob{}, getErr
+			return model.ScrapeJob{}, getErr
 		}
 	}
 	if err := s.st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: workID, NextRunAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}); err != nil {
-		return api.ScrapeJob{}, err
+		return model.ScrapeJob{}, err
 	}
 	s.Wake()
-	return api.ScrapeJob{Hash: hash, WorkId: &workID, Status: api.Pending, NextRunAt: &now}, nil
+	return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}, nil
 }
 
 func rateLimitedError(qe *PauseError) *apperr.Error {
@@ -1669,15 +1669,15 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 		if retryAt.IsZero() {
 			retryAt = now.Add(time.Minute)
 		}
-		upd.Status, upd.NextRunAt = string(api.Pending), retryAt.UnixMilli()
+		upd.Status, upd.NextRunAt = string(model.ScrapeJobPending), retryAt.UnixMilli()
 		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
 	case err != nil:
 		upd.Attempts++
 		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
 		if upd.Attempts >= maxAttempts {
-			upd.Status = string(api.Failed)
+			upd.Status = string(model.ScrapeJobFailed)
 		} else {
-			upd.Status = string(api.Pending)
+			upd.Status = string(model.ScrapeJobPending)
 			upd.NextRunAt = now.Add(time.Duration(math.Pow(2, float64(upd.Attempts))) * 5 * time.Minute).UnixMilli()
 		}
 	}
@@ -1689,7 +1689,7 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	}
 }
 
-func hasCoreGaps(cur library.Metadata, hasCover bool) bool {
+func hasCoreGaps(cur model.Metadata, hasCover bool) bool {
 	return cur.Description == "" || cur.Publisher == "" || cur.Language == "" || len(cur.Authors) == 0 || !hasCover
 }
 
@@ -1702,7 +1702,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 
 	cur, hasCover, err := s.lib.WorkMetadata(fillCtx, workID)
 	if ae, ok := apperr.As(err); ok && ae.Status == http.StatusNotFound {
-		return string(api.Done), nil // deleted meanwhile
+		return string(model.ScrapeJobDone), nil // deleted meanwhile
 	}
 	if err != nil {
 		return "", err
@@ -1733,16 +1733,16 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 		var q Query
 		var webnovel bool
 		canPublished := !e.isWebnovelOnly()
-		canWebnovel := e.supportsWorkType(api.WorkTypeWebnovel)
+		canWebnovel := e.supportsWorkType(model.WorkTypeWebnovel)
 
 		switch {
-		case canPublished && cur.ISBN != "" && cur.WorkType != api.WorkTypeWebnovel:
-			if cur.WorkType != "" && cur.WorkType != api.WorkTypeUnknown && !e.supportsWorkType(cur.WorkType) && !e.supportsWorkType(api.WorkTypePublished) {
+		case canPublished && cur.ISBN != "" && cur.WorkType != model.WorkTypeWebnovel:
+			if cur.WorkType != "" && cur.WorkType != model.WorkTypeUnknown && !e.supportsWorkType(cur.WorkType) && !e.supportsWorkType(model.WorkTypePublished) {
 				continue
 			}
 			q = Query{ISBN: cur.ISBN}
 			webnovel = false
-		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == api.WorkTypeUnknown || cur.WorkType == api.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
+		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == model.WorkTypeUnknown || cur.WorkType == model.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
 			q = Query{Title: cur.Title, Author: cur.Authors[0]}
 			webnovel = true
 		default:
@@ -1789,7 +1789,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 				cur, hasCover = updated, cov
 			}
 			if !hasCoreGaps(cur, hasCover) {
-				return string(api.Done), nil
+				return string(model.ScrapeJobDone), nil
 			}
 		default:
 			attemptedHealthy++
@@ -1798,7 +1798,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	}
 
 	if matched {
-		return string(api.Done), nil
+		return string(model.ScrapeJobDone), nil
 	}
 	if paused != nil && attemptedHealthy == 0 {
 		return "", paused
@@ -1809,7 +1809,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	if fillCtx.Err() != nil {
 		return "", fillCtx.Err()
 	}
-	return string(api.NoMatch), nil
+	return string(model.ScrapeJobNoMatch), nil
 }
 
 func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
@@ -1853,10 +1853,10 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		if full.WorkType == "" {
 			full.WorkType = e.provider.WorkType()
 		}
-		if webnovel && full.WorkType == api.WorkTypePublished {
+		if webnovel && full.WorkType == model.WorkTypePublished {
 			continue
 		}
-		if !webnovel && full.WorkType == api.WorkTypeWebnovel {
+		if !webnovel && full.WorkType == model.WorkTypeWebnovel {
 			continue
 		}
 		if !webnovel && full.ISBN == "" {
@@ -2014,15 +2014,15 @@ func validateBaseURL(raw string) error {
 	return nil
 }
 
-func toAPI(c *Candidate) api.MetadataCandidate {
-	m := api.MetadataCandidate{
+func toAPI(c *Candidate) model.MetadataCandidate {
+	m := model.MetadataCandidate{
 		Provider: c.Provider, ProviderId: c.ProviderID, WorkType: c.WorkType, Title: c.Title,
 		Authors: nonNil(c.Authors), Tags: nonNil(c.Tags), Score: c.Score, SeriesIndex: c.SeriesIndex, Webnovel: c.Webnovel,
 		Series: opt(c.Series), Description: opt(c.Description), Publisher: opt(c.Publisher), Published: opt(c.Published),
 		Language: opt(c.Language), Isbn: opt(c.ISBN), CoverUrl: opt(c.CoverURL), SourceUrl: opt(c.SourceURL), PageCount: c.PageCount,
 	}
 	if m.WorkType == "" {
-		m.WorkType = api.WorkTypeUnknown
+		m.WorkType = model.WorkTypeUnknown
 	}
 	return m
 }

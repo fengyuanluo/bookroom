@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -20,8 +19,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "openbd",
 	Name:             "openBD",
 	Description:      "Japanese open bibliographic database (ONIX JSON, fast ISBN-only lookup)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"ja"},
 	DefaultPriority:  210,
 	DefaultEnabled:   true,
@@ -80,7 +79,7 @@ func New(enabled bool, base string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -151,7 +150,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 }
 
 func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error) {
-	isbn, ok := library.NormalizeISBN(id)
+	isbn, ok := model.NormalizeISBN(id)
 	if !ok {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
@@ -170,7 +169,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 
 func (r *openbdRecord) candidate(fallbackISBN string) scrape.Candidate {
 	isbn := fallbackISBN
-	if norm, ok := library.NormalizeISBN(r.Summary.ISBN); ok {
+	if norm, ok := model.NormalizeISBN(r.Summary.ISBN); ok {
 		isbn = norm
 	}
 	c := scrape.Candidate{
@@ -180,7 +179,7 @@ func (r *openbdRecord) candidate(fallbackISBN string) scrape.Candidate {
 		SourceURL:  fmt.Sprintf("https://openbd.jp/?isbn=%s", isbn),
 	}
 	c.ISBN = isbn
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Language = "ja"
 
 	c.Title = strings.TrimSpace(r.Summary.Title)
@@ -218,7 +217,7 @@ func (r *openbdRecord) candidate(fallbackISBN string) scrape.Candidate {
 
 	var shortDesc string
 	for _, tc := range r.Onix.CollateralDetail.TextContent {
-		txt := strings.TrimSpace(library.StripHTML(tc.Text))
+		txt := strings.TrimSpace(model.StripHTML(tc.Text))
 		if txt == "" {
 			continue
 		}

@@ -10,8 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -26,8 +25,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "ranobedb",
 	Name:             "RanobeDB",
 	Description:      "RanobeDB open light novel database (series, volumes, ISBN-13, staff, and covers)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"ja", "en"},
 	DefaultPriority:  130,
 	DefaultEnabled:   true,
@@ -86,7 +85,7 @@ func New(enabled bool, base string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -199,7 +198,7 @@ func (b *rdbBook) candidate() scrape.Candidate {
 	if c.Description == "" {
 		c.Description = strings.TrimSpace(b.DescriptionJA)
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Language = strings.TrimSpace(b.Lang)
 	if c.Language == "" {
 		c.Language = strings.TrimSpace(b.OLang)
@@ -229,7 +228,7 @@ func (b *rdbBook) candidate() scrape.Candidate {
 				continue
 			}
 			if c.ISBN == "" && rel.ISBN13 != "" {
-				if isbn, ok := library.NormalizeISBN(rel.ISBN13); ok {
+				if isbn, ok := model.NormalizeISBN(rel.ISBN13); ok {
 					c.ISBN = isbn
 				}
 			}

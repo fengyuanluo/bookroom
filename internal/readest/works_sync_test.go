@@ -10,9 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -70,8 +70,8 @@ func TestSyncPushThreePhaseBatchShelfConvergence(t *testing.T) {
 
 	// Push [EPUB(old shelf), PDF(new shelf + status)] in one batch: Phase 3 re-read must return
 	// converged NewShelf + reading on BOTH EPUB and PDF in input order.
-	res, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	res, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:           epubHash,
 				Format:         new("EPUB"),
@@ -127,8 +127,8 @@ func TestSyncPushTombstoneResurrectionCleanBaseWipesDeadShelf(t *testing.T) {
 	liveShelf := "ActiveSciFi"
 	liveID := library.GroupID(liveShelf)
 
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: epubHash, Format: new("EPUB"), Title: new("Dune")},
 			{
 				Hash:           pdfHash,
@@ -142,8 +142,8 @@ func TestSyncPushTombstoneResurrectionCleanBaseWipesDeadShelf(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:                   epubHash,
 				Format:                 new("EPUB"),
@@ -169,8 +169,8 @@ func TestSyncPushTombstoneResurrectionCleanBaseWipesDeadShelf(t *testing.T) {
 	// CleanSyncBaseRow must wipe EPUB's pre-delete "DeadTrash" (tDeadGroup) & "dropped" clocks and seed
 	// current uws ("ActiveSciFi", tLiveGroup) instead of letting tDeadGroup overwrite PDF!
 	tRevive := baseMs + 6000
-	res, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	res, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:      epubHash,
 				UpdatedAt: &tRevive,
@@ -211,12 +211,12 @@ func TestSyncPushConfigsRefreshesWorkStateAndUsesPureReadingClock(t *testing.T) 
 	tEPUBTagEdit := float64(now + 9_000) // newer books.updated_at on EPUB from metadata/tag edit, NOT page turn!
 
 	// Materialize both EPUB and PDF onto shelf and seed initial configs.
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: epubHash, Format: new("EPUB"), GroupId: &gid, GroupName: &shelf, GroupUpdatedAt: &tShelf, Progress: &[]float64{2, 100}},
 			{Hash: pdfHash, Format: new("PDF"), GroupId: &gid, GroupName: &shelf, GroupUpdatedAt: &tShelf, Progress: &[]float64{1, 412}},
 		},
-		Configs: &[]api.ReadestConfigIn{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, Progress: json.RawMessage(`[2,100]`)},
 			{BookHash: pdfHash, Progress: json.RawMessage(`[1,412]`)},
 		},
@@ -224,8 +224,8 @@ func TestSyncPushConfigsRefreshesWorkStateAndUsesPureReadingClock(t *testing.T) 
 	require.NoError(t, err)
 
 	// Push EPUB config at tEPUBConfig, then simulate a later non-reading books.updated_at edit on EPUB at tEPUBTagEdit.
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, Progress: json.RawMessage(`[10,100]`), UpdatedAt: &tEPUBConfig},
 		},
 	})
@@ -243,8 +243,8 @@ func TestSyncPushConfigsRefreshesWorkStateAndUsesPureReadingClock(t *testing.T) 
 	// PDF's config clock (tPDFConfig) > EPUB's config clock (tEPUBConfig), even though EPUB's books.updated_at
 	// (tEPUBTagEdit) is larger. Pure reading clock must pick PDF!
 	privTurnAt := float64(now)
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: pdfHash, Progress: json.RawMessage(`[120,412]`), UpdatedAt: &tPDFConfig},
 			{BookHash: strings.Repeat("f", 32), Progress: json.RawMessage(`[3,10]`), UpdatedAt: &privTurnAt},
 		},
@@ -275,8 +275,8 @@ func TestAdminReadestEditPropagatesToOwnSiblingsWithoutPollutingPageCount(t *tes
 
 	// Admin materializes EPUB, PDF (412 pages), and TXT (88 pages).
 	epubPages := 300
-	_, err := svc.Push(ctx, admin, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err := svc.Push(ctx, admin, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: epubHash, Format: new("EPUB"), PageCount: &epubPages},
 			{Hash: pdfHash, Format: new("PDF")},
 			{Hash: txtHash, Format: new("TXT")},
@@ -291,8 +291,8 @@ func TestAdminReadestEditPropagatesToOwnSiblingsWithoutPollutingPageCount(t *tes
 	editedTags := []string{"sci-fi", "classic"}
 	editedMeta := json.RawMessage(`{"title":"Dune Messiah","author":"F. Herbert","description":"Arrakis sequel","language":"en"}`)
 
-	_, err = svc.Push(ctx, admin, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err = svc.Push(ctx, admin, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:              epubHash,
 				Format:            new("EPUB"),
@@ -347,8 +347,8 @@ func TestSyncPushCBRIsolationAndStorageWorkCover(t *testing.T) {
 	shelf := "Comics"
 	gid := library.GroupID(shelf)
 	ts := float64(now + 1000)
-	res, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	res, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: cbrHash, Format: new("CBR"), GroupId: &gid, GroupName: &shelf, GroupUpdatedAt: &ts},
 		},
 	})
@@ -382,12 +382,12 @@ func TestSyncPushDeleteConfigFallsBackToNextFormatAndProtectsViewSettings(t *tes
 	gid := library.GroupID(shelf)
 
 	// Materialize EPUB ([40,100]@tEPUB) and PDF ([200,412]@tPDF). PDF wins initially.
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: epubHash, Format: new("EPUB"), GroupId: &gid, GroupName: &shelf, GroupUpdatedAt: &base},
 			{Hash: pdfHash, Format: new("PDF"), GroupId: &gid, GroupName: &shelf, GroupUpdatedAt: &base},
 		},
-		Configs: &[]api.ReadestConfigIn{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, Progress: json.RawMessage(`[40,100]`), UpdatedAt: &tEPUB},
 			{BookHash: pdfHash, Progress: json.RawMessage(`[200,412]`), UpdatedAt: &tPDF},
 		},
@@ -396,8 +396,8 @@ func TestSyncPushDeleteConfigFallsBackToNextFormatAndProtectsViewSettings(t *tes
 	// Seed second push so UpdatedAt timestamps tEPUB / tPDF are stored verbatim on book_configs.
 	tEPUB2 := base + 1500
 	tPDF2 := base + 3500
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, Progress: json.RawMessage(`[45,100]`), UpdatedAt: &tEPUB2},
 			{BookHash: pdfHash, Progress: json.RawMessage(`[210,412]`), UpdatedAt: &tPDF2},
 		},
@@ -413,13 +413,13 @@ func TestSyncPushDeleteConfigFallsBackToNextFormatAndProtectsViewSettings(t *tes
 	// 1. Deleting PDF's book_configs (unmarshaled from wire JSON `{"bookHash":..., "deletedAt":..., "updatedAt":...}`)
 	//    at tDel >= pdfBook.UpdatedAt must clear PDF's effective progress and automatically fall back to EPUB's `[45,100]@tEPUB2`!
 	tDel := base + 5000
-	var delCfg api.ReadestConfigIn
+	var delCfg model.ReadestConfigIn
 	require.NoError(t, json.Unmarshal(
 		[]byte(`{"bookHash":"`+pdfHash+`","deletedAt":`+jsonNumber(int64(tDel))+`,"updatedAt":`+jsonNumber(int64(tDel))+`}`),
 		&delCfg,
 	))
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{delCfg},
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{delCfg},
 	})
 	require.NoError(t, err)
 
@@ -445,8 +445,8 @@ func TestSyncPushDeleteConfigFallsBackToNextFormatAndProtectsViewSettings(t *tes
 
 	// 2. Pushing a viewSettings-only config update (`Progress: nil`) on EPUB must NOT wipe EPUB's progress!
 	tView := base + 6000
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, ViewSettings: json.RawMessage(`{"defaultFontSize":18}`), UpdatedAt: &tView},
 		},
 	})
@@ -467,8 +467,8 @@ func TestSyncPushDeleteConfigFallsBackToNextFormatAndProtectsViewSettings(t *tes
 		return q.UpsertBook(ctx, library.ToUpsertBookParams(&b))
 	}))
 	tTurn := base + 7000
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{
 			{BookHash: epubHash, Progress: json.RawMessage(`[88,100]`), UpdatedAt: &tTurn},
 		},
 	})
@@ -554,7 +554,7 @@ func TestAdminReadestEditClearsAuthorLanguageISBNAndSeriesWithoutSiblingSplit(t 
 
 	// Populate rich initial metadata on the work (Authors, Language, ISBN, Series + SeriesIndex).
 	idx := 1.0
-	_, err := lib.UpdateMetadata(ctx, admin.ID, epubHash, api.BookMetadataPatch{
+	_, err := lib.UpdateMetadata(ctx, admin.ID, epubHash, model.BookMetadataPatch{
 		Title:       new("Dune"),
 		Authors:     &[]string{"Frank Herbert"},
 		Language:    new("en"),
@@ -565,8 +565,8 @@ func TestAdminReadestEditClearsAuthorLanguageISBNAndSeriesWithoutSiblingSplit(t 
 	require.NoError(t, err)
 
 	// Admin materializes both EPUB and PDF.
-	_, err = svc.Push(ctx, admin, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	_, err = svc.Push(ctx, admin, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{Hash: epubHash, Format: new("EPUB")},
 			{Hash: pdfHash, Format: new("PDF")},
 		},
@@ -578,8 +578,8 @@ func TestAdminReadestEditClearsAuthorLanguageISBNAndSeriesWithoutSiblingSplit(t 
 	require.NoError(t, err)
 	editAt := float64(wBefore.UpdatedAt + 5000)
 	clearMeta := json.RawMessage(`{"title":"Dune","author":"","language":"","isbn":"","series":""}`)
-	res, err := svc.Push(ctx, admin, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	res, err := svc.Push(ctx, admin, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:              epubHash,
 				Format:            new("EPUB"),
@@ -616,8 +616,8 @@ func TestAdminReadestEditClearsAuthorLanguageISBNAndSeriesWithoutSiblingSplit(t 
 	//    works AND heals `(admin, epubHash)` back to canonical work metadata so EPUB and PDF never diverge!
 	badAt := editAt + 5000
 	badMeta := json.RawMessage(`{"title":"","isbn":"not-an-isbn"}`)
-	resBad, err := svc.Push(ctx, admin, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{
+	resBad, err := svc.Push(ctx, admin, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{
 			{
 				Hash:              epubHash,
 				Format:            new("EPUB"),

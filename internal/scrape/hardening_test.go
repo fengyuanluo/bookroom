@@ -21,9 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -50,7 +50,7 @@ func TestWorkerPanicRecoverySearchAutoFillTestProvider(t *testing.T) {
 	require.NoError(t, err)
 
 	panicker := &stubProvider{
-		id: "panicker", workType: api.WorkTypePublished,
+		id: "panicker", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			panic("boom during search")
 		},
@@ -59,19 +59,19 @@ func TestWorkerPanicRecoverySearchAutoFillTestProvider(t *testing.T) {
 		},
 	}
 	healthy := &stubProvider{
-		id: "healthy", workType: api.WorkTypePublished,
+		id: "healthy", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			return []Candidate{{
 				Provider:   "healthy",
 				ProviderID: "h1",
-				Metadata:   library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: isbn},
+				Metadata:   model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: isbn},
 			}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
 			return Candidate{
 				Provider:   "healthy",
 				ProviderID: "h1",
-				Metadata:   library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: isbn, Description: "Recovered past panic"},
+				Metadata:   model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: isbn, Description: "Recovered past panic"},
 			}, nil
 		},
 	}
@@ -79,7 +79,7 @@ func TestWorkerPanicRecoverySearchAutoFillTestProvider(t *testing.T) {
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), panicker, healthy)
 
 	// 1. Search recovers panic from panicker and still returns healthy's candidate.
-	res, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{})
+	res, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 	require.Len(t, res.Candidates, 1)
 	assert.Equal(t, "healthy", res.Candidates[0].Provider)
@@ -91,28 +91,28 @@ func TestWorkerPanicRecoverySearchAutoFillTestProvider(t *testing.T) {
 	require.NotNil(t, bk.WorkId)
 	status, err := svc.autoFill(ctx, *bk.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Done), status)
+	assert.Equal(t, string(model.ScrapeJobDone), status)
 	md, _, err := lib.Metadata(ctx, bk.Hash)
 	require.NoError(t, err)
 	assert.Equal(t, "Recovered past panic", md.Description)
 
 	// 3. TestProvider recovers panics in both Search and Get.
-	probeSearchPanic, err := svc.TestProvider(ctx, "panicker", api.TestMetadataProviderRequest{})
+	probeSearchPanic, err := svc.TestProvider(ctx, "panicker", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeSearchPanic.Ok)
 	assert.Contains(t, probeSearchPanic.Diagnosis.Message, "panic")
 
 	panickyGet := &stubProvider{
-		id: "panicget", workType: api.WorkTypePublished,
+		id: "panicget", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "panicget", ProviderID: "pg1", Metadata: library.Metadata{Title: "Dune"}}}, nil
+			return []Candidate{{Provider: "panicget", ProviderID: "pg1", Metadata: model.Metadata{Title: "Dune"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) {
 			panic("get exploded")
 		},
 	}
 	svc2 := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), panickyGet)
-	probeGetPanic, err := svc2.TestProvider(ctx, "panicget", api.TestMetadataProviderRequest{})
+	probeGetPanic, err := svc2.TestProvider(ctx, "panicget", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeGetPanic.Ok)
 	assert.Contains(t, probeGetPanic.Diagnosis.Message, "panic")
@@ -141,10 +141,10 @@ func TestSearchPriorityOrderPipelinedAndNotScheduled(t *testing.T) {
 		idx := i
 		id := fmt.Sprintf("p%02d", idx)
 		provs = append(provs, &describableStub{stubProvider: &stubProvider{
-			id: id, workType: api.WorkTypePublished,
+			id: id, workType: model.WorkTypePublished,
 			desc: &Descriptor{
-				ID: id, Name: id, WorkType: api.WorkTypePublished,
-				WorkTypes: []api.WorkType{api.WorkTypePublished}, DefaultPriority: (idx + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
+				ID: id, Name: id, WorkType: model.WorkTypePublished,
+				WorkTypes: []model.WorkType{model.WorkTypePublished}, DefaultPriority: (idx + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
 			},
 			search: func(pCtx context.Context, q Query) ([]Candidate, error) {
 				mu.Lock()
@@ -166,7 +166,7 @@ func TestSearchPriorityOrderPipelinedAndNotScheduled(t *testing.T) {
 					case <-pCtx.Done():
 					}
 				}
-				return []Candidate{{Provider: id, ProviderID: "1", Metadata: library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}}}, nil
+				return []Candidate{{Provider: id, ProviderID: "1", Metadata: model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}}}, nil
 			},
 			get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 		}})
@@ -178,7 +178,7 @@ func TestSearchPriorityOrderPipelinedAndNotScheduled(t *testing.T) {
 		close(p01Release)
 	}()
 
-	res, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{})
+	res, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 	assert.Len(t, res.Candidates, 12)
 	// First 8 dispatched must all be from p00..p07, never p08..p11.
@@ -194,10 +194,10 @@ func TestSearchPriorityOrderPipelinedAndNotScheduled(t *testing.T) {
 		idx := i
 		id := fmt.Sprintf("b%02d", idx)
 		blockProvs = append(blockProvs, &describableStub{stubProvider: &stubProvider{
-			id: id, workType: api.WorkTypePublished,
+			id: id, workType: model.WorkTypePublished,
 			desc: &Descriptor{
-				ID: id, Name: id, WorkType: api.WorkTypePublished,
-				WorkTypes: []api.WorkType{api.WorkTypePublished}, DefaultPriority: (idx + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
+				ID: id, Name: id, WorkType: model.WorkTypePublished,
+				WorkTypes: []model.WorkType{model.WorkTypePublished}, DefaultPriority: (idx + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
 			},
 			search: func(pCtx context.Context, q Query) ([]Candidate, error) {
 				<-pCtx.Done()
@@ -210,7 +210,7 @@ func TestSearchPriorityOrderPipelinedAndNotScheduled(t *testing.T) {
 	svcTight.searchTotalBudgetOverride = 80 * time.Millisecond
 	svcTight.perProviderSearchOverride = 80 * time.Millisecond
 
-	resTight, err := svcTight.Search(ctx, bk.Hash, api.MetadataQuery{})
+	resTight, err := svcTight.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 	notScheduledCount := 0
 	for _, pe := range resTight.Errors {
@@ -235,7 +235,7 @@ func TestSearchHardTimeoutBoundaryAndDefaultTimeout(t *testing.T) {
 	defer close(releaseHung)
 
 	hung := &stubProvider{
-		id: "hung", workType: api.WorkTypePublished,
+		id: "hung", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			// Intentionally ignore ctx!
 			select {
@@ -247,9 +247,9 @@ func TestSearchHardTimeoutBoundaryAndDefaultTimeout(t *testing.T) {
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	fast := &stubProvider{
-		id: "fast", workType: api.WorkTypePublished,
+		id: "fast", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
-			return []Candidate{{Provider: "fast", ProviderID: "f1", Metadata: library.Metadata{Title: "Dune"}}}, nil
+			return []Candidate{{Provider: "fast", ProviderID: "f1", Metadata: model.Metadata{Title: "Dune"}}}, nil
 		},
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
@@ -260,7 +260,7 @@ func TestSearchHardTimeoutBoundaryAndDefaultTimeout(t *testing.T) {
 	svc.searchWaitSlackOverride = 40 * time.Millisecond
 
 	start := time.Now()
-	res, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{})
+	res, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{})
 	elapsed := time.Since(start)
 	require.NoError(t, err)
 	assert.Less(t, elapsed, 500*time.Millisecond, "Search must enforce hard timeout boundary even when a provider ignores ctx")
@@ -288,7 +288,7 @@ func TestRetryAfterAndPauseErrorCap6h(t *testing.T) {
 	// s.pause clamps future RetryAt to <= 6h and ignores past RetryAt.
 	st, lib, _ := openScrapeTestEnv(t, false)
 	ctx := context.Background()
-	prov := &stubProvider{id: "cap-prov", workType: api.WorkTypePublished}
+	prov := &stubProvider{id: "cap-prov", workType: model.WorkTypePublished}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), prov)
 
 	svc.pause(ctx, &PauseError{Provider: "cap-prov", RetryAt: time.Now().Add(720 * time.Hour), Reason: "429"})
@@ -297,7 +297,7 @@ func TestRetryAfterAndPauseErrorCap6h(t *testing.T) {
 	assert.LessOrEqual(t, row.PausedUntil, time.Now().Add(maxPause+2*time.Second).UnixMilli())
 
 	// Past RetryAt must not persist a pause.
-	provPast := &stubProvider{id: "past-prov", workType: api.WorkTypePublished}
+	provPast := &stubProvider{id: "past-prov", workType: model.WorkTypePublished}
 	svcPast := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), provPast)
 	svcPast.pause(ctx, &PauseError{Provider: "past-prov", RetryAt: time.Now().Add(-time.Minute), Reason: "stale"})
 	_, err = st.Q.GetProviderState(ctx, "past-prov")
@@ -381,7 +381,7 @@ func TestAutoFillTotalBudgetAndMaxProviders(t *testing.T) {
 	for i := range 6 {
 		id := fmt.Sprintf("af%d", i)
 		provs = append(provs, &stubProvider{
-			id: id, workType: api.WorkTypePublished,
+			id: id, workType: model.WorkTypePublished,
 			search: func(context.Context, Query) ([]Candidate, error) {
 				calls.Add(1)
 				return nil, nil
@@ -393,7 +393,7 @@ func TestAutoFillTotalBudgetAndMaxProviders(t *testing.T) {
 	svc.autoFillMaxProvidersOverride = 3
 	status, err := svc.autoFill(ctx, *bk.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.NoMatch), status)
+	assert.Equal(t, string(model.ScrapeJobNoMatch), status)
 	assert.Equal(t, int32(3), calls.Load())
 
 	// 2. Total budget bounds autoFill wall time even with many slow providers.
@@ -401,7 +401,7 @@ func TestAutoFillTotalBudgetAndMaxProviders(t *testing.T) {
 	for i := range 10 {
 		id := fmt.Sprintf("slow%d", i)
 		slowProvs = append(slowProvs, &stubProvider{
-			id: id, workType: api.WorkTypePublished,
+			id: id, workType: model.WorkTypePublished,
 			search: func(pCtx context.Context, _ Query) ([]Candidate, error) {
 				select {
 				case <-time.After(150 * time.Millisecond):
@@ -430,7 +430,7 @@ func TestEnqueueDoesNotResetAttemptsInTightLoop(t *testing.T) {
 	require.NotNil(t, bk.WorkId)
 
 	failing := &stubProvider{
-		id: "fail", workType: api.WorkTypePublished,
+		id: "fail", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) { return nil, errors.New("upstream 500") },
 		get:    func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
@@ -460,7 +460,7 @@ func TestEnqueueDoesNotResetAttemptsInTightLoop(t *testing.T) {
 	}
 	failedJob, err := st.Q.GetScrapeJob(ctx, *bk.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Failed), failedJob.Status)
+	assert.Equal(t, string(model.ScrapeJobFailed), failedJob.Status)
 	assert.Equal(t, int64(maxAttempts), failedJob.Attempts)
 
 	_, err = svc.Enqueue(ctx, bk.Hash)
@@ -470,7 +470,7 @@ func TestEnqueueDoesNotResetAttemptsInTightLoop(t *testing.T) {
 
 	stillFailed, err := st.Q.GetScrapeJob(ctx, *bk.WorkId)
 	require.NoError(t, err)
-	assert.Equal(t, string(api.Failed), stillFailed.Status)
+	assert.Equal(t, string(model.ScrapeJobFailed), stillFailed.Status)
 	assert.Equal(t, int64(maxAttempts), stillFailed.Attempts)
 }
 
@@ -483,7 +483,7 @@ func TestClientCancelDoesNotPoisonLastError(t *testing.T) {
 
 	started := make(chan struct{})
 	slow := &stubProvider{
-		id: "cancelprov", workType: api.WorkTypePublished,
+		id: "cancelprov", workType: model.WorkTypePublished,
 		search: func(pCtx context.Context, _ Query) ([]Candidate, error) {
 			close(started)
 			<-pCtx.Done()
@@ -498,7 +498,7 @@ func TestClientCancelDoesNotPoisonLastError(t *testing.T) {
 		<-started
 		cancel()
 	}()
-	_, err = svc.Search(reqCtx, bk.Hash, api.MetadataQuery{})
+	_, err = svc.Search(reqCtx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 
 	// provider_state must NOT have context canceled written to last_error!
@@ -517,22 +517,22 @@ func TestSearchCandidateCapsAndDeduplication(t *testing.T) {
 
 	// 1. Single provider returning 50 unique + 4 duplicates -> capped at 20 and deduped.
 	flood := &stubProvider{
-		id: "flood", workType: api.WorkTypePublished,
+		id: "flood", workType: model.WorkTypePublished,
 		search: func(context.Context, Query) ([]Candidate, error) {
 			var out []Candidate
 			// Duplicate ISBN entries from same provider.
 			out = append(out,
-				Candidate{Provider: "flood", ProviderID: "dup-isbn-1", Metadata: library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: "9780441172719"}},
-				Candidate{Provider: "flood", ProviderID: "dup-isbn-2", Metadata: library.Metadata{Title: "Dune (Repub)", Authors: []string{"Frank Herbert"}, ISBN: "9780441172719"}},
+				Candidate{Provider: "flood", ProviderID: "dup-isbn-1", Metadata: model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}, ISBN: "9780441172719"}},
+				Candidate{Provider: "flood", ProviderID: "dup-isbn-2", Metadata: model.Metadata{Title: "Dune (Repub)", Authors: []string{"Frank Herbert"}, ISBN: "9780441172719"}},
 				// Duplicate normalized title/author without ISBN.
-				Candidate{Provider: "flood", ProviderID: "dup-title-1", Metadata: library.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}},
-				Candidate{Provider: "flood", ProviderID: "dup-title-2", Metadata: library.Metadata{Title: "Dune!", Authors: []string{"Frank Herbert"}}},
+				Candidate{Provider: "flood", ProviderID: "dup-title-1", Metadata: model.Metadata{Title: "Dune", Authors: []string{"Frank Herbert"}}},
+				Candidate{Provider: "flood", ProviderID: "dup-title-2", Metadata: model.Metadata{Title: "Dune!", Authors: []string{"Frank Herbert"}}},
 			)
 			for i := range 40 {
 				out = append(out, Candidate{
 					Provider:   "flood",
 					ProviderID: fmt.Sprintf("u-%d", i),
-					Metadata:   library.Metadata{Title: fmt.Sprintf("Dune Volume %d", i), Authors: []string{"Frank Herbert"}},
+					Metadata:   model.Metadata{Title: fmt.Sprintf("Dune Volume %d", i), Authors: []string{"Frank Herbert"}},
 				})
 			}
 			return out, nil
@@ -540,7 +540,7 @@ func TestSearchCandidateCapsAndDeduplication(t *testing.T) {
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), flood)
-	res, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{})
+	res, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 	assert.Len(t, res.Candidates, maxCandidatesPerProvider)
 
@@ -549,10 +549,10 @@ func TestSearchCandidateCapsAndDeduplication(t *testing.T) {
 	for p := range 15 {
 		pid := fmt.Sprintf("many-%02d", p)
 		many = append(many, &describableStub{stubProvider: &stubProvider{
-			id: pid, workType: api.WorkTypePublished,
+			id: pid, workType: model.WorkTypePublished,
 			desc: &Descriptor{
-				ID: pid, Name: pid, WorkType: api.WorkTypePublished,
-				WorkTypes: []api.WorkType{api.WorkTypePublished}, DefaultPriority: (p + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
+				ID: pid, Name: pid, WorkType: model.WorkTypePublished,
+				WorkTypes: []model.WorkType{model.WorkTypePublished}, DefaultPriority: (p + 1) * 10, DefaultEnabled: true, DefaultRateLimit: 50,
 			},
 			search: func(context.Context, Query) ([]Candidate, error) {
 				out := make([]Candidate, 0, 25)
@@ -560,7 +560,7 @@ func TestSearchCandidateCapsAndDeduplication(t *testing.T) {
 					out = append(out, Candidate{
 						Provider:   pid,
 						ProviderID: fmt.Sprintf("%s-%d", pid, i),
-						Metadata:   library.Metadata{Title: fmt.Sprintf("Dune %s %d", pid, i), Authors: []string{"Frank Herbert"}},
+						Metadata:   model.Metadata{Title: fmt.Sprintf("Dune %s %d", pid, i), Authors: []string{"Frank Herbert"}},
 					})
 				}
 				return out, nil
@@ -569,7 +569,7 @@ func TestSearchCandidateCapsAndDeduplication(t *testing.T) {
 		}})
 	}
 	svcMany := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), many...)
-	resMany, err := svcMany.Search(ctx, bk.Hash, api.MetadataQuery{})
+	resMany, err := svcMany.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 	assert.Len(t, resMany.Candidates, maxTotalCandidates)
 }
@@ -585,14 +585,14 @@ func TestCountryCodeISO3166Allowlist(t *testing.T) {
 	st, lib, _ := openScrapeTestEnv(t, false)
 	ctx := context.Background()
 	desc := normalizeDescriptor(Descriptor{
-		ID: "appletest", Name: "AppleTest", WorkType: api.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
+		ID: "appletest", Name: "AppleTest", WorkType: model.WorkTypePublished, DefaultPriority: 10, DefaultEnabled: true,
 		SettingsSchema: []SettingField{{Key: "country", Label: "Country", Type: "string"}},
 	})
 	entry := &providerEntry{
 		desc:  desc,
 		envFn: EnvLookupFunc(nil),
 		factory: func(RuntimeConfig) (Provider, error) {
-			return &stubProvider{id: "appletest", workType: api.WorkTypePublished}, nil
+			return &stubProvider{id: "appletest", workType: model.WorkTypePublished}, nil
 		},
 	}
 	require.NoError(t, entry.rebuild())
@@ -602,7 +602,7 @@ func TestCountryCodeISO3166Allowlist(t *testing.T) {
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
-	_, err := svc.UpdateProvider(ctx, "appletest", api.UpdateMetadataProviderRequest{
+	_, err := svc.UpdateProvider(ctx, "appletest", model.UpdateMetadataProviderRequest{
 		Settings: json.RawMessage(`{"country":"xx"}`),
 	})
 	ae, ok := apperr.As(err)
@@ -636,7 +636,7 @@ func TestErrorBodyNormalizedAndTruncatedTo240(t *testing.T) {
 	require.NoError(t, err)
 
 	prov := &stubProvider{
-		id: "norm-prov", workType: api.WorkTypePublished,
+		id: "norm-prov", workType: model.WorkTypePublished,
 		search: func(pCtx context.Context, _ Query) ([]Candidate, error) {
 			var v any
 			return nil, c.GetJSON(pCtx, srv.URL+"/err", nil, &v)
@@ -644,7 +644,7 @@ func TestErrorBodyNormalizedAndTruncatedTo240(t *testing.T) {
 		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
 	}
 	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), prov)
-	_, err = svc.Search(ctx, bk.Hash, api.MetadataQuery{})
+	_, err = svc.Search(ctx, bk.Hash, model.MetadataQuery{})
 	require.NoError(t, err)
 
 	row, err := st.Q.GetProviderState(ctx, "norm-prov")

@@ -13,8 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -28,8 +27,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "xiaoshuohub",
 	Name:             "小说汇 xiaoshuohub",
 	Description:      "Chinese web novel metadata API (200 req/day anonymous, 1000 req/day with app credentials)",
-	WorkType:         api.WorkTypeWebnovel,
-	WorkTypes:        []api.WorkType{api.WorkTypeWebnovel},
+	WorkType:         model.WorkTypeWebnovel,
+	WorkTypes:        []model.WorkType{model.WorkTypeWebnovel},
 	Languages:        []string{"zh"},
 	DefaultPriority:  100,
 	DefaultEnabled:   true,
@@ -123,7 +122,7 @@ func New(enabled bool, base, key, secret string) *Provider {
 
 func (x *Provider) ID() string                    { return descriptor.ID }
 func (x *Provider) Name() string                  { return descriptor.Name }
-func (x *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (x *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (x *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (x *Provider) ResetPause()                   { x.c.ResetPause() }
 
@@ -248,11 +247,11 @@ func (w *xshWork) candidate() scrape.Candidate {
 	}
 	c.Title = w.Title
 	if c.Title == "" {
-		c.Title = library.StripHTML(w.TitleHTML)
+		c.Title = model.StripHTML(w.TitleHTML)
 	}
 	c.Description = w.Intro
 	if c.Description == "" {
-		c.Description = library.StripHTML(w.IntroHTML)
+		c.Description = model.StripHTML(w.IntroHTML)
 	}
 	if w.Author != "" {
 		c.Authors = []string{w.Author}
@@ -288,12 +287,12 @@ func (w *xshWork) candidate() scrape.Candidate {
 		}
 	}
 	if isPublished {
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 		return c
 	}
 
-	c.WorkType = api.WorkTypeWebnovel
-	info := &api.WebnovelInfo{SourceUrl: new(c.SourceURL)}
+	c.WorkType = model.WorkTypeWebnovel
+	info := &model.WebnovelInfo{SourceUrl: new(c.SourceURL)}
 	if w.WordCount != nil && *w.WordCount > 0 {
 		info.WordCount = new(*w.WordCount)
 	}
@@ -301,7 +300,7 @@ func (w *xshWork) candidate() scrape.Candidate {
 		info.ChapterCount = new(*w.ChapterCount)
 	}
 	if w.Status == "ongoing" || w.Status == "completed" {
-		info.Status = new(api.WebnovelInfoStatus(w.Status))
+		info.Status = new(model.WebnovelInfoStatus(w.Status))
 	}
 	if w.LatestChapter != "" {
 		info.LatestChapter = new(w.LatestChapter)

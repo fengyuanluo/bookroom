@@ -12,8 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -26,8 +25,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "openlibrary",
 	Name:             "Open Library",
 	Description:      "Internet Archive Open Library works, editions, and covers",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"en", "zh", "fr", "de", "es", "ja"},
 	DefaultPriority:  20,
 	DefaultEnabled:   true,
@@ -97,7 +96,7 @@ func New(enabled bool, contact string) *Provider {
 
 func (o *Provider) ID() string                    { return descriptor.ID }
 func (o *Provider) Name() string                  { return descriptor.Name }
-func (o *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (o *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (o *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (o *Provider) ResetPause()                   { o.c.ResetPause() }
 
@@ -179,17 +178,17 @@ func (o *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	out := make([]scrape.Candidate, 0, len(res.Docs))
 	for _, d := range res.Docs {
 		c := scrape.Candidate{Provider: descriptor.ID, ProviderID: strings.TrimPrefix(d.Key, "/works/"), SourceURL: o.Base + d.Key}
-		c.Title, c.Authors, c.WorkType = d.Title, d.AuthorName, api.WorkTypePublished
+		c.Title, c.Authors, c.WorkType = d.Title, d.AuthorName, model.WorkTypePublished
 		if q.ISBN != "" {
 			// Search returns works carrying dozens of ISBNs; pin the edition that was asked for.
 			for _, i := range d.ISBN {
-				if n, ok := library.NormalizeISBN(i); ok && n == q.ISBN {
+				if n, ok := model.NormalizeISBN(i); ok && n == q.ISBN {
 					c.ISBN, c.ProviderID = n, "isbn:"+n
 					break
 				}
 			}
 		} else if len(d.ISBN) == 1 {
-			if n, ok := library.NormalizeISBN(d.ISBN[0]); ok {
+			if n, ok := model.NormalizeISBN(d.ISBN[0]); ok {
 				c.ISBN = n
 			}
 		}
@@ -349,7 +348,7 @@ func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
 		c.Title = mergeTitleSubtitle(ed.Title, ed.Subtitle)
 	}
 	if c.Description == "" && ed.Description.Value != "" {
-		c.Description = library.StripHTML(ed.Description.Value)
+		c.Description = model.StripHTML(ed.Description.Value)
 	}
 	if c.Publisher == "" && len(ed.Publishers) > 0 {
 		c.Publisher = strings.TrimSpace(ed.Publishers[0])
@@ -370,7 +369,7 @@ func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
 	}
 	if c.ISBN == "" {
 		for _, raw := range ed.ISBN13 {
-			if n, ok := library.NormalizeISBN(raw); ok {
+			if n, ok := model.NormalizeISBN(raw); ok {
 				c.ISBN = n
 				break
 			}
@@ -378,7 +377,7 @@ func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
 	}
 	if c.ISBN == "" {
 		for _, raw := range ed.ISBN10 {
-			if n, ok := library.NormalizeISBN(raw); ok {
+			if n, ok := model.NormalizeISBN(raw); ok {
 				c.ISBN = n
 				break
 			}
@@ -397,14 +396,14 @@ func (o *Provider) applyEdition(c *scrape.Candidate, ed *olEdition) {
 func editionScore(ed olEdition) int {
 	score := 0
 	for _, raw := range ed.ISBN13 {
-		if _, ok := library.NormalizeISBN(raw); ok {
+		if _, ok := model.NormalizeISBN(raw); ok {
 			score += 4
 			break
 		}
 	}
 	if score == 0 {
 		for _, raw := range ed.ISBN10 {
-			if _, ok := library.NormalizeISBN(raw); ok {
+			if _, ok := model.NormalizeISBN(raw); ok {
 				score += 3
 				break
 			}
@@ -470,7 +469,7 @@ func (o *Provider) applyBookData(c *scrape.Candidate, d olBookData) {
 		}
 	}
 	if c.Description == "" && d.Notes.Value != "" {
-		c.Description = library.StripHTML(d.Notes.Value)
+		c.Description = model.StripHTML(d.Notes.Value)
 	}
 }
 
@@ -490,7 +489,7 @@ func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candi
 		c.Title = w.Title
 	}
 	if c.Description == "" && w.Description.Value != "" {
-		c.Description = library.StripHTML(w.Description.Value)
+		c.Description = model.StripHTML(w.Description.Value)
 	}
 	if len(c.Tags) == 0 && len(w.Subjects) > 0 {
 		c.Tags = first(w.Subjects, 10)
@@ -531,9 +530,9 @@ func (o *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: id}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	if rawISBN, ok := strings.CutPrefix(id, "isbn:"); ok {
-		isbn, ok := library.NormalizeISBN(strings.TrimSpace(rawISBN))
+		isbn, ok := model.NormalizeISBN(strings.TrimSpace(rawISBN))
 		if !ok {
 			return scrape.Candidate{}, scrape.ErrNotFound
 		}

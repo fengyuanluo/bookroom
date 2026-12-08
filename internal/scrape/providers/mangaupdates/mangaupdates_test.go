@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -42,7 +42,7 @@ func TestMangaUpdatesSearchAndGet(t *testing.T) {
 	assert.Equal(t, "51239621230", cands[0].ProviderID)
 	assert.Equal(t, "Black Swordsman", cands[0].Description)
 	assert.Equal(t, "1989", cands[0].Published)
-	assert.Equal(t, api.WorkTypeComic, cands[0].WorkType)
+	assert.Equal(t, model.WorkTypeComic, cands[0].WorkType)
 
 	got, err := p.Get(context.Background(), "51239621230")
 	require.NoError(t, err)
@@ -50,7 +50,7 @@ func TestMangaUpdatesSearchAndGet(t *testing.T) {
 	assert.Equal(t, "Dark Horse", got.Publisher)
 	assert.Equal(t, []string{"Action", "Tragic Past"}, got.Tags)
 	assert.Equal(t, "https://cdn.mangaupdates.com/thumb.png", got.CoverURL)
-	assert.Equal(t, api.WorkTypePublished, got.WorkType)
+	assert.Equal(t, model.WorkTypePublished, got.WorkType)
 
 	for _, bad := range []string{"", ".", "..", "a/b", "id?x=1"} {
 		_, err = p.Get(context.Background(), bad)

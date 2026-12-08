@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -48,7 +48,7 @@ func TestMangaDexSearchAndGet(t *testing.T) {
 	assert.Equal(t, "ja", c.Language)
 	assert.Equal(t, "https://uploads.mangadex.org/covers/801513ba-uuid/cover123.jpg", c.CoverURL)
 	assert.Equal(t, []string{"Action", "Dark Fantasy"}, c.Tags)
-	assert.Equal(t, api.WorkTypeComic, c.WorkType)
+	assert.Equal(t, model.WorkTypeComic, c.WorkType)
 
 	got, err := p.Get(context.Background(), "801513ba-uuid")
 	require.NoError(t, err)

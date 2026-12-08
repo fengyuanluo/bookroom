@@ -3,10 +3,10 @@ package library
 import (
 	"bytes"
 	"context"
-	"html"
 	"path"
-	"regexp"
 	"strings"
+
+	"bookroom/internal/model"
 )
 
 // maxCoverBytes bounds embedded covers read into memory.
@@ -57,25 +57,9 @@ func Parse(ctx context.Context, filePath string, format Format, originalName str
 	return m
 }
 
-var (
-	tagRe       = regexp.MustCompile(`(?s)</?[a-zA-Z!][^>]*>`)
-	blockTagRe  = regexp.MustCompile(`(?i)<\s*(br|/p|/div|/li|/h[1-6])\s*/?>`)
-	blankLineRe = regexp.MustCompile(`\n{3,}`)
-)
-
 // StripHTML turns an HTML fragment (EPUB descriptions, Google Books) into plain text with paragraph breaks.
 func StripHTML(s string) string {
-	s = html.UnescapeString(s)
-	if !strings.Contains(s, "<") {
-		return strings.TrimSpace(s)
-	}
-	s = blockTagRe.ReplaceAllString(s, "\n")
-	s = tagRe.ReplaceAllString(s, "")
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimSpace(l)
-	}
-	return strings.TrimSpace(blankLineRe.ReplaceAllString(strings.Join(lines, "\n"), "\n\n"))
+	return model.StripHTML(s)
 }
 
 // imageExt maps an image file name or media type to a cover extension; "" when not an image.

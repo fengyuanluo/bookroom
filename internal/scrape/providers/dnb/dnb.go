@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -27,8 +27,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "dnb",
 	Name:             "Deutsche Nationalbibliothek (DNB)",
 	Description:      "German National Library SRU MARC21-XML bibliographic catalog",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"de"},
 	DefaultPriority:  290,
 	DefaultEnabled:   false,
@@ -83,7 +83,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -202,7 +202,7 @@ func (p *Provider) marcToCandidate(rec marcRecord, preferredISBN string) scrape.
 		Provider:   descriptor.ID,
 		ProviderID: idn,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	if idn != "" {
 		c.SourceURL = "https://d-nb.info/" + idn
 	}

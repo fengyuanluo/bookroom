@@ -7,8 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -18,8 +17,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "applebooks",
 	Name:             "Apple Books",
 	Description:      "Apple Books (iTunes Search API) ebook metadata and covers",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"global", "en", "zh", "ja"},
 	DefaultPriority:  30,
 	DefaultEnabled:   true,
@@ -95,7 +94,7 @@ func New(enabled bool, country string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -174,13 +173,13 @@ func toCandidate(item itunesItem) scrape.Candidate {
 		SourceURL:  item.TrackViewURL,
 		CoverURL:   highResArtwork(item.ArtworkURL100),
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(item.TrackName)
 	if item.ArtistName != "" {
 		c.Authors = splitAuthors(item.ArtistName)
 	}
 	if item.Description != "" {
-		c.Description = library.StripHTML(item.Description)
+		c.Description = model.StripHTML(item.Description)
 	}
 	if len(item.ReleaseDate) >= 10 {
 		c.Published = item.ReleaseDate[:10]

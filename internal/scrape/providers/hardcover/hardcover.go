@@ -13,8 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -24,8 +23,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "hardcover",
 	Name:             "Hardcover",
 	Description:      "Hardcover GraphQL book metadata and series database",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"en"},
 	DefaultPriority:  50,
 	DefaultEnabled:   true,
@@ -91,7 +90,7 @@ func New(token string) *Provider {
 
 func (h *Provider) ID() string                    { return descriptor.ID }
 func (h *Provider) Name() string                  { return descriptor.Name }
-func (h *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (h *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (h *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (h *Provider) ResetPause()                   { h.c.ResetPause() }
 
@@ -314,9 +313,9 @@ func parseCachedTags(raw json.RawMessage) []string {
 
 func editionScore(ed hcEdition) int {
 	score := 0
-	if _, ok := library.NormalizeISBN(ed.ISBN13); ok {
+	if _, ok := model.NormalizeISBN(ed.ISBN13); ok {
 		score += 4
-	} else if _, ok := library.NormalizeISBN(ed.ISBN10); ok {
+	} else if _, ok := model.NormalizeISBN(ed.ISBN10); ok {
 		score += 3
 	}
 	if ed.Publisher != nil && strings.TrimSpace(ed.Publisher.Name) != "" {
@@ -364,9 +363,9 @@ func applyEdition(c *scrape.Candidate, ed *hcEdition) {
 	if lang := extractLanguage(ed.Language); lang != "" {
 		c.Language = lang
 	}
-	if n, ok := library.NormalizeISBN(ed.ISBN13); ok {
+	if n, ok := model.NormalizeISBN(ed.ISBN13); ok {
 		c.ISBN = n
-	} else if n, ok := library.NormalizeISBN(ed.ISBN10); ok {
+	} else if n, ok := model.NormalizeISBN(ed.ISBN10); ok {
 		c.ISBN = n
 	}
 }
@@ -374,9 +373,9 @@ func applyEdition(c *scrape.Candidate, ed *hcEdition) {
 func (b *hcBook) candidate() scrape.Candidate {
 	c := scrape.Candidate{Provider: descriptor.ID, ProviderID: strconv.Itoa(b.ID)}
 	c.Title = mergeTitleSubtitle(b.Title, b.Subtitle)
-	c.Description = library.StripHTML(b.Description)
+	c.Description = model.StripHTML(b.Description)
 	c.Published = b.ReleaseDate
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	if b.Slug != "" {
 		c.SourceURL = "https://hardcover.app/books/" + b.Slug
 	}
@@ -413,7 +412,7 @@ func (b *hcBook) candidate() scrape.Candidate {
 }
 
 func isbn13To10(isbn13 string) string {
-	norm, ok := library.NormalizeISBN(isbn13)
+	norm, ok := model.NormalizeISBN(isbn13)
 	if !ok || !strings.HasPrefix(norm, "978") || len(norm) != 13 {
 		return ""
 	}
@@ -526,8 +525,8 @@ func (h *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 		c := scrape.Candidate{Provider: descriptor.ID, ProviderID: d.ID.String()}
 		c.Title = mergeTitleSubtitle(d.Title, d.Subtitle)
 		c.Authors = d.AuthorNames
-		c.Description = library.StripHTML(d.Description)
-		c.WorkType = api.WorkTypePublished
+		c.Description = model.StripHTML(d.Description)
+		c.WorkType = model.WorkTypePublished
 		if d.ReleaseDate != "" {
 			c.Published = d.ReleaseDate
 		} else if d.ReleaseYear > 0 {
@@ -564,7 +563,7 @@ func (h *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 		}
 		c.Tags = tags
 		for _, i := range d.ISBNs {
-			if n, ok := library.NormalizeISBN(i); ok {
+			if n, ok := model.NormalizeISBN(i); ok {
 				c.ISBN = n
 				break
 			}
@@ -602,7 +601,7 @@ func (h *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	}
 	var book *hcBook
 	if hasISBN {
-		norm, ok := library.NormalizeISBN(isbn)
+		norm, ok := model.NormalizeISBN(isbn)
 		if !ok {
 			return scrape.Candidate{}, scrape.ErrNotFound
 		}

@@ -108,7 +108,7 @@ func (s *Server) GetExploreCatalog(ctx context.Context, _ api.GetExploreCatalogR
 	if err != nil {
 		return nil, err
 	}
-	return api.GetExploreCatalog200JSONResponse(cat), nil
+	return api.GetExploreCatalog200JSONResponse(modelExploreCatalogToAPI(cat)), nil
 }
 
 func (s *Server) GetExploreKinds(ctx context.Context, r api.GetExploreKindsRequestObject) (api.GetExploreKindsResponseObject, error) {
@@ -130,7 +130,7 @@ func (s *Server) GetExploreKinds(ctx context.Context, r api.GetExploreKindsReque
 	return api.GetExploreKinds200JSONResponse{
 		SourceId:   library.LibrarySourceID,
 		SourceName: library.LibrarySourceName,
-		Kinds:      kinds,
+		Kinds:      modelExploreKindsToAPI(kinds),
 	}, nil
 }
 
@@ -153,9 +153,10 @@ func (s *Server) RunExploreAction(ctx context.Context, r api.RunExploreActionReq
 		return nil, err
 	}
 	// Primary library has no configurable action form fields; clear unsupported Values instead of echoing arbitrary input.
+	apiKinds := modelExploreKindsToAPI(kinds)
 	resp := api.ExploreActionResponse{
 		SourceId:  library.LibrarySourceID,
-		Kinds:     &kinds,
+		Kinds:     &apiKinds,
 		Refreshed: true,
 	}
 	return api.RunExploreAction200JSONResponse(resp), nil
@@ -247,7 +248,7 @@ func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksReq
 	if err != nil {
 		return nil, err
 	}
-	return api.ListExploreBooks200JSONResponse(page), nil
+	return api.ListExploreBooks200JSONResponse(modelBookPageToAPI(page)), nil
 }
 
 func intersectShelf(a string, recA bool, b string, recB bool) (string, bool, bool) {

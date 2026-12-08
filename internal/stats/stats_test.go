@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -66,8 +65,8 @@ func TestStatsSummaryDailyBooksAndDST(t *testing.T) {
 	}
 
 	tzNY := "America/New_York"
-	from := openapi_types.Date{Time: time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC)}
-	to := openapi_types.Date{Time: time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)}
+	from := time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)
 	rng, err := NewRange(&from, &to, &tzNY)
 	require.NoError(t, err)
 
@@ -93,7 +92,7 @@ func TestStatsSummaryDailyBooksAndDST(t *testing.T) {
 	assert.Equal(t, int64(1), daily.Items[2].Pages)
 
 	// Full year span covering both spring-forward and fall-back.
-	yearTo := openapi_types.Date{Time: time.Date(2025, 11, 5, 0, 0, 0, 0, time.UTC)}
+	yearTo := time.Date(2025, 11, 5, 0, 0, 0, 0, time.UTC)
 	yearRng, err := NewRange(&from, &yearTo, &tzNY)
 	require.NoError(t, err)
 	yearDaily, err := svc.Daily(ctx, uid, yearRng)
@@ -187,8 +186,8 @@ func TestAmericaHavanaMidnightSpringForwardAndMaxRange(t *testing.T) {
 	}))
 
 	tz := "America/Havana"
-	from := openapi_types.Date{Time: time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC)}
-	to := openapi_types.Date{Time: time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)}
+	from := time.Date(2025, 3, 8, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)
 	rng, err := NewRange(&from, &to, &tz)
 	require.NoError(t, err)
 
@@ -212,7 +211,7 @@ func TestAmericaHavanaMidnightSpringForwardAndMaxRange(t *testing.T) {
 	assert.Equal(t, int64(90), daily.Items[2].Seconds)
 
 	// Ranges > 20 years must be rejected.
-	tooFar := openapi_types.Date{Time: time.Date(2045, 3, 9, 0, 0, 0, 0, time.UTC)}
+	tooFar := time.Date(2045, 3, 9, 0, 0, 0, 0, time.UTC)
 	_, err = NewRange(&from, &tooFar, &tz)
 	require.Error(t, err)
 }

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -21,8 +21,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "libris",
 	Name:             "Libris (Kungliga biblioteket)",
 	Description:      "National Library of Sweden (Libris) xsearch JSON bibliographic catalog",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"sv", "en"},
 	DefaultPriority:  300,
 	DefaultEnabled:   false,
@@ -72,7 +72,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -187,7 +187,7 @@ func itemToCandidate(item librisItem, preferredISBN string) scrape.Candidate {
 		ProviderID: pid,
 		SourceURL:  item.Identifier,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	if len(item.Title) > 0 {
 		c.Title = item.Title[0]
 	}

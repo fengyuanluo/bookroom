@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -48,13 +48,13 @@ func TestJNovelClubSearchAndGet(t *testing.T) {
 	assert.Equal(t, "2026-11-10", c.Published)
 	assert.Equal(t, "J-Novel Club", c.Publisher)
 	assert.Equal(t, "https://cdn.j-novel.club/cover.jpg", c.CoverURL)
-	assert.Equal(t, api.WorkTypePublished, c.WorkType)
+	assert.Equal(t, model.WorkTypePublished, c.WorkType)
 
 	gotSeries, err := p.Get(context.Background(), "SER-APJWMMY")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Daken", "Kanase Bench"}, gotSeries.Authors)
 	assert.Equal(t, "2027-02-02", gotSeries.Published)
-	assert.Equal(t, api.WorkTypeComic, gotSeries.WorkType)
+	assert.Equal(t, model.WorkTypeComic, gotSeries.WorkType)
 
 	gotVol, err := p.Get(context.Background(), "VOL-WKJCQQQ")
 	require.NoError(t, err)

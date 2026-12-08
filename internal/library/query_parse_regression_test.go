@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -41,12 +41,13 @@ func insertTestWorkAndBook(ctx context.Context, q *db.Queries, hash, title, auth
 	return wid, nil
 }
 
+// regression: relevance cursor validation and fallback across >500 matching works.
 func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
 
-	// Insert 502 works directly to trigger relevance -> added fallback (> maxRelevanceCandidate = 500).
+	// Insert 502 works directly to trigger relevance pagination above 500 matches.
 	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
 		for i := 0; i < 502; i++ {
 			h := fmt.Sprintf("%032x", i+1)
@@ -87,7 +88,7 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	assert.Equal(t, 502, p2.Total)
 	assert.Nil(t, p2.NextCursor)
 
-	// Legacy `h` cursor is explicitly rejected with 400 Bad Request ([R1-10]).
+	// regression: R1-10 — legacy `h` cursor is explicitly rejected with 400 Bad Request.
 	legacyCur := (cursor{Sort: "added", Desc: true, Num: &now, LegacyHash: strings.Repeat("a", 32)}).encode()
 	_, err = svc.List(ctx, uid, ListQuery{Sort: "added", Desc: true, Limit: 10, Cursor: legacyCur})
 	ae, ok := apperr.As(err)
@@ -125,6 +126,7 @@ func TestListRelevanceFallbackAndCursorValidation(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 }
 
+// regression: large-batch relevance ranking and precision filtering above 500 matches.
 func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
@@ -177,12 +179,12 @@ func TestListLargeMatchBatchRankingAndPrecision(t *testing.T) {
 	assert.Equal(t, 501, junkAll.Total)
 }
 
+// regression: ExploreFacets excludes personal-only synced books outside library_books.
 func TestExploreFacetsExcludesPersonalOnlyStatuses(t *testing.T) {
 	svc, st, uid := openTestLib(t)
 	ctx := context.Background()
 	now := time.Now().UnixMilli()
 
-	// Library book with finished status.
 	ep := testutil.WriteEPUB(t, t.TempDir(), "lib.epub", testutil.EPUB{Title: "LibBook", Author: "A"})
 	b, _, err := svc.IngestFile(ctx, ep, IngestOptions{AddedBy: uid})
 	require.NoError(t, err)
@@ -201,6 +203,7 @@ func TestExploreFacetsExcludesPersonalOnlyStatuses(t *testing.T) {
 	assert.Zero(t, facets.Statuses["reading"], "non-library personal book must not contribute to ExploreFacets.Statuses")
 }
 
+// regression: CBZ ComicInfo edge cases and RAR decompression budget enforcement.
 func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
@@ -241,6 +244,7 @@ func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 	_ = walkRAR(cctx, filepath.Join(t.TempDir(), "missing.cbr"), nil)
 }
 
+// regression: StripHTML entity handling and content-addressed cover atomicity.
 func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	assert.Equal(t, "alert(1) & ok", StripHTML("<p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; ok</p>"))
 	assert.Equal(t, "a < b & c", StripHTML("a < b &amp; c"))
@@ -254,7 +258,7 @@ func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	workHex := strings.TrimPrefix(*b.WorkId, "wk_")
 
 	img1 := append(testutil.PNG(t), []byte("first-cover")...)
-	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img1, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
+	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img1, CoverExt: "png"}, []model.MetadataField{model.MetadataFieldCover}, true, "manual")
 	require.NoError(t, err)
 	cf1, _, err := svc.CoverFile(ctx, b.Hash)
 	require.NoError(t, err)
@@ -262,7 +266,7 @@ func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	assert.Equal(t, workHex[:2], filepath.Base(filepath.Dir(cf1.Path)), "cover must shard into 256 hex buckets, never covers/wk/")
 
 	img2 := append(testutil.PNG(t), []byte("second-cover")...)
-	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img2, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
+	_, err = svc.ApplyMetadata(ctx, b.Hash, &Metadata{Cover: img2, CoverExt: "png"}, []model.MetadataField{model.MetadataFieldCover}, true, "manual")
 	require.NoError(t, err)
 	cf2, _, err := svc.CoverFile(ctx, b.Hash)
 	require.NoError(t, err)
@@ -273,7 +277,7 @@ func TestStripHTMLAndContentAddressedCoverAtomicity(t *testing.T) {
 	assert.NoError(t, statNew, "new cover file must remain readable")
 
 	// Failing saveMetadata (unknown book hash) must not leave a stray cover file behind on disk.
-	_, err = svc.ApplyMetadata(ctx, strings.Repeat("f", 32), &Metadata{Cover: img1, CoverExt: "png"}, []api.MetadataField{api.MetadataFieldCover}, true, "manual")
+	_, err = svc.ApplyMetadata(ctx, strings.Repeat("f", 32), &Metadata{Cover: img1, CoverExt: "png"}, []model.MetadataField{model.MetadataFieldCover}, true, "manual")
 	require.Error(t, err)
 	entries, err := os.ReadDir(svc.coverDir)
 	require.NoError(t, err)

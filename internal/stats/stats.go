@@ -7,10 +7,8 @@ import (
 	"slices"
 	"time"
 
-	openapi_types "github.com/oapi-codegen/runtime/types"
-
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -31,7 +29,7 @@ type Range struct {
 }
 
 // NewRange resolves optional dates (default: the last 30 days) and an optional IANA zone.
-func NewRange(from, to *openapi_types.Date, tz *string) (Range, error) {
+func NewRange(from, to *time.Time, tz *string) (Range, error) {
 	loc := time.Local
 	if tz != nil && *tz != "" {
 		l, err := time.LoadLocation(*tz)
@@ -43,14 +41,14 @@ func NewRange(from, to *openapi_types.Date, tz *string) (Range, error) {
 	now := time.Now().In(loc)
 	ey, em, ed := now.Date()
 	if to != nil {
-		ey, em, ed = to.Time.Date()
+		ey, em, ed = to.Date()
 	}
 	ny, nm, nd := nextCalendarDay(ey, em, ed)
 	end := dayStart(ny, nm, nd, loc)
 
 	sy, sm, sd := time.Date(ny, nm, nd-30, 12, 0, 0, 0, time.UTC).Date()
 	if from != nil {
-		sy, sm, sd = from.Time.Date()
+		sy, sm, sd = from.Date()
 	}
 	start := dayStart(sy, sm, sd, loc)
 	fromDate := time.Date(sy, sm, sd, 0, 0, 0, 0, time.UTC)
@@ -97,19 +95,19 @@ func utcDate(t time.Time) time.Time {
 }
 
 // Summary totals a range in SQL and computes streaks from deduplicated active 15-minute buckets.
-func (s *Service) Summary(ctx context.Context, userID string, r Range) (api.StatsSummary, error) {
+func (s *Service) Summary(ctx context.Context, userID string, r Range) (model.StatsSummary, error) {
 	from, to := r.From.Unix(), r.To.Unix()
 	agg, err := s.st.Q.StatSummaryRange(ctx, db.StatSummaryRangeParams{UserID: userID, FromS: from, ToS: to})
 	if err != nil {
-		return api.StatsSummary{}, err
+		return model.StatsSummary{}, err
 	}
 	buckets, err := s.st.Q.StatActiveBuckets(ctx, userID)
 	if err != nil {
-		return api.StatsSummary{}, err
+		return model.StatsSummary{}, err
 	}
-	out := api.StatsSummary{
-		From:         openapi_types.Date{Time: r.FromDate},
-		To:           openapi_types.Date{Time: r.ToDate},
+	out := model.StatsSummary{
+		From:         r.FromDate,
+		To:           r.ToDate,
 		TotalSeconds: agg.TotalSeconds,
 		TotalPages:   agg.TotalPages,
 		BooksRead:    int(agg.BooksRead),
@@ -163,8 +161,8 @@ func streaks(days []time.Time, now time.Time) (current, longest int) {
 
 // Daily returns reading time per day with activity, aggregated in SQL. Ranges spanning a DST transition
 // split around each transition day so both constant-offset spans and 23/25-hour days are exact.
-func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyStats, error) {
-	out := api.DailyStats{Timezone: r.Loc.String(), Items: []api.DailyStat{}}
+func (s *Service) Daily(ctx context.Context, userID string, r Range) (model.DailyStats, error) {
+	out := model.DailyStats{Timezone: r.Loc.String(), Items: []model.DailyStat{}}
 	appendFixed := func(from, to time.Time, offsetSec int) error {
 		rows, err := s.st.Q.StatDailyAgg(ctx, db.StatDailyAggParams{
 			OffsetS: int64(offsetSec), UserID: userID, FromS: from.Unix(), ToS: to.Unix(),
@@ -173,8 +171,8 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 			return err
 		}
 		for _, row := range rows {
-			out.Items = append(out.Items, api.DailyStat{
-				Date:    openapi_types.Date{Time: time.Unix(row.DayNum*86400, 0).UTC()},
+			out.Items = append(out.Items, model.DailyStat{
+				Date:    time.Unix(row.DayNum*86400, 0).UTC(),
 				Seconds: row.Seconds,
 				Pages:   row.Pages,
 			})
@@ -188,7 +186,7 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 		_, boundEnd := cur.ZoneBounds()
 		if boundEnd.IsZero() || !boundEnd.Before(r.To) {
 			if err := appendFixed(cur, r.To, off); err != nil {
-				return api.DailyStats{}, err
+				return model.DailyStats{}, err
 			}
 			break
 		}
@@ -199,7 +197,7 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 		}
 		if cur.Before(dstDayStart) {
 			if err := appendFixed(cur, dstDayStart, off); err != nil {
-				return api.DailyStats{}, err
+				return model.DailyStats{}, err
 			}
 		}
 		ny, nm, nd := nextCalendarDay(ty, tm, td)
@@ -217,11 +215,11 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 			UserID: userID, FromS: dstDayStart.Unix(), ToS: segEnd.Unix(),
 		})
 		if err != nil {
-			return api.DailyStats{}, err
+			return model.DailyStats{}, err
 		}
 		if agg.TotalPages > 0 {
-			out.Items = append(out.Items, api.DailyStat{
-				Date:    openapi_types.Date{Time: time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC)},
+			out.Items = append(out.Items, model.DailyStat{
+				Date:    time.Date(ty, tm, td, 0, 0, 0, 0, time.UTC),
 				Seconds: agg.TotalSeconds,
 				Pages:   agg.TotalPages,
 			})
@@ -232,7 +230,7 @@ func (s *Service) Daily(ctx context.Context, userID string, r Range) (api.DailyS
 }
 
 // Books returns reading time per book, most read first, aggregated in SQL.
-func (s *Service) Books(ctx context.Context, userID string, r Range, limit int) (api.BookStats, error) {
+func (s *Service) Books(ctx context.Context, userID string, r Range, limit int) (model.BookStats, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
@@ -240,11 +238,11 @@ func (s *Service) Books(ctx context.Context, userID string, r Range, limit int) 
 		UserID: userID, FromS: r.From.Unix(), ToS: r.To.Unix(), Lim: int64(limit),
 	})
 	if err != nil {
-		return api.BookStats{}, err
+		return model.BookStats{}, err
 	}
-	out := api.BookStats{Items: make([]api.BookStat, 0, len(rows))}
+	out := model.BookStats{Items: make([]model.BookStat, 0, len(rows))}
 	for _, row := range rows {
-		out.Items = append(out.Items, api.BookStat{
+		out.Items = append(out.Items, model.BookStat{
 			BookHash:   row.BookHash,
 			Title:      row.Title,
 			Authors:    row.Authors,

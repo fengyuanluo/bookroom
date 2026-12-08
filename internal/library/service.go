@@ -20,8 +20,8 @@ import (
 	"sync"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -136,13 +136,13 @@ func (s *Service) WakeScrape() {
 }
 
 // IngestReader spools r to disk and ingests it. created is false when the hash was already in the library.
-func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, opts IngestOptions) (api.Book, bool, error) {
+func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, opts IngestOptions) (model.Book, bool, error) {
 	if _, ok := FormatOf(name); !ok {
-		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
+		return model.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
 	tmp, sum, _, err := s.spoolDigest(r)
 	if err != nil {
-		return api.Book{}, false, err
+		return model.Book{}, false, err
 	}
 	defer os.Remove(tmp) // no-op after a successful rename into the library
 	b, created, _, err := s.ingestWithDigest(ctx, tmp, true, name, sum, opts)
@@ -150,10 +150,10 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, op
 }
 
 // IngestSpooledFile ingests an already-spooled temporary file (taking ownership and deleting it if unused).
-func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, opts IngestOptions) (api.Book, bool, error) {
+func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, opts IngestOptions) (model.Book, bool, error) {
 	defer os.Remove(tmpPath)
 	if _, ok := FormatOf(name); !ok {
-		return api.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
+		return model.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
 	b, created, _, err := s.ingestWithDigest(ctx, tmpPath, true, name, "", opts)
 	return b, created, err
@@ -187,65 +187,65 @@ func (s *Service) spoolDigest(r io.Reader) (string, string, int64, error) {
 
 // IngestFile imports a file that stays where it is: it is hard-linked into the library when possible and
 // copied otherwise.
-func (s *Service) IngestFile(ctx context.Context, path string, opts IngestOptions) (api.Book, bool, error) {
+func (s *Service) IngestFile(ctx context.Context, path string, opts IngestOptions) (model.Book, bool, error) {
 	b, created, _, err := s.IngestFileDetailed(ctx, path, opts)
 	return b, created, err
 }
 
 // IngestFileDetailed imports path like IngestFile and additionally reports whether a brand-new work was created
 // (as opposed to attaching the new file to an existing work).
-func (s *Service) IngestFileDetailed(ctx context.Context, path string, opts IngestOptions) (book api.Book, createdFile bool, createdWork bool, err error) {
+func (s *Service) IngestFileDetailed(ctx context.Context, path string, opts IngestOptions) (book model.Book, createdFile bool, createdWork bool, err error) {
 	if _, ok := FormatOf(path); !ok {
-		return api.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(path))
+		return model.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(path))
 	}
 	return s.ingestWithDigest(ctx, path, false, filepath.Base(path), "", opts)
 }
 
-func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, name, incomingSHA256 string, opts IngestOptions) (api.Book, bool, bool, error) {
+func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, name, incomingSHA256 string, opts IngestOptions) (model.Book, bool, bool, error) {
 	if opts.WorkID != "" && !IsWorkID(opts.WorkID) {
-		return api.Book{}, false, false, apperr.BadRequest("invalid workId")
+		return model.Book{}, false, false, apperr.BadRequest("invalid workId")
 	}
 	format, ok := FormatOf(name)
 	if !ok {
-		return api.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
+		return model.Book{}, false, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
 	if opts.WorkID != "" {
 		hasW, err := s.HasWork(ctx, opts.WorkID)
 		if err != nil {
-			return api.Book{}, false, false, err
+			return model.Book{}, false, false, err
 		}
 		if !hasW {
-			return api.Book{}, false, false, apperr.NotFound("no such work")
+			return model.Book{}, false, false, apperr.NotFound("no such work")
 		}
 	}
 
 	hash, size, err := PartialMD5File(src)
 	if err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	if size == 0 {
-		return api.Book{}, false, false, apperr.BadRequest("empty file")
+		return model.Book{}, false, false, apperr.BadRequest("empty file")
 	}
 	if opts.ExpectHash != "" && opts.ExpectHash != hash {
-		return api.Book{}, false, false, apperr.BadRequest("file content does not match bookHash")
+		return model.Book{}, false, false, apperr.BadRequest("file content does not match bookHash")
 	}
 	if incomingSHA256 == "" {
 		incomingSHA256, err = sha256File(src)
 		if err != nil {
-			return api.Book{}, false, false, err
+			return model.Book{}, false, false, err
 		}
 	}
 	if existingRow, err := s.st.Q.GetLibraryBookWithWork(ctx, hash); err == nil {
 		if opts.WorkID != "" && existingRow.LibraryBook.WorkID != opts.WorkID {
-			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
+			return model.Book{}, false, false, apperr.Conflict("file already belongs to another work")
 		}
 		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	} else if !store.IsNotFound(err) {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 
 	if err := ValidateBookFile(src, format); err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 
 	m := Parse(ctx, src, format, name)
@@ -280,7 +280,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		Language:     m.Language,
 		Isbn:         m.ISBN,
 		Tags:         encodeList(m.Tags),
-		WorkType:     string(api.WorkTypeUnknown),
+		WorkType:     string(model.WorkTypeUnknown),
 		LockedFields: "[]",
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -289,8 +289,8 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	if candWork.Title == "" {
 		candWork.Title = strings.TrimSuffix(name, filepath.Ext(name))
 	}
-	if candWork.Isbn != "" && (candWork.WorkType == "" || candWork.WorkType == string(api.WorkTypeUnknown)) {
-		candWork.WorkType = string(api.WorkTypePublished)
+	if candWork.Isbn != "" && (candWork.WorkType == "" || candWork.WorkType == string(model.WorkTypeUnknown)) {
+		candWork.WorkType = string(model.WorkTypePublished)
 	}
 	refreshWorkNorms(&candWork)
 
@@ -324,20 +324,20 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	if existingLB, err := s.st.WQ.GetLibraryBook(ctx, hash); err == nil {
 		releaseLocks()
 		if opts.WorkID != "" && existingLB.WorkID != opts.WorkID {
-			return api.Book{}, false, false, apperr.Conflict("file already belongs to another work")
+			return model.Book{}, false, false, apperr.Conflict("file already belongs to another work")
 		}
 		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	} else if !store.IsNotFound(err) {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 
 	dest := s.bookPath(&lb)
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	if err := placeFile(src, dest, owned); err != nil {
 		os.RemoveAll(filepath.Dir(dest))
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 
 	var staged *stagedCover
@@ -450,12 +450,12 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 				fillMeta := workToMetadata(&candWork, coverData, coverExt)
 				written := writable(targetWork, AllFields, applyFill)
 				extraWebnovel := fillMeta.Webnovel != nil && targetWork.Webnovel == nil &&
-					targetWork.WorkType == string(api.WorkTypeWebnovel)
+					targetWork.WorkType == string(model.WorkTypeWebnovel)
 				metaChanged := len(written) > 0 || extraWebnovel
 				coverMode := int64(0)
 				if metaChanged {
 					for _, f := range written {
-						if f == api.MetadataFieldCover {
+						if f == model.MetadataFieldCover {
 							sc, err := s.stageCover(targetWork, fillMeta.Cover, fillMeta.CoverExt)
 							if err != nil {
 								return err
@@ -470,8 +470,8 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 						b, _ := json.Marshal(fillMeta.Webnovel)
 						targetWork.Webnovel = new(string(b))
 					}
-					if targetWork.Isbn != "" && (targetWork.WorkType == "" || targetWork.WorkType == string(api.WorkTypeUnknown)) {
-						targetWork.WorkType = string(api.WorkTypePublished)
+					if targetWork.Isbn != "" && (targetWork.WorkType == "" || targetWork.WorkType == string(model.WorkTypeUnknown)) {
+						targetWork.WorkType = string(model.WorkTypePublished)
 					}
 					refreshWorkNorms(targetWork)
 					targetWork.UpdatedAt = now
@@ -523,14 +523,14 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		if !alreadyExisted {
 			os.RemoveAll(filepath.Dir(dest))
 		}
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	if alreadyExisted {
 		releaseLocks()
 		return s.completeExistingIngest(ctx, hash, size, incomingSHA256, opts)
 	}
 	if err := staged.commit(); err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	releaseLocks()
 	if queuedScrape && !opts.DeferScrapeWake {
@@ -542,7 +542,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 
 func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.Work) []string {
 	var ids []string
-	if candWork.Isbn != "" && candWork.WorkType != string(api.WorkTypeWebnovel) {
+	if candWork.Isbn != "" && candWork.WorkType != string(model.WorkTypeWebnovel) {
 		if ws, err := s.st.Q.GetWorksByISBN(ctx, candWork.Isbn); err == nil {
 			for i := range ws {
 				ids = append(ids, ws[i].ID)
@@ -562,12 +562,12 @@ func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.W
 	return ids
 }
 
-func (s *Service) completeExistingIngest(ctx context.Context, hash string, incomingSize int64, incomingSHA256 string, opts IngestOptions) (api.Book, bool, bool, error) {
+func (s *Service) completeExistingIngest(ctx context.Context, hash string, incomingSize int64, incomingSHA256 string, opts IngestOptions) (model.Book, bool, bool, error) {
 	if err := s.verifyExistingFileIntegrity(ctx, hash, incomingSize, incomingSHA256); err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
-		return api.Book{}, false, false, err
+		return model.Book{}, false, false, err
 	}
 	if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection {
 		now := time.Now().UnixMilli()
@@ -582,7 +582,7 @@ func (s *Service) completeExistingIngest(ctx context.Context, hash string, incom
 			}
 			return ingestShelfProjectionTx(ctx, q, &latest.Work, &latest.LibraryBook, allFiles, opts.AddedBy, opts.Shelf, now)
 		}); err != nil {
-			return api.Book{}, false, false, err
+			return model.Book{}, false, false, err
 		}
 	}
 	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
@@ -689,12 +689,12 @@ func workToMetadata(w *db.Work, cover []byte, coverExt string) Metadata {
 		Language:    w.Language,
 		ISBN:        w.Isbn,
 		Tags:        decodeList(w.Tags),
-		WorkType:    api.WorkType(w.WorkType),
+		WorkType:    model.WorkType(w.WorkType),
 		Cover:       cover,
 		CoverExt:    coverExt,
 	}
 	if w.Webnovel != nil {
-		var wn api.WebnovelInfo
+		var wn model.WebnovelInfo
 		if json.Unmarshal([]byte(*w.Webnovel), &wn) == nil {
 			m.Webnovel = &wn
 		}
@@ -738,14 +738,14 @@ func applySeedToNewWork(w *db.Work, seed *Metadata) {
 	if tags := cleanList(seed.Tags); len(tags) > 0 {
 		w.Tags = encodeList(tags)
 	}
-	if seed.WorkType != "" && seed.WorkType != api.WorkTypeUnknown {
+	if seed.WorkType != "" && seed.WorkType != model.WorkTypeUnknown {
 		w.WorkType = string(seed.WorkType)
 	}
 	if seed.Webnovel != nil {
-		if w.WorkType == "" || w.WorkType == string(api.WorkTypeUnknown) {
-			w.WorkType = string(api.WorkTypeWebnovel)
+		if w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown) {
+			w.WorkType = string(model.WorkTypeWebnovel)
 		}
-		if w.WorkType == string(api.WorkTypeWebnovel) {
+		if w.WorkType == string(model.WorkTypeWebnovel) {
 			b, _ := json.Marshal(seed.Webnovel)
 			w.Webnovel = new(string(b))
 		}
@@ -1200,15 +1200,15 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 
 // SetWorkPrimaryFile pins or unpins (when pinnedHash == nil or empty) the primary file of workID,
 // returning the updated work view (projected with its representative primary file).
-func (s *Service) SetWorkPrimaryFile(ctx context.Context, userID, workID string, pinnedHash *string) (api.Book, error) {
+func (s *Service) SetWorkPrimaryFile(ctx context.Context, userID, workID string, pinnedHash *string) (model.Book, error) {
 	if !IsWorkID(workID) {
-		return api.Book{}, apperr.NotFound("no such work")
+		return model.Book{}, apperr.NotFound("no such work")
 	}
 	wantPin := ""
 	if pinnedHash != nil {
 		wantPin = strings.TrimSpace(*pinnedHash)
 		if wantPin != "" && !IsHash(wantPin) {
-			return api.Book{}, apperr.BadRequest("invalid file hash")
+			return model.Book{}, apperr.BadRequest("invalid file hash")
 		}
 	}
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
@@ -1247,28 +1247,28 @@ func (s *Service) SetWorkPrimaryFile(ctx context.Context, userID, workID string,
 		})
 	})
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return s.GetWork(ctx, userID, workID)
 }
 
 // MoveFile splits hash into a fresh independent work (when targetWorkID == nil or empty) or moves hash into
 // targetWorkID ([R1-7], Red-Team #7). Returns the updated single-file Book view (`resp.Hash == hash`).
-func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkID *string) (api.Book, error) {
+func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkID *string) (model.Book, error) {
 	destID := ""
 	if targetWorkID != nil {
 		destID = strings.TrimSpace(*targetWorkID)
 		if destID != "" && !IsWorkID(destID) {
-			return api.Book{}, apperr.BadRequest("invalid targetWorkId")
+			return model.Book{}, apperr.BadRequest("invalid targetWorkId")
 		}
 	}
 
 	pair0, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
-		return api.Book{}, apperr.NotFound("no such book")
+		return model.Book{}, apperr.NotFound("no such book")
 	}
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	if destID != "" && destID == pair0.Work.ID {
 		return s.GetByHash(ctx, userID, hash)
@@ -1287,9 +1287,9 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 		if lbCur, err := s.st.Q.GetLibraryBook(ctx, hash); err == nil {
 			preWorkAID = lbCur.WorkID
 		} else if store.IsNotFound(err) {
-			return api.Book{}, apperr.NotFound("no such book")
+			return model.Book{}, apperr.NotFound("no such book")
 		} else if err != nil {
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 		if destID != "" && destID == preWorkAID {
 			return s.GetByHash(ctx, userID, hash)
@@ -1390,13 +1390,13 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 					Language:     reparsed.Language,
 					Isbn:         reparsed.ISBN,
 					Tags:         encodeList(reparsed.Tags),
-					WorkType:     string(api.WorkTypeUnknown),
+					WorkType:     string(model.WorkTypeUnknown),
 					LockedFields: "[]",
 					CreatedAt:    now,
 					UpdatedAt:    now,
 				}
 				if workC.Isbn != "" {
-					workC.WorkType = string(api.WorkTypePublished)
+					workC.WorkType = string(model.WorkTypePublished)
 				}
 				refreshWorkNorms(&workC)
 				if len(reparsed.Cover) > 0 && reparsed.CoverExt != "" {
@@ -1513,11 +1513,11 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 		if err != nil {
 			staged.abort()
 			unlock()
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 		if err := staged.commit(); err != nil {
 			unlock()
-			return api.Book{}, err
+			return model.Book{}, err
 		}
 		if oldWorkACover != "" {
 			os.Remove(oldWorkACover)

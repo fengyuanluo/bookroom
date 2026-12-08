@@ -17,8 +17,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
@@ -91,7 +91,7 @@ func TestConservativeAutoGroupingFiveGatesAndZeroOrphanCovers(t *testing.T) {
 	gotTXT, err := svc.GetByHash(ctx, uid, bTXT.Hash)
 	require.NoError(t, err)
 	assert.Equal(t, bTXT.Hash, gotTXT.Hash)
-	assert.Equal(t, api.TXT, gotTXT.Format)
+	assert.Equal(t, model.BookFormatTXT, gotTXT.Format)
 	assert.Nil(t, gotTXT.AvailableFormats)
 	require.NotNil(t, gotTXT.Files)
 	require.Len(t, *gotTXT.Files, 3)
@@ -101,7 +101,7 @@ func TestConservativeAutoGroupingFiveGatesAndZeroOrphanCovers(t *testing.T) {
 	gotWork, err := svc.GetWork(ctx, uid, workID)
 	require.NoError(t, err)
 	assert.Equal(t, bEPUB.Hash, gotWork.Hash, "GetWork must project primary file")
-	assert.Equal(t, api.EPUB, gotWork.Format)
+	assert.Equal(t, model.BookFormatEPUB, gotWork.Format)
 	require.NotNil(t, gotWork.Isbn)
 	assert.Equal(t, "9787020072125", *gotWork.Isbn)
 	assert.True(t, gotWork.HasCover)
@@ -348,7 +348,7 @@ func TestPropagateWorkMetadataIsolatesPageCountAndIncludesAdminSibling(t *testin
 	withCov, err := svc.SetCover(ctx, uid, bTXT.Hash, covBytes)
 	require.NoError(t, err)
 	assert.True(t, withCov.HasCover)
-	assert.Contains(t, withCov.LockedFields, string(api.MetadataFieldCover))
+	assert.Contains(t, withCov.LockedFields, string(model.MetadataFieldCover))
 	cf, _, err := svc.CoverFile(ctx, bCBZ.Hash)
 	require.NoError(t, err)
 	_, statErr := os.Stat(cf.Path)
@@ -361,7 +361,7 @@ func TestPropagateWorkMetadataIsolatesPageCountAndIncludesAdminSibling(t *testin
 	noCov, err := svc.DeleteCover(ctx, uid, bCBZ.Hash)
 	require.NoError(t, err)
 	assert.False(t, noCov.HasCover)
-	assert.Contains(t, noCov.LockedFields, string(api.MetadataFieldCover))
+	assert.Contains(t, noCov.LockedFields, string(model.MetadataFieldCover))
 	_, statAfterDel := os.Stat(cf.Path)
 	assert.True(t, os.IsNotExist(statAfterDel), "DeleteCover must remove cover file after Tx commit")
 
@@ -613,8 +613,8 @@ func TestScanDuplicatesONAndBatchMergeWorks(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, dupP1.Total, "only Vol 1 duplicate and edition pair must be reported; Volumes 2..60 must NOT collide")
 	require.Len(t, dupP1.Items, 1)
-	assert.Equal(t, api.High, dupP1.Items[0].Confidence)
-	assert.Equal(t, api.DuplicateWorkGroupReasonIsbn, dupP1.Items[0].Reason)
+	assert.Equal(t, model.ConfidenceHigh, dupP1.Items[0].Confidence)
+	assert.Equal(t, model.DuplicateReasonIsbn, dupP1.Items[0].Reason)
 	assert.Equal(t, vol1EPUBWorkID, dupP1.Items[0].SuggestedTargetWorkId, "EPUB outranks PDF for suggestedTargetWorkId")
 	require.NotNil(t, dupP1.NextCursor)
 
@@ -622,20 +622,20 @@ func TestScanDuplicatesONAndBatchMergeWorks(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, dupP2.Total)
 	require.Len(t, dupP2.Items, 1)
-	assert.Equal(t, api.Medium, dupP2.Items[0].Confidence)
-	assert.Equal(t, api.DuplicateWorkGroupReasonEditionTitle, dupP2.Items[0].Reason)
+	assert.Equal(t, model.ConfidenceMedium, dupP2.Items[0].Confidence)
+	assert.Equal(t, model.DuplicateReasonEditionTitle, dupP2.Items[0].Reason)
 	assert.Equal(t, *bEd.WorkId, dupP2.Items[0].SuggestedTargetWorkId, "work with cover outranks coverless work")
 	assert.Nil(t, dupP2.NextCursor)
 
 	// MergeWorks validation ([R2-3]):
 	// - Self-merge -> 400
-	_, err = svc.MergeWorks(ctx, uid, []api.MergeWorksItem{{TargetWorkId: vol1EPUBWorkID, SourceWorkIds: []string{vol1EPUBWorkID}}})
+	_, err = svc.MergeWorks(ctx, uid, []model.MergeWorksItem{{TargetWorkId: vol1EPUBWorkID, SourceWorkIds: []string{vol1EPUBWorkID}}})
 	ae, ok := apperr.As(err)
 	require.True(t, ok)
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 
 	// - Overlapping workIds across batch -> 400
-	_, err = svc.MergeWorks(ctx, uid, []api.MergeWorksItem{
+	_, err = svc.MergeWorks(ctx, uid, []model.MergeWorksItem{
 		{TargetWorkId: vol1EPUBWorkID, SourceWorkIds: []string{vol1PDFWorkID}},
 		{TargetWorkId: *bBase.WorkId, SourceWorkIds: []string{vol1PDFWorkID}},
 	})
@@ -644,7 +644,7 @@ func TestScanDuplicatesONAndBatchMergeWorks(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, ae.Status)
 
 	// - Nonexistent workId in batch -> 404 (and rolls back whole batch!)
-	_, err = svc.MergeWorks(ctx, uid, []api.MergeWorksItem{
+	_, err = svc.MergeWorks(ctx, uid, []model.MergeWorksItem{
 		{TargetWorkId: vol1EPUBWorkID, SourceWorkIds: []string{vol1PDFWorkID}},
 		{TargetWorkId: *bBase.WorkId, SourceWorkIds: []string{"wk_" + strings.Repeat("0", 32)}},
 	})
@@ -663,7 +663,7 @@ func TestScanDuplicatesONAndBatchMergeWorks(t *testing.T) {
 	edCoverFile, _, err := svc.CoverFile(ctx, bEd.Hash)
 	require.NoError(t, err)
 
-	mergedRes, err := svc.MergeWorks(ctx, uid, []api.MergeWorksItem{
+	mergedRes, err := svc.MergeWorks(ctx, uid, []model.MergeWorksItem{
 		{TargetWorkId: vol1EPUBWorkID, SourceWorkIds: []string{vol1PDFWorkID}},
 		{TargetWorkId: *bBase.WorkId, SourceWorkIds: []string{*bEd.WorkId}},
 	})
@@ -672,7 +672,7 @@ func TestScanDuplicatesONAndBatchMergeWorks(t *testing.T) {
 	require.Len(t, mergedRes.Items, 2)
 
 	m1 := mergedRes.Items[0]
-	assert.Equal(t, api.EPUB, m1.Format, "source pinned_hash must NOT override target's automatic primary selection")
+	assert.Equal(t, model.BookFormatEPUB, m1.Format, "source pinned_hash must NOT override target's automatic primary selection")
 	assert.ElementsMatch(t, []string{"热血", "童年"}, m1.Tags)
 	require.NotNil(t, m1.Files)
 	assert.Len(t, *m1.Files, 2)
@@ -776,7 +776,7 @@ func TestMergeWorksHonorsLocksClearsDanglingCoverAndRequeuesScrape(t *testing.T)
 	bSrc, _, err := svc.IngestFile(ctx, epSrc, IngestOptions{AddedBy: uid, Shelf: "Raw"})
 	require.NoError(t, err)
 	// Give src dirty tags and verify user's src `books` row currently has a non-nil cover_hash.
-	_, err = svc.UpdateMetadata(ctx, uid, bSrc.Hash, api.BookMetadataPatch{Tags: &[]string{"dirty-tag"}})
+	_, err = svc.UpdateMetadata(ctx, uid, bSrc.Hash, model.BookMetadataPatch{Tags: &[]string{"dirty-tag"}})
 	require.NoError(t, err)
 	srcBookBefore, err := st.Q.GetBook(ctx, db.GetBookParams{UserID: uid, BookHash: bSrc.Hash})
 	require.NoError(t, err)
@@ -790,7 +790,7 @@ func TestMergeWorksHonorsLocksClearsDanglingCoverAndRequeuesScrape(t *testing.T)
 	// 3. Mark target's scrape_jobs as `no_match` so we prove MergeWorks re-enqueues `pending`!
 	_, err = svc.DeleteCover(ctx, uid, bTarget.Hash)
 	require.NoError(t, err)
-	_, err = svc.UpdateMetadata(ctx, uid, bTarget.Hash, api.BookMetadataPatch{
+	_, err = svc.UpdateMetadata(ctx, uid, bTarget.Hash, model.BookMetadataPatch{
 		Series: new(""),
 		Tags:   &[]string{"curated"},
 	})
@@ -800,7 +800,7 @@ func TestMergeWorksHonorsLocksClearsDanglingCoverAndRequeuesScrape(t *testing.T)
 	}))
 	wakeCount.Store(0)
 
-	merged, err := svc.MergeWorks(ctx, uid, []api.MergeWorksItem{
+	merged, err := svc.MergeWorks(ctx, uid, []model.MergeWorksItem{
 		{TargetWorkId: *bTarget.WorkId, SourceWorkIds: []string{*bSrc.WorkId}},
 	})
 	require.NoError(t, err)

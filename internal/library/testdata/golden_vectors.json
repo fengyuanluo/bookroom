@@ -1,0 +1,260 @@
+{
+  "schemaVersion": 1,
+  "formatPriority": [
+    "EPUB",
+    "AZW3",
+    "MOBI",
+    "AZW",
+    "FB2",
+    "FBZ",
+    "CBZ",
+    "PDF",
+    "TXT",
+    "MD",
+    "CBR"
+  ],
+  "workKey": [
+    {
+      "name": "cjk_title_author",
+      "title": "三体",
+      "authors": [
+        "刘慈欣"
+      ],
+      "expected": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk_traditional_folding",
+      "title": "三體",
+      "authors": [
+        "劉慈欣"
+      ],
+      "expected": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk_edition_suffix_stripped",
+      "title": "三体（全集）",
+      "authors": [
+        "刘慈欣"
+      ],
+      "expected": "work:三体::刘慈欣"
+    },
+    {
+      "name": "cjk_volume_marker",
+      "title": "三体 第2卷",
+      "authors": [
+        "刘慈欣"
+      ],
+      "expected": "work:三体第2卷::刘慈欣::第2卷"
+    },
+    {
+      "name": "series_index_volume",
+      "title": "Dune",
+      "authors": [
+        "Frank Herbert"
+      ],
+      "seriesIndex": 2,
+      "expected": "work:dune::frank herbert::idx:2"
+    },
+    {
+      "name": "latin_punctuation_case",
+      "title": "The Lord of the Rings!",
+      "authors": [
+        "J.R.R. Tolkien"
+      ],
+      "expected": "work:the lord of the rings::j r r tolkien"
+    },
+    {
+      "name": "isbn10_fallback",
+      "title": "",
+      "isbn": "0-441-17271-7",
+      "expected": "isbn:9780441172719"
+    },
+    {
+      "name": "isbn13_fallback",
+      "title": "Untitled",
+      "isbn": "978-7-5366-9293-0",
+      "expected": "isbn:9787536692930"
+    },
+    {
+      "name": "anon_fallback_id",
+      "title": "Unknown Draft",
+      "fallbackId": "item_42",
+      "expected": "anon:item_42"
+    },
+    {
+      "name": "anon_deterministic_hash",
+      "title": "Orphan Notes",
+      "volumeHint": "Part 1",
+      "expected": "anon:bk_cb366f515b65f9fa"
+    }
+  ],
+  "partialMd5": [
+    {
+      "name": "small_500",
+      "pattern": "byte_i31_shift8",
+      "size": 500,
+      "expected": "21f0df72cce9bc7da8dae2512ee5feed"
+    },
+    {
+      "name": "exact_1k",
+      "pattern": "byte_i31_shift8",
+      "size": 1024,
+      "expected": "f4cd1641040a17288bb6104d9e66bdb5"
+    },
+    {
+      "name": "over_1k",
+      "pattern": "byte_i31_shift8",
+      "size": 1025,
+      "expected": "170a888db01c00d8fc3e5d8d84de5838"
+    },
+    {
+      "name": "two_chunks_2k",
+      "pattern": "byte_i31_shift8",
+      "size": 2048,
+      "expected": "d0e59a0c7b893c3b8d6a9bddbd64e631"
+    },
+    {
+      "name": "three_k",
+      "pattern": "byte_i31_shift8",
+      "size": 3000,
+      "expected": "d0e59a0c7b893c3b8d6a9bddbd64e631"
+    },
+    {
+      "name": "medium_200k",
+      "pattern": "byte_i31_shift8",
+      "size": 200000,
+      "expected": "1784b150454ef4cf6780ceb94af0386f"
+    },
+    {
+      "name": "large_1050k",
+      "pattern": "byte_i31_shift8",
+      "size": 1050000,
+      "expected": "0fca5c751677ecbc2dcfe80ea75ace32"
+    }
+  ],
+  "relevance": [
+    {
+      "name": "cjk_exact_title",
+      "query": "三体",
+      "title": "三体",
+      "authors": [
+        "刘慈欣"
+      ],
+      "hasCover": true,
+      "expectedBucket": 4,
+      "expectedScore": 1018,
+      "isDerivative": false,
+      "precisionMatch": true
+    },
+    {
+      "name": "cjk_trad_to_simp",
+      "query": "三体",
+      "title": "三體",
+      "authors": [
+        "劉慈欣"
+      ],
+      "hasCover": true,
+      "expectedBucket": 4,
+      "expectedScore": 1018,
+      "isDerivative": false,
+      "precisionMatch": true
+    },
+    {
+      "name": "isbn_exact_match",
+      "query": "9780441172719",
+      "title": "Dune",
+      "authors": [
+        "Frank Herbert"
+      ],
+      "isbn": "978-0-441-17271-9",
+      "expectedBucket": 4,
+      "expectedScore": 1008,
+      "isDerivative": false,
+      "precisionMatch": true
+    },
+    {
+      "name": "title_author_split",
+      "query": "刘慈欣 三体",
+      "title": "三体",
+      "authors": [
+        "刘慈欣"
+      ],
+      "expectedBucket": 4,
+      "expectedScore": 488,
+      "isDerivative": false,
+      "precisionMatch": true
+    },
+    {
+      "name": "cjk_prefix_match",
+      "query": "凡人修仙",
+      "title": "凡人修仙传",
+      "authors": [
+        "忘语"
+      ],
+      "expectedBucket": 3,
+      "expectedScore": 705,
+      "isDerivative": false,
+      "precisionMatch": true
+    },
+    {
+      "name": "cjk_derivative_doujin",
+      "query": "三体",
+      "title": "三体同人",
+      "authors": [
+        "佚名"
+      ],
+      "expectedBucket": 2,
+      "expectedScore": 414,
+      "isDerivative": true,
+      "precisionMatch": true
+    },
+    {
+      "name": "cjk_derivative_trad_setting",
+      "query": "三体",
+      "title": "三體設定集",
+      "authors": [
+        "官方"
+      ],
+      "expectedBucket": 2,
+      "expectedScore": 419,
+      "isDerivative": true,
+      "precisionMatch": true
+    },
+    {
+      "name": "cjk_contextual_jiedu",
+      "query": "三体",
+      "title": "三体解读",
+      "authors": [
+        "评论家"
+      ],
+      "expectedBucket": 2,
+      "expectedScore": 422,
+      "isDerivative": true,
+      "precisionMatch": true
+    },
+    {
+      "name": "junk_author_only_match",
+      "query": "未知",
+      "title": "某小说",
+      "authors": [
+        "未知作者"
+      ],
+      "expectedBucket": 0,
+      "expectedScore": 0,
+      "isDerivative": false,
+      "precisionMatch": false
+    },
+    {
+      "name": "no_match",
+      "query": "量子力学",
+      "title": "百年孤独",
+      "authors": [
+        "加西亚·马尔克斯"
+      ],
+      "expectedBucket": 0,
+      "expectedScore": 0,
+      "isDerivative": false,
+      "precisionMatch": false
+    }
+  ]
+}

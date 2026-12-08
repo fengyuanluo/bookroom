@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -35,7 +35,7 @@ const (
 
 // Fail builds a KOSync-style error.
 func Fail(status, code int, msg string) *apperr.Error {
-	return apperr.WithBody(status, api.KosyncError{Code: code, Message: msg})
+	return apperr.WithBody(status, model.KosyncError{Code: code, Message: msg})
 }
 
 // Service implements the protocol.
@@ -50,7 +50,7 @@ func validDocument(d string) bool {
 	return d != "" && len(d) <= 128 && !strings.ContainsAny(d, ":/ \t\r\n")
 }
 
-func sameDevice(prev db.KosyncProgress, in api.KosyncProgressIn) bool {
+func sameDevice(prev db.KosyncProgress, in model.KosyncProgressIn) bool {
 	inDevID := deref(in.DeviceId)
 	if inDevID != "" {
 		return prev.DeviceID != "" && inDevID == prev.DeviceID
@@ -71,13 +71,13 @@ func clampClock(ts *int64, nowMs int64) *int64 {
 // Put stores a position and mirrors an EPUB XPointer into Readest.
 // Cross-device rewinds are rejected: a different device (or Readest updated further ahead) will not
 // be overwritten by a stale lower percentage, whereas the same device may intentionally flip backward.
-func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressIn) (api.KosyncPutResult, error) {
+func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgressIn) (model.KosyncPutResult, error) {
 	if !validDocument(in.Document) {
-		return api.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
+		return model.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
 	}
 	if in.Progress == "" || in.Device == "" || len(in.Progress) > maxProgressLength ||
 		math.IsNaN(in.Percentage) || math.IsInf(in.Percentage, 0) || in.Percentage < 0 || in.Percentage > 1 {
-		return api.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidRequest, "Invalid request")
+		return model.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidRequest, "Invalid request")
 	}
 	now := time.Now()
 	nowMs := now.UnixMilli()
@@ -172,9 +172,9 @@ func (s *Service) Put(ctx context.Context, userID string, in api.KosyncProgressI
 		return mirror(ctx, q, userID, bookHash, cfg, hasCfg, in.Progress, in.Percentage, stamp)
 	})
 	if err != nil {
-		return api.KosyncPutResult{}, err
+		return model.KosyncPutResult{}, err
 	}
-	return api.KosyncPutResult{Document: in.Document, Timestamp: now.Unix()}, nil
+	return model.KosyncPutResult{Document: in.Document, Timestamp: now.Unix()}, nil
 }
 
 // mirror writes the XPointer into book_configs and books using the resolved monotonic progress clock.
@@ -347,8 +347,8 @@ func firstLibraryAuthor(authorsJSON string) string {
 
 // Get returns the newest position: KOSync's own or Readest's XPointer, whichever is newer.
 // If the document resolves or links to a deleted book, orphaned kosync_progress is cleaned up and {} is returned.
-func (s *Service) Get(ctx context.Context, userID, document string) (api.KosyncProgress, error) {
-	var best api.KosyncProgress
+func (s *Service) Get(ctx context.Context, userID, document string) (model.KosyncProgress, error) {
+	var best model.KosyncProgress
 	var bestAt int64 = -1
 	q := s.st.Q
 	if linkHash, err := q.GetKosyncLink(ctx, db.GetKosyncLinkParams{UserID: userID, Document: document}); err == nil {
@@ -385,7 +385,7 @@ func (s *Service) Get(ctx context.Context, userID, document string) (api.KosyncP
 	}
 
 	if kp, err := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: document}); err == nil {
-		best = api.KosyncProgress{Document: &document, Progress: &kp.Progress, Percentage: &kp.Percentage,
+		best = model.KosyncProgress{Document: &document, Progress: &kp.Progress, Percentage: &kp.Percentage,
 			Device: &kp.Device, Timestamp: new(kp.Timestamp / 1000)}
 		if kp.DeviceID != "" {
 			best.DeviceId = &kp.DeviceID
@@ -407,7 +407,7 @@ func (s *Service) Get(ctx context.Context, userID, document string) (api.KosyncP
 				if p := parsePages(cfg.Progress); p != nil {
 					pct = p[0] / p[1]
 				}
-				best = api.KosyncProgress{Document: &document, Progress: cfg.Xpointer, Percentage: &pct,
+				best = model.KosyncProgress{Document: &document, Progress: cfg.Xpointer, Percentage: &pct,
 					Device: new(readestDevice), DeviceId: new(readestDeviceID), Timestamp: new(*cfgAt / 1000)}
 			}
 		} else if err != nil && !store.IsNotFound(err) {

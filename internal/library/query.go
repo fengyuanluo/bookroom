@@ -13,8 +13,8 @@ import (
 	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/fengyuanluo/bookroom-sdk/relevance"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -50,51 +50,51 @@ const workUserSelectCols = workColumns + `, u.work_id, u.group_name, u.reading_s
 const workUserJoin = ` FROM works w LEFT JOIN user_work_states u ON u.user_id = ? AND u.work_id = w.id`
 
 // Get returns the single-file Book view for hash (`resp.Hash == hash`, `AddedAt = lb.CreatedAt`).
-func (s *Service) Get(ctx context.Context, userID, hash string) (api.Book, error) {
+func (s *Service) Get(ctx context.Context, userID, hash string) (model.Book, error) {
 	return s.GetByHash(ctx, userID, hash)
 }
 
 // GetByHash returns the single-file Book view for hash: top-level file fields project `{hash}` itself
 // (`AddedAt = lb.CreatedAt`), while bibliographic metadata, `files[]`, and `state` come from its work ([R1-8]).
-func (s *Service) GetByHash(ctx context.Context, userID, hash string) (api.Book, error) {
+func (s *Service) GetByHash(ctx context.Context, userID, hash string) (model.Book, error) {
 	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
-		return api.Book{}, apperr.NotFound("no such book")
+		return model.Book{}, apperr.NotFound("no such book")
 	}
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	u, err := s.loadWorkUserRow(ctx, userID, pair.Work.ID)
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	books, err := s.hydrateWorks(ctx, userID, []db.Work{pair.Work}, []workUserRow{u}, "", hash, true)
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return books[0], nil
 }
 
 // GetWork returns the work view for workID: top-level file fields project the work's primary file
 // (`AddedAt = w.CreatedAt`).
-func (s *Service) GetWork(ctx context.Context, userID, workID string) (api.Book, error) {
+func (s *Service) GetWork(ctx context.Context, userID, workID string) (model.Book, error) {
 	if !IsWorkID(workID) {
-		return api.Book{}, apperr.NotFound("no such work")
+		return model.Book{}, apperr.NotFound("no such work")
 	}
 	w, err := s.st.Q.GetWork(ctx, workID)
 	if store.IsNotFound(err) {
-		return api.Book{}, apperr.NotFound("no such work")
+		return model.Book{}, apperr.NotFound("no such work")
 	}
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	u, err := s.loadWorkUserRow(ctx, userID, w.ID)
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	books, err := s.hydrateWorks(ctx, userID, []db.Work{w}, []workUserRow{u}, "", "", true)
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return books[0], nil
 }
@@ -127,13 +127,13 @@ type fileReadingProgress struct {
 }
 
 // hydrateWorks batch-loads `library_books` (and per-file reading progress from `LiveUserWorkFiles`) for a
-// slice of works and constructs `api.Book` items.
+// slice of works and constructs `model.Book` items.
 //   - When fixedFileHash != "", top-level file attributes project that exact hash (`AddedAt = lb.CreatedAt`).
 //   - Otherwise, top-level file attributes project `PickRepresentativeFile(files, w.PrimaryHash, formatFilter)`
 //     and `AddedAt = w.CreatedAt`.
-func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Work, states []workUserRow, formatFilter, fixedFileHash string, alwaysQueryLiveFiles bool) ([]api.Book, error) {
+func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Work, states []workUserRow, formatFilter, fixedFileHash string, alwaysQueryLiveFiles bool) ([]model.Book, error) {
 	if len(works) == 0 {
-		return []api.Book{}, nil
+		return []model.Book{}, nil
 	}
 	workIDs := make([]string, len(works))
 	var liveQueryWorkIDs []string
@@ -181,7 +181,7 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 		}
 	}
 
-	out := make([]api.Book, len(works))
+	out := make([]model.Book, len(works))
 	for i := range works {
 		w := &works[i]
 		var u *workUserRow
@@ -204,12 +204,12 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 			rep = PickRepresentativeFile(sortedFiles, w.PrimaryHash, formatFilter)
 		}
 
-		apiFiles := make([]api.BookFile, len(sortedFiles))
+		apiFiles := make([]model.BookFile, len(sortedFiles))
 		for j := range sortedFiles {
 			f := &sortedFiles[j]
-			bf := api.BookFile{
+			bf := model.BookFile{
 				Hash:             f.Hash,
-				Format:           api.BookFormat(f.Format),
+				Format:           model.BookFormat(f.Format),
 				Size:             f.Size,
 				OriginalFilename: nonEmpty(f.OriginalFilename),
 				IsPrimary:        f.Hash == w.PrimaryHash,
@@ -232,7 +232,7 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 	return out, nil
 }
 
-func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles []api.BookFile, u *workUserRow) api.Book {
+func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles []model.BookFile, u *workUserRow) model.Book {
 	wid := w.ID
 	authors := decodeList(w.Authors)
 	wk := protocol.ComputeWorkKey(protocol.WorkKeyInput{
@@ -242,17 +242,17 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		SeriesIndex: w.SeriesIndex,
 		FallbackID:  w.ID,
 	})
-	b := api.Book{
+	b := model.Book{
 		WorkId:           &wid,
 		WorkKey:          &wk,
 		Hash:             rep.Hash,
-		Format:           api.BookFormat(rep.Format),
+		Format:           model.BookFormat(rep.Format),
 		Size:             rep.Size,
 		OriginalFilename: nonEmpty(rep.OriginalFilename),
 		Title:            w.Title,
 		Authors:          authors,
 		Tags:             decodeList(w.Tags),
-		WorkType:         api.WorkType(w.WorkType),
+		WorkType:         model.WorkType(w.WorkType),
 		HasCover:         w.CoverFile != "",
 		LockedFields:     fieldStrings(decodeFields(w.LockedFields)),
 		AddedAt:          addedAt,
@@ -275,7 +275,7 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		b.PageCount = new(int(*rep.PageCount))
 	}
 	if w.Webnovel != nil {
-		var wn api.WebnovelInfo
+		var wn model.WebnovelInfo
 		if json.Unmarshal([]byte(*w.Webnovel), &wn) == nil {
 			b.Webnovel = &wn
 		}
@@ -287,7 +287,7 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 			}
 		}
 		if u.readingStatus != nil && *u.readingStatus != "" {
-			b.State.ReadingStatus = new(api.ReadingStatus(*u.readingStatus))
+			b.State.ReadingStatus = new(model.ReadingStatus(*u.readingStatus))
 		}
 		if pair, _, ok := ValidProgress2Tuple(u.progress); ok {
 			b.State.Progress = &pair
@@ -398,7 +398,7 @@ func (f *filter) and() string {
 
 // List returns one page of works from the shared library with the user's active shelf/status/progress state.
 // Pages are keyset-paged on `(sort_col, w.id)` with zero `GROUP BY` so deep pages cost the same as page 1.
-func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.BookPage, error) {
+func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (model.BookPage, error) {
 	hasQuery := strings.TrimSpace(lq.Q) != ""
 	if lq.Sort == "" && hasQuery {
 		lq.Sort = "relevance"
@@ -412,7 +412,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	}
 	cur, err := decodeCursor(lq.Cursor)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if lq.Limit <= 0 || lq.Limit > 500 {
 		lq.Limit = 50
@@ -423,26 +423,26 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	key := sortKeys[lq.Sort]
 	keyset := cur.WorkID != ""
 	if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
-		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		return model.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
 	if keyset && key.value == nil {
-		return api.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
+		return model.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
 	if lq.Impossible {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 	if hasQuery && lq.precisionEnabled() && !queryHasSearchSignal(lq.Q) {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 
 	lib, user, unshelved := buildListFilters(lq)
 
 	total, err := s.count(ctx, userID, &lib, &user, unshelved)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if total == 0 {
-		return api.BookPage{Items: []api.Book{}, Total: 0}, nil
+		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 	if hasQuery && lq.precisionEnabled() {
 		return s.listKeysetPrecision(ctx, userID, lq, cur, key, keyset, &lib, &user, total)
@@ -450,7 +450,7 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (api.Bo
 	return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, total, false)
 }
 
-func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, total int, rankPage bool) (api.BookPage, error) {
+func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, total int, rankPage bool) (model.BookPage, error) {
 	dir, cmpOp := " ASC", ">"
 	if lq.Desc {
 		dir, cmpOp = " DESC", "<"
@@ -476,7 +476,7 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 		where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ? OFFSET ?`
 	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, lq.Limit+1, cur.Offset)...)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	defer rows.Close()
 
@@ -491,27 +491,27 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 		}
 		w, u, err := scanWorkWithState(rows)
 		if err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		pageWorks = append(pageWorks, w)
 		pageStates = append(pageStates, u)
 		last = w
 	}
 	if err := rows.Err(); err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if err := rows.Close(); err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 
 	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	if strings.TrimSpace(lq.Q) != "" {
 		items = scoreFilterAndRankBooks(lq.Q, items, false, rankPage)
 	}
-	out := api.BookPage{Items: items, Total: total}
+	out := model.BookPage{Items: items, Total: total}
 	if more {
 		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
 		if key.value != nil {
@@ -530,7 +530,7 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 
 // listKeysetPrecision pushes precision=true relevance filtering BEFORE pagination so pages never return
 // empty 0-item slices with drifting totals when SQL LIKE matches BucketNone rows (SRV-LIB-003/004).
-func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, sqlTotal int) (api.BookPage, error) {
+func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, sqlTotal int) (model.BookPage, error) {
 	dir, cmpOp := " ASC", ">"
 	if lq.Desc {
 		dir, cmpOp = " DESC", "<"
@@ -552,7 +552,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ?`
 		rows, err := s.st.R.QueryContext(ctx, query, append(base.args, maxRelevanceCandidate)...)
 		if err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		defer rows.Close()
 
@@ -565,7 +565,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		for rows.Next() {
 			w, u, err := scanWorkWithState(rows)
 			if err != nil {
-				return api.BookPage{}, err
+				return model.BookPage{}, err
 			}
 			detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&w))
 			if detail.Bucket == relevance.BucketNone {
@@ -574,10 +574,10 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			matched = append(matched, matchedWork{work: w, state: u, detail: detail})
 		}
 		if err := rows.Err(); err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		if err := rows.Close(); err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 
 		filteredTotal := len(matched)
@@ -604,12 +604,12 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		}
 		items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 		if err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		for i := range items {
 			attachRelevanceScore(&items[i], matched[start+i].detail)
 		}
-		out := api.BookPage{Items: items, Total: filteredTotal}
+		out := model.BookPage{Items: items, Total: filteredTotal}
 		if more && len(pageWorks) > 0 {
 			last := pageWorks[len(pageWorks)-1]
 			next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
@@ -668,7 +668,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		}
 		rows, err := s.st.R.QueryContext(ctx, query, append(page.args, batchSize, offsetArg)...)
 		if err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 
 		fetched := 0
@@ -678,7 +678,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			w, u, err := scanWorkWithState(rows)
 			if err != nil {
 				rows.Close()
-				return api.BookPage{}, err
+				return model.BookPage{}, err
 			}
 			lastRaw = w
 			if len(collected) < lq.Limit+1 {
@@ -690,10 +690,10 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		if err := rows.Close(); err != nil {
-			return api.BookPage{}, err
+			return model.BookPage{}, err
 		}
 		if fetched < batchSize {
 			break
@@ -724,7 +724,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 	}
 	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 	if err != nil {
-		return api.BookPage{}, err
+		return model.BookPage{}, err
 	}
 	for i := range items {
 		attachRelevanceScore(&items[i], collected[i].detail)
@@ -733,7 +733,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 	if !more && cur.Offset == 0 && !keyset {
 		outTotal = len(items)
 	}
-	out := api.BookPage{Items: items, Total: outTotal}
+	out := model.BookPage{Items: items, Total: outTotal}
 	if more && len(pageWorks) > 0 {
 		last := pageWorks[len(pageWorks)-1]
 		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
@@ -870,9 +870,9 @@ func GroupID(path string) string { return md5Hex(path)[:7] }
 //   - Clearing (`!activating`):
 //   - Never early-returns on a single missing `hash`: clears the requested field(s) across ALL live `books`
 //     rows of `(userID, w.ID)` with monotonic `clock = max(now, prev_clock + 1)` and runs `SyncWorkStateTx`.
-func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *string, shelfSet bool, status *string, statusSet bool) (api.Book, error) {
+func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *string, shelfSet bool, status *string, statusSet bool) (model.Book, error) {
 	if !shelfSet && !statusSet {
-		return api.Book{}, apperr.BadRequest("nothing to update")
+		return model.Book{}, apperr.BadRequest("nothing to update")
 	}
 	wantShelf := ""
 	if shelfSet && shelf != nil {
@@ -962,7 +962,7 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 		}, now)
 	})
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return s.GetByHash(ctx, userID, hash)
 }
@@ -1009,15 +1009,15 @@ func maxStatusClock(now int64, liveRows []db.LiveUserWorkFilesRow) int64 {
 // EnsureUserBook ensures the calling user has an active Readest `books` row for hash when materialize
 // is true and Readest can open the format (CBR is skipped). Missing rows are inserted inheriting current
 // work state when shelf/status are omitted, tombstones are revived cleanly, and `SyncWorkStateTx` converges.
-func (s *Service) EnsureUserBook(ctx context.Context, userID, hash, shelf, readingStatus string, materialize bool) (api.Book, error) {
+func (s *Service) EnsureUserBook(ctx context.Context, userID, hash, shelf, readingStatus string, materialize bool) (model.Book, error) {
 	unlock := s.lock(hash)
 	defer unlock()
 	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
-		return api.Book{}, apperr.NotFound("no such book")
+		return model.Book{}, apperr.NotFound("no such book")
 	}
 	if err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	if !ReadestCanOpen(pair.LibraryBook.Format) || !materialize {
 		return s.GetByHash(ctx, userID, hash)
@@ -1033,7 +1033,7 @@ func (s *Service) EnsureUserBook(ctx context.Context, userID, hash, shelf, readi
 		}
 		return ensureUserBookTx(ctx, q, &latest.Work, &latest.LibraryBook, userID, shelf, readingStatus, now)
 	}); err != nil {
-		return api.Book{}, err
+		return model.Book{}, err
 	}
 	return s.GetByHash(ctx, userID, hash)
 }
@@ -1077,7 +1077,7 @@ func msPtr(v *int64) int64 {
 
 // Shelves lists the user's shelf tree, flattened, with every intermediate path present.
 // Counts are work counts (`user_work_states`), matching `BookPage.total` on shelf filters.
-func (s *Service) Shelves(ctx context.Context, userID string) ([]api.Shelf, error) {
+func (s *Service) Shelves(ctx context.Context, userID string) ([]model.ShelfNode, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT group_name, COUNT(*) FROM user_work_states
 		WHERE user_id = ? AND group_name != ''
 		GROUP BY group_name`, userID)
@@ -1106,12 +1106,12 @@ func (s *Service) Shelves(ctx context.Context, userID string) ([]api.Shelf, erro
 			total[strings.Join(segs[:i+1], "/")] += n
 		}
 	}
-	out := make([]api.Shelf, 0, len(total))
+	out := make([]model.ShelfNode, 0, len(total))
 	for path, t := range total {
 		segs := strings.Split(path, "/")
-		out = append(out, api.Shelf{Path: path, Name: segs[len(segs)-1], Depth: len(segs) - 1, Count: direct[path], TotalCount: t})
+		out = append(out, model.ShelfNode{Path: path, Name: segs[len(segs)-1], Depth: len(segs) - 1, Count: direct[path], TotalCount: t})
 	}
-	slices.SortFunc(out, func(a, b api.Shelf) int { return strings.Compare(a.Path, b.Path) })
+	slices.SortFunc(out, func(a, b model.ShelfNode) int { return strings.Compare(a.Path, b.Path) })
 	return out, nil
 }
 
@@ -1189,16 +1189,16 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 }
 
 // Tags counts works per library tag.
-func (s *Service) Tags(ctx context.Context) ([]api.Tag, error) {
+func (s *Service) Tags(ctx context.Context) ([]model.TagCount, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT j.value, COUNT(*) FROM works w, json_each(w.tags) j
 		GROUP BY j.value ORDER BY j.value`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []api.Tag{}
+	out := []model.TagCount{}
 	for rows.Next() {
-		var t api.Tag
+		var t model.TagCount
 		if err := rows.Scan(&t.Name, &t.Count); err != nil {
 			return nil, err
 		}
@@ -1213,7 +1213,7 @@ func workBibliographicMetadata(w *db.Work) (Metadata, bool) {
 		Authors:     decodeList(w.Authors),
 		ISBN:        w.Isbn,
 		Language:    w.Language,
-		WorkType:    api.WorkType(w.WorkType),
+		WorkType:    model.WorkType(w.WorkType),
 		Description: w.Description,
 		Publisher:   w.Publisher,
 	}, w.CoverFile != ""

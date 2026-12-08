@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -30,7 +30,7 @@ func NewSync(st *store.Store) *Sync { return &Sync{st: st} }
 
 // Fail builds a Readest-style error.
 func Fail(status int, msg string) *apperr.Error {
-	return apperr.WithBody(status, api.ReadestError{Error: msg})
+	return apperr.WithBody(status, model.ReadestError{Error: msg})
 }
 
 // PullParams are the query parameters of GET /api/sync.
@@ -43,10 +43,10 @@ type PullParams struct {
 }
 
 // Pull returns rows changed since the cursor.
-func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (api.ReadestPullResponse, error) {
-	res := api.ReadestPullResponse{
-		Books: []api.ReadestBookRow{}, Configs: []api.ReadestConfigRow{}, Notes: []api.ReadestNoteRow{},
-		StatBooks: []api.ReadestStatBook{}, StatPages: []api.ReadestStatPage{},
+func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.ReadestPullResponse, error) {
+	res := model.ReadestPullResponse{
+		Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{},
+		StatBooks: []model.ReadestStatBook{}, StatPages: []model.ReadestStatPage{},
 	}
 	since, err := parseSinceCursor(p.Since)
 	if err != nil {
@@ -123,7 +123,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (api.Reade
 	return res, nil
 }
 
-func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book any, limit int, res *api.ReadestPullResponse) error {
+func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book any, limit int, res *model.ReadestPullResponse) error {
 	q := s.st.Q
 	statBooks, err := q.PullStatBooks(ctx, db.PullStatBooksParams{UserID: userID, UpdatedAt: since})
 	if err != nil {
@@ -194,8 +194,8 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 }
 
 // Push merges a client's changes and returns the authoritative rows.
-func (s *Sync) Push(ctx context.Context, user auth.User, req api.ReadestPushRequest) (api.ReadestPushResponse, error) {
-	res := api.ReadestPushResponse{Books: []api.ReadestBookRow{}, Configs: []api.ReadestConfigRow{}, Notes: []api.ReadestNoteRow{}}
+func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRequest) (model.ReadestPushResponse, error) {
+	res := model.ReadestPushResponse{Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{}}
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		touchedWorks := map[string]bool{}
@@ -352,7 +352,7 @@ func uniqueStrings(in []string) []string {
 	return out
 }
 
-func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.ReadestBookIn, now int64, touchedWorks map[string]bool) ([]string, error) {
+func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.ReadestBookIn, now int64, touchedWorks map[string]bool) ([]string, error) {
 	outHashes := make([]string, 0, len(in))
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
@@ -526,7 +526,7 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []api.Read
 	return outHashes, nil
 }
 
-func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.ReadestConfigIn, now int64, touchedWorks map[string]bool, res *api.ReadestPushResponse) error {
+func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.ReadestConfigIn, now int64, touchedWorks map[string]bool, res *model.ReadestPushResponse) error {
 	type writtenConfig struct {
 		cfg            db.BookConfig
 		hadPriorConfig bool
@@ -665,7 +665,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []api.Rea
 	return nil
 }
 
-func pushNotes(ctx context.Context, q *db.Queries, userID string, in []api.ReadestNoteIn, now int64, res *api.ReadestPushResponse) error {
+func pushNotes(ctx context.Context, q *db.Queries, userID string, in []model.ReadestNoteIn, now int64, res *model.ReadestPushResponse) error {
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
 		ids := make([]string, 0, len(chunk))

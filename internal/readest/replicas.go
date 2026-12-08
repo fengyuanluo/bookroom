@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -48,7 +48,7 @@ type Replicas struct {
 func NewReplicas(st *store.Store) *Replicas { return &Replicas{st: st, now: time.Now} }
 
 func replicaErr(status int, code, msg string, idx *int) *apperr.Error {
-	return apperr.WithBody(status, api.ReplicaError{Error: msg, Code: api.ReplicaErrorCode(code), OffendingIndex: idx})
+	return apperr.WithBody(status, model.ReplicaError{Error: msg, Code: model.ReplicaErrorCode(code), OffendingIndex: idx})
 }
 
 const legacySanitizedHLC = "0000000000000-00000000-legacy"
@@ -156,7 +156,7 @@ func validEnvelope(raw json.RawMessage) bool {
 	return true
 }
 
-func validateRow(row *api.ReplicaRow) (string, string) {
+func validateRow(row *model.ReplicaRow) (string, string) {
 	if row.SchemaVersion < 1 || row.SchemaVersion > 1 {
 		return "SCHEMA_TOO_NEW", fmt.Sprintf("schemaVersion %d out of bounds [1, 1] for kind %s", row.SchemaVersion, row.Kind)
 	}
@@ -243,7 +243,7 @@ func fieldsWithinUpperSkew(raw json.RawMessage, nowMs int64) (string, bool) {
 }
 
 // Push validates and merges replica rows (crdt_merge_replica, Readest migration 005).
-func (r *Replicas) Push(ctx context.Context, userID string, rows []api.ReplicaRow) ([]api.ReplicaRow, error) {
+func (r *Replicas) Push(ctx context.Context, userID string, rows []model.ReplicaRow) ([]model.ReplicaRow, error) {
 	if len(rows) > maxPushBatch {
 		return nil, replicaErr(http.StatusRequestEntityTooLarge, "VALIDATION", fmt.Sprintf("batch size %d exceeds MAX_PUSH_BATCH=%d", len(rows), maxPushBatch), nil)
 	}
@@ -274,7 +274,7 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []api.ReplicaRo
 			return nil, replicaErr(http.StatusConflict, "CLOCK_SKEW", fmt.Sprintf("row[%d] field %q HLC exceeds +%dms server skew", i, badField, hlcSkewTolerance.Milliseconds()), idx)
 		}
 	}
-	out := make([]api.ReplicaRow, 0, len(rows))
+	out := make([]model.ReplicaRow, 0, len(rows))
 	err := r.st.Tx(ctx, func(q *db.Queries) error {
 		for i := range rows {
 			merged, err := mergeReplica(ctx, q, &rows[i], nowMs)
@@ -288,7 +288,7 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []api.ReplicaRo
 	return out, err
 }
 
-func mergeReplica(ctx context.Context, q *db.Queries, in *api.ReplicaRow, nowMs int64) (*db.Replica, error) {
+func mergeReplica(ctx context.Context, q *db.Queries, in *model.ReplicaRow, nowMs int64) (*db.Replica, error) {
 	incoming := db.Replica{
 		UserID: in.UserId, Kind: in.Kind, ReplicaID: in.ReplicaId, FieldsJsonb: "{}", ManifestJsonb: rawJSON(in.ManifestJsonb),
 		DeletedAtTs: nonEmptyPtr(in.DeletedAtTs), Reincarnation: in.Reincarnation, UpdatedAtTs: in.UpdatedAtTs,
@@ -462,8 +462,8 @@ func computeUpdatedAt(fields string, deleted *string, nowMs int64) string {
 	return result
 }
 
-func replicaRow(r *db.Replica) api.ReplicaRow {
-	out := api.ReplicaRow{
+func replicaRow(r *db.Replica) model.ReplicaRow {
+	out := model.ReplicaRow{
 		UserId: r.UserID, Kind: r.Kind, ReplicaId: r.ReplicaID, FieldsJsonb: json.RawMessage(r.FieldsJsonb),
 		ManifestJsonb: json.RawMessage("null"), DeletedAtTs: r.DeletedAtTs, Reincarnation: r.Reincarnation,
 		UpdatedAtTs: r.UpdatedAtTs, SchemaVersion: int(r.SchemaVersion),
@@ -476,7 +476,7 @@ func replicaRow(r *db.Replica) api.ReplicaRow {
 }
 
 // Pull returns up to 1000 rows of one kind after an HLC cursor.
-func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string) ([]api.ReplicaRow, error) {
+func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string) ([]model.ReplicaRow, error) {
 	if kind == "" {
 		return nil, replicaErr(http.StatusBadRequest, "VALIDATION", "kind query parameter required", nil)
 	}
@@ -510,7 +510,7 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 		}
 	}
 	nowMs := r.now().UnixMilli()
-	out := make([]api.ReplicaRow, len(rows))
+	out := make([]model.ReplicaRow, len(rows))
 	for i := range rows {
 		out[i] = replicaRow(sanitizeReplicaRow(&rows[i], nowMs))
 	}
@@ -518,7 +518,7 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 }
 
 // PullBatch serves a `{cursors: [...]}` body.
-func (r *Replicas) PullBatch(ctx context.Context, userID string, cursors []api.ReplicaCursor) ([]api.ReplicaPullResult, error) {
+func (r *Replicas) PullBatch(ctx context.Context, userID string, cursors []model.ReplicaCursor) ([]model.ReplicaPullResult, error) {
 	if len(cursors) > maxPullBatch {
 		return nil, replicaErr(http.StatusRequestEntityTooLarge, "VALIDATION", fmt.Sprintf("cursors.length %d exceeds MAX_PULL_BATCH=%d", len(cursors), maxPullBatch), nil)
 	}
@@ -535,45 +535,45 @@ func (r *Replicas) PullBatch(ctx context.Context, userID string, cursors []api.R
 		}
 		seen[c.Kind] = true
 	}
-	out := make([]api.ReplicaPullResult, 0, len(cursors))
+	out := make([]model.ReplicaPullResult, 0, len(cursors))
 	for _, c := range cursors {
 		rows, err := r.Pull(ctx, userID, c.Kind, c.Since)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, api.ReplicaPullResult{Kind: c.Kind, Rows: rows})
+		out = append(out, model.ReplicaPullResult{Kind: c.Kind, Rows: rows})
 	}
 	return out, nil
 }
 
 // ListKeys lists encryption salts.
-func (r *Replicas) ListKeys(ctx context.Context, userID string) ([]api.ReplicaKey, error) {
+func (r *Replicas) ListKeys(ctx context.Context, userID string) ([]model.ReplicaKey, error) {
 	rows, err := r.st.Q.ListReplicaKeys(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]api.ReplicaKey, len(rows))
+	out := make([]model.ReplicaKey, len(rows))
 	for i, k := range rows {
-		out[i] = api.ReplicaKey{SaltId: k.SaltID, Alg: k.Alg, Salt: base64.StdEncoding.EncodeToString(k.Salt), CreatedAt: *isoMillis(&k.CreatedAt)}
+		out[i] = model.ReplicaKey{SaltId: k.SaltID, Alg: k.Alg, Salt: base64.StdEncoding.EncodeToString(k.Salt), CreatedAt: *isoMillis(&k.CreatedAt)}
 	}
 	return out, nil
 }
 
 // CreateKey creates a 32-byte salt.
-func (r *Replicas) CreateKey(ctx context.Context, userID, alg string) (api.ReplicaKey, error) {
+func (r *Replicas) CreateKey(ctx context.Context, userID, alg string) (model.ReplicaKey, error) {
 	if alg != replicaKeyAlg {
-		return api.ReplicaKey{}, replicaErr(http.StatusUnprocessableEntity, "UNSUPPORTED_ALG", "Unsupported alg: "+alg, nil)
+		return model.ReplicaKey{}, replicaErr(http.StatusUnprocessableEntity, "UNSUPPORTED_ALG", "Unsupported alg: "+alg, nil)
 	}
 	salt := make([]byte, 32)
 	if _, err := rand.Read(salt); err != nil {
-		return api.ReplicaKey{}, err
+		return model.ReplicaKey{}, err
 	}
 	now := r.now().UnixMilli()
 	k := db.ReplicaKey{UserID: userID, SaltID: uuid.NewString(), Alg: alg, Salt: salt, CreatedAt: now}
 	if err := r.st.WQ.CreateReplicaKey(ctx, db.CreateReplicaKeyParams(k)); err != nil {
-		return api.ReplicaKey{}, err
+		return model.ReplicaKey{}, err
 	}
-	return api.ReplicaKey{SaltId: k.SaltID, Alg: alg, Salt: base64.StdEncoding.EncodeToString(salt), CreatedAt: *isoMillis(&now)}, nil
+	return model.ReplicaKey{SaltId: k.SaltID, Alg: alg, Salt: base64.StdEncoding.EncodeToString(salt), CreatedAt: *isoMillis(&now)}, nil
 }
 
 // ForgetKeys drops every salt and every field whose value is an encrypted envelope (replica_keys_forget).

@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
@@ -41,7 +41,7 @@ func TestReplicaHLCValidationAndLegacySanitization(t *testing.T) {
 		raw := json.RawMessage(fmt.Sprintf(`{"v":"x","t":%q,"s":"dev1"}`, bad))
 		assert.False(t, validEnvelope(raw), "expected validEnvelope to reject %q", bad)
 
-		_, err := rep.Push(ctx, user.ID, []api.ReplicaRow{{
+		_, err := rep.Push(ctx, user.ID, []model.ReplicaRow{{
 			UserId: user.ID, Kind: "settings", ReplicaId: "r1", SchemaVersion: 1,
 			UpdatedAtTs: validHLC,
 			FieldsJsonb: json.RawMessage(fmt.Sprintf(`{"k0":{"v":"x","t":%q,"s":"dev1"}}`, bad)),
@@ -53,7 +53,7 @@ func TestReplicaHLCValidationAndLegacySanitization(t *testing.T) {
 
 	// Valid canonical format with excessive future timestamp ("ffff..." or now+5y) is rejected with 409 CLOCK_SKEW.
 	for _, futureHLC := range []string{"fffffffffffff-ffffffff-zz", fmt.Sprintf("%013x-00000000-dev1", now+5*365*86400*1000)} {
-		_, err := rep.Push(ctx, user.ID, []api.ReplicaRow{{
+		_, err := rep.Push(ctx, user.ID, []model.ReplicaRow{{
 			UserId: user.ID, Kind: "settings", ReplicaId: "r1", SchemaVersion: 1,
 			UpdatedAtTs: validHLC,
 			FieldsJsonb: json.RawMessage(fmt.Sprintf(`{"k0":{"v":"X","t":%q,"s":"zz"}}`, futureHLC)),
@@ -81,7 +81,7 @@ func TestReplicaHLCValidationAndLegacySanitization(t *testing.T) {
 	assert.Equal(t, legacySanitizedHLC, k0t)
 
 	// Legitimate client overwrites poisoned k0 cleanly.
-	pushed, err := rep.Push(ctx, user.ID, []api.ReplicaRow{{
+	pushed, err := rep.Push(ctx, user.ID, []model.ReplicaRow{{
 		UserId: user.ID, Kind: "settings", ReplicaId: "poisoned", SchemaVersion: 1,
 		UpdatedAtTs: validHLC,
 		FieldsJsonb: json.RawMessage(fmt.Sprintf(`{"k0":{"v":"clean","t":%q,"s":"dev1"}}`, validHLC)),
@@ -105,7 +105,7 @@ func TestBooksAllClocksClampedAndLegacyPoisonUnblocked(t *testing.T) {
 	hugeFloat := 1e30
 
 	// SRV-SYNC-002: all 8 book clock fields are clamped to now+60s on incoming push.
-	in := api.ReadestBookIn{
+	in := model.ReadestBookIn{
 		Hash:                   strings.Repeat("a", 32),
 		Format:                 new("EPUB"),
 		Title:                  new("Skewed"),
@@ -142,8 +142,8 @@ func TestBooksAllClocksClampedAndLegacyPoisonUnblocked(t *testing.T) {
 
 	newTitle := "Unlocked"
 	newAt := float64(now + 2000)
-	res, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{{
+	res, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{{
 			Hash:              hash,
 			Format:            new("EPUB"),
 			Title:             &newTitle,
@@ -168,8 +168,8 @@ func TestStaleBookConfigNeverDowngradesBookProgress(t *testing.T) {
 	tOld := float64(now - 3600_000)
 
 	// SRV-SYNC-003: books row starts at [50, 100] at tNew.
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		Books: &[]api.ReadestBookIn{{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		Books: &[]model.ReadestBookIn{{
 			Hash:      epubHash,
 			Format:    new("EPUB"),
 			Title:     new("Dune"),
@@ -180,8 +180,8 @@ func TestStaleBookConfigNeverDowngradesBookProgress(t *testing.T) {
 	require.NoError(t, err)
 
 	// Stale config push at tOld (< tNew) with [3, 100] must NOT overwrite books.progress.
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{{
 			BookHash:  epubHash,
 			Progress:  json.RawMessage(`[3,100]`),
 			UpdatedAt: &tOld,
@@ -201,8 +201,8 @@ func TestStaleBookConfigNeverDowngradesBookProgress(t *testing.T) {
 
 	// Newer config push at tNew+1000 advances books.progress to [75, 100].
 	tNewer := tNew + 1000
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		Configs: &[]api.ReadestConfigIn{{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		Configs: &[]model.ReadestConfigIn{{
 			BookHash:  epubHash,
 			Progress:  json.RawMessage(`[75,100]`),
 			UpdatedAt: &tNewer,
@@ -221,8 +221,8 @@ func TestStatPageDeleteTombstonePersistsWithoutDurationBump(t *testing.T) {
 	hash := strings.Repeat("e", 32)
 
 	// SRV-SYNC-004: insert live stat page with duration=45.
-	_, err := svc.Push(ctx, user, api.ReadestPushRequest{
-		StatPages: &[]api.ReadestStatPage{{
+	_, err := svc.Push(ctx, user, model.ReadestPushRequest{
+		StatPages: &[]model.ReadestStatPage{{
 			BookHash: hash, Page: 3, StartTime: 1000, Duration: 45,
 		}},
 	})
@@ -230,8 +230,8 @@ func TestStatPageDeleteTombstonePersistsWithoutDurationBump(t *testing.T) {
 
 	// Delete with the SAME duration (45) -> tombstone must persist!
 	delISO := "2026-12-08T00:00:00.000Z"
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		StatPages: &[]api.ReadestStatPage{{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		StatPages: &[]model.ReadestStatPage{{
 			BookHash: hash, Page: 3, StartTime: 1000, Duration: 45, DeletedAt: &delISO,
 		}},
 	})
@@ -244,8 +244,8 @@ func TestStatPageDeleteTombstonePersistsWithoutDurationBump(t *testing.T) {
 	require.NotNil(t, pulled.StatPages[0].DeletedAtMs)
 
 	// A subsequent stale live event with larger duration must NOT clear deleted_at.
-	_, err = svc.Push(ctx, user, api.ReadestPushRequest{
-		StatPages: &[]api.ReadestStatPage{{
+	_, err = svc.Push(ctx, user, model.ReadestPushRequest{
+		StatPages: &[]model.ReadestStatPage{{
 			BookHash: hash, Page: 3, StartTime: 1000, Duration: 120,
 		}},
 	})
@@ -279,7 +279,7 @@ func TestNonAdminCoverUploadIsolatedAndOriginValidated(t *testing.T) {
 	coverName := "Readest/Books/" + book.Hash + "/cover.png"
 
 	// SRV-SYNC-005: non-admin cover upload MUST NOT mutate shared work.cover_file.
-	upAlice, err := sg.UploadURL(ctx, alice, api.UploadUrlRequest{FileName: coverName, FileSize: int64(len(png))}, "https://books.example.com")
+	upAlice, err := sg.UploadURL(ctx, alice, model.UploadUrlRequest{FileName: coverName, FileSize: int64(len(png))}, "https://books.example.com")
 	require.NoError(t, err)
 	tokAlice := strings.TrimPrefix(upAlice.UploadUrl, "https://books.example.com/api/storage/objects/")
 	require.NoError(t, sg.Put(ctx, tokAlice, strings.NewReader(string(png))))
@@ -300,7 +300,7 @@ func TestNonAdminCoverUploadIsolatedAndOriginValidated(t *testing.T) {
 	assert.Equal(t, png, gotBytes)
 
 	// Admin cover upload adopts shared cover onto the coverless work.
-	upAdmin, err := sg.UploadURL(ctx, admin, api.UploadUrlRequest{FileName: coverName, FileSize: int64(len(png))}, "")
+	upAdmin, err := sg.UploadURL(ctx, admin, model.UploadUrlRequest{FileName: coverName, FileSize: int64(len(png))}, "")
 	require.NoError(t, err)
 	tokAdmin := strings.TrimPrefix(upAdmin.UploadUrl, "/api/storage/objects/")
 	require.NoError(t, sg.Put(ctx, tokAdmin, strings.NewReader(string(png))))
@@ -312,16 +312,16 @@ func TestNonAdminCoverUploadIsolatedAndOriginValidated(t *testing.T) {
 		"", "http://evil.com@good.com", "https://evil.com/path", "http://evil.com?x=1",
 		"http://evil.com#frag", "javascript:alert(1)", "http://a.com,b.com", "http://evil.com\r\n",
 	} {
-		u, err := sg.UploadURL(ctx, alice, api.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, badOrigin)
+		u, err := sg.UploadURL(ctx, alice, model.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, badOrigin)
 		require.NoError(t, err)
 		assert.True(t, strings.HasPrefix(u.UploadUrl, "/api/storage/objects/"), "bad origin %q must fall back to relative URL", badOrigin)
 	}
-	uOK, err := sg.UploadURL(ctx, alice, api.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, "https://books.example.com:8443/")
+	uOK, err := sg.UploadURL(ctx, alice, model.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, "https://books.example.com:8443/")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(uOK.UploadUrl, "https://books.example.com:8443/api/storage/objects/"))
 
 	sg.SetPublicURL("https://cdn.example.com/")
-	uPinned, err := sg.UploadURL(ctx, alice, api.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, "https://attacker.example.com")
+	uPinned, err := sg.UploadURL(ctx, alice, model.UploadUrlRequest{FileName: "Readest/Fonts/a.ttf", FileSize: 4}, "https://attacker.example.com")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(uPinned.UploadUrl, "https://cdn.example.com/api/storage/objects/"))
 }

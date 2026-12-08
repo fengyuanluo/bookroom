@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -18,8 +18,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "openalex",
 	Name:             "OpenAlex",
 	Description:      "OpenAlex CC0 open scholarly catalog (works, authors, concepts, abstracts)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeDocument},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeDocument},
 	Languages:        []string{"global", "en"},
 	DefaultPriority:  280,
 	DefaultEnabled:   false,
@@ -93,7 +93,7 @@ func New(enabled bool, apiKey, contact string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -208,7 +208,7 @@ func workToCandidate(w oaWork) scrape.Candidate {
 		SourceURL:  w.ID,
 	}
 	c.Title = title
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Language = strings.TrimSpace(w.Language)
 	if w.PublicationDate != "" {
 		c.Published = w.PublicationDate

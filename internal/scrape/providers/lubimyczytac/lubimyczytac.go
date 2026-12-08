@@ -11,8 +11,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -28,8 +27,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "lubimyczytac",
 	Name:             "Lubimyczytać.pl (scraping, opt-in)",
 	Description:      "Polish book database HTML scraper (opt-in only; fragile to markup changes)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"pl"},
 	DefaultPriority:  910,
 	DefaultEnabled:   false,
@@ -86,7 +85,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -195,7 +194,7 @@ func parseSearchDoc(doc *goquery.Document, base string) []scrape.Candidate {
 			CoverURL:   strings.TrimSpace(s.Find("img.book-card__cover-image").AttrOr("src", "")),
 		}
 		c.Title = title
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 		s.Find(".book-card__author a").Each(func(_ int, a *goquery.Selection) {
 			if name := strings.TrimSpace(a.Text()); name != "" {
 				c.Authors = append(c.Authors, name)
@@ -228,7 +227,7 @@ func parseSearchDoc(doc *goquery.Document, base string) []scrape.Candidate {
 			CoverURL:   strings.TrimSpace(s.Find("img").AttrOr("src", "")),
 		}
 		c.Title = title
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 		s.Find(".authorAllBooks__singleTextAuthor a").Each(func(_ int, a *goquery.Selection) {
 			if name := strings.TrimSpace(a.Text()); name != "" {
 				c.Authors = append(c.Authors, name)
@@ -245,7 +244,7 @@ func parseDetailDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 		ProviderID: id,
 		SourceURL:  base + "/ksiazka/" + id,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(doc.Find("h1.book__title").First().Text())
 	c.CoverURL = strings.TrimSpace(doc.Find(`meta[property="og:image"]`).AttrOr("content", ""))
 
@@ -267,7 +266,7 @@ func parseDetailDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 
 	c.Publisher = strings.TrimSpace(doc.Find(`span.book__txt a[href*="/wydawnictwo/"]`).First().Text())
 	if rawISBN := strings.TrimSpace(doc.Find(`meta[property="books:isbn"]`).AttrOr("content", "")); rawISBN != "" {
-		if n, ok := library.NormalizeISBN(rawISBN); ok {
+		if n, ok := model.NormalizeISBN(rawISBN); ok {
 			c.ISBN = n
 		}
 	}
@@ -303,7 +302,7 @@ func parseDetailDoc(doc *goquery.Document, id, base string) scrape.Candidate {
 			}
 		case strings.Contains(key, "isbn"):
 			if c.ISBN == "" {
-				if n, ok := library.NormalizeISBN(val); ok {
+				if n, ok := model.NormalizeISBN(val); ok {
 					c.ISBN = n
 				}
 			}

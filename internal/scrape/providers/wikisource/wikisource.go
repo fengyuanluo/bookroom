@@ -10,8 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -21,8 +20,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "wikisource",
 	Name:             "Wikisource",
 	Description:      "Wikisource public-domain and classical text metadata via MediaWiki API",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeDocument},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeDocument},
 	Languages:        []string{"zh", "en"},
 	DefaultPriority:  320,
 	DefaultEnabled:   false,
@@ -95,7 +94,7 @@ func New(enabled bool, language string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -214,7 +213,7 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	for _, item := range sr.Query.Search {
 		if item.PageID > 0 {
 			ids = append(ids, strconv.FormatInt(item.PageID, 10))
-			snippets[item.PageID] = library.StripHTML(item.Snippet)
+			snippets[item.PageID] = model.StripHTML(item.Snippet)
 		}
 	}
 	pages, err := p.fetchPages(ctx, "pageids", strings.Join(ids, "|"))
@@ -273,7 +272,7 @@ func (p *Provider) searchSnippet(ctx context.Context, title string, pageID int64
 	}
 	for _, item := range sr.Query.Search {
 		if item.PageID == pageID {
-			return library.StripHTML(item.Snippet)
+			return model.StripHTML(item.Snippet)
 		}
 	}
 	return ""
@@ -308,7 +307,7 @@ func (p *Provider) pageToCandidate(pg wsPage, snippet string) scrape.Candidate {
 		ProviderID: strconv.FormatInt(pg.PageID, 10),
 		SourceURL:  sourceURL,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(pg.Title)
 	c.Description = strings.TrimSpace(pg.Extract)
 	if c.Description == "" {

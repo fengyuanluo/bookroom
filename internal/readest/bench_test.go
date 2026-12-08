@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/auth"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -104,9 +104,9 @@ func BenchmarkPull20k(b *testing.B) {
 func BenchmarkPush100(b *testing.B) {
 	s, uid := seedBooks(b, 20000)
 	ctx := context.Background()
-	books := make([]api.ReadestBookIn, 100)
+	books := make([]model.ReadestBookIn, 100)
 	for i := range books {
-		books[i] = api.ReadestBookIn{Hash: fmt.Sprintf("%032x", i*97), Title: new("Book"), Author: new("A"),
+		books[i] = model.ReadestBookIn{Hash: fmt.Sprintf("%032x", i*97), Title: new("Book"), Author: new("A"),
 			Format: new("EPUB"), Progress: &[]float64{3, 100}}
 	}
 	user := auth.User{ID: uid}
@@ -116,7 +116,7 @@ func BenchmarkPush100(b *testing.B) {
 		for i := range books {
 			books[i].UpdatedAt = &ts
 		}
-		res, err := s.Push(ctx, user, api.ReadestPushRequest{Books: &books})
+		res, err := s.Push(ctx, user, model.ReadestPushRequest{Books: &books})
 		if err != nil || len(res.Books) != 100 {
 			b.Fatal(err)
 		}

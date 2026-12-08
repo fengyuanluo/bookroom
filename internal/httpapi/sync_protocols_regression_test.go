@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,17 +15,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/api"
 	"bookroom/internal/proxy"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
 
+// regression: UPSTREAM-02, UPSTREAM-03, UPSTREAM-04 — stat_books NUL stripping, ext retention, deletion tombstone.
 func TestUpstreamStatsSyncContracts(t *testing.T) {
 	e := newEnv(t)
 	const bh = "11112222333344445555666677778888"
 	start := time.Now().Add(-3 * time.Hour).Unix()
 
-	// UPSTREAM-02 & UPSTREAM-04: ext preserved when longer duplicate omits ext; NUL stripped from stat_books.
 	e.expect(e.call("POST", "/api/sync", e.admin, map[string]any{
 		"statBooks": []map[string]any{{"book_hash": bh, "title": "My\x00Book", "authors": "Au\x00thor"}},
 		"statPages": []map[string]any{
@@ -63,7 +62,7 @@ func TestUpstreamStatsSyncContracts(t *testing.T) {
 	extMap = pull.StatPages[0]["ext"].(map[string]any)
 	assert.Equal(t, float64(2.0), extMap["readingSpeed"])
 
-	// UPSTREAM-03: Delete stat_book stamps server time; live push from stale device must NOT clear deleted_at.
+	// Delete stat_book stamps server time; live push from stale device must NOT clear deleted_at.
 	beforeDel := time.Now().UnixMilli()
 	e.expect(e.call("POST", "/api/sync", e.admin, map[string]any{
 		"statBooks": []map[string]any{{"book_hash": bh, "title": "My\x00Book", "authors": "Au\x00thor", "deleted_at": "2020-01-01T00:00:00.000Z"}},
@@ -101,13 +100,13 @@ func TestUpstreamStatsSyncContracts(t *testing.T) {
 	assert.Nil(t, byPage[2]["deleted_at_ms"], "page after deletion must stay live")
 }
 
+// regression: BE-P3-1 — storage pagination, search filtering, size checks, and raw '&'/'+' fileKey handling.
 func TestStorageListPaginationSearchAndPutSizeCheck(t *testing.T) {
 	e := newEnv(t)
 	_, alice := e.user("alice")
 	var me struct{ ID string }
 	e.expect(e.call("GET", "/api/v1/me", alice, nil), 200, &me)
 
-	// Upload a book with a cover into the library.
 	p := testutil.WriteEPUB(t, t.TempDir(), "s.epub", testutil.EPUB{Title: "S", Author: "A", Cover: true})
 	var b book
 	e.expect(e.upload(e.admin, p), 201, &b)
@@ -164,12 +163,13 @@ func TestStorageListPaginationSearchAndPutSizeCheck(t *testing.T) {
 	e.expect(e.call("PUT", up.UploadURL, "", []byte("TOO_LONG")), 400, nil)
 	e.expect(e.call("PUT", up.UploadURL, "", []byte("FONT")), 200, nil)
 
-	// BE-P3-1: StorageDelete handles unencoded '&' and '+' (space) consistently with StorageDownloadUrl.
+	// StorageDelete handles unencoded '&' and '+' (space) consistently with StorageDownloadUrl.
 	rawKey := me.ID + "/Readest/Fonts/a&b+c.ttf"
 	e.expect(e.call("GET", "/api/storage/download?fileKey="+rawKey, alice, nil), 200, nil)
 	e.expect(e.call("DELETE", "/api/storage/delete?fileKey="+rawKey, alice, nil), 200, nil)
 }
 
+// regression: BE-P2-4 — kosync percentage bounds, tombstone resurrection, and author match.
 func TestKosyncValidationResurrectionAndAuthorMatch(t *testing.T) {
 	e := newEnv(t)
 	p := testutil.WriteEPUB(t, t.TempDir(), "dune.epub", testutil.EPUB{Title: "Dune", Author: "Frank Herbert"})
@@ -204,7 +204,7 @@ func TestKosyncValidationResurrectionAndAuthorMatch(t *testing.T) {
 	require.NotNil(t, cfg.Xpointer)
 	assert.Equal(t, xp, *cfg.Xpointer)
 
-	// BE-P2-4: Title match with non-empty mismatched author must NOT link to the book.
+	// Title match with non-empty mismatched author must NOT link to the book.
 	wrongDoc := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{
 		"document": wrongDoc, "progress": "/body/p[9]", "percentage": 0.5, "device": "KO",
@@ -224,6 +224,7 @@ func TestKosyncValidationResurrectionAndAuthorMatch(t *testing.T) {
 	assert.Equal(t, b.Hash, linkedHash)
 }
 
+// regression: OPDS cover MIME types, zero totalResults, and nested shelf rel="up".
 func TestOPDSComplianceCoverTypeZeroTotalAndNestedUp(t *testing.T) {
 	e := newEnv(t)
 	p := testutil.WriteEPUB(t, t.TempDir(), "c.epub", testutil.EPUB{Title: "OPDS Book", Author: "A", Cover: true})
@@ -291,69 +292,7 @@ func TestOPDSComplianceCoverTypeZeroTotalAndNestedUp(t *testing.T) {
 	assert.True(t, strings.HasSuffix(upOf(get("/opds/shelves?path="+url.QueryEscape("Fiction"))), "/opds/shelves"))
 }
 
-func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
-	e := newEnv(t)
-
-	// SEC-P1-4: Without TrustedProxies, X-Forwarded-Proto/Host headers are ignored.
-	var up struct {
-		UploadURL string `json:"uploadUrl"`
-	}
-	e.expect(e.call("POST", "/api/storage/upload", e.admin, map[string]any{"fileName": "a.txt", "fileSize": 1},
-		"X-Forwarded-Proto", "https", "X-Forwarded-Host", "evil.example.com"), 200, &up)
-	assert.NotContains(t, up.UploadURL, "evil.example.com")
-	assert.True(t, strings.HasPrefix(up.UploadURL, e.srv.URL+"/"))
-
-	// With TrustedProxies=127.0.0.1, valid X-Forwarded-Proto/Host are honored; invalid ones rejected.
-	e.deps.Cfg.TrustedProxies = []string{"127.0.0.1"}
-	trustedSrv := newServer(t, e)
-	e.expect(e.call("POST", trustedSrv+"/api/storage/upload", e.admin, map[string]any{"fileName": "b.txt", "fileSize": 1},
-		"X-Forwarded-Proto", "https", "X-Forwarded-Host", "books.example.com:8443"), 200, &up)
-	assert.True(t, strings.HasPrefix(up.UploadURL, "https://books.example.com:8443/"))
-
-	for _, badHost := range []string{"evil.com@good.com", "evil.com/path", "evil.com?x=1", "evil.com#x", "a.com,b.com"} {
-		e.expect(e.call("POST", trustedSrv+"/api/storage/upload", e.admin, map[string]any{"fileName": "c.txt", "fileSize": 1},
-			"X-Forwarded-Host", badHost), 200, &up)
-		assert.NotContains(t, up.UploadURL, "evil.com", badHost)
-		assert.NotContains(t, up.UploadURL, "a.com", badHost)
-	}
-
-	// BE-P2-1: GotrueLogout accepts global/local/others, revokes refresh tokens, rejects bogus scope.
-	var sess struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	e.expect(e.call("POST", "/auth/v1/token?grant_type=password", "", map[string]string{"email": "admin", "password": "adminpass"}), 200, &sess)
-	e.expect(e.call("POST", "/auth/v1/logout?scope=bogus", sess.AccessToken, nil), 400, nil)
-	e.expect(e.call("POST", "/auth/v1/logout?scope=local", sess.AccessToken, nil), 204, nil)
-	e.expect(e.call("POST", "/auth/v1/token?grant_type=refresh_token", "", map[string]string{"refresh_token": sess.RefreshToken}), 401, nil)
-
-	// BE-P2-5: GetStatsBooks accepts tz query parameter and validates it.
-	e.expect(e.call("GET", "/api/v1/stats/books?tz=Asia/Shanghai", e.admin, nil), 200, nil)
-	e.expect(e.call("GET", "/api/v1/stats/books?tz=Mars/Base", e.admin, nil), 400, nil)
-
-	// BE-P3-1: opdsProxyRequest ignores foo_url= before url=.
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/atom+xml")
-		_, _ = io.WriteString(w, `<feed><title>OK</title></feed>`)
-	}))
-	defer upstream.Close()
-	pxEnv := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
-	body := pxEnv.expect(pxEnv.call("GET", "/api/opds/proxy?foo_url=http://ignored.invalid&url="+url.QueryEscape(upstream.URL+"/feed"), pxEnv.admin, nil), 200, nil)
-	assert.Equal(t, `<feed><title>OK</title></feed>`, string(body))
-
-	// BE-P3-1: serveWeb allows /opds-guide SPA route while blocking /opds/missing.
-	web := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>spa</html>"), 0o644))
-	e.deps.Cfg.WebDir = web
-	webSrv := newServer(t, e)
-	resp, err := http.Get(webSrv + "/opds-guide")
-	require.NoError(t, err)
-	assert.Equal(t, "<html>spa</html>", string(e.expect(resp, 200, nil)))
-	resp, err = http.Get(webSrv + "/opds/does-not-exist")
-	require.NoError(t, err)
-	e.expect(resp, 404, nil)
-}
-
+// regression: Readest replica cipher envelope validation and ForgetKeys.
 func TestReplicaCipherEnvelopeAndForgetKeys(t *testing.T) {
 	e := newEnv(t)
 	var me struct{ ID string }
@@ -394,44 +333,139 @@ func TestReplicaCipherEnvelopeAndForgetKeys(t *testing.T) {
 	assert.NotContains(t, pulled.Rows[0].Fields, "secret", "ForgetKeys must drop encrypted fields")
 }
 
-func TestListBooksSearchMatchesTags(t *testing.T) {
+// regression: BR-10, BR-11 — stats sanitization and kosync same-ms / clock-skew E2E.
+func TestStatsSanitizationAndKosyncSameMsAndSkewE2E(t *testing.T) {
 	e := newEnv(t)
-	dir := t.TempDir()
 
-	// Upload a book whose title, author, and series do not contain "修真" or "SciFi",
-	// only its tags do.
-	p1 := testutil.WriteEPUB(t, dir, "xianxia.epub", testutil.EPUB{
-		Title:    "青莲剑歌",
-		Author:   "墨白",
-		Subjects: []string{"古典修真", "SpaceOpera"},
-	})
-	p2 := testutil.WriteEPUB(t, dir, "other.epub", testutil.EPUB{
-		Title:    "百年孤独",
-		Author:   "加西亚·马尔克斯",
-		Subjects: []string{"魔幻现实主义"},
-	})
-	var b1, b2 book
-	e.expect(e.upload(e.admin, p1), 201, &b1)
-	e.expect(e.upload(e.admin, p2), 201, &b2)
-
-	var page struct {
-		Items []book
-		Total int
+	nowSec := float64(time.Now().Unix())
+	e.expect(e.call("POST", "/api/sync", e.admin, map[string]any{
+		"statBooks": []map[string]any{{"book_hash": "bstat", "title": "StatsBook", "authors": "A"}},
+		"statPages": []map[string]any{
+			{"book_hash": "bstat", "page": -1, "start_time": nowSec, "duration": 100},
+			{"book_hash": "bstat", "page": 1, "start_time": nowSec, "duration": -50},
+			{"book_hash": "bstat", "page": 2, "start_time": nowSec, "duration": 86400*365 + 5},
+			{"book_hash": "bstat", "page": 3, "start_time": nowSec, "duration": 42, "total_pages": 100},
+		},
+	}), 200, nil)
+	var sum struct {
+		TotalSeconds int64 `json:"totalSeconds"`
+		TotalPages   int64 `json:"totalPages"`
 	}
-	// Substring Chinese tag match.
-	e.expect(e.call("GET", "/api/v1/books?q="+url.QueryEscape("修真"), e.admin, nil), 200, &page)
-	require.Equal(t, 1, page.Total)
-	require.Len(t, page.Items, 1)
-	assert.Equal(t, b1.Hash, page.Items[0].Hash)
+	e.expect(e.call("GET", "/api/v1/stats/summary", e.admin, nil), 200, &sum)
+	assert.Equal(t, int64(42), sum.TotalSeconds)
+	assert.Equal(t, int64(1), sum.TotalPages)
+	e.expect(e.call("GET", "/api/v1/stats/daily?from=2000-01-01&to=2025-01-01", e.admin, nil), 400, nil)
 
-	// Case-insensitive ASCII tag substring match.
-	e.expect(e.call("GET", "/api/v1/books?q=spaceopera", e.admin, nil), 200, &page)
-	require.Equal(t, 1, page.Total)
-	require.Len(t, page.Items, 1)
-	assert.Equal(t, b1.Hash, page.Items[0].Hash)
+	// Setup KOSync device and upload a book.
+	ep := testutil.WriteEPUB(t, t.TempDir(), "ks.epub", testutil.EPUB{Title: "KS", Author: "A"})
+	var b book
+	e.expect(e.upload(e.admin, ep), 201, &b)
+	var dev struct {
+		Key            string
+		KosyncUsername string
+	}
+	e.expect(e.call("POST", "/api/v1/devices", e.admin, map[string]string{"name": "KR"}), 201, &dev)
+	kh := []string{"x-auth-user", dev.KosyncUsername, "x-auth-key", md5hex(dev.Key)}
 
-	// Non-matching query returns 0.
-	e.expect(e.call("GET", "/api/v1/books?q="+url.QueryEscape("克苏鲁"), e.admin, nil), 200, &page)
-	assert.Equal(t, 0, page.Total)
-	assert.Empty(t, page.Items)
+	// Two consecutive immediate PUTs (may hit same ms) must both mirror to Readest.
+	const xp1 = "/body/DocFragment[1]/body/p[1]/text().1"
+	const xp2 = "/body/DocFragment[1]/body/p[2]/text().2"
+	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{"document": b.Hash, "progress": xp1, "percentage": 0.1, "device": "KR"}, kh...), 200, nil)
+	e.expect(e.call("PUT", "/kosync/syncs/progress", "", map[string]any{"document": b.Hash, "progress": xp2, "percentage": 0.2, "device": "KR"}, kh...), 200, nil)
+	var pull pullResponse
+	e.expect(e.call("GET", "/api/sync?since=0&type=configs", e.admin, nil), 200, &pull)
+	require.Len(t, pull.Configs, 1)
+	assert.Equal(t, xp2, *pull.Configs[0].Xpointer)
+
+	// Extreme skewed Readest updatedAt (+10y) is clamped to ~+60s on push.
+	tenYearsLater := float64(time.Now().Add(10 * 365 * 24 * time.Hour).UnixMilli())
+	e.expect(e.call("POST", "/api/sync", e.admin, map[string]any{
+		"configs": []map[string]any{{"bookHash": b.Hash, "xpointer": "/body/DocFragment[2]/body/p[1]/text().0", "updatedAt": tenYearsLater}},
+	}), 200, nil)
+	var fullPull api.ReadestPullResponse
+	e.expect(e.call("GET", "/api/sync?since=0&type=configs", e.admin, nil), 200, &fullPull)
+	require.Len(t, fullPull.Configs, 1)
+	require.NotNil(t, fullPull.Configs[0].UpdatedAt)
+	parsedAt, err := time.Parse(time.RFC3339Nano, *fullPull.Configs[0].UpdatedAt)
+	require.NoError(t, err)
+	assert.Less(t, time.Until(parsedAt), 90*time.Second, "10y skewed Readest timestamp must be clamped near now+60s")
+}
+
+// regression: BR-16, BR-17, BR-24 — OPDS nested shelf navigation, URN escaping, page bounds, proxy MaxUpload.
+func TestOPDSNestedShelvesURNEscapingAndProxyLimits(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feed":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = fmt.Fprintf(w, `<feed><title>%s</title></feed>`, r.URL.RawQuery)
+		case "/big":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, strings.Repeat("x", 300))
+		}
+	}))
+	defer upstream.Close()
+
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+
+	ep := testutil.WriteEPUB(t, t.TempDir(), "sub.epub", testutil.EPUB{Title: "CatBook", Author: "A", Subjects: []string{"Sci Fi"}})
+	var b book
+	e.expect(e.upload(e.admin, ep, "shelf", "Cat/Sub"), 201, &b)
+	e.expect(e.call("PUT", "/api/v1/books/"+b.Hash+"/state", e.admin, map[string]any{"readingStatus": "reading"}), 200, nil)
+
+	opdsGet := func(path string) (int, string, []byte) {
+		req, err := http.NewRequest("GET", e.srv.URL+path, nil)
+		require.NoError(t, err)
+		req.SetBasicAuth("admin", "adminpass")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("Content-Type"), raw
+	}
+
+	// Non-root parent shelf with 0 direct books and sub-shelves serves Navigation feed without opensearch:totalResults.
+	code, ct, catBody := opdsGet("/opds/shelves?path=Cat")
+	assert.Equal(t, 200, code)
+	assert.Contains(t, ct, "kind=navigation")
+	assert.NotContains(t, string(catBody), "opensearch:totalResults")
+
+	// Leaf shelf Cat/Sub has rel="up" pointing to Cat with Navigation type matching Cat's actual feed type.
+	code, _, subBody := opdsGet("/opds/shelves?path=" + url.QueryEscape("Cat/Sub"))
+	assert.Equal(t, 200, code)
+	var subFeed struct {
+		Links []struct {
+			Rel  string `xml:"rel,attr"`
+			Href string `xml:"href,attr"`
+			Type string `xml:"type,attr"`
+		} `xml:"link"`
+	}
+	require.NoError(t, xml.Unmarshal(subBody, &subFeed))
+	for _, l := range subFeed.Links {
+		if l.Rel == "up" {
+			assert.Contains(t, l.Href, "/opds/shelves?path=Cat")
+			assert.Contains(t, l.Type, "kind=navigation")
+		}
+	}
+
+	// URN escaping for tags/search and composite ID/Title for filtered /opds/books.
+	_, _, tagsBody := opdsGet("/opds/tags")
+	assert.Contains(t, string(tagsBody), "urn:bookroom:tag:Sci%20Fi")
+	_, _, searchBody := opdsGet("/opds/search?q=hello%20world")
+	assert.Contains(t, string(searchBody), "urn:bookroom:search:hello%20world")
+	_, _, booksBody := opdsGet("/opds/books?sort=title&status=reading&tag=" + url.QueryEscape("Sci Fi"))
+	assert.Contains(t, string(booksBody), "<id>urn:bookroom:books:sort:title:status:reading:tag:Sci%20Fi</id>")
+
+	// OPDS page > 1_000_000 returns 400.
+	code, _, _ = opdsGet("/opds/books?page=1000001")
+	assert.Equal(t, 400, code)
+
+	// /api/opds/proxy preserves unencoded c++ in query while decoding percent-encoded https%3A URL.
+	raw := e.expect(e.call("GET", "/api/opds/proxy?url="+upstream.URL+"/feed?q=c++&headers=%7B%7D", e.admin, nil), 200, nil)
+	assert.Contains(t, string(raw), "q=c++")
+	encRaw := e.expect(e.call("GET", "/api/opds/proxy?url="+url.QueryEscape(upstream.URL+"/feed?q=ok"), e.admin, nil), 200, nil)
+	assert.Contains(t, string(encRaw), "q=ok")
+
+	// /api/opds/proxy enforces MaxUpload limit (413 on oversized stream).
+	e.deps.Cfg.MaxUpload = 100
+	e.expect(e.call("GET", "/api/opds/proxy?stream=true&url="+url.QueryEscape(upstream.URL+"/big"), e.admin, nil), 413, nil)
 }

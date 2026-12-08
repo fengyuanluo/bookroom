@@ -8,8 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -19,8 +18,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "isbndb",
 	Name:             "ISBNdb",
 	Description:      "ISBNdb API v2 comprehensive commercial book metadata and ISBN database",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"global", "en"},
 	DefaultPriority:  60,
 	DefaultEnabled:   true,
@@ -85,7 +84,7 @@ func New(key string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -186,7 +185,7 @@ func toCandidate(b isbndbBook) scrape.Candidate {
 	if isbn == "" {
 		isbn = b.ISBN
 	}
-	if n, ok := library.NormalizeISBN(isbn); ok {
+	if n, ok := model.NormalizeISBN(isbn); ok {
 		isbn = n
 	}
 	c := scrape.Candidate{
@@ -197,7 +196,7 @@ func toCandidate(b isbndbBook) scrape.Candidate {
 	if isbn != "" {
 		c.SourceURL = "https://isbndb.com/book/" + isbn
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(b.TitleLong)
 	if c.Title == "" {
 		c.Title = strings.TrimSpace(b.Title)
@@ -219,7 +218,7 @@ func toCandidate(b isbndbBook) scrape.Candidate {
 		desc = b.Overview
 	}
 	if desc != "" {
-		c.Description = library.StripHTML(desc)
+		c.Description = model.StripHTML(desc)
 	}
 	if len(b.Subjects) > 10 {
 		c.Tags = b.Subjects[:10]

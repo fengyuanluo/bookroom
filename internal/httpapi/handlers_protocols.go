@@ -28,11 +28,11 @@ func (s *Server) KosyncAuth(context.Context, api.KosyncAuthRequestObject) (api.K
 }
 
 func (s *Server) KosyncPutProgress(ctx context.Context, r api.KosyncPutProgressRequestObject) (api.KosyncPutProgressResponseObject, error) {
-	res, err := s.Kosync.Put(rc(ctx), currentUser(ctx).ID, *r.Body)
+	res, err := s.Kosync.Put(rc(ctx), currentUser(ctx).ID, apiKosyncProgressInToModel(*r.Body))
 	if err != nil {
 		return nil, err
 	}
-	return api.KosyncPutProgress200JSONResponse(res), nil
+	return api.KosyncPutProgress200JSONResponse(modelKosyncPutResultToAPI(res)), nil
 }
 
 func (s *Server) KosyncGetProgress(ctx context.Context, r api.KosyncGetProgressRequestObject) (api.KosyncGetProgressResponseObject, error) {
@@ -40,7 +40,7 @@ func (s *Server) KosyncGetProgress(ctx context.Context, r api.KosyncGetProgressR
 	if err != nil {
 		return nil, err
 	}
-	return api.KosyncGetProgress200JSONResponse(res), nil
+	return api.KosyncGetProgress200JSONResponse(modelKosyncProgressToAPI(res)), nil
 }
 
 // ── OPDS ──

@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -47,7 +47,7 @@ func TestBangumiSearchAndGet(t *testing.T) {
 	require.Len(t, cands, 1)
 	assert.Equal(t, "狼与香辛料", cands[0].Title)
 	assert.Equal(t, "zh", cands[0].Language)
-	assert.Equal(t, api.WorkTypePublished, cands[0].WorkType)
+	assert.Equal(t, model.WorkTypePublished, cands[0].WorkType)
 	assert.Equal(t, []string{"轻小说", "奇幻"}, cands[0].Tags)
 	assert.Equal(t, "https://lain.bgm.tv/pic/cover/l/870.jpg", cands[0].CoverURL)
 
@@ -64,7 +64,7 @@ func TestBangumiSearchAndGet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "よつばと!", comic.Title)
 	assert.Equal(t, "ja", comic.Language)
-	assert.Equal(t, api.WorkTypeComic, comic.WorkType)
+	assert.Equal(t, model.WorkTypeComic, comic.WorkType)
 
 	_, err = p.Get(ctx, "abc")
 	assert.ErrorIs(t, err, scrape.ErrNotFound)

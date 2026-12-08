@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/apperr"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -83,14 +83,14 @@ const (
 	dupEdgeISBN
 )
 
-func (k dupEdgeKind) confidenceAndReason() (int, api.DuplicateWorkGroupConfidence, api.DuplicateWorkGroupReason) {
+func (k dupEdgeKind) confidenceAndReason() (int, model.DuplicateWorkGroupConfidence, model.DuplicateWorkGroupReason) {
 	switch k {
 	case dupEdgeISBN:
-		return 0, api.High, api.DuplicateWorkGroupReasonIsbn
+		return 0, model.ConfidenceHigh, model.DuplicateReasonIsbn
 	case dupEdgeTitleAuthor:
-		return 0, api.High, api.DuplicateWorkGroupReasonTitleAuthor
+		return 0, model.ConfidenceHigh, model.DuplicateReasonTitleAuthor
 	default:
-		return 1, api.Medium, api.DuplicateWorkGroupReasonEditionTitle
+		return 1, model.ConfidenceMedium, model.DuplicateReasonEditionTitle
 	}
 }
 
@@ -142,10 +142,10 @@ func (u *unionFind) union(a, b int, kind dupEdgeKind, bucketKey string) {
 // volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
 // `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
 // ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
-func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (api.DuplicateWorkGroupPage, error) {
+func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (model.DuplicateWorkGroupPage, error) {
 	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
 	if err != nil {
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 50
@@ -157,13 +157,13 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	fileScanByWork := make(map[string]*workFileScan, 1024)
 	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books`)
 	if err != nil {
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
 	for fmtRows.Next() {
 		var f, wid, origName string
 		if err := fmtRows.Scan(&f, &wid, &origName); err != nil {
 			_ = fmtRows.Close()
-			return api.DuplicateWorkGroupPage{}, err
+			return model.DuplicateWorkGroupPage{}, err
 		}
 		wf := fileScanByWork[wid]
 		if wf == nil {
@@ -197,7 +197,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	}
 	if err := fmtRows.Err(); err != nil {
 		_ = fmtRows.Close()
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
 	_ = fmtRows.Close()
 
@@ -206,7 +206,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		isbn, work_type, cover_file, locked_fields, authors, description, publisher, published, language, tags, created_at
 		FROM works ORDER BY id ASC`)
 	if err != nil {
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
 	nodes := make([]dupScanNode, 0, len(fileScanByWork))
 	for wRows.Next() {
@@ -219,7 +219,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 			&n.isbn, &n.workType, &coverFile, &lockedFields, &authors, &desc, &pub, &pubd, &lang, &t, &n.createdAt,
 		); err != nil {
 			_ = wRows.Close()
-			return api.DuplicateWorkGroupPage{}, err
+			return model.DuplicateWorkGroupPage{}, err
 		}
 		n.hasCover = coverFile != ""
 		if lockedFields != "" && lockedFields != "[]" {
@@ -281,12 +281,12 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	}
 	if err := wRows.Err(); err != nil {
 		_ = wRows.Close()
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
 	_ = wRows.Close()
 
 	if len(nodes) < 2 {
-		return api.DuplicateWorkGroupPage{Items: []api.DuplicateWorkGroup{}, Total: 0}, nil
+		return model.DuplicateWorkGroupPage{Items: []model.DuplicateGroup{}, Total: 0}, nil
 	}
 
 	// 3. Populate O(N) volume-disambiguated hash bucket maps, including an authorless
@@ -299,7 +299,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 
 	for i := range nodes {
 		nd := &nodes[i]
-		if nd.isbn != "" && nd.workType != string(api.WorkTypeWebnovel) {
+		if nd.isbn != "" && nd.workType != string(model.WorkTypeWebnovel) {
 			k := "isbn:" + nd.isbn + "|" + nd.volBucket
 			isbnBuckets[k] = append(isbnBuckets[k], i)
 		}
@@ -382,8 +382,8 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 
 	type dupCluster struct {
 		rank            int
-		confidence      api.DuplicateWorkGroupConfidence
-		reason          api.DuplicateWorkGroupReason
+		confidence      model.DuplicateWorkGroupConfidence
+		reason          model.DuplicateWorkGroupReason
 		key             string
 		minWorkID       string
 		suggestedTarget string
@@ -444,7 +444,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	endIdx := min(startIdx+limit, len(clusters))
 	pageSlice := clusters[startIdx:endIdx]
 
-	// 5. Hydrate full `api.Book` + `files[]` ONLY for works on the current page.
+	// 5. Hydrate full `model.Book` + `files[]` ONLY for works on the current page.
 	var needWorkIDs []string
 	for i := range pageSlice {
 		for _, m := range pageSlice[i].memberIdxs {
@@ -453,25 +453,25 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	}
 	hydratedBooks, err := s.getWorksOrdered(ctx, userID, needWorkIDs, false)
 	if err != nil {
-		return api.DuplicateWorkGroupPage{}, err
+		return model.DuplicateWorkGroupPage{}, err
 	}
-	hydratedByID := make(map[string]api.Book, len(hydratedBooks))
+	hydratedByID := make(map[string]model.Book, len(hydratedBooks))
 	for i := range hydratedBooks {
 		if hydratedBooks[i].WorkId != nil {
 			hydratedByID[*hydratedBooks[i].WorkId] = hydratedBooks[i]
 		}
 	}
 
-	items := make([]api.DuplicateWorkGroup, 0, len(pageSlice))
+	items := make([]model.DuplicateGroup, 0, len(pageSlice))
 	for i := range pageSlice {
 		cl := &pageSlice[i]
-		worksOut := make([]api.Book, 0, len(cl.memberIdxs))
+		worksOut := make([]model.Book, 0, len(cl.memberIdxs))
 		for _, m := range cl.memberIdxs {
 			if b, ok := hydratedByID[nodes[m].id]; ok {
 				worksOut = append(worksOut, b)
 			}
 		}
-		items = append(items, api.DuplicateWorkGroup{
+		items = append(items, model.DuplicateGroup{
 			Key:                   cl.key,
 			Confidence:            cl.confidence,
 			Reason:                cl.reason,
@@ -480,7 +480,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		})
 	}
 
-	out := api.DuplicateWorkGroupPage{
+	out := model.DuplicateWorkGroupPage{
 		Items: items,
 		Total: total,
 	}
@@ -492,9 +492,9 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 }
 
 // getWorksOrdered batch-loads and hydrates `workIDs` in caller order without per-work N+1 queries.
-func (s *Service) getWorksOrdered(ctx context.Context, userID string, workIDs []string, alwaysQueryLiveFiles bool) ([]api.Book, error) {
+func (s *Service) getWorksOrdered(ctx context.Context, userID string, workIDs []string, alwaysQueryLiveFiles bool) ([]model.Book, error) {
 	if len(workIDs) == 0 {
-		return []api.Book{}, nil
+		return []model.Book{}, nil
 	}
 	workByID := make(map[string]db.Work, len(workIDs))
 	const batch = 500
@@ -596,9 +596,9 @@ func compareTargetPreference(a, b *dupScanNode) int {
 //   - Target `locked_fields` (including locked-empty cover, fields, and tags) are strictly respected;
 //   - `pinned_hash` retains ONLY `targetWorkId`'s existing pin (never inheriting source pins);
 //   - Superseded source cover files on disk are deleted strictly AFTER Tx commit while holding work locks.
-func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.MergeWorksItem) (api.MergeWorksResponse, error) {
+func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.MergeWorksItem) (model.MergeWorksResponse, error) {
 	if len(merges) == 0 || len(merges) > 200 {
-		return api.MergeWorksResponse{}, apperr.BadRequest("merges must contain between 1 and 200 items")
+		return model.MergeWorksResponse{}, apperr.BadRequest("merges must contain between 1 and 200 items")
 	}
 
 	seenWorkIDs := make(map[string]bool, len(merges)*2)
@@ -609,13 +609,13 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.Me
 	for i := range merges {
 		tID := strings.TrimSpace(merges[i].TargetWorkId)
 		if !IsWorkID(tID) {
-			return api.MergeWorksResponse{}, apperr.BadRequest("invalid targetWorkId")
+			return model.MergeWorksResponse{}, apperr.BadRequest("invalid targetWorkId")
 		}
 		if len(merges[i].SourceWorkIds) == 0 || len(merges[i].SourceWorkIds) > 200 {
-			return api.MergeWorksResponse{}, apperr.BadRequest("sourceWorkIds must contain between 1 and 200 items")
+			return model.MergeWorksResponse{}, apperr.BadRequest("sourceWorkIds must contain between 1 and 200 items")
 		}
 		if seenWorkIDs[tID] {
-			return api.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
+			return model.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
 		}
 		seenWorkIDs[tID] = true
 		allWorkIDs = append(allWorkIDs, tID)
@@ -624,19 +624,19 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.Me
 		for _, rawSrc := range merges[i].SourceWorkIds {
 			sID := strings.TrimSpace(rawSrc)
 			if !IsWorkID(sID) {
-				return api.MergeWorksResponse{}, apperr.BadRequest("invalid sourceWorkId")
+				return model.MergeWorksResponse{}, apperr.BadRequest("invalid sourceWorkId")
 			}
 			if sID == tID {
-				return api.MergeWorksResponse{}, apperr.BadRequest("cannot merge a work into itself")
+				return model.MergeWorksResponse{}, apperr.BadRequest("cannot merge a work into itself")
 			}
 			if seenWorkIDs[sID] {
-				return api.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
+				return model.MergeWorksResponse{}, apperr.BadRequest("duplicate or overlapping workId in merge request")
 			}
 			seenWorkIDs[sID] = true
 			allWorkIDs = append(allWorkIDs, sID)
 			totalMerged++
 			if totalMerged > 500 {
-				return api.MergeWorksResponse{}, apperr.BadRequest("cannot merge more than 500 source works in one request")
+				return model.MergeWorksResponse{}, apperr.BadRequest("cannot merge more than 500 source works in one request")
 			}
 		}
 	}
@@ -747,7 +747,7 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.Me
 	})
 	if err != nil {
 		unlock()
-		return api.MergeWorksResponse{}, err
+		return model.MergeWorksResponse{}, err
 	}
 
 	// Strictly after Tx commit (and still holding work locks): clean up superseded source cover files on disk.
@@ -762,9 +762,9 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.Me
 
 	items, err := s.getWorksOrdered(ctx, userID, targetOrder, true)
 	if err != nil {
-		return api.MergeWorksResponse{}, err
+		return model.MergeWorksResponse{}, err
 	}
-	return api.MergeWorksResponse{
+	return model.MergeWorksResponse{
 		Items:       items,
 		MergedWorks: totalMerged,
 	}, nil
@@ -776,87 +776,87 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []api.Me
 func mergeWorkFieldsFromSource(dst, src *db.Work) (adoptedCover bool) {
 	dstLocks := decodeFields(dst.LockedFields)
 	srcLocks := decodeFields(src.LockedFields)
-	isDstLocked := func(f api.MetadataField) bool {
+	isDstLocked := func(f model.MetadataField) bool {
 		return slices.Contains(dstLocks, f)
 	}
-	addSrcLockIfPresent := func(f api.MetadataField) {
+	addSrcLockIfPresent := func(f model.MetadataField) {
 		if slices.Contains(srcLocks, f) {
 			dstLocks = append(dstLocks, f)
 		}
 	}
 
-	if !isDstLocked(api.MetadataFieldTitle) && dst.Title == "" && src.Title != "" {
+	if !isDstLocked(model.MetadataFieldTitle) && dst.Title == "" && src.Title != "" {
 		dst.Title = src.Title
-		addSrcLockIfPresent(api.MetadataFieldTitle)
+		addSrcLockIfPresent(model.MetadataFieldTitle)
 	}
-	if !isDstLocked(api.MetadataFieldAuthors) && (dst.Authors == "" || dst.Authors == "[]") && src.Authors != "" && src.Authors != "[]" {
+	if !isDstLocked(model.MetadataFieldAuthors) && (dst.Authors == "" || dst.Authors == "[]") && src.Authors != "" && src.Authors != "[]" {
 		dst.Authors = src.Authors
-		addSrcLockIfPresent(api.MetadataFieldAuthors)
+		addSrcLockIfPresent(model.MetadataFieldAuthors)
 	}
-	if !isDstLocked(api.MetadataFieldSeries) && dst.Series == "" && src.Series != "" {
+	if !isDstLocked(model.MetadataFieldSeries) && dst.Series == "" && src.Series != "" {
 		dst.Series = src.Series
-		addSrcLockIfPresent(api.MetadataFieldSeries)
+		addSrcLockIfPresent(model.MetadataFieldSeries)
 	}
-	if !isDstLocked(api.MetadataFieldSeriesIndex) && !(isDstLocked(api.MetadataFieldSeries) && dst.Series == "") &&
+	if !isDstLocked(model.MetadataFieldSeriesIndex) && !(isDstLocked(model.MetadataFieldSeries) && dst.Series == "") &&
 		dst.SeriesIndex == nil && src.SeriesIndex != nil {
 		v := *src.SeriesIndex
 		dst.SeriesIndex = &v
-		addSrcLockIfPresent(api.MetadataFieldSeriesIndex)
+		addSrcLockIfPresent(model.MetadataFieldSeriesIndex)
 	}
-	if !isDstLocked(api.MetadataFieldDescription) && dst.Description == "" && src.Description != "" {
+	if !isDstLocked(model.MetadataFieldDescription) && dst.Description == "" && src.Description != "" {
 		dst.Description = src.Description
-		addSrcLockIfPresent(api.MetadataFieldDescription)
+		addSrcLockIfPresent(model.MetadataFieldDescription)
 	}
-	if !isDstLocked(api.MetadataFieldPublisher) && dst.Publisher == "" && src.Publisher != "" {
+	if !isDstLocked(model.MetadataFieldPublisher) && dst.Publisher == "" && src.Publisher != "" {
 		dst.Publisher = src.Publisher
-		addSrcLockIfPresent(api.MetadataFieldPublisher)
+		addSrcLockIfPresent(model.MetadataFieldPublisher)
 	}
-	if !isDstLocked(api.MetadataFieldPublished) && dst.Published == "" && src.Published != "" {
+	if !isDstLocked(model.MetadataFieldPublished) && dst.Published == "" && src.Published != "" {
 		dst.Published = src.Published
-		addSrcLockIfPresent(api.MetadataFieldPublished)
+		addSrcLockIfPresent(model.MetadataFieldPublished)
 	}
-	if !isDstLocked(api.MetadataFieldLanguage) && dst.Language == "" && src.Language != "" {
+	if !isDstLocked(model.MetadataFieldLanguage) && dst.Language == "" && src.Language != "" {
 		dst.Language = src.Language
-		addSrcLockIfPresent(api.MetadataFieldLanguage)
+		addSrcLockIfPresent(model.MetadataFieldLanguage)
 	}
-	if !isDstLocked(api.MetadataFieldIsbn) && dst.Isbn == "" && src.Isbn != "" {
+	if !isDstLocked(model.MetadataFieldIsbn) && dst.Isbn == "" && src.Isbn != "" {
 		dst.Isbn = src.Isbn
-		addSrcLockIfPresent(api.MetadataFieldIsbn)
+		addSrcLockIfPresent(model.MetadataFieldIsbn)
 	}
 
 	// Union tags preserving dst order first, ONLY when tags is not locked on dst.
-	if !isDstLocked(api.MetadataFieldTags) {
+	if !isDstLocked(model.MetadataFieldTags) {
 		dstTags := decodeList(dst.Tags)
 		srcTags := decodeList(src.Tags)
 		if len(srcTags) > 0 {
 			mergedTags := cleanList(append(dstTags, srcTags...))
 			if len(mergedTags) > len(dstTags) {
 				dst.Tags = encodeList(mergedTags)
-				addSrcLockIfPresent(api.MetadataFieldTags)
+				addSrcLockIfPresent(model.MetadataFieldTags)
 			}
 		}
 	}
 
-	if !isDstLocked(api.MetadataFieldWorkType) && (dst.WorkType == "" || dst.WorkType == string(api.WorkTypeUnknown)) &&
-		src.WorkType != "" && src.WorkType != string(api.WorkTypeUnknown) {
+	if !isDstLocked(model.MetadataFieldWorkType) && (dst.WorkType == "" || dst.WorkType == string(model.WorkTypeUnknown)) &&
+		src.WorkType != "" && src.WorkType != string(model.WorkTypeUnknown) {
 		dst.WorkType = src.WorkType
-		addSrcLockIfPresent(api.MetadataFieldWorkType)
+		addSrcLockIfPresent(model.MetadataFieldWorkType)
 	}
-	if !isDstLocked(api.MetadataFieldWorkType) && dst.Webnovel == nil && src.Webnovel != nil && dst.WorkType == string(api.WorkTypeWebnovel) {
+	if !isDstLocked(model.MetadataFieldWorkType) && dst.Webnovel == nil && src.Webnovel != nil && dst.WorkType == string(model.WorkTypeWebnovel) {
 		cp := *src.Webnovel
 		dst.Webnovel = &cp
 	}
-	if !isDstLocked(api.MetadataFieldCover) && dst.CoverFile == "" && src.CoverFile != "" {
+	if !isDstLocked(model.MetadataFieldCover) && dst.CoverFile == "" && src.CoverFile != "" {
 		dst.CoverFile = src.CoverFile
 		dst.CoverHash = src.CoverHash
 		adoptedCover = true
-		addSrcLockIfPresent(api.MetadataFieldCover)
+		addSrcLockIfPresent(model.MetadataFieldCover)
 	}
 	if dst.MetadataSource == "" && src.MetadataSource != "" {
 		dst.MetadataSource = src.MetadataSource
 	}
-	if !isDstLocked(api.MetadataFieldWorkType) && dst.Isbn != "" && (dst.WorkType == "" || dst.WorkType == string(api.WorkTypeUnknown)) {
-		dst.WorkType = string(api.WorkTypePublished)
+	if !isDstLocked(model.MetadataFieldWorkType) && dst.Isbn != "" && (dst.WorkType == "" || dst.WorkType == string(model.WorkTypeUnknown)) {
+		dst.WorkType = string(model.WorkTypePublished)
 	}
 	dst.LockedFields = encodeFields(dstLocks)
 	refreshWorkNorms(dst)

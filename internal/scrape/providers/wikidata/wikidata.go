@@ -7,8 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -21,8 +20,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "wikidata",
 	Name:             "Wikidata",
 	Description:      "Wikidata structured bibliographic entity metadata (ISBN, author, publisher, Wikimedia Commons covers)",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeDocument},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeDocument},
 	Languages:        []string{"global", "zh", "en"},
 	DefaultPriority:  310,
 	DefaultEnabled:   false,
@@ -73,7 +72,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -242,7 +241,7 @@ func entityToCandidate(ent wbEntity, labels map[string]string) scrape.Candidate 
 		ProviderID: ent.ID,
 		SourceURL:  "https://www.wikidata.org/wiki/" + ent.ID,
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = firstMonolingualText(ent.Claims["P1476"])
 	if c.Title == "" {
 		c.Title = pickLang(ent.Labels, "en", "zh")
@@ -274,7 +273,7 @@ func entityToCandidate(ent wbEntity, labels map[string]string) scrape.Candidate 
 	}
 	for _, prop := range []string{"P212", "P957"} {
 		if raw := firstStringClaim(ent.Claims[prop]); raw != "" {
-			if n, ok := library.NormalizeISBN(raw); ok {
+			if n, ok := model.NormalizeISBN(raw); ok {
 				c.ISBN = n
 				break
 			}

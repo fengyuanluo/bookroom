@@ -12,7 +12,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -267,10 +267,10 @@ func volumesCompatible(candTitle, candFilename, workTitle string, workFiles []db
 }
 
 func workTypesCompatible(wtA, isbnA, wtB, isbnB string) bool {
-	aWeb := wtA == string(api.WorkTypeWebnovel)
-	bWeb := wtB == string(api.WorkTypeWebnovel)
-	aPub := wtA == string(api.WorkTypePublished) || isbnA != ""
-	bPub := wtB == string(api.WorkTypePublished) || isbnB != ""
+	aWeb := wtA == string(model.WorkTypeWebnovel)
+	bWeb := wtB == string(model.WorkTypeWebnovel)
+	aPub := wtA == string(model.WorkTypePublished) || isbnA != ""
+	bPub := wtB == string(model.WorkTypePublished) || isbnB != ""
 	if (aWeb && bPub) || (bWeb && aPub) {
 		return false
 	}
@@ -326,7 +326,7 @@ type ingestCandidate struct {
 //
 // Returns nil when no unique safe match exists so the caller creates a fresh work.
 func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidate) (*db.Work, []db.LibraryBook, error) {
-	if cand.isbn != "" && cand.workType != string(api.WorkTypeWebnovel) {
+	if cand.isbn != "" && cand.workType != string(model.WorkTypeWebnovel) {
 		byISBN, err := q.GetWorksByISBN(ctx, cand.isbn)
 		if err != nil {
 			return nil, nil, err
@@ -335,7 +335,7 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 		var matchedFiles []db.LibraryBook
 		for i := range byISBN {
 			w := &byISBN[i]
-			if w.WorkType == string(api.WorkTypeWebnovel) {
+			if w.WorkType == string(model.WorkTypeWebnovel) {
 				continue
 			}
 			wFiles, err := q.ListLibraryBooksByWork(ctx, w.ID)

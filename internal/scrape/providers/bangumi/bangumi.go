@@ -11,8 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -27,8 +26,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "bangumi",
 	Name:             "番组计划 Bangumi",
 	Description:      "Bangumi v0 API for Chinese & Japanese light novels, books, and comics",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished, api.WorkTypeComic},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished, model.WorkTypeComic},
 	Languages:        []string{"zh", "ja"},
 	DefaultPriority:  120,
 	DefaultEnabled:   true,
@@ -103,7 +102,7 @@ func New(enabled bool, base, token string) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -233,9 +232,9 @@ func (s *subject) candidate() scrape.Candidate {
 	c.CoverURL = cover
 
 	if strings.Contains(s.Platform, "漫画") || strings.EqualFold(s.Platform, "Comic") {
-		c.WorkType = api.WorkTypeComic
+		c.WorkType = model.WorkTypeComic
 	} else {
-		c.WorkType = api.WorkTypePublished
+		c.WorkType = model.WorkTypePublished
 	}
 	if strings.TrimSpace(s.NameCN) != "" {
 		c.Language = "zh"
@@ -279,7 +278,7 @@ func parseInfobox(c *scrape.Candidate, items []infoboxItem) {
 			}
 		case "ISBN":
 			if c.ISBN == "" {
-				if isbn, ok := library.NormalizeISBN(first); ok {
+				if isbn, ok := model.NormalizeISBN(first); ok {
 					c.ISBN = isbn
 				}
 			}

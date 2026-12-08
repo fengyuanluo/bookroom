@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"bookroom/internal/api"
 	"bookroom/internal/config"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -57,14 +57,14 @@ func normalizeDescriptor(desc Descriptor) Descriptor {
 		desc.Name = desc.ID
 	}
 	if len(desc.WorkTypes) == 0 && desc.WorkType != "" {
-		desc.WorkTypes = []api.WorkType{desc.WorkType}
+		desc.WorkTypes = []model.WorkType{desc.WorkType}
 	}
 	if desc.WorkType == "" && len(desc.WorkTypes) > 0 {
 		desc.WorkType = desc.WorkTypes[0]
 	}
 	if desc.WorkType == "" {
-		desc.WorkType = api.WorkTypePublished
-		desc.WorkTypes = []api.WorkType{api.WorkTypePublished}
+		desc.WorkType = model.WorkTypePublished
+		desc.WorkTypes = []model.WorkType{model.WorkTypePublished}
 	}
 	if desc.DefaultPriority <= 0 {
 		desc.DefaultPriority = 100

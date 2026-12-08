@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"bookroom/internal/api"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -48,11 +48,11 @@ func TestAniListSearchAndGet(t *testing.T) {
 	assert.Equal(t, "1989-08-25", c.Published)
 	assert.Equal(t, "https://s4.anilist.co/xl.jpg", c.CoverURL)
 	assert.Equal(t, []string{"Action", "Fantasy", "Seinen"}, c.Tags)
-	assert.Equal(t, api.WorkTypeComic, c.WorkType)
+	assert.Equal(t, model.WorkTypeComic, c.WorkType)
 
 	got, err := p.Get(context.Background(), "30002")
 	require.NoError(t, err)
 	assert.Equal(t, "Overlord", got.Title)
 	assert.Equal(t, "2012", got.Published)
-	assert.Equal(t, api.WorkTypePublished, got.WorkType)
+	assert.Equal(t, model.WorkTypePublished, got.WorkType)
 }

@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -20,8 +19,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "anilist",
 	Name:             "AniList",
 	Description:      "AniList GraphQL manga and light novel metadata database",
-	WorkType:         api.WorkTypeComic,
-	WorkTypes:        []api.WorkType{api.WorkTypeComic, api.WorkTypePublished},
+	WorkType:         model.WorkTypeComic,
+	WorkTypes:        []model.WorkType{model.WorkTypeComic, model.WorkTypePublished},
 	Languages:        []string{"ja", "en"},
 	DefaultPriority:  150,
 	DefaultEnabled:   true,
@@ -72,7 +71,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -208,9 +207,9 @@ func (m *alMedia) candidate() scrape.Candidate {
 	for _, t := range m.Tags {
 		addTag(t.Name)
 	}
-	wt := api.WorkTypeComic
+	wt := model.WorkTypeComic
 	if strings.EqualFold(m.Format, "NOVEL") {
-		wt = api.WorkTypePublished
+		wt = model.WorkTypePublished
 	}
 	srcURL := m.SiteURL
 	if srcURL == "" && m.ID > 0 {
@@ -221,10 +220,10 @@ func (m *alMedia) candidate() scrape.Candidate {
 		ProviderID: strconv.Itoa(m.ID),
 		CoverURL:   cover,
 		SourceURL:  srcURL,
-		Metadata: library.Metadata{
+		Metadata: model.Metadata{
 			Title:       title,
 			Authors:     authors,
-			Description: library.StripHTML(m.Description),
+			Description: model.StripHTML(m.Description),
 			Published:   published,
 			Tags:        tags,
 			WorkType:    wt,

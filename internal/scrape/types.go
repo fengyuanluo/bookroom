@@ -13,8 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 )
 
 // Risk level constants for Descriptor.RiskLevel.
@@ -33,7 +32,7 @@ type Query struct {
 
 // Candidate is one source record returned by Search or Get.
 type Candidate struct {
-	library.Metadata
+	model.Metadata
 	Provider   string
 	ProviderID string
 	CoverURL   string
@@ -45,7 +44,7 @@ type Candidate struct {
 type Provider interface {
 	ID() string
 	Name() string
-	WorkType() api.WorkType
+	WorkType() model.WorkType
 	// Enabled reports whether the source is configured; reason explains why not.
 	Enabled() (ok bool, reason string)
 	Search(ctx context.Context, q Query) ([]Candidate, error)
@@ -79,8 +78,8 @@ type Descriptor struct {
 	ID               string
 	Name             string
 	Description      string
-	WorkType         api.WorkType
-	WorkTypes        []api.WorkType
+	WorkType         model.WorkType
+	WorkTypes        []model.WorkType
 	Languages        []string
 	DefaultPriority  int
 	DefaultEnabled   bool

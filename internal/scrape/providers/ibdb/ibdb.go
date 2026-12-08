@@ -6,8 +6,7 @@ import (
 	"net/url"
 	"strings"
 
-	"bookroom/internal/api"
-	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
 
@@ -17,8 +16,8 @@ var descriptor = scrape.Descriptor{
 	ID:               "ibdb",
 	Name:             "IBDB",
 	Description:      "Internet Book Database (ibdb.dev) published book metadata and covers",
-	WorkType:         api.WorkTypePublished,
-	WorkTypes:        []api.WorkType{api.WorkTypePublished},
+	WorkType:         model.WorkTypePublished,
+	WorkTypes:        []model.WorkType{model.WorkTypePublished},
 	Languages:        []string{"global", "en"},
 	DefaultPriority:  40,
 	DefaultEnabled:   true,
@@ -70,7 +69,7 @@ func New(enabled bool) *Provider {
 
 func (p *Provider) ID() string                    { return descriptor.ID }
 func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() api.WorkType        { return descriptor.WorkType }
+func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
 func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
 func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
@@ -144,7 +143,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	}
 
 	if isbnRaw, ok := strings.CutPrefix(id, "isbn:"); ok {
-		normISBN, ok := library.NormalizeISBN(isbnRaw)
+		normISBN, ok := model.NormalizeISBN(isbnRaw)
 		if !ok {
 			return scrape.Candidate{}, scrape.ErrNotFound
 		}
@@ -165,7 +164,7 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 		return p.getByUUID(ctx, uuid, query)
 	}
 
-	if normISBN, ok := library.NormalizeISBN(id); ok {
+	if normISBN, ok := model.NormalizeISBN(id); ok {
 		return p.getByISBN(ctx, normISBN)
 	}
 	return p.getByUUID(ctx, id, id)
@@ -177,11 +176,11 @@ func (p *Provider) getByISBN(ctx context.Context, normISBN string) (scrape.Candi
 		return scrape.Candidate{}, err
 	}
 	for _, b := range res.Books {
-		if n, ok := library.NormalizeISBN(b.ISBN13); ok && n == normISBN {
+		if n, ok := model.NormalizeISBN(b.ISBN13); ok && n == normISBN {
 			return p.toCandidate(b), nil
 		}
 		for _, ed := range b.Editions {
-			if n, ok := library.NormalizeISBN(ed.ISBN13); ok && n == normISBN {
+			if n, ok := model.NormalizeISBN(ed.ISBN13); ok && n == normISBN {
 				c := p.toCandidate(b)
 				if c.ISBN == "" {
 					c.ISBN = normISBN
@@ -214,7 +213,7 @@ func (p *Provider) toCandidate(b ibdbBook) scrape.Candidate {
 	if b.ID != "" {
 		c.SourceURL = p.Base + "/book/" + url.PathEscape(b.ID)
 	}
-	c.WorkType = api.WorkTypePublished
+	c.WorkType = model.WorkTypePublished
 	c.Title = strings.TrimSpace(b.Title)
 	if c.Title == "" {
 		c.Title = strings.TrimSpace(b.LongTitle)
@@ -226,7 +225,7 @@ func (p *Provider) toCandidate(b ibdbBook) scrape.Candidate {
 		}
 	}
 	if b.Synopsis != "" {
-		c.Description = library.StripHTML(b.Synopsis)
+		c.Description = model.StripHTML(b.Synopsis)
 	}
 	c.Publisher = strings.TrimSpace(b.Publisher)
 	if len(b.PublicationDate) >= 10 {
@@ -234,7 +233,7 @@ func (p *Provider) toCandidate(b ibdbBook) scrape.Candidate {
 	} else {
 		c.Published = strings.TrimSpace(b.PublicationDate)
 	}
-	if n, ok := library.NormalizeISBN(b.ISBN13); ok {
+	if n, ok := model.NormalizeISBN(b.ISBN13); ok {
 		c.ISBN = n
 		c.ProviderID = "isbn:" + n
 	} else if b.ID != "" {
