@@ -87,7 +87,7 @@ func TestHTTPImportFilenameTraversalRFC5987AndEPUBScriptRejection(t *testing.T) 
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// Traversal in upstream Content-Disposition is rejected with 400.
 	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{
