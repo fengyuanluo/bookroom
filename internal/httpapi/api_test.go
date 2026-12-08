@@ -34,6 +34,7 @@ type book struct {
 	Description  string   `json:"description"`
 	Tags         []string `json:"tags"`
 	HasCover     bool     `json:"hasCover"`
+	CoverHash    *string  `json:"coverHash"`
 	WorkType     string   `json:"workType"`
 	LockedFields []string `json:"lockedFields"`
 	State        struct {

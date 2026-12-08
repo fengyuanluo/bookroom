@@ -119,6 +119,7 @@ type Book struct {
 	AvailableFormats   *[]string
 	Cached             *bool
 	ChapterCount       *int
+	CoverHash          *string
 	CoverPath          *string
 	Description        *string
 	DetailPath         *string

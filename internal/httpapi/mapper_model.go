@@ -219,6 +219,7 @@ func modelBookToAPI(b model.Book) api.Book {
 		AvailableFormats:   cloneStringSlicePtr(b.AvailableFormats),
 		Cached:             b.Cached,
 		ChapterCount:       b.ChapterCount,
+		CoverHash:          b.CoverHash,
 		CoverPath:          b.CoverPath,
 		Description:        b.Description,
 		DetailPath:         b.DetailPath,

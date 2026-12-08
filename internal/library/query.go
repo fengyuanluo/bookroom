@@ -254,6 +254,7 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		Tags:             decodeList(w.Tags),
 		WorkType:         model.WorkType(w.WorkType),
 		HasCover:         w.CoverFile != "",
+		CoverHash:        coverHashIfPresent(w),
 		LockedFields:     fieldStrings(decodeFields(w.LockedFields)),
 		AddedAt:          addedAt,
 		UpdatedAt:        time.UnixMilli(w.UpdatedAt).UTC(),
@@ -301,6 +302,13 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		}
 	}
 	return b
+}
+
+func coverHashIfPresent(w *db.Work) *string {
+	if w == nil || w.CoverFile == "" || w.CoverHash == "" {
+		return nil
+	}
+	return new(w.CoverHash)
 }
 
 // ListQuery filters and orders a work listing.

@@ -2446,7 +2446,7 @@ components:
         - Cross-service physical file matching MUST use `verifiedPartialMd5` (`^[0-9a-f]{32}$`), never `hash`.
       required: [hash, format, size, title, authors, tags, workType, hasCover, lockedFields, addedAt, updatedAt, state]
       properties:
-        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$', description: Service-scoped item handle (32-hex partialMD5 in BookRoom, or opaque candidate ID such as `a_<16hex>` in search services).}
+        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$', description: 'Service-scoped item handle (32-hex partialMD5 in BookRoom, or opaque candidate ID such as `a_<16hex>` in search services).'}
         workId: {$ref: '#/components/schemas/WorkId'}
         workKey: {type: string}
         format: {$ref: '#/components/schemas/BookFormat'}
@@ -2473,6 +2473,7 @@ components:
         pageCount: {type: integer}
         workType: {$ref: '#/components/schemas/WorkType'}
         hasCover: {type: boolean}
+        coverHash: {type: string, description: 'Content hash digest of the current cover image (used as `?v=<coverHash>` cache-buster).'}
         lockedFields:
           type: array
           items: {type: string}

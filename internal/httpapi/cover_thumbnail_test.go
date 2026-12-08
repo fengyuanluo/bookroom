@@ -298,3 +298,83 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 		assert.True(t, strings.Contains(string(bombBody), "image-too-large"), string(bombBody))
 	}
 }
+
+// regression: FE-A4-BOOK-COVERHASH — Book.coverHash returned by GET /api/v1/books & /books/{hash} matches ?v=<coverHash>&w=320 ETag & immutable cache.
+func TestBookCoverHashListGetAndImmutableThumbnail(t *testing.T) {
+	e := newEnv(t)
+	_, alice := e.user("alice")
+	dir := t.TempDir()
+
+	ep := testutil.WriteEPUB(t, dir, "coverhash-e2e.epub", testutil.EPUB{
+		Title:  "CoverHash Wiring E2E",
+		Author: "Tester",
+	})
+	var created book
+	e.expect(e.upload(e.admin, ep), http.StatusCreated, &created)
+	assert.False(t, created.HasCover)
+	assert.Nil(t, created.CoverHash)
+
+	var listBefore struct {
+		Items []book `json:"items"`
+		Total int    `json:"total"`
+	}
+	e.expect(e.call("GET", "/api/v1/books", alice, nil), http.StatusOK, &listBefore)
+	require.Len(t, listBefore.Items, 1)
+	assert.Nil(t, listBefore.Items[0].CoverHash)
+
+	cov1 := encodeTestJPEG(t, 800, 1200)
+	sum1 := sha256.Sum256(cov1)
+	wantHash1 := hex.EncodeToString(sum1[:8])
+
+	var updated book
+	e.expect(e.call("PUT", "/api/v1/books/"+created.Hash+"/cover", e.admin, cov1, "Content-Type", "image/jpeg"), http.StatusOK, &updated)
+	require.True(t, updated.HasCover)
+	require.NotNil(t, updated.CoverHash)
+	assert.Equal(t, wantHash1, *updated.CoverHash)
+
+	var listAfter struct {
+		Items []book `json:"items"`
+		Total int    `json:"total"`
+	}
+	e.expect(e.call("GET", "/api/v1/books", alice, nil), http.StatusOK, &listAfter)
+	require.Len(t, listAfter.Items, 1)
+	require.NotNil(t, listAfter.Items[0].CoverHash)
+	assert.Equal(t, wantHash1, *listAfter.Items[0].CoverHash)
+
+	var gotBook book
+	e.expect(e.call("GET", "/api/v1/books/"+created.Hash, alice, nil), http.StatusOK, &gotBook)
+	require.NotNil(t, gotBook.CoverHash)
+	assert.Equal(t, wantHash1, *gotBook.CoverHash)
+
+	var searchRes struct {
+		Items []book `json:"items"`
+		Total int    `json:"total"`
+	}
+	e.expect(e.call("GET", "/api/v1/books?q=CoverHash", alice, nil), http.StatusOK, &searchRes)
+	require.Len(t, searchRes.Items, 1)
+	require.NotNil(t, searchRes.Items[0].CoverHash)
+	assert.Equal(t, wantHash1, *searchRes.Items[0].CoverHash)
+
+	// Fetch /cover?v=<coverHash>&w=320 directly from Book.coverHash value.
+	req, err := http.NewRequest(http.MethodGet, e.srv.URL+"/api/v1/books/"+created.Hash+"/cover?v="+*listAfter.Items[0].CoverHash+"&w=320", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+alice)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	thumbBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "private, max-age=31536000, immutable", resp.Header.Get("Cache-Control"))
+	assert.Equal(t, `"`+wantHash1+`-w320"`, resp.Header.Get("ETag"))
+	img, _, err := image.Decode(bytes.NewReader(thumbBody))
+	require.NoError(t, err)
+	assert.Equal(t, 320, img.Bounds().Dx())
+
+	// Delete cover clears coverHash back to nil/omitted cleanly.
+	var cleared book
+	e.expect(e.call("DELETE", "/api/v1/books/"+created.Hash+"/cover", e.admin, nil), http.StatusOK, &cleared)
+	assert.False(t, cleared.HasCover)
+	assert.Nil(t, cleared.CoverHash)
+}
