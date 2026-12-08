@@ -102,13 +102,14 @@ const usage = `usage:
 Configuration comes from BOOKROOM_* environment variables (docs/operations.md).`
 
 type app struct {
-	cfg     *config.Config
-	log     *slog.Logger
-	store   *store.Store
-	auth    *auth.Service
-	lib     *library.Service
-	scrape  *scrape.Service
-	storage *readest.Storage
+	cfg           *config.Config
+	log           *slog.Logger
+	memLimitBytes int64
+	store         *store.Store
+	auth          *auth.Service
+	lib           *library.Service
+	scrape        *scrape.Service
+	storage       *readest.Storage
 }
 
 func newLogger(cfg *config.Config) *slog.Logger {
@@ -129,6 +130,7 @@ func open(ctx context.Context) (*app, error) {
 		return nil, err
 	}
 	log := newLogger(cfg)
+	memLimitBytes := auth.ConfigureMemoryLimit(0.5, nil)
 	st, err := store.Open(ctx, cfg.DBPath())
 	if err != nil {
 		return nil, err
@@ -144,7 +146,7 @@ func open(ctx context.Context) (*app, error) {
 		return nil, err
 	}
 	a := &app{
-		cfg: cfg, log: log, store: st, lib: lib, storage: storage,
+		cfg: cfg, log: log, memLimitBytes: memLimitBytes, store: st, lib: lib, storage: storage,
 		auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil),
 	}
 	sc, err := scrape.BuildFromRegistry(st, lib, cfg.ScrapeInterval, log, cfg)
@@ -158,6 +160,9 @@ func open(ctx context.Context) (*app, error) {
 }
 
 func (a *app) serve(ctx context.Context) error {
+	if a.memLimitBytes > 0 {
+		a.log.Info("configured GOMEMLIMIT from host/cgroup memory", "ratio", 0.5, "limitBytes", a.memLimitBytes)
+	}
 	if created, err := a.auth.EnsureAdmin(ctx, a.cfg.AdminUser, a.cfg.AdminPassword); err != nil {
 		return fmt.Errorf("bootstrap admin: %w", err)
 	} else if created {

@@ -76,6 +76,10 @@ type Service struct {
 	lastTouched map[string]time.Time
 	touchClosed bool
 	touchWG     sync.WaitGroup
+
+	argonSem    chan struct{}
+	hashCreate  func(password string, params *argon2id.Params) (string, error)
+	hashCompare func(password, hash string) (bool, error)
 }
 
 type basicEntry struct {
@@ -97,6 +101,9 @@ func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, on
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
 		basicCache: map[[32]byte]basicEntry{}, revokedJTIs: map[string]time.Time{}, lastJTIPrune: now,
 		lastTouched: map[string]time.Time{},
+		argonSem:    make(chan struct{}, argon2ConcurrencyCap(MemLimitMiB())),
+		hashCreate:  argon2id.CreateHash,
+		hashCompare: argon2id.ComparePasswordAndHash,
 	}
 	if st != nil && st.Q != nil {
 		if rows, err := st.Q.ListActiveRevokedJTIs(context.Background(), now.UnixMilli()); err == nil {
@@ -138,7 +145,7 @@ func (s *Service) CreateUser(ctx context.Context, username, password, email stri
 	if len(password) < 8 {
 		return User{}, apperr.BadRequest("password must be at least 8 characters")
 	}
-	hash, err := argon2id.CreateHash(password, HashParams)
+	hash, err := s.createArgon2Hash(ctx, password)
 	if err != nil {
 		return User{}, err
 	}
@@ -235,18 +242,71 @@ func (s *Service) DeleteUser(ctx context.Context, actorID, id string) error {
 func (s *Service) Authenticate(ctx context.Context, login, password string) (User, error) {
 	r, err := s.st.Q.GetUserByLogin(ctx, strings.TrimSpace(login))
 	if store.IsNotFound(err) {
-		// Spend comparable time so response timing does not reveal which usernames exist.
-		_, _ = argon2id.ComparePasswordAndHash(password, dummyHash)
+		// Spend comparable time under the shared semaphore so response timing does not reveal which usernames exist.
+		if _, cerr := s.compareArgon2Hash(ctx, password, dummyHash); cerr != nil && ctx.Err() != nil {
+			return User{}, cerr
+		}
 		return User{}, apperr.Unauthorized("invalid username or password")
 	}
 	if err != nil {
 		return User{}, err
 	}
-	ok, err := argon2id.ComparePasswordAndHash(password, r.PasswordHash)
-	if err != nil || !ok {
+	ok, err := s.compareArgon2Hash(ctx, password, r.PasswordHash)
+	if err != nil {
+		if ctx.Err() != nil {
+			return User{}, err
+		}
+		return User{}, apperr.Unauthorized("invalid username or password")
+	}
+	if !ok {
 		return User{}, apperr.Unauthorized("invalid username or password")
 	}
 	return fromRow(r), nil
+}
+
+func (s *Service) acquireArgon2(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.argonSem == nil {
+		return nil
+	}
+	select {
+	case s.argonSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) releaseArgon2() {
+	if s.argonSem != nil {
+		<-s.argonSem
+	}
+}
+
+func (s *Service) createArgon2Hash(ctx context.Context, password string) (string, error) {
+	if err := s.acquireArgon2(ctx); err != nil {
+		return "", err
+	}
+	defer s.releaseArgon2()
+	fn := s.hashCreate
+	if fn == nil {
+		fn = argon2id.CreateHash
+	}
+	return fn(password, HashParams)
+}
+
+func (s *Service) compareArgon2Hash(ctx context.Context, password, encodedHash string) (bool, error) {
+	if err := s.acquireArgon2(ctx); err != nil {
+		return false, err
+	}
+	defer s.releaseArgon2()
+	fn := s.hashCompare
+	if fn == nil {
+		fn = argon2id.ComparePasswordAndHash
+	}
+	return fn(password, encodedHash)
 }
 
 var dummyHash = func() string {
@@ -601,7 +661,7 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 	if len(password) < 8 {
 		return apperr.BadRequest("password must be at least 8 characters")
 	}
-	hash, err := argon2id.CreateHash(password, HashParams)
+	hash, err := s.createArgon2Hash(ctx, password)
 	if err != nil {
 		return err
 	}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -239,4 +241,30 @@ func TestImportHiddenDirsDotRootSymlinksAndFailureExit(t *testing.T) {
 	}
 	assert.Contains(t, hashes, dotHash)
 	assert.Contains(t, hashes, realHash)
+}
+
+func TestOpenConfiguresMemoryLimitAndRespectsEnvGOMEMLIMIT(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	// 1. When unset and GOMEMLIMIT env is empty, open() configures a soft memory limit >= 128 MiB.
+	debug.SetMemoryLimit(math.MaxInt64)
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+	t.Setenv("BOOKROOM_SCRAPE_AUTO", "false")
+	a, err := open(context.Background())
+	require.NoError(t, err)
+	defer a.store.Close()
+	assert.GreaterOrEqual(t, a.memLimitBytes, int64(128<<20))
+	assert.Equal(t, a.memLimitBytes, debug.SetMemoryLimit(-1))
+
+	// 2. When GOMEMLIMIT env is explicitly provided, open() must not override it.
+	debug.SetMemoryLimit(math.MaxInt64)
+	t.Setenv("GOMEMLIMIT", "512MiB")
+	t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+	a2, err := open(context.Background())
+	require.NoError(t, err)
+	defer a2.store.Close()
+	assert.Zero(t, a2.memLimitBytes)
+	assert.Equal(t, int64(math.MaxInt64), debug.SetMemoryLimit(-1))
 }
