@@ -212,3 +212,67 @@ func TestPropertyKosyncSameDeviceProgressAcrossTotalPages(t *testing.T) {
 
 	require.NoError(t, quick.Check(prop, &quick.Config{MaxCount: 100}))
 }
+
+// regression: INV-1.7 — explicit floor-bound verification for [1, 100] (percentPages) and total=1 books.
+func TestFloorBoundSameDeviceAndInitialGuard(t *testing.T) {
+	st, _, svc, uid := openKosyncEnv(t)
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+
+	// 1. [1, 100] Readest floor (0.01) blocks unlinked/other-device 0.005, while same device owning
+	// 0.002 advances cleanly to 0.005 without being locked out by [1, 100] rounding.
+	work100 := "wk_" + strings.Repeat("a", 32)
+	hash100 := strings.Repeat("a", 32)
+	cfgAt := now - 5_000
+	require.NoError(t, st.Tx(ctx, func(q *db.Queries) error {
+		if err := q.InsertWork(ctx, db.InsertWorkParams{
+			ID: work100, PrimaryHash: hash100, Title: "Floor100", Authors: `["A"]`,
+			NormTitle: "floor100", NormAuthor: "a", Tags: "[]", WorkType: "published",
+			LockedFields: "[]", CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		if err := q.InsertLibraryBook(ctx, db.InsertLibraryBookParams{
+			Hash: hash100, WorkID: work100, Format: "EPUB", Size: 512, FileName: hash100 + ".epub",
+			OriginalFilename: "f100.epub", FilenameMd5: hash100, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return q.UpsertConfig(ctx, db.UpsertConfigParams{
+			UserID: uid, BookHash: hash100, Xpointer: new("/body/DocFragment[1]/body/p[1]"),
+			Progress: new(`[1,100]`), CreatedAt: &cfgAt, UpdatedAt: &cfgAt,
+		})
+	}))
+
+	// Another device sending 0.005 (< 1/100) before any link/prev ownership is rejected.
+	_, err := svc.Put(ctx, uid, model.KosyncProgressIn{
+		Document: hash100, Progress: "/body/DocFragment[1]/body/p[2]", Percentage: 0.005,
+		Device: "Foreign", DeviceId: new("foreign-1"),
+	})
+	require.NoError(t, err)
+	got, err := svc.Get(ctx, uid, hash100)
+	require.NoError(t, err)
+	assert.Equal(t, "/body/DocFragment[1]/body/p[1]", *got.Progress)
+
+	// Device dev-1 establishes at 0.02, intentionally flips back to 0.002 -> mirror [1, 100],
+	// then advances 0.002 -> 0.005 -> MUST succeed (1 > max(1, round(0.002*100)) is false).
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
+		Document: hash100, Progress: "/body/DocFragment[1]/body/p[10]", Percentage: 0.02,
+		Device: "KR", DeviceId: new("dev-1"),
+	})
+	require.NoError(t, err)
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
+		Document: hash100, Progress: "/body/DocFragment[1]/body/p[2]", Percentage: 0.002,
+		Device: "KR", DeviceId: new("dev-1"),
+	})
+	require.NoError(t, err)
+	_, err = svc.Put(ctx, uid, model.KosyncProgressIn{
+		Document: hash100, Progress: "/body/DocFragment[1]/body/p[5]", Percentage: 0.005,
+		Device: "KR", DeviceId: new("dev-1"),
+	})
+	require.NoError(t, err)
+	got, err = svc.Get(ctx, uid, hash100)
+	require.NoError(t, err)
+	assert.Equal(t, "/body/DocFragment[1]/body/p[5]", *got.Progress)
+	assert.InDelta(t, 0.005, *got.Percentage, 1e-6)
+}
