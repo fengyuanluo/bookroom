@@ -62,7 +62,14 @@ UPDATE books SET
   progress = sqlc.arg(progress),
   updated_at = MAX(COALESCE(updated_at, 0), COALESCE(sqlc.narg(updated_at), 0)),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
-WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash) AND deleted_at IS NULL;
+WHERE user_id = sqlc.arg(user_id)
+  AND book_hash = sqlc.arg(book_hash)
+  AND deleted_at IS NULL
+  AND (
+    updated_at IS NULL
+    OR (sqlc.narg(updated_at) IS NOT NULL AND sqlc.narg(updated_at) >= updated_at)
+    OR (CAST(sqlc.arg(allow_expected_match) AS INTEGER) = 1 AND progress IS sqlc.narg(expected_progress))
+  );
 
 -- name: PropagateWorkMetadata :exec
 UPDATE books SET

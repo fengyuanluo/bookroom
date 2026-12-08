@@ -9,6 +9,20 @@ import (
 	"context"
 )
 
+const deleteKosyncLink = `-- name: DeleteKosyncLink :exec
+DELETE FROM kosync_links WHERE user_id = ? AND document = ?
+`
+
+type DeleteKosyncLinkParams struct {
+	UserID   string
+	Document string
+}
+
+func (q *Queries) DeleteKosyncLink(ctx context.Context, arg DeleteKosyncLinkParams) error {
+	_, err := q.db.ExecContext(ctx, deleteKosyncLink, arg.UserID, arg.Document)
+	return err
+}
+
 const deleteKosyncLinksByBookHash = `-- name: DeleteKosyncLinksByBookHash :exec
 DELETE FROM kosync_links WHERE book_hash = ?
 `
@@ -24,6 +38,20 @@ DELETE FROM kosync_links WHERE book_hash IN (SELECT hash FROM library_books WHER
 
 func (q *Queries) DeleteKosyncLinksByWork(ctx context.Context, workID string) error {
 	_, err := q.db.ExecContext(ctx, deleteKosyncLinksByWork, workID)
+	return err
+}
+
+const deleteKosyncProgress = `-- name: DeleteKosyncProgress :exec
+DELETE FROM kosync_progress WHERE user_id = ? AND document = ?
+`
+
+type DeleteKosyncProgressParams struct {
+	UserID   string
+	Document string
+}
+
+func (q *Queries) DeleteKosyncProgress(ctx context.Context, arg DeleteKosyncProgressParams) error {
+	_, err := q.db.ExecContext(ctx, deleteKosyncProgress, arg.UserID, arg.Document)
 	return err
 }
 

@@ -1,6 +1,9 @@
 -- name: GetKosyncProgress :one
 SELECT * FROM kosync_progress WHERE user_id = ? AND document = ?;
 
+-- name: DeleteKosyncProgress :exec
+DELETE FROM kosync_progress WHERE user_id = ? AND document = ?;
+
 -- name: UpsertKosyncProgress :exec
 INSERT INTO kosync_progress (user_id, document, progress, percentage, device, device_id, timestamp)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -10,6 +13,9 @@ ON CONFLICT (user_id, document) DO UPDATE SET
 
 -- name: GetKosyncLink :one
 SELECT book_hash FROM kosync_links WHERE user_id = ? AND document = ?;
+
+-- name: DeleteKosyncLink :exec
+DELETE FROM kosync_links WHERE user_id = ? AND document = ?;
 
 -- name: SaveKosyncLink :exec
 INSERT INTO kosync_links (user_id, document, book_hash) VALUES (?, ?, ?)

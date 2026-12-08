@@ -20,7 +20,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
   duration = excluded.duration, total_pages = excluded.total_pages, ext = COALESCE(excluded.ext, stat_pages.ext),
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
-WHERE excluded.duration > stat_pages.duration;
+WHERE excluded.deleted_at IS NOT NULL OR (stat_pages.deleted_at IS NULL AND excluded.duration > stat_pages.duration);
 
 -- name: PullStatBooks :many
 SELECT * FROM stat_books WHERE user_id = ? AND updated_at > ? ORDER BY updated_at;

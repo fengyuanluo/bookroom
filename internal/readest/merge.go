@@ -132,9 +132,50 @@ func bookGroupChanged(a groupFields, b *db.Book) bool {
 	return !nullableEq(a.id, b.GroupID) || !nullableEq(a.name, b.GroupName)
 }
 
+// sanitizeBookClocks is the BookRoom clock-sanitization boundary before Readest LWW comparison:
+// any timestamp exceeding `now + maxSkew` (e.g. from a misconfigured client or legacy un-clamped DB row)
+// is bounded to `now + maxSkew` (or `now` for legacy stored rows exceeding skew) so future clocks cannot
+// permanently lock or tombstone a book.
+func sanitizeBookClocks(b *db.Book, now, maxSkew int64, legacyStored bool) *db.Book {
+	if b == nil {
+		return nil
+	}
+	limit := now + maxSkew
+	replacement := limit
+	if legacyStored {
+		replacement = now
+	}
+	clampPtr := func(p *int64) *int64 {
+		if p == nil || *p <= limit {
+			return p
+		}
+		return new(replacement)
+	}
+	out := *b
+	out.GroupUpdatedAt = clampPtr(b.GroupUpdatedAt)
+	out.ReadingStatusUpdatedAt = clampPtr(b.ReadingStatusUpdatedAt)
+	out.CoverUpdatedAt = clampPtr(b.CoverUpdatedAt)
+	out.MetadataUpdatedAt = clampPtr(b.MetadataUpdatedAt)
+	out.CreatedAt = clampPtr(b.CreatedAt)
+	out.UpdatedAt = clampPtr(b.UpdatedAt)
+	out.DeletedAt = clampPtr(b.DeletedAt)
+	out.UploadedAt = clampPtr(b.UploadedAt)
+	return &out
+}
+
 // mergeBook resolves a pushed books row against the stored one. It returns the row to write, or nil when the
 // stored row stays authoritative.
 func mergeBook(client, server *db.Book) *db.Book {
+	return mergeBookAt(client, server, 0)
+}
+
+// mergeBookAt resolves a pushed books row against the stored one, enforcing the clock-sanitization boundary
+// when `now > 0`.
+func mergeBookAt(client, server *db.Book, now int64) *db.Book {
+	if now > 0 {
+		client = sanitizeBookClocks(client, now, maxConfigFutureSkewMs, false)
+		server = sanitizeBookClocks(server, now, maxConfigFutureSkewMs, true)
+	}
 	clientIsNewer := ms(client.DeletedAt) > ms(server.DeletedAt) || ms(client.UpdatedAt) > ms(server.UpdatedAt)
 	status, statusAt := resolveReadingStatusMerge(client, server)
 	cover, coverAt := resolveCoverMerge(client, server)

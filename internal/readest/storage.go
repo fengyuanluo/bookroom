@@ -9,11 +9,14 @@ import (
 	"hash/fnv"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,11 +39,17 @@ const unlimitedQuota = int64(1) << 50
 // Storage implements /api/storage. Book files resolve to the shared library; every other object (fonts,
 // textures, replica files) is stored per user under DATA_DIR/objects.
 type Storage struct {
-	st     *store.Store
-	lib    *library.Service
-	objDir string
-	secret []byte
-	locks  [1024]sync.Mutex
+	st        *store.Store
+	lib       *library.Service
+	objDir    string
+	publicURL string
+	secret    []byte
+	locks     [1024]sync.Mutex
+}
+
+// SetPublicURL pins signed object URLs to an explicit configured origin, ignoring request-derived baseURLs.
+func (s *Storage) SetPublicURL(publicURL string) {
+	s.publicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
 }
 
 func (s *Storage) lock(userID, key string) func() {
@@ -135,7 +144,73 @@ func (s *Storage) verify(token, op string) (*grant, error) {
 	return &g, nil
 }
 
-func objectURL(baseURL, token string) string { return baseURL + "/api/storage/objects/" + token }
+func isValidHostLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeOrigin accepts only a clean `http(s)://host[:port]` origin (no userinfo, path, query, fragment,
+// whitespace, or control chars). Invalid or empty origins fall back to "" so callers emit relative paths.
+func sanitizeOrigin(raw string) string {
+	if raw == "" || strings.ContainsAny(raw, "\r\n\t @?#\\,") {
+		return ""
+	}
+	trimmed := strings.TrimRight(raw, "/")
+	if trimmed == "" || strings.TrimSpace(trimmed) != trimmed {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" || len(host) > 255 {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return ""
+		}
+	} else if strings.Contains(u.Host, ":") && !strings.HasSuffix(u.Host, "]") {
+		// Reject empty/trailing port like `example.com:` while allowing bracketed IPv6 `[::1]`.
+		if _, _, err := net.SplitHostPort(u.Host); err == nil {
+			return ""
+		}
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		for _, label := range strings.Split(host, ".") {
+			if !isValidHostLabel(label) {
+				return ""
+			}
+		}
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func objectURL(baseURL, token string) string {
+	origin := sanitizeOrigin(baseURL)
+	if origin == "" {
+		return "/api/storage/objects/" + token
+	}
+	return origin + "/api/storage/objects/" + token
+}
+
+func (s *Storage) objectURL(baseURL, token string) string {
+	if s.publicURL != "" {
+		return s.publicURL + "/api/storage/objects/" + token
+	}
+	return objectURL(baseURL, token)
+}
 
 // UploadURL issues a signed PUT URL.
 func (s *Storage) UploadURL(ctx context.Context, user auth.User, req api.UploadUrlRequest, baseURL string) (api.UploadUrlResponse, error) {
@@ -173,13 +248,13 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req api.UploadU
 	if err != nil {
 		return api.UploadUrlResponse{}, err
 	}
-	res := api.UploadUrlResponse{UploadUrl: objectURL(baseURL, token), FileKey: &fileKey, Usage: &usage, Quota: new(unlimitedQuota)}
+	res := api.UploadUrlResponse{UploadUrl: s.objectURL(baseURL, token), FileKey: &fileKey, Usage: &usage, Quota: new(unlimitedQuota)}
 	if fileName != req.FileName {
 		dl, err := s.sign(user.ID, fileKey, "get", 0, 72*time.Hour)
 		if err != nil {
 			return res, err
 		}
-		res.DownloadUrl = new(objectURL(baseURL, dl))
+		res.DownloadUrl = new(s.objectURL(baseURL, dl))
 	}
 	return res, nil
 }
@@ -264,11 +339,20 @@ func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 		if len(data) > 10<<20 {
 			return Fail(http.StatusRequestEntityTooLarge, "Cover exceeds maximum size")
 		}
-		if ok, err := s.lib.HasBook(ctx, hash); err != nil {
+		u, err := s.st.Q.GetUser(ctx, userID)
+		if err != nil {
+			if store.IsNotFound(err) {
+				return Fail(http.StatusForbidden, "User not found")
+			}
 			return err
-		} else if ok {
-			_, err := s.lib.SetCoverIfMissing(ctx, hash, data)
-			return err
+		}
+		if u.IsAdmin != 0 {
+			if ok, err := s.lib.HasBook(ctx, hash); err != nil {
+				return err
+			} else if ok {
+				_, err := s.lib.SetCoverIfMissing(ctx, hash, data)
+				return err
+			}
 		}
 		return s.storeObject(ctx, userID, g.Key, bytes.NewReader(data), &hash)
 	default:
@@ -456,7 +540,7 @@ func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []strin
 		if err != nil {
 			return nil, err
 		}
-		out[k] = new(objectURL(baseURL, token))
+		out[k] = new(s.objectURL(baseURL, token))
 	}
 	return out, nil
 }
