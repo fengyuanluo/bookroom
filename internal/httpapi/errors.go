@@ -49,17 +49,18 @@ func (s *Server) renderError(c *gin.Context, err error) {
 		s.Log.Warn("error after response started", "path", c.Request.URL.Path, "err", err)
 		return
 	}
-	ae, ok := apperr.As(err)
-	if !ok {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			ae = apperr.TooLarge("request body too large")
-		} else {
+	var mbe *http.MaxBytesError
+	var ae *apperr.Error
+	if errors.As(err, &mbe) {
+		ae = apperr.TooLarge("request body too large")
+	} else if parsed, ok := apperr.As(err); ok {
+		ae = parsed
+		if ae.Status >= 500 && ae.Err != nil {
 			s.Log.Error("request failed", "method", c.Request.Method, "path", c.Request.URL.Path, "err", err)
-			ae = apperr.New(http.StatusInternalServerError, "internal", "internal server error")
 		}
-	} else if ae.Status >= 500 && ae.Err != nil {
+	} else {
 		s.Log.Error("request failed", "method", c.Request.Method, "path", c.Request.URL.Path, "err", err)
+		ae = apperr.New(http.StatusInternalServerError, "internal", "internal server error")
 	}
 	for k, vs := range ae.Header {
 		for _, v := range vs {

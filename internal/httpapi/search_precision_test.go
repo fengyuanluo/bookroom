@@ -249,7 +249,7 @@ func TestSearchSourceProxyForwardsPrecisionParam(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	for _, p := range []string{
 		"/api/v1/books?q=" + url.QueryEscape("三体") + "&precision=false",

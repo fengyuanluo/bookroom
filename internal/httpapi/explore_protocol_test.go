@@ -155,8 +155,7 @@ func TestExploreProtocolEndpointsAndSDKParity(t *testing.T) {
 	assert.True(t, actResp.Refreshed)
 	require.NotNil(t, actResp.Kinds)
 	assert.NotEmpty(t, *actResp.Kinds)
-	require.NotNil(t, actResp.Values)
-	assert.Equal(t, "grid", (*actResp.Values)["view"])
+	assert.Nil(t, actResp.Values, "unsupported action values must be cleared rather than echoed")
 
 	// 5. GET /api/v1/explore/books: kindId decoding, explicit filters, pagination, relevance, unknown sourceId/kindId.
 	e.expect(e.call("GET", "/api/v1/explore/books?sourceId=unknown", e.admin, nil), 404, nil)
@@ -279,7 +278,7 @@ func TestSearchSourceProxyExploreEndpoints(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// All 5 explore/source endpoints forward cleanly through /api/search-source/proxy.
 	var srcResp protocol.SubSourceListResponse

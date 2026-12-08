@@ -128,7 +128,7 @@ func (q *Queries) DeleteUserRefreshTokens(ctx context.Context, userID string) er
 }
 
 const getDeviceUser = `-- name: GetDeviceUser :one
-SELECT d.id AS device_id, u.id, u.username, u.email, u.password_hash, u.is_admin, u.created_at, u.updated_at
+SELECT d.id AS device_id, u.id, u.username, u.email, u.password_hash, u.is_admin, u.created_at, u.updated_at, u.token_version
 FROM devices d JOIN users u ON u.id = d.user_id
 WHERE d.key_hash = ?
 `
@@ -142,6 +142,7 @@ type GetDeviceUserRow struct {
 	IsAdmin      int64
 	CreatedAt    int64
 	UpdatedAt    int64
+	TokenVersion int64
 }
 
 func (q *Queries) GetDeviceUser(ctx context.Context, keyHash string) (GetDeviceUserRow, error) {
@@ -156,12 +157,13 @@ func (q *Queries) GetDeviceUser(ctx context.Context, keyHash string) (GetDeviceU
 		&i.IsAdmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TokenVersion,
 	)
 	return i, err
 }
 
 const getUser = `-- name: GetUser :one
-SELECT id, username, email, password_hash, is_admin, created_at, updated_at FROM users WHERE id = ?
+SELECT id, username, email, password_hash, is_admin, created_at, updated_at, token_version FROM users WHERE id = ?
 `
 
 func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
@@ -175,12 +177,13 @@ func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
 		&i.IsAdmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TokenVersion,
 	)
 	return i, err
 }
 
 const getUserByLogin = `-- name: GetUserByLogin :one
-SELECT id, username, email, password_hash, is_admin, created_at, updated_at FROM users WHERE username = ?1 OR email = ?1 LIMIT 1
+SELECT id, username, email, password_hash, is_admin, created_at, updated_at, token_version FROM users WHERE username = ?1 OR email = ?1 LIMIT 1
 `
 
 func (q *Queries) GetUserByLogin(ctx context.Context, login string) (User, error) {
@@ -194,6 +197,7 @@ func (q *Queries) GetUserByLogin(ctx context.Context, login string) (User, error
 		&i.IsAdmin,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TokenVersion,
 	)
 	return i, err
 }
@@ -254,7 +258,7 @@ func (q *Queries) ListDevices(ctx context.Context, userID string) ([]Device, err
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, username, email, password_hash, is_admin, created_at, updated_at FROM users ORDER BY created_at
+SELECT id, username, email, password_hash, is_admin, created_at, updated_at, token_version FROM users ORDER BY created_at
 `
 
 func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
@@ -274,6 +278,7 @@ func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
 			&i.IsAdmin,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.TokenVersion,
 		); err != nil {
 			return nil, err
 		}

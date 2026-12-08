@@ -138,7 +138,7 @@ func open(ctx context.Context) (*app, error) {
 		st.Close()
 		return nil, err
 	}
-	storage, err := readest.NewStorage(st, lib, cfg.DataDir, cfg.JWTSecret)
+	storage, err := readest.NewStorage(st, lib, cfg.DataDir, cfg.StorageSecret)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -166,7 +166,14 @@ func (a *app) serve(ctx context.Context) error {
 	if n, _ := a.store.Q.CountUsers(ctx); n == 0 {
 		a.log.Warn("no accounts yet: run `bookroom user add -admin NAME` or set BOOKROOM_ADMIN_USER/BOOKROOM_ADMIN_PASSWORD")
 	}
-	px := proxy.New(a.cfg.ProxyAllowPrivate, a.cfg.ProxyTrustedHosts)
+	px, err := proxy.NewChecked(proxy.Options{
+		AllowPrivate:       a.cfg.ProxyAllowPrivate,
+		AllowInternalNames: a.cfg.ProxyAllowInternalNames,
+		TrustedHosts:       a.cfg.ProxyTrustedHosts,
+	})
+	if err != nil {
+		return err
+	}
 	if a.cfg.ImportHeaderTimeout > 0 {
 		px.ImportHeaderTimeout = a.cfg.ImportHeaderTimeout
 	}
@@ -199,7 +206,14 @@ func (a *app) serve(ctx context.Context) error {
 		wg.Wait()
 		a.auth.Close()
 	}()
-	hs := &http.Server{Addr: a.cfg.Addr, Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
+	hs := &http.Server{
+		Addr:              a.cfg.Addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
 	a.log.Info("bookroom listening", "addr", a.cfg.Addr, "data", a.cfg.DataDir, "version", version)

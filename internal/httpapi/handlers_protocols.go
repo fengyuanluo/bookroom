@@ -253,6 +253,15 @@ func (s *Server) ProxyGrimmory(ctx context.Context, r api.ProxyGrimmoryRequestOb
 }
 
 func (s *Server) ProxyHardcover(ctx context.Context, r api.ProxyHardcoverRequestObject) (api.ProxyHardcoverResponseObject, error) {
+	if caller := proxy.CallerTokenFromContext(rc(ctx)); caller != "" {
+		raw := strings.TrimSpace(r.Params.XUpstreamAuthorization)
+		if len(raw) > 7 && strings.EqualFold(raw[:7], "Bearer ") {
+			raw = strings.TrimSpace(raw[7:])
+		}
+		if raw == caller {
+			return nil, proxy.Fail(http.StatusBadRequest, "X-Upstream-Authorization must not match BookRoom access token")
+		}
+	}
 	var body map[string]any
 	if r.Body != nil {
 		body = *r.Body

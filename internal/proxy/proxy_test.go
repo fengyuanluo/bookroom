@@ -39,20 +39,73 @@ func TestHostPolicy(t *testing.T) {
 	}
 	assert.False(t, p.blockedName("opds.example.com"))
 	assert.False(t, p.blockedName("10.0.0.1"), "IP literals are judged at dial time")
+
+	// SRV-PROXY-002: allowPrivate no longer bypasses internal hostname blocking.
 	lan := New(true, nil)
-	assert.False(t, lan.blockedName("nas.local"))
+	assert.True(t, lan.blockedName("nas.local"))
+	assert.True(t, lan.blockedName("x.internal"))
+	assert.True(t, lan.blockedName("box.lan"))
+	assert.True(t, lan.blockedName("intranet"))
 	assert.True(t, lan.blockedName("localhost"), "loopback names stay blocked")
+
+	// Opt-in allowInternalNames allows .local/.internal/.lan/single-label while keeping localhost blocked.
+	internal, err := NewChecked(Options{AllowInternalNames: true})
+	require.NoError(t, err)
+	assert.False(t, internal.blockedName("nas.local"))
+	assert.False(t, internal.blockedName("x.internal"))
+	assert.False(t, internal.blockedName("box.lan"))
+	assert.False(t, internal.blockedName("intranet"))
+	assert.True(t, internal.blockedName("localhost"))
+	assert.True(t, internal.blockedName("a.localhost"))
 }
 
-func TestGuardBlocksLoopbackEvenWithPrivateAllowed(t *testing.T) {
+func TestGuardBlocksLoopbackAndCGNATEvenWithPrivateAllowed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
 	for _, allowPrivate := range []bool{false, true} {
 		_, err := New(allowPrivate, nil).do(context.Background(), http.MethodGet, srv.URL, http.Header{}, nil)
 		assert.True(t, errors.Is(err, Blocked), "allowPrivate=%v: %v", allowPrivate, err)
 	}
-	// A trusted host bypasses the guard.
-	resp, err := New(false, []string{"127.0.0.1"}).do(context.Background(), http.MethodGet, srv.URL, http.Header{}, nil)
+
+	// SRV-PROXY-001 / SEC-003: production New() rejects loopback/private/link-local entries in PROXY_TRUSTED_HOSTS.
+	_, err := New(false, []string{"127.0.0.1"}).do(context.Background(), http.MethodGet, srv.URL, http.Header{}, nil)
+	assert.True(t, errors.Is(err, Blocked), "production New must never trust 127.0.0.1: %v", err)
+
+	// NewChecked rejects unsafe trusted host literals explicitly.
+	for _, bad := range []string{"127.0.0.1", "127.0.0.1:8080", "::1", "[::1]:8080", "169.254.169.254", "10.0.0.1", "192.168.1.1", "100.100.100.200", "localhost"} {
+		_, err := NewChecked(Options{TrustedHosts: []string{bad}})
+		assert.Error(t, err, "expected ValidateTrustedHost rejection for %q", bad)
+	}
+
+	// Host-only trusted entries default strictly to ports 80/443; non-standard ports require host:port.
+	prod, err := NewChecked(Options{TrustedHosts: []string{"api.example.com", "custom.example.com:8443"}})
+	require.NoError(t, err)
+	u80, _ := url.Parse("http://api.example.com/x")
+	u443, _ := url.Parse("https://api.example.com/x")
+	u8080, _ := url.Parse("https://api.example.com:8080/x")
+	uCustom, _ := url.Parse("https://custom.example.com:8443/x")
+	assert.True(t, prod.isTrusted(u80))
+	assert.True(t, prod.isTrusted(u443))
+	assert.False(t, prod.isTrusted(u8080), "host-only trusted entry must reject non-standard port 8080")
+	assert.True(t, prod.isTrusted(uCustom))
+
+	// SRV-PROXY-002: CGNAT 100.64.0.0/10 (including cloud metadata 100.100.100.200) is NOT permitted by allowPrivate.
+	guard := buildSSRFGuard(true)
+	for _, blockedIP := range []string{"100.64.0.1:80", "100.100.100.200:80", "169.254.169.254:80", "127.0.0.1:80"} {
+		err := guard.Safe("tcp4", blockedIP, nil)
+		assert.Error(t, err, "must block %s even when allowPrivate=true", blockedIP)
+	}
+	assert.NoError(t, guard.Safe("tcp4", "192.168.1.10:80", nil))
+
+	// BRS-API-012: production p.trusted Transport has dial/TLS/response header timeouts and Control guard.
+	tr, ok := prod.trusted.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.NotNil(t, tr.DialContext)
+	assert.Equal(t, 10*time.Second, tr.TLSHandshakeTimeout)
+	assert.Equal(t, defaultHeaderTimeout, tr.ResponseHeaderTimeout)
+
+	// NewForTest permits loopback httptest servers.
+	resp, err := NewForTest(false, []string{"127.0.0.1"}).do(context.Background(), http.MethodGet, srv.URL, http.Header{}, nil)
 	require.NoError(t, err)
 	resp.Body.Close()
 }
@@ -70,7 +123,7 @@ func TestOPDSRedirectDropsCredentialsAcrossOrigins(t *testing.T) {
 	}))
 	defer start.Close()
 	// Both test servers listen on 127.0.0.1 with different ports: different origins, same trusted host.
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	resp, err := p.OPDS(context.Background(), OPDSRequest{URL: start.URL, Auth: "Basic secret"})
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -89,11 +142,12 @@ func TestOPDSUnauthorizedBecomesForbidden(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	defer srv.Close()
-	resp, err := New(false, []string{"127.0.0.1"}).OPDS(context.Background(), OPDSRequest{URL: srv.URL})
+	resp, err := NewForTest(false, []string{"127.0.0.1"}).OPDS(context.Background(), OPDSRequest{URL: srv.URL})
 	require.NoError(t, err)
 	resp.Body.Close()
 	assert.Equal(t, http.StatusForbidden, resp.Status)
 	assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+	assert.Empty(t, resp.Header.Get("Www-Authenticate"), "SRV-PROXY-005: OPDS must strip WWW-Authenticate")
 }
 
 func TestKosyncForwarding(t *testing.T) {
@@ -113,7 +167,7 @@ func TestKosyncForwarding(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	h := map[string]string{"x-auth-user": "u", "x-auth-key": "k"}
 	resp, err := p.Kosync(context.Background(), srv.URL+"/base/", "/users/auth", "GET", &h, nil)
 	require.NoError(t, err)
@@ -149,7 +203,7 @@ func TestGrimmoryAndBookOrbit(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	resp, err := p.Grimmory(context.Background(), srv.URL+"/g", "/api/v1/books/12/content?bookType=EPUB", "GET", nil, nil)
 	require.NoError(t, err)
 	resp.Body.Close()
@@ -179,7 +233,7 @@ func TestNotionAllowlist(t *testing.T) {
 		fmt.Fprint(w, `{"results":[]}`)
 	}))
 	defer srv.Close()
-	p := New(false, nil)
+	p := NewForTest(false, nil)
 	p.NotionBase = srv.URL
 	q := url.Values{"page_size": {"50"}, "start_cursor": {"c1"}, "evil": {"1"}}
 	resp, err := p.Notion(context.Background(), "GET", []string{"blocks", "b1", "children"}, "Bearer ntn_abc", q, nil)
@@ -204,7 +258,7 @@ func TestProxyHardeningValidationAndHeaders(t *testing.T) {
 		fmt.Fprint(w, `<feed><title>A & B</title></feed>`)
 	}))
 	defer srv.Close()
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 
 	// Invalid headers JSON returns 400.
 	_, err := p.OPDS(context.Background(), OPDSRequest{URL: srv.URL, Headers: `{bad json`})
@@ -255,7 +309,7 @@ func TestTrustedHostsPortScoping(t *testing.T) {
 	defer srvOther.Close()
 
 	uAllowed, _ := url.Parse(srvAllowed.URL)
-	p := New(false, []string{uAllowed.Host})
+	p := NewForTest(false, []string{uAllowed.Host})
 
 	resp, err := p.do(context.Background(), http.MethodGet, srvAllowed.URL, http.Header{}, nil)
 	require.NoError(t, err)
@@ -285,7 +339,7 @@ func TestSearchSourceAndFetchHardening(t *testing.T) {
 	}))
 	defer redir.Close()
 
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	hdrs := map[string]string{
 		"Authorization":            "Bearer ext-secret",
 		"X-Upstream-Authorization": "Bearer up-secret",
@@ -335,7 +389,7 @@ func TestSearchSourceAndFetchHardening(t *testing.T) {
 		http.Redirect(w, r, httpDest.URL+"/file", http.StatusFound)
 	}))
 	defer httpsSrc.Close()
-	tlsP := New(false, []string{"127.0.0.1"})
+	tlsP := NewForTest(false, []string{"127.0.0.1"})
 	tlsP.trusted = httpsSrc.Client()
 	tlsP.trusted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -392,7 +446,7 @@ func TestSearchSourceAndFetchHardening(t *testing.T) {
 }
 
 func TestSafeMIMEAndStreamingSearchHeaders(t *testing.T) {
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	for _, ct := range []string{
 		"application/x-ndjson; charset=utf-8",
 		"application/ndjson",
@@ -461,7 +515,7 @@ func TestFetchBookStreamHeaderTimeoutAndStatusPropagation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	p.ImportHeaderTimeout = 30 * time.Millisecond
 	_, err := p.FetchBookStream(context.Background(), FetchRequest{URL: srv.URL + "/slow-headers.txt"})
 	assert.Equal(t, http.StatusGatewayTimeout, status(t, err))
@@ -508,6 +562,9 @@ func TestFetchBookStreamHeaderTimeoutAndStatusPropagation(t *testing.T) {
 func TestSearchSourceExplorePathValidation(t *testing.T) {
 	allowed := []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/sources"},
+		{http.MethodGet, "/api/v1/sources/"},
+		{http.MethodGet, "/api/v1/me"},
+		{http.MethodPost, "/api/v1/auth/logout"},
 		{http.MethodGet, "/api/v1/works/wk_0123456789abcdef0123456789abcdef"},
 		{http.MethodGet, "/api/v1/explore/catalog"},
 		{http.MethodGet, "/api/v1/explore/sources/library/kinds"},
@@ -572,4 +629,85 @@ func TestSearchSourceExplorePathValidation(t *testing.T) {
 		})
 		assert.Equal(t, http.StatusBadRequest, status(t, err), "SearchSource must 400 on %s %s", tc.method, tc.path)
 	}
+}
+
+func TestProxyHardeningWave1Regressions(t *testing.T) {
+	// SRV-PROXY-006/007/008/009 checks.
+	var seenHeaders http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		switch r.URL.Path {
+		case "/xml-feed":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			fmt.Fprint(w, `<feed><title>A & B</title></feed>`)
+		case "/kosync/users/auth":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<script>alert(1)</script>`)
+		case "/grimmory/api/v1/version":
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<html>evil</html>`)
+		case "/book.epub":
+			w.Header().Set("Content-Type", "application/epub+zip")
+			fmt.Fprint(w, "PK")
+		}
+	}))
+	defer srv.Close()
+
+	p := NewForTest(false, []string{"127.0.0.1"})
+
+	// SRV-PROXY-008: XML feed with stream=true still runs SanitizeXML.
+	resp, err := p.OPDS(context.Background(), OPDSRequest{
+		URL:     srv.URL + "/xml-feed",
+		Stream:  "true",
+		Headers: `{"X-Forwarded-For":"1.2.3.4","Forwarded":"for=1.2.3.4","X-Real-IP":"1.2.3.4","Cookie":"c=1","Proxy-Authorization":"Basic x","X-Custom":"ok"}`,
+	})
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Equal(t, `<feed><title>A &amp; B</title></feed>`, string(body))
+	assert.Empty(t, seenHeaders.Get("X-Forwarded-For"))
+	assert.Empty(t, seenHeaders.Get("Forwarded"))
+	assert.Empty(t, seenHeaders.Get("X-Real-Ip"))
+	assert.Empty(t, seenHeaders.Get("Cookie"))
+	assert.Empty(t, seenHeaders.Get("Proxy-Authorization"))
+	assert.Equal(t, "ok", seenHeaders.Get("X-Custom"))
+
+	// SRV-PROXY-009: Kosync & Grimmory neutralize text/html via isolate().
+	kResp, err := p.Kosync(context.Background(), srv.URL+"/kosync", "/users/auth", "GET", nil, nil)
+	require.NoError(t, err)
+	kResp.Body.Close()
+	assert.Equal(t, "application/octet-stream", kResp.Header.Get("Content-Type"))
+	assert.Equal(t, "nosniff", kResp.Header.Get("X-Content-Type-Options"))
+	assert.Contains(t, kResp.Header.Get("Content-Security-Policy"), "sandbox")
+
+	gResp, err := p.Grimmory(context.Background(), srv.URL+"/grimmory", "/api/v1/version", "GET", nil, nil)
+	require.NoError(t, err)
+	gResp.Body.Close()
+	assert.Equal(t, "application/octet-stream", gResp.Header.Get("Content-Type"))
+	assert.Equal(t, "nosniff", gResp.Header.Get("X-Content-Type-Options"))
+	assert.Contains(t, gResp.Header.Get("Content-Security-Policy"), "sandbox")
+
+	// SRV-PROXY-007: X-Upstream-Authorization converts to Authorization, deletes X-Upstream-Authorization,
+	// and rejects matching caller's own SRV bearer token with 400.
+	ctxWithToken := WithCallerToken(context.Background(), "srv-secret-jwt")
+	_, err = p.FetchBookStream(ctxWithToken, FetchRequest{
+		URL:     srv.URL + "/book.epub",
+		Headers: map[string]string{"X-Upstream-Authorization": "Bearer srv-secret-jwt"},
+	})
+	assert.Equal(t, http.StatusBadRequest, status(t, err))
+
+	fResp, err := p.FetchBookStream(ctxWithToken, FetchRequest{
+		URL: srv.URL + "/book.epub",
+		Headers: map[string]string{
+			"X-Upstream-Authorization": "Bearer upstream-only",
+			"X-Forwarded-For":          "9.9.9.9",
+			"Cookie":                   "leak=1",
+		},
+	})
+	require.NoError(t, err)
+	fResp.Body.Close()
+	assert.Equal(t, "Bearer upstream-only", seenHeaders.Get("Authorization"))
+	assert.Empty(t, seenHeaders.Get("X-Upstream-Authorization"))
+	assert.Empty(t, seenHeaders.Get("X-Forwarded-For"))
+	assert.Empty(t, seenHeaders.Get("Cookie"))
 }

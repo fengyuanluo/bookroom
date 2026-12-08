@@ -27,11 +27,12 @@ var HashParams = argon2id.DefaultParams
 
 // User is an account as the rest of the server sees it.
 type User struct {
-	ID        string
-	Username  string
-	Email     string
-	IsAdmin   bool
-	CreatedAt time.Time
+	ID           string
+	Username     string
+	Email        string
+	IsAdmin      bool
+	TokenVersion int64
+	CreatedAt    time.Time
 }
 
 // Tokens is a freshly issued access/refresh pair.
@@ -66,6 +67,9 @@ type Service struct {
 	basicMu    sync.Mutex
 	basicCache map[[32]byte]basicEntry
 
+	revokedMu   sync.Mutex
+	revokedJTIs map[string]time.Time
+
 	touchMu     sync.Mutex
 	lastTouched map[string]time.Time
 	touchClosed bool
@@ -86,7 +90,7 @@ const (
 func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, onCreate UserHook) *Service {
 	return &Service{
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
-		basicCache: map[[32]byte]basicEntry{}, lastTouched: map[string]time.Time{},
+		basicCache: map[[32]byte]basicEntry{}, revokedJTIs: map[string]time.Time{}, lastTouched: map[string]time.Time{},
 	}
 }
 
@@ -98,15 +102,17 @@ func (s *Service) Close() {
 	s.touchWG.Wait()
 }
 
-func toUser(id, username string, email *string, admin int64, created int64) User {
-	u := User{ID: id, Username: username, IsAdmin: admin != 0, CreatedAt: time.UnixMilli(created).UTC()}
+func toUser(id, username string, email *string, admin int64, created int64, tokenVersion int64) User {
+	u := User{ID: id, Username: username, IsAdmin: admin != 0, TokenVersion: tokenVersion, CreatedAt: time.UnixMilli(created).UTC()}
 	if email != nil {
 		u.Email = *email
 	}
 	return u
 }
 
-func fromRow(r db.User) User { return toUser(r.ID, r.Username, r.Email, r.IsAdmin, r.CreatedAt) }
+func fromRow(r db.User) User {
+	return toUser(r.ID, r.Username, r.Email, r.IsAdmin, r.CreatedAt, r.TokenVersion)
+}
 
 // CreateUser adds an account. Usernames are case-insensitive and may not contain ':' or whitespace (KOSync
 // and HTTP Basic both reserve ':').
@@ -123,7 +129,7 @@ func (s *Service) CreateUser(ctx context.Context, username, password, email stri
 		return User{}, err
 	}
 	now := time.Now().UnixMilli()
-	row := db.User{ID: uuid.NewString(), Username: username, PasswordHash: hash, CreatedAt: now, UpdatedAt: now}
+	row := db.User{ID: uuid.NewString(), Username: username, PasswordHash: hash, TokenVersion: 1, CreatedAt: now, UpdatedAt: now}
 	if admin {
 		row.IsAdmin = 1
 	}
@@ -267,22 +273,104 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	return out, err
 }
 
-// Logout revokes one refresh token.
+// Logout revokes one refresh token and its paired access token JTI.
 func (s *Service) Logout(ctx context.Context, refresh string) error {
-	return s.st.WQ.DeleteRefreshToken(ctx, hashToken(refresh))
+	return s.LogoutSession(ctx, refresh, "")
 }
 
-// RevokeAll revokes every refresh token of a user.
+// LogoutSession revokes one refresh token (and its paired access JTI) plus any caller-supplied access token.
+func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string) error {
+	if accessToken != "" {
+		s.RevokeAccessToken(accessToken)
+	}
+	row, err := s.st.WQ.TakeRefreshTokenForLogout(ctx, hashToken(refresh))
+	if err != nil {
+		if store.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if row.AccessJti != "" && row.AccessExpiresAt > 0 {
+		s.revokeJTI(row.AccessJti, time.UnixMilli(row.AccessExpiresAt))
+	}
+	return nil
+}
+
+// RevokeAccessToken adds an access token's JTI to the in-memory revocation deny-list until it expires.
+func (s *Service) RevokeAccessToken(token string) {
+	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return s.secret, nil },
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("bookroom"), jwt.WithExpirationRequired())
+	if err != nil {
+		return
+	}
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
+		return
+	}
+	jti, _ := claims["jti"].(string)
+	exp, err := parsed.Claims.GetExpirationTime()
+	if err != nil || exp == nil {
+		return
+	}
+	s.revokeJTI(jti, exp.Time)
+}
+
+func (s *Service) revokeJTI(jti string, exp time.Time) {
+	if jti == "" || !exp.After(time.Now()) {
+		return
+	}
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	if len(s.revokedJTIs) >= 2048 {
+		now := time.Now()
+		for k, v := range s.revokedJTIs {
+			if !v.After(now) {
+				delete(s.revokedJTIs, k)
+			}
+		}
+	}
+	s.revokedJTIs[jti] = exp
+}
+
+func (s *Service) isJTIRevoked(jti string) bool {
+	if jti == "" {
+		return false
+	}
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	exp, ok := s.revokedJTIs[jti]
+	if !ok {
+		return false
+	}
+	if !exp.After(time.Now()) {
+		delete(s.revokedJTIs, jti)
+		return false
+	}
+	return true
+}
+
+// RevokeAll revokes every refresh token and bumps token_version so all active access tokens fail immediately.
 func (s *Service) RevokeAll(ctx context.Context, userID string) error {
-	return s.st.WQ.DeleteUserRefreshTokens(ctx, userID)
+	return s.st.Tx(ctx, func(q *db.Queries) error {
+		if err := q.DeleteUserRefreshTokens(ctx, userID); err != nil {
+			return err
+		}
+		_, err := q.BumpUserTokenVersion(ctx, db.BumpUserTokenVersionParams{UpdatedAt: time.Now().UnixMilli(), ID: userID})
+		return err
+	})
 }
 
 func (s *Service) issue(ctx context.Context, q *db.Queries, u User) (Tokens, error) {
 	now := time.Now()
 	exp := now.Add(s.accessTTL)
+	tv := u.TokenVersion
+	if tv <= 0 {
+		tv = 1
+	}
+	jti := uuid.NewString()
 	claims := jwt.MapClaims{
 		"iss": "bookroom", "sub": u.ID, "aud": "authenticated", "role": "authenticated",
-		"iat": now.Unix(), "exp": exp.Unix(), "adm": u.IsAdmin, "name": u.Username,
+		"iat": now.Unix(), "exp": exp.Unix(), "jti": jti, "tv": tv, "adm": u.IsAdmin, "name": u.Username,
 	}
 	if u.Email != "" {
 		claims["email"] = u.Email
@@ -292,22 +380,34 @@ func (s *Service) issue(ctx context.Context, q *db.Queries, u User) (Tokens, err
 		return Tokens{}, err
 	}
 	refresh := randomToken(32)
-	if err := q.InsertRefreshToken(ctx, db.InsertRefreshTokenParams{
+	if err := q.InsertRefreshTokenWithJTI(ctx, db.InsertRefreshTokenWithJTIParams{
 		TokenHash: hashToken(refresh), UserID: u.ID,
 		ExpiresAt: now.Add(s.refreshTTL).UnixMilli(), CreatedAt: now.UnixMilli(),
+		AccessJti: jti, AccessExpiresAt: exp.UnixMilli(),
 	}); err != nil {
 		return Tokens{}, err
 	}
 	return Tokens{Access: access, Refresh: refresh, ExpiresAt: exp.UTC(), ExpiresIn: int(s.accessTTL.Seconds()), User: u}, nil
 }
 
-// VerifyAccess validates an access token and returns the current account (so deleted users and revoked
-// admin rights take effect immediately).
+// VerifyAccess validates an access token, checks revocation/token_version, and returns the current account.
 func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) {
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return s.secret, nil },
 		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("bookroom"), jwt.WithExpirationRequired())
 	if err != nil {
 		return User{}, apperr.Unauthorized("invalid or expired access token")
+	}
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
+		return User{}, apperr.Unauthorized("invalid access token claims")
+	}
+	jti, _ := claims["jti"].(string)
+	if jti == "" || s.isJTIRevoked(jti) {
+		return User{}, apperr.Unauthorized("access token has been revoked")
+	}
+	tvFloat, ok := claims["tv"].(float64)
+	if !ok {
+		return User{}, apperr.Unauthorized("access token missing version")
 	}
 	sub, err := parsed.Claims.GetSubject()
 	if err != nil || sub == "" {
@@ -316,6 +416,9 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 	u, err := s.User(ctx, sub)
 	if err != nil {
 		return User{}, apperr.Unauthorized("user no longer exists")
+	}
+	if int64(tvFloat) != u.TokenVersion {
+		return User{}, apperr.Unauthorized("access token has been revoked")
 	}
 	return u, nil
 }
@@ -342,7 +445,7 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 		return err
 	}
 	err = s.st.Tx(ctx, func(q *db.Queries) error {
-		n, err := q.SetUserPassword(ctx, db.SetUserPasswordParams{PasswordHash: hash, UpdatedAt: time.Now().UnixMilli(), ID: userID})
+		n, err := q.SetUserPasswordAndBumpTokenVersion(ctx, db.SetUserPasswordAndBumpTokenVersionParams{PasswordHash: hash, UpdatedAt: time.Now().UnixMilli(), ID: userID})
 		if err != nil {
 			return err
 		}
@@ -415,7 +518,7 @@ func (s *Service) UserByDeviceKeyMD5(ctx context.Context, keyMD5 string) (User, 
 	}
 	// Last-use bookkeeping must not slow the sync path or fail it; throttle writes per device.
 	s.touchDevice(row.DeviceID)
-	return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt), nil
+	return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion), nil
 }
 
 func (s *Service) touchDevice(id string) {
@@ -447,11 +550,13 @@ func (s *Service) touchDevice(id string) {
 // password. Successful password checks are cached briefly because Argon2id is deliberately slow and OPDS
 // clients authenticate every cover request.
 func (s *Service) Basic(ctx context.Context, username, password string) (User, error) {
+	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
 		return User{}, apperr.Unauthorized("credentials required")
 	}
-	if u, err := s.UserByDeviceKeyMD5(ctx, MD5Hex(password)); err == nil {
-		return u, nil
+	if row, err := s.st.Q.GetDeviceUser(ctx, DeviceKeyHash(MD5Hex(password))); err == nil && strings.EqualFold(username, row.Username) {
+		s.touchDevice(row.DeviceID)
+		return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion), nil
 	}
 	key := sha256.Sum256([]byte(username + "\x00" + password))
 	s.basicMu.Lock()
@@ -504,17 +609,20 @@ func randomToken(n int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// Device keys are typed on e-ink keyboards: 16 characters from an unambiguous lowercase alphabet in groups
-// of four (80 bits).
-const keyAlphabet = "23456789abcdefghjkmnpqrstuvwxyz"
+// Device keys are typed on e-ink keyboards: 28 characters from an unambiguous lowercase alphabet in groups
+// of four (~138.7 bits of entropy).
+const (
+	keyAlphabet    = "23456789abcdefghjkmnpqrstuvwxyz"
+	deviceKeyChars = 28
+)
 
 func newDeviceKey() string {
 	// Rejection-sample bytes < 248 (8 * 31) so every character of the 31-char alphabet is uniform.
 	const maxUniform = byte(256 - 256%len(keyAlphabet))
 	var sb strings.Builder
-	buf := make([]byte, 32)
+	buf := make([]byte, 64)
 	written := 0
-	for written < 16 {
+	for written < deviceKeyChars {
 		if _, err := rand.Read(buf); err != nil {
 			panic(fmt.Errorf("auth: crypto/rand: %w", err))
 		}
@@ -527,7 +635,7 @@ func newDeviceKey() string {
 			}
 			sb.WriteByte(keyAlphabet[int(c)%len(keyAlphabet)])
 			written++
-			if written == 16 {
+			if written == deviceKeyChars {
 				break
 			}
 		}

@@ -63,7 +63,7 @@ func TestSearchSourcePathAllowlistAdversarial(t *testing.T) {
 		{http.MethodDelete, "/api/v1/books/123"},
 		{http.MethodPut, "/api/v1/books/123"},
 	}
-	p := New(false, []string{"127.0.0.1"})
+	p := NewForTest(false, []string{"127.0.0.1"})
 	for _, tc := range rejected {
 		_, _, _, ok := validSearchSourcePath(tc.method, tc.path)
 		assert.False(t, ok, "expected rejected: %s %s", tc.method, tc.path)
@@ -105,7 +105,11 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 			_, _ = io.WriteString(w, `{"ok":true}`)
 		case "/api/v1/books/id:1/file":
 			assert.Equal(t, "/api/v1/books/id%3A1/file", r.URL.EscapedPath())
-			http.Redirect(w, r, cdn.URL+"/cdn/book.epub", http.StatusFound)
+			http.Redirect(w, r, cdn.URL+"/api/v1/books/id%3A1/file", http.StatusFound)
+		case "/api/v1/books/evil:1/cover":
+			http.Redirect(w, r, "/api/v1/admin/secret", http.StatusFound)
+		case "/api/v1/books/evil:2/cover":
+			http.Redirect(w, r, cdn.URL+"/config", http.StatusFound)
 		case "/api/v1/admin/secret":
 			redirectFollowed.Store(true)
 			_, _ = io.WriteString(w, `{"secret":"leak"}`)
@@ -117,7 +121,7 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 
 	uSrc, _ := url.Parse(src.URL)
 	uCDN, _ := url.Parse(cdn.URL)
-	p := New(false, []string{uSrc.Host, uCDN.Host})
+	p := NewForTest(false, []string{uSrc.Host, uCDN.Host})
 
 	// POST redirect refused with 502.
 	body := json.RawMessage(`{"x":1}`)
@@ -163,6 +167,17 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 	assert.Equal(t, "EPUBDATA", string(raw))
 	assert.Empty(t, cdnGotAuth, "Authorization must be stripped on cross-origin CDN redirect")
 
+	// SRV-PROXY-003: cover/file redirects to non-download paths (same-origin or cross-origin) are refused with 502.
+	for _, badCover := range []string{"/api/v1/books/evil:1/cover", "/api/v1/books/evil:2/cover"} {
+		_, err = p.SearchSource(context.Background(), SearchSourceRequest{
+			ServerURL: src.URL,
+			Path:      badCover,
+			Method:    http.MethodGet,
+		})
+		assert.Equal(t, http.StatusBadGateway, status(t, err), badCover)
+	}
+	assert.False(t, redirectFollowed.Load(), "disallowed cover redirect target must not be fetched")
+
 	// Percent-encoded book ID with colon forwards verbatim as %3A on single hop.
 	idSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/api/v1/books/calibre%3A42/cover", r.URL.EscapedPath())
@@ -171,7 +186,7 @@ func TestSearchSourceRedirectsAndFailForTimeoutSanitization(t *testing.T) {
 	}))
 	defer idSrv.Close()
 	uID, _ := url.Parse(idSrv.URL)
-	pID := New(false, []string{uID.Host})
+	pID := NewForTest(false, []string{uID.Host})
 	resp, err = pID.SearchSource(context.Background(), SearchSourceRequest{
 		ServerURL: idSrv.URL,
 		Path:      "/api/v1/books/calibre%3A42/cover",
@@ -240,7 +255,7 @@ func TestOPDSStreamingHeaderTimeoutXMLSizeAndStreamFlag(t *testing.T) {
 	defer srv.Close()
 
 	u, _ := url.Parse(srv.URL)
-	p := New(false, []string{u.Host})
+	p := NewForTest(false, []string{u.Host})
 	p.IdleTimeout = 60 * time.Millisecond
 
 	// Total body duration (~100ms) exceeds IdleTimeout (60ms), succeeds because timer resets per chunk; Stream is true.
@@ -305,7 +320,7 @@ func TestIdleReadCloserPreservesEOFAndHeaderTimeoutRace(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	p := New(false, []string{u.Host})
+	p := NewForTest(false, []string{u.Host})
 	for i := 0; i < 20; i++ {
 		hctx, hcancel := context.WithCancel(context.Background())
 		resp, timedOut, err := p.doWithHeaderTimeout(hctx, hcancel, http.MethodGet, srv.URL, http.Header{}, nil, 2*time.Millisecond)

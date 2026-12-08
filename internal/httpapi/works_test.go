@@ -511,7 +511,7 @@ func TestUploadAndImportExplicitWorkIdGuards(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	_, alice := e.user("alice")
 
 	var bA, bB api.Book
@@ -600,7 +600,7 @@ func TestUploadAndImportExplicitWorkIdGuards(t *testing.T) {
 }
 
 func TestMultiFormatProtocolsSyncKosyncOPDSAndProxy(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	_, alice := e.user("alice")
 	dir := t.TempDir()
 
@@ -802,7 +802,7 @@ func (f *failOnReadBody) Read([]byte) (int, error) {
 }
 
 func TestRedTeamValidatorAndMixedCBRContracts(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	_, alice := e.user("alice")
 	dir := t.TempDir()
 

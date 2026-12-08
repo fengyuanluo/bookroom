@@ -3,8 +3,10 @@ package httpapi
 import (
 	"context"
 	"math"
-	"net/http"
 	"strings"
+	"time"
+
+	"github.com/fengyuanluo/bookroom-sdk/provider"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -38,11 +40,67 @@ func (s *Server) ListSources(_ context.Context, _ api.ListSourcesRequestObject) 
 }
 
 func (s *Server) ListRecommendedSearchSources(_ context.Context, _ api.ListRecommendedSearchSourcesRequestObject) (api.ListRecommendedSearchSourcesResponseObject, error) {
-	return nil, apperr.New(http.StatusNotImplemented, "not-implemented", "recommended search sources are not implemented")
+	var configured []api.RecommendedSearchSource
+	if s.Cfg != nil && len(s.Cfg.RecommendedSearchSources) > 0 {
+		hasSecret := s.Cfg.DelegatedSearchSecret != "" && s.Cfg.DelegatedSearchSecret != s.Cfg.JWTSecret
+		configured = make([]api.RecommendedSearchSource, 0, len(s.Cfg.RecommendedSearchSources))
+		for _, src := range s.Cfg.RecommendedSearchSources {
+			enabled := true
+			if src.EnabledByDefault != nil {
+				enabled = *src.EnabledByDefault
+			}
+			mode := api.RecommendedSearchSourceAuthMode(src.AuthMode)
+			if !mode.Valid() {
+				mode = api.Public
+			}
+			delegated := hasSecret && (mode == api.Delegated || src.DelegatedTokenAvailable)
+			configured = append(configured, api.RecommendedSearchSource{
+				Id:                      src.ID,
+				Name:                    src.Name,
+				Url:                     src.URL,
+				AuthMode:                mode,
+				DelegatedTokenAvailable: delegated,
+				EnabledByDefault:        enabled,
+			})
+		}
+	} else {
+		configured = []api.RecommendedSearchSource{}
+	}
+	return api.ListRecommendedSearchSources200JSONResponse{Items: configured}, nil
 }
 
-func (s *Server) CreateDelegatedSearchToken(_ context.Context, _ api.CreateDelegatedSearchTokenRequestObject) (api.CreateDelegatedSearchTokenResponseObject, error) {
-	return nil, apperr.New(http.StatusNotImplemented, "not-implemented", "delegated search tokens are not implemented")
+func (s *Server) CreateDelegatedSearchToken(ctx context.Context, r api.CreateDelegatedSearchTokenRequestObject) (api.CreateDelegatedSearchTokenResponseObject, error) {
+	if s.Cfg == nil {
+		return nil, apperr.NotFound("recommended search source not found")
+	}
+	var found bool
+	var allowDelegated bool
+	for _, src := range s.Cfg.RecommendedSearchSources {
+		if src.ID == r.SourceId {
+			found = true
+			allowDelegated = src.AuthMode == string(api.Delegated) || src.DelegatedTokenAvailable
+			break
+		}
+	}
+	if !found {
+		return nil, apperr.NotFound("recommended search source not found")
+	}
+	if !allowDelegated || s.Cfg.DelegatedSearchSecret == "" || s.Cfg.DelegatedSearchSecret == s.Cfg.JWTSecret {
+		return nil, apperr.Conflict("delegated search tokens are not available for this source")
+	}
+	ttl := s.Cfg.DelegatedSearchTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	tok, claims, err := provider.MintDelegatedSearchToken([]byte(s.Cfg.DelegatedSearchSecret), currentUser(ctx).ID, ttl)
+	if err != nil {
+		return nil, err
+	}
+	return api.CreateDelegatedSearchToken200JSONResponse{
+		AccessToken: tok,
+		TokenType:   "Bearer",
+		ExpiresAt:   time.Unix(claims.ExpiresAt, 0).UTC(),
+	}, nil
 }
 
 func (s *Server) GetExploreCatalog(ctx context.Context, _ api.GetExploreCatalogRequestObject) (api.GetExploreCatalogResponseObject, error) {
@@ -56,6 +114,14 @@ func (s *Server) GetExploreCatalog(ctx context.Context, _ api.GetExploreCatalogR
 func (s *Server) GetExploreKinds(ctx context.Context, r api.GetExploreKindsRequestObject) (api.GetExploreKindsResponseObject, error) {
 	if r.SourceId != library.LibrarySourceID {
 		return nil, apperr.NotFound("unknown explore source")
+	}
+	refresh := r.Params.Refresh != nil && *r.Params.Refresh
+	if c := ginCtx(ctx); c != nil {
+		if refresh {
+			c.Header("Cache-Control", "no-store")
+		} else {
+			c.Header("Cache-Control", "no-cache")
+		}
 	}
 	kinds, err := s.Lib.ExploreKinds(rc(ctx), currentUser(ctx).ID)
 	if err != nil {
@@ -72,17 +138,25 @@ func (s *Server) RunExploreAction(ctx context.Context, r api.RunExploreActionReq
 	if r.SourceId != library.LibrarySourceID {
 		return nil, apperr.NotFound("unknown explore source")
 	}
+	if r.Body != nil && r.Body.Values != nil {
+		if len(*r.Body.Values) > 16 {
+			return nil, apperr.BadRequest("too many action values")
+		}
+		for k, v := range *r.Body.Values {
+			if len(k) == 0 || len(k) > 64 || len(v) > 256 {
+				return nil, apperr.BadRequest("invalid action value entry")
+			}
+		}
+	}
 	kinds, err := s.Lib.ExploreKinds(rc(ctx), currentUser(ctx).ID)
 	if err != nil {
 		return nil, err
 	}
+	// Primary library has no configurable action form fields; clear unsupported Values instead of echoing arbitrary input.
 	resp := api.ExploreActionResponse{
 		SourceId:  library.LibrarySourceID,
 		Kinds:     &kinds,
 		Refreshed: true,
-	}
-	if r.Body != nil && r.Body.Values != nil && len(*r.Body.Values) > 0 {
-		resp.Values = r.Body.Values
 	}
 	return api.RunExploreAction200JSONResponse(resp), nil
 }

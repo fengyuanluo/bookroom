@@ -133,10 +133,12 @@ type ProviderState struct {
 }
 
 type RefreshToken struct {
-	TokenHash string
-	UserID    string
-	ExpiresAt int64
-	CreatedAt int64
+	TokenHash       string
+	UserID          string
+	ExpiresAt       int64
+	CreatedAt       int64
+	AccessJti       string
+	AccessExpiresAt int64
 }
 
 type Replica struct {
@@ -199,6 +201,7 @@ type User struct {
 	IsAdmin      int64
 	CreatedAt    int64
 	UpdatedAt    int64
+	TokenVersion int64
 }
 
 type UserWorkState struct {

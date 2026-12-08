@@ -682,7 +682,7 @@ func TestProxySSRFAndPassthrough(t *testing.T) {
 	assert.Contains(t, perr.Error, "not allowed")
 	e.expect(e.call("GET", q, "", nil), 401, nil)
 
-	trusted := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	trusted := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	resp := trusted.call("GET", q+"&access_token="+trusted.admin, "", nil)
 	assert.Empty(t, resp.Header.Get("Set-Cookie"), "upstream cookies never pass")
 	assert.Contains(t, resp.Header.Get("Content-Security-Policy"), "sandbox")
