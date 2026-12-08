@@ -240,13 +240,33 @@ var dummyHash = func() string {
 	return h
 }()
 
-// Login authenticates and issues a token pair.
+// Login authenticates and issues a token pair, re-checking user existence and token_version inside a write
+// transaction so a concurrent RevokeAll, SetPassword, or DeleteUser cannot leave orphaned tokens.
 func (s *Service) Login(ctx context.Context, login, password string) (Tokens, error) {
 	u, err := s.Authenticate(ctx, login, password)
 	if err != nil {
 		return Tokens{}, err
 	}
-	return s.issue(ctx, s.st.WQ, u)
+	return s.issueVerified(ctx, u)
+}
+
+func (s *Service) issueVerified(ctx context.Context, authenticated User) (Tokens, error) {
+	var out Tokens
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		ur, err := q.GetUser(ctx, authenticated.ID)
+		if store.IsNotFound(err) {
+			return apperr.Unauthorized("user no longer exists")
+		}
+		if err != nil {
+			return err
+		}
+		if ur.TokenVersion != authenticated.TokenVersion {
+			return apperr.Unauthorized("session invalidated during login; please retry")
+		}
+		out, err = s.issue(ctx, q, fromRow(ur))
+		return err
+	})
+	return out, err
 }
 
 // Refresh consumes a refresh token and issues a new pair.
