@@ -170,7 +170,7 @@ func TestWorksCoverPutDeleteAndSyncPropagation(t *testing.T) {
 	e.expect(e.call("PUT", "/api/v1/books/"+bPdf.Hash+"/cover", e.admin, pngBytes, "Content-Type", "image/png; charset=binary"), 200, &afterPut)
 	assert.Equal(t, bPdf.Hash, afterPut.Hash)
 	assert.True(t, afterPut.HasCover)
-	assert.Contains(t, afterPut.LockedFields, api.MetadataFieldCover)
+	assert.Contains(t, afterPut.LockedFields, string(api.MetadataFieldCover))
 
 	gotCov := e.expect(e.call("GET", "/api/v1/books/"+bEpub.Hash+"/cover", alice, nil), 200, nil)
 	assert.Equal(t, pngBytes, gotCov)
@@ -192,7 +192,7 @@ func TestWorksCoverPutDeleteAndSyncPropagation(t *testing.T) {
 	e.expect(e.call("DELETE", "/api/v1/books/"+bPdf.Hash+"/cover", e.admin, nil), 200, &afterDel)
 	assert.Equal(t, bPdf.Hash, afterDel.Hash)
 	assert.False(t, afterDel.HasCover)
-	assert.Contains(t, afterDel.LockedFields, api.MetadataFieldCover)
+	assert.Contains(t, afterDel.LockedFields, string(api.MetadataFieldCover))
 	e.expect(e.call("GET", "/api/v1/books/"+bEpub.Hash+"/cover", alice, nil), 404, nil)
 
 	e.expect(e.call("GET", "/api/sync?since=0&type=books", alice, nil), 200, &pull)
@@ -479,7 +479,7 @@ func TestDuplicateWorksScanAndMerge(t *testing.T) {
 	require.NotNil(t, merged.Publisher)
 	assert.Equal(t, "人民文学出版社", *merged.Publisher)
 	assert.Equal(t, []string{"经典"}, merged.Tags, "locked tags on target work must not be overwritten by source ([P1-7])")
-	assert.Contains(t, merged.LockedFields, api.MetadataFieldPublisher, "lock on adopted field carried over from source")
+	assert.Contains(t, merged.LockedFields, string(api.MetadataFieldPublisher), "lock on adopted field carried over from source")
 	require.NotNil(t, merged.State.Shelf)
 	assert.Equal(t, "网文", *merged.State.Shelf)
 

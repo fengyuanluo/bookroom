@@ -191,5 +191,13 @@ func encodeFields(fs []api.MetadataField) string {
 	return string(b)
 }
 
+func fieldStrings(fs []api.MetadataField) []string {
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = string(f)
+	}
+	return out
+}
+
 // ValidField reports whether f is a known metadata field.
 func ValidField(f api.MetadataField) bool { return slices.Contains(AllFields, f) }

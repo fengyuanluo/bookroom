@@ -241,7 +241,7 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		Tags:             decodeList(w.Tags),
 		WorkType:         api.WorkType(w.WorkType),
 		HasCover:         w.CoverFile != "",
-		LockedFields:     decodeFields(w.LockedFields),
+		LockedFields:     fieldStrings(decodeFields(w.LockedFields)),
 		AddedAt:          addedAt,
 		UpdatedAt:        time.UnixMilli(w.UpdatedAt).UTC(),
 		Series:           nonEmpty(w.Series),

@@ -289,7 +289,7 @@ func TestApplyReadestEditSeriesIndexAndPartialMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got.SeriesIndex)
 	assert.InDelta(t, 2.5, *got.SeriesIndex, 0)
-	assert.Contains(t, got.LockedFields, api.MetadataFieldSeriesIndex)
+	assert.Contains(t, got.LockedFields, string(api.MetadataFieldSeriesIndex))
 	require.NotNil(t, got.Description)
 	assert.Equal(t, "Keep me", *got.Description, "omitted description key must not be cleared")
 	require.NotNil(t, got.Publisher)
@@ -328,9 +328,9 @@ func TestConcurrentUpdateMetadataAndReadestEditNoLostUpdates(t *testing.T) {
 	assert.Equal(t, []string{"tag-from-readest"}, got.Tags)
 	require.NotNil(t, got.Publisher)
 	assert.Equal(t, "PubFromReadest", *got.Publisher)
-	assert.Contains(t, got.LockedFields, api.MetadataFieldTitle)
-	assert.Contains(t, got.LockedFields, api.MetadataFieldTags)
-	assert.Contains(t, got.LockedFields, api.MetadataFieldPublisher)
+	assert.Contains(t, got.LockedFields, string(api.MetadataFieldTitle))
+	assert.Contains(t, got.LockedFields, string(api.MetadataFieldTags))
+	assert.Contains(t, got.LockedFields, string(api.MetadataFieldPublisher))
 }
 
 func TestShelvesIgnoreBlankAndRenameUnnormalized(t *testing.T) {

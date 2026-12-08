@@ -113,6 +113,7 @@ paths:
               schema: {$ref: '#/components/schemas/TokenPair'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/auth/refresh:
     post:
       tags: [auth]
@@ -133,6 +134,7 @@ paths:
               schema: {$ref: '#/components/schemas/TokenPair'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/auth/logout:
     post:
       tags: [auth]
@@ -147,6 +149,7 @@ paths:
       responses:
         '204': {description: Revoked (also when the token was already unknown).}
         '400': {$ref: '#/components/responses/BadRequest'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/me:
     get:
       tags: [auth]
@@ -174,6 +177,7 @@ paths:
         '204': {description: Password changed.}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
 
   # ───────────────────────── users ─────────────────────────
   /api/v1/users:
@@ -213,6 +217,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/users/{userId}:
     parameters:
       - $ref: '#/components/parameters/UserId'
@@ -249,6 +254,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
 
   # ───────────────────────── devices ─────────────────────────
   /api/v1/devices:
@@ -284,6 +290,7 @@ paths:
               schema: {$ref: '#/components/schemas/DeviceCreated'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/devices/{deviceId}:
     parameters:
       - name: deviceId
@@ -333,6 +340,20 @@ paths:
         - name: order
           in: query
           schema: {type: string, enum: [asc, desc], default: desc}
+        - name: sources
+          in: query
+          required: false
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: {type: string}
+          description: Optional compatibility parameter for external search clients (ignored by BookRoom primary library server).
+        - name: stream
+          in: query
+          required: false
+          schema: {type: boolean}
+          description: Optional compatibility parameter for streaming search clients (BookRoom primary library server always returns application/json).
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -503,6 +524,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
     delete:
       tags: [books]
       operationId: deleteBook
@@ -635,6 +657,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/books/{hash}/state:
     parameters:
       - $ref: '#/components/parameters/BookHash'
@@ -662,6 +685,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/books/{hash}/metadata/locks:
     parameters:
       - $ref: '#/components/parameters/BookHash'
@@ -687,6 +711,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/books/{hash}/metadata/search:
     parameters:
       - $ref: '#/components/parameters/BookHash'
@@ -710,6 +735,7 @@ paths:
               schema: {$ref: '#/components/schemas/CandidateList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/books/{hash}/metadata/apply:
     parameters:
       - $ref: '#/components/parameters/BookHash'
@@ -735,6 +761,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
         '502': {$ref: '#/components/responses/Upstream'}
   /api/v1/books/{hash}/metadata/refresh:
     parameters:
@@ -786,6 +813,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/metadata/providers/{providerId}:
     parameters:
       - $ref: '#/components/parameters/ProviderId'
@@ -811,6 +839,7 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/metadata/providers/{providerId}/pause:
     parameters:
       - $ref: '#/components/parameters/ProviderId'
@@ -852,6 +881,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
 
   # ───────────────────────── works ─────────────────────────
   /api/v1/works/duplicates:
@@ -906,6 +936,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/works/{workId}:
     parameters:
       - $ref: '#/components/parameters/WorkId'
@@ -970,6 +1001,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
 
   # ───────────────────────── shelves & tags ─────────────────────────
   /api/v1/shelves:
@@ -1004,6 +1036,7 @@ paths:
               schema: {$ref: '#/components/schemas/RenameShelfResult'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/tags:
     get:
       tags: [shelves]
@@ -1032,6 +1065,36 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SubSourceListResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/search-sources/recommendations:
+    get:
+      tags: [sources]
+      operationId: listRecommendedSearchSources
+      summary: List server-recommended external search sources
+      description: Returns pre-configured external search sources recommended by this BookRoom server for one-click client mounting.
+      responses:
+        '200':
+          description: Recommended external search sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RecommendedSearchSourceList'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/search-sources/{sourceId}/token:
+    parameters:
+      - $ref: '#/components/parameters/ExploreSourceId'
+    post:
+      tags: [sources]
+      operationId: createDelegatedSearchToken
+      summary: Mint a delegated search token for a recommended search source
+      description: Mints a short-lived delegated search JWT signed with the dedicated search-delegation secret for the specified recommended source.
+      responses:
+        '200':
+          description: Delegated search token.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DelegatedSearchTokenResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
   /api/v1/explore/catalog:
     get:
       tags: [explore]
@@ -1094,6 +1157,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/explore/books:
     get:
       tags: [explore]
@@ -1770,6 +1834,7 @@ paths:
         - $ref: '#/components/parameters/ProxyAuth'
         - $ref: '#/components/parameters/ProxyStream'
         - $ref: '#/components/parameters/ProxyHeaders'
+        - $ref: '#/components/parameters/ProxyUpstreamAuthorization'
       responses:
         '200': {$ref: '#/components/responses/Passthrough'}
         '400': {$ref: '#/components/responses/ProxyError'}
@@ -1787,6 +1852,7 @@ paths:
         - $ref: '#/components/parameters/ProxyAuth'
         - $ref: '#/components/parameters/ProxyStream'
         - $ref: '#/components/parameters/ProxyHeaders'
+        - $ref: '#/components/parameters/ProxyUpstreamAuthorization'
       responses:
         '200': {description: Upstream headers.}
         '400': {$ref: '#/components/responses/ProxyError'}
@@ -2073,6 +2139,12 @@ components:
       in: query
       description: JSON object of extra upstream headers.
       schema: {type: string}
+    ProxyUpstreamAuthorization:
+      name: X-Upstream-Authorization
+      in: header
+      required: false
+      description: Optional upstream `Authorization` header (takes precedence over `auth` query parameter).
+      schema: {type: string}
     NotionA:
       name: collection
       in: path
@@ -2176,14 +2248,23 @@ components:
     # ── shared ──
     Problem:
       type: object
-      description: RFC 9457 problem details.
-      required: [type, title, status]
+      description: RFC 9457 Problem Details payload.
+      required: [type, title, status, retryable]
       properties:
-        type: {type: string, description: 'Stable URI reference `/problems/<code>`, e.g. `/problems/not-found`; compare it, do not fetch it.'}
+        type: {type: string, description: 'Stable problem URI reference (e.g. `urn:bookroom:problem:<code>` or `/problems/<code>`).'}
         title: {type: string}
         status: {type: integer}
+        code: {$ref: '#/components/schemas/ProblemCode'}
         detail: {type: string}
         instance: {type: string}
+        retryable: {type: boolean}
+        retryAfterSeconds: {type: integer}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
+        remediation: {type: string}
+        traceId: {type: string}
+        fieldErrors:
+          type: array
+          items: {$ref: '#/components/schemas/FieldError'}
     Health:
       type: object
       required: [status, version]
@@ -2193,6 +2274,7 @@ components:
     BookHash:
       type: string
       pattern: '^[0-9a-f]{32}$'
+      description: 32-character lowercase hex KOReader/Readest partial MD5 file identity.
     WorkId:
       type: string
       pattern: '^wk_[0-9a-f]{32}$'
@@ -2330,14 +2412,14 @@ components:
     Book:
       type: object
       description: |
-        A library work projected with file attributes, shared bibliographic metadata, and the current user's state.
-        - **Single-file routes** (`/api/v1/books/{hash}*`, `POST /api/v1/books`, `POST /api/v1/books/import`): top-level `hash`, `format`, `size`, `pageCount`, `originalFilename`, and `addedAt` always project `{hash}` itself (`hash == {hash}`).
-        - **Collection and work routes** (`GET /api/v1/books`, `GET /api/v1/explore/books`, `/api/v1/works/*`): top-level file fields project the work's representative file (the best matching `<FMT>` file when filtered by `format=<FMT>`, otherwise the effective primary file), and `addedAt` is the work creation timestamp.
-        - The primary BookRoom library never populates `availableFormats` (reserved for external online sources that package formats on demand); multi-format library files are returned in `files`.
+        Canonical wire representation of a library work or grouped search result.
+        - `hash` is a service-scoped item handle (`^[A-Za-z0-9_-]{8,64}$`): 32-hex `partialMD5` in BookRoom, or an opaque candidate ID such as `a_<16hex>` in search aggregators.
+        - Cross-service physical file matching MUST use `verifiedPartialMd5` (`^[0-9a-f]{32}$`), never `hash`.
       required: [hash, format, size, title, authors, tags, workType, hasCover, lockedFields, addedAt, updatedAt, state]
       properties:
-        hash: {$ref: '#/components/schemas/BookHash'}
+        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$', description: Service-scoped item handle (32-hex partialMD5 in BookRoom, or opaque candidate ID such as `a_<16hex>` in search services).}
         workId: {$ref: '#/components/schemas/WorkId'}
+        workKey: {type: string}
         format: {$ref: '#/components/schemas/BookFormat'}
         size: {type: integer, format: int64}
         originalFilename: {type: string}
@@ -2364,17 +2446,22 @@ components:
         hasCover: {type: boolean}
         lockedFields:
           type: array
-          items: {$ref: '#/components/schemas/MetadataField'}
+          items: {type: string}
         metadataSource: {type: string, description: 'Source of the last applied scrape, e.g. `openlibrary:OL123W`.'}
         webnovel: {$ref: '#/components/schemas/WebnovelInfo'}
         addedAt: {type: string, format: date-time}
         updatedAt: {type: string, format: date-time}
         state: {$ref: '#/components/schemas/BookState'}
-        source: {$ref: '#/components/schemas/BookSource'}
-        tier: {$ref: '#/components/schemas/BookTier'}
+        source: {$ref: '#/components/schemas/BookSourceLabel'}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        filePath: {type: string}
+        coverPath: {type: string}
+        detailPath: {type: string}
+        tier: {$ref: '#/components/schemas/CandidateTier'}
         cached: {type: boolean}
-        sourceKind: {$ref: '#/components/schemas/BookSourceKind'}
-        quota: {$ref: '#/components/schemas/BookQuota'}
+        sourceKind: {$ref: '#/components/schemas/SourceKind'}
+        quota: {$ref: '#/components/schemas/QuotaInfo'}
         availableFormats:
           type: array
           description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
@@ -2382,50 +2469,22 @@ components:
         chapterCount: {type: integer}
         latestChapter: {type: string}
         wordCount: {type: integer, format: int64}
-        verifiedPartialMd5: {type: string}
+        verifiedPartialMd5: {type: string, pattern: '^[0-9a-f]{32}$'}
         alternates:
           type: array
           items: {$ref: '#/components/schemas/BookAlternate'}
-        workKey: {type: string}
-        sourceId: {type: string}
-        sourceName: {type: string}
-        filePath: {type: string}
-        coverPath: {type: string}
-        detailPath: {type: string}
-        score: {type: number}
+        score: {type: number, format: double}
         uniqueSources: {type: integer}
         matchTier: {type: integer}
-    BookSource:
-      type: object
-      description: Optional sub-source label returned by an external aggregator search source.
-      properties:
-        id: {type: string}
-        name: {type: string}
-    BookTier:
-      type: string
-      description: Optional availability tier returned by an external search source.
-      enum: [cached, file, online]
-    BookSourceKind:
-      type: string
-      description: Optional upstream source kind returned by an external search source.
-      enum: [text, manga, file, catalog]
-    BookQuota:
-      type: object
-      description: Optional download quota metadata for an account-backed external source candidate.
-      properties:
-        cost: {type: integer}
-        remaining: {type: integer}
-        limit: {type: integer}
-        resetAt: {type: string}
-        label: {type: string}
     BookAlternate:
       type: object
-      description: Optional alternate version/source candidate for a work returned by an external search source.
+      description: Alternate version or upstream source candidate for a work.
+      required: [id, sourceId, sourceName, hash, format, filePath, directDownload]
       properties:
-        id: {type: string}
+        id: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$'}
         sourceId: {type: string}
         sourceName: {type: string}
-        hash: {type: string}
+        hash: {type: string, pattern: '^[A-Za-z0-9_-]{8,64}$'}
         format: {$ref: '#/components/schemas/BookFormat'}
         size: {type: integer, format: int64}
         title: {type: string}
@@ -2435,11 +2494,12 @@ components:
         quality: {type: string}
         filePath: {type: string}
         coverPath: {type: string}
+        detailPath: {type: string}
         directDownload: {type: boolean}
-        tier: {$ref: '#/components/schemas/BookTier'}
+        tier: {$ref: '#/components/schemas/CandidateTier'}
         cached: {type: boolean}
-        sourceKind: {$ref: '#/components/schemas/BookSourceKind'}
-        quota: {$ref: '#/components/schemas/BookQuota'}
+        sourceKind: {$ref: '#/components/schemas/SourceKind'}
+        quota: {$ref: '#/components/schemas/QuotaInfo'}
         availableFormats:
           type: array
           description: Formats offered for on-demand packaging by external online search sources; never populated by the primary BookRoom library (see `files`).
@@ -2447,10 +2507,9 @@ components:
         chapterCount: {type: integer}
         latestChapter: {type: string}
         wordCount: {type: integer, format: int64}
-        verifiedPartialMd5: {type: string}
+        verifiedPartialMd5: {type: string, pattern: '^[0-9a-f]{32}$'}
         hasCover: {type: boolean}
-        detailPath: {type: string}
-        score: {type: number}
+        score: {type: number, format: double}
     ImportBookMetadata:
       type: object
       description: External metadata supplied with an import or fallback upload.
@@ -2515,9 +2574,9 @@ components:
       properties:
         provider: {type: string}
         providerName: {type: string}
-        code: {type: string}
+        code: {$ref: '#/components/schemas/ProblemCode'}
         message: {type: string}
-        challengeKind: {type: string}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
         retryAfterSeconds: {type: integer}
     BookPage:
       type: object
@@ -2920,8 +2979,14 @@ components:
         id: {type: string}
         name: {type: string}
         group: {type: string}
+        groups:
+          type: array
+          items: {type: string}
         kind: {$ref: '#/components/schemas/SubSourceKind'}
         enabled: {type: boolean}
+        status: {$ref: '#/components/schemas/SubSourceStatus'}
+        disabledReason: {type: string}
+        challengeKind: {$ref: '#/components/schemas/ChallengeKind'}
         supportsSearch: {type: boolean}
         supportsExplore: {type: boolean}
         description: {type: string}
@@ -2941,6 +3006,33 @@ components:
           type: array
           items: {type: string}
         total: {type: integer}
+    RecommendedSearchSourceAuthMode:
+      type: string
+      enum: [public, token, account, delegated]
+    RecommendedSearchSource:
+      type: object
+      required: [id, name, url, authMode, delegatedTokenAvailable, enabledByDefault]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        url: {type: string}
+        authMode: {$ref: '#/components/schemas/RecommendedSearchSourceAuthMode'}
+        delegatedTokenAvailable: {type: boolean}
+        enabledByDefault: {type: boolean}
+    RecommendedSearchSourceList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/RecommendedSearchSource'}
+    DelegatedSearchTokenResponse:
+      type: object
+      required: [accessToken, tokenType, expiresAt]
+      properties:
+        accessToken: {type: string}
+        tokenType: {type: string, example: Bearer}
+        expiresAt: {type: string, format: date-time}
     ExploreMode:
       type: string
       enum: [library, passthrough, hybrid]
@@ -3055,6 +3147,91 @@ components:
         message: {type: string}
 
     # ── stats ──
+    CandidateTier:
+      type: string
+      description: Availability tier of a search candidate.
+      enum: [cached, file, online]
+    SourceKind:
+      type: string
+      description: Underlying upstream content kind of a search candidate.
+      enum: [text, manga, file, catalog]
+    SubSourceStatus:
+      type: string
+      description: Operational availability state of a sub-source.
+      enum: [active, paused, disabled, unavailable]
+    ChallengeKind:
+      type: string
+      enum:
+        - cloudflare_turnstile
+        - cloudflare_iuam
+        - captcha_image
+        - sms_code
+        - two_factor_password
+        - login_required
+        - other
+    ProblemCode:
+      type: string
+      enum:
+        - bad_request
+        - validation_failed
+        - unauthorized
+        - forbidden
+        - not_found
+        - conflict
+        - idempotency_conflict
+        - too_large
+        - unsupported_media_type
+        - timeout
+        - rate_limited
+        - flood_wait
+        - quota_exhausted
+        - auth_required
+        - session_expired
+        - challenge_required
+        - unsupported_browser_capability
+        - upstream_error
+        - ssrf_blocked
+        - archive_encrypted
+        - archive_no_book
+        - archive_bomb
+        - source_disabled
+        - source_not_ready
+        - check_task_running
+        - script_failed
+        - partial_aborted
+        - canceled
+        - not_scheduled
+        - not_implemented
+        - internal_error
+    BookSourceLabel:
+      type: object
+      description: Sub-source label returned by a search aggregator or community provider.
+      properties:
+        id: {type: string}
+        name: {type: string}
+    QuotaInfo:
+      type: object
+      description: Download quota metadata for an account-backed external source candidate.
+      properties:
+        cost: {type: integer}
+        remaining: {type: integer}
+        limit: {type: integer}
+        resetAt: {type: string, format: date-time}
+        label: {type: string}
+    BookSourcesResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/BookAlternate'}
+    FieldError:
+      type: object
+      required: [field, message]
+      properties:
+        field: {type: string}
+        message: {type: string}
+        code: {type: string}
     StatsSummary:
       type: object
       required: [from, to, totalSeconds, totalPages, booksRead, readingDays, currentStreak, longestStreak]

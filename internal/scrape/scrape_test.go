@@ -629,13 +629,13 @@ func TestProviderManagementAndTestProbe(t *testing.T) {
 	probeResp, err := svc.TestProvider(ctx, "authprov", api.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeResp.Ok)
-	assert.Equal(t, api.MissingCredentials, probeResp.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryMissingCredentials, probeResp.Diagnosis.Category)
 
 	// TestProbe on freeprov -> ok with TopCandidate.
 	probeOK, err := svc.TestProvider(ctx, "freeprov", api.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.True(t, probeOK.Ok)
-	assert.Equal(t, api.Ok, probeOK.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryOk, probeOK.Diagnosis.Category)
 	require.NotNil(t, probeOK.TopCandidate)
 	assert.Equal(t, "Spice", *probeOK.TopCandidate.Description)
 
@@ -856,7 +856,7 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 	probeRes, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.False(t, probeRes.Ok)
-	assert.Equal(t, api.RateLimited, probeRes.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryRateLimited, probeRes.Diagnosis.Category)
 
 	status.Store(http.StatusOK)
 	searchRes, err := svc.Search(ctx, bk.Hash, api.MetadataQuery{Provider: new("isoprov")})
@@ -878,7 +878,7 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 	probeWhilePaused, err := svc.TestProvider(ctx, "isoprov", api.TestMetadataProviderRequest{})
 	require.NoError(t, err)
 	assert.True(t, probeWhilePaused.Ok, "isolated TestProvider must probe independently even while live provider is paused")
-	assert.Equal(t, api.Ok, probeWhilePaused.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryOk, probeWhilePaused.Diagnosis.Category)
 }
 
 func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {

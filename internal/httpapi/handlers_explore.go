@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"math"
+	"net/http"
 	"strings"
 
 	"bookroom/internal/api"
@@ -34,6 +35,14 @@ func (s *Server) ListSources(_ context.Context, _ api.ListSourcesRequestObject) 
 		Groups: &groups,
 		Total:  1,
 	}, nil
+}
+
+func (s *Server) ListRecommendedSearchSources(_ context.Context, _ api.ListRecommendedSearchSourcesRequestObject) (api.ListRecommendedSearchSourcesResponseObject, error) {
+	return nil, apperr.New(http.StatusNotImplemented, "not-implemented", "recommended search sources are not implemented")
+}
+
+func (s *Server) CreateDelegatedSearchToken(_ context.Context, _ api.CreateDelegatedSearchTokenRequestObject) (api.CreateDelegatedSearchTokenResponseObject, error) {
+	return nil, apperr.New(http.StatusNotImplemented, "not-implemented", "delegated search tokens are not implemented")
 }
 
 func (s *Server) GetExploreCatalog(ctx context.Context, _ api.GetExploreCatalogRequestObject) (api.GetExploreCatalogResponseObject, error) {

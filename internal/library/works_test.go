@@ -348,7 +348,7 @@ func TestPropagateWorkMetadataIsolatesPageCountAndIncludesAdminSibling(t *testin
 	withCov, err := svc.SetCover(ctx, uid, bTXT.Hash, covBytes)
 	require.NoError(t, err)
 	assert.True(t, withCov.HasCover)
-	assert.Contains(t, withCov.LockedFields, api.MetadataFieldCover)
+	assert.Contains(t, withCov.LockedFields, string(api.MetadataFieldCover))
 	cf, _, err := svc.CoverFile(ctx, bCBZ.Hash)
 	require.NoError(t, err)
 	_, statErr := os.Stat(cf.Path)
@@ -361,7 +361,7 @@ func TestPropagateWorkMetadataIsolatesPageCountAndIncludesAdminSibling(t *testin
 	noCov, err := svc.DeleteCover(ctx, uid, bCBZ.Hash)
 	require.NoError(t, err)
 	assert.False(t, noCov.HasCover)
-	assert.Contains(t, noCov.LockedFields, api.MetadataFieldCover)
+	assert.Contains(t, noCov.LockedFields, string(api.MetadataFieldCover))
 	_, statAfterDel := os.Stat(cf.Path)
 	assert.True(t, os.IsNotExist(statAfterDel), "DeleteCover must remove cover file after Tx commit")
 

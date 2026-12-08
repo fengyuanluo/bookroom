@@ -828,7 +828,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 			ProviderId: id,
 			Ok:         false,
 			Diagnosis: api.ProviderDiagnosis{
-				Category: api.MissingCredentials,
+				Category: api.ProviderDiagnosisCategoryMissingCredentials,
 				Message:  missingCredentialsReason(entry.desc),
 				Hint:     &hint,
 			},
@@ -840,7 +840,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 			ProviderId: id,
 			Ok:         false,
 			Diagnosis: api.ProviderDiagnosis{
-				Category: api.Disabled,
+				Category: api.ProviderDiagnosisCategoryDisabled,
 				Message:  cmp.Or(reason, "provider is disabled"),
 				Hint:     &hint,
 			},
@@ -876,7 +876,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 			DurationMs:     time.Since(start).Milliseconds(),
 			CandidateCount: 0,
 			Diagnosis: api.ProviderDiagnosis{
-				Category: api.NoResults,
+				Category: api.ProviderDiagnosisCategoryNoResults,
 				Message:  "provider returned 0 candidates for the probe query",
 			},
 		}, nil
@@ -926,7 +926,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req api.TestMetad
 		TopCandidate:   &apiTop,
 		CoverProbe:     coverProbe,
 		Diagnosis: api.ProviderDiagnosis{
-			Category: api.Ok,
+			Category: api.ProviderDiagnosisCategoryOk,
 			Message:  fmt.Sprintf("returned %d candidate(s)", len(cands)),
 		},
 	}, nil
@@ -936,7 +936,7 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	msg := RedactString(err.Error(), secrets...)
 	var ae *AuthError
 	if errors.As(err, &ae) {
-		diag := api.ProviderDiagnosis{Category: api.AuthFailed, Message: msg}
+		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryAuthFailed, Message: msg}
 		if ae.StatusCode > 0 {
 			diag.HttpStatus = new(ae.StatusCode)
 		}
@@ -945,7 +945,7 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	}
 	var abe *AntiBotError
 	if errors.As(err, &abe) {
-		diag := api.ProviderDiagnosis{Category: api.AntibotChallenge, Message: msg}
+		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryAntibotChallenge, Message: msg}
 		if abe.StatusCode > 0 {
 			diag.HttpStatus = new(abe.StatusCode)
 		}
@@ -955,9 +955,9 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	var pe *PauseError
 	if errors.As(err, &pe) {
 		if strings.HasPrefix(pe.Reason, "unreachable") {
-			return api.ProviderDiagnosis{Category: api.NetworkError, Message: msg}
+			return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNetworkError, Message: msg}
 		}
-		diag := api.ProviderDiagnosis{Category: api.RateLimited, Message: msg}
+		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryRateLimited, Message: msg}
 		if pe.StatusCode > 0 {
 			diag.HttpStatus = new(pe.StatusCode)
 		}
@@ -965,21 +965,21 @@ func classifyDiagnosis(err error, secrets ...string) api.ProviderDiagnosis {
 	}
 	var ue *UpstreamError
 	if errors.As(err, &ue) {
-		diag := api.ProviderDiagnosis{Category: api.UpstreamHttpError, Message: msg}
+		diag := api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryUpstreamHttpError, Message: msg}
 		if ue.StatusCode > 0 {
 			diag.HttpStatus = new(ue.StatusCode)
 		}
 		return diag
 	}
 	if errors.Is(err, ErrNotFound) {
-		return api.ProviderDiagnosis{Category: api.NoResults, Message: msg}
+		return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNoResults, Message: msg}
 	}
 	var synJSON *json.SyntaxError
 	var synXML *xml.SyntaxError
 	if errors.As(err, &synJSON) || errors.As(err, &synXML) || strings.Contains(strings.ToLower(msg), "decode") {
-		return api.ProviderDiagnosis{Category: api.DecodeError, Message: msg}
+		return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryDecodeError, Message: msg}
 	}
-	return api.ProviderDiagnosis{Category: api.NetworkError, Message: msg}
+	return api.ProviderDiagnosis{Category: api.ProviderDiagnosisCategoryNetworkError, Message: msg}
 }
 
 func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, secrets ...string) *api.CoverProbeResult {

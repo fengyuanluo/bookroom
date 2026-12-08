@@ -436,7 +436,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 		"probeCover":  true,
 	}), 200, &res)
 	assert.True(t, res.Ok)
-	assert.Equal(t, api.Ok, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryOk, res.Diagnosis.Category)
 	assert.Equal(t, 1, res.CandidateCount)
 	require.NotNil(t, res.TopCandidate)
 	assert.Equal(t, "Arrakis.", *res.TopCandidate.Description)
@@ -448,7 +448,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, nil), 200, &res)
 	assert.True(t, res.Ok)
-	assert.Equal(t, api.Ok, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryOk, res.Diagnosis.Category)
 
 	// Invalid ISBN returns 400.
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, map[string]any{"isbn": "not-an-isbn"}), 400, nil)
@@ -458,23 +458,23 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, map[string]any{}), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.NoResults, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryNoResults, res.Diagnosis.Category)
 
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/unconfigured/test", e.admin, nil), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.MissingCredentials, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryMissingCredentials, res.Diagnosis.Category)
 
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/disabledprov/test", e.admin, nil), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.Disabled, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryDisabled, res.Diagnosis.Category)
 
 	mode.Store(modeAuthFailed)
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, nil), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.AuthFailed, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryAuthFailed, res.Diagnosis.Category)
 	require.NotNil(t, res.Diagnosis.HttpStatus)
 	assert.Equal(t, 401, *res.Diagnosis.HttpStatus)
 
@@ -482,7 +482,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, nil), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.AntibotChallenge, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryAntibotChallenge, res.Diagnosis.Category)
 	require.NotNil(t, res.Diagnosis.HttpStatus)
 	assert.Equal(t, 403, *res.Diagnosis.HttpStatus)
 
@@ -491,7 +491,7 @@ func TestMetadataProviderPauseClearAndTestProbes(t *testing.T) {
 	res = api.TestMetadataProviderResponse{}
 	e.expect(e.call("POST", "/api/v1/metadata/providers/probeprov/test", e.admin, nil), 200, &res)
 	assert.False(t, res.Ok)
-	assert.Equal(t, api.RateLimited, res.Diagnosis.Category)
+	assert.Equal(t, api.ProviderDiagnosisCategoryRateLimited, res.Diagnosis.Category)
 	require.NotNil(t, res.Diagnosis.HttpStatus)
 	assert.Equal(t, 429, *res.Diagnosis.HttpStatus)
 
