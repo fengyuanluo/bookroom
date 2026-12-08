@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -449,12 +451,12 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO provider_state (provider, paused_until, updated_at) VALUES ('openlibrary', ?, ?)`, now+60_000, now)
 	require.NoError(t, err)
 
-	// Upgrade to latest schema (00008..00011).
+	// Upgrade to latest schema (00008..00012).
 	_, err = prov.Up(ctx)
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(11), ver)
+	assert.Equal(t, int64(12), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
@@ -549,5 +551,42 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(11), ver)
+	assert.Equal(t, int64(12), ver)
+}
+
+func TestStoreQueryReadCacheAndClose(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "qread.db"))
+	require.NoError(t, err)
+
+	// Verify both repeated hits and >256 unique SQL shapes succeed under concurrency.
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 80 {
+				q := `SELECT ` + strconv.Itoa((id*80+i)%300) + ` + ?`
+				rows, err := st.QueryRead(ctx, q, 7)
+				if err != nil {
+					t.Errorf("QueryRead(%q): %v", q, err)
+					return
+				}
+				var got int
+				if rows.Next() {
+					_ = rows.Scan(&got)
+				}
+				_ = rows.Close()
+				if got != (id*80+i)%300+7 {
+					t.Errorf("QueryRead(%q) = %d", q, got)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	require.NoError(t, st.Close())
+	_, err = st.QueryRead(ctx, `SELECT 1`)
+	require.Error(t, err, "QueryRead after Close must return error")
 }

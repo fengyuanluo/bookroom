@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/url"
 	"runtime"
+	"sync"
 
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -30,6 +31,61 @@ type Store struct {
 	W  *sql.DB     // single-connection write pool
 	Q  *db.Queries // queries on the read pool
 	WQ *db.Queries // queries on the write pool, outside a transaction
+
+	stmtMu    sync.RWMutex
+	readStmts map[string]*sql.Stmt
+	closed    bool
+}
+
+const maxReadStmtCache = 256
+
+// QueryRead executes query against the read pool using a bounded prepared-statement
+// cache (up to maxReadStmtCache unique SQL shapes) so hot dynamic list/search queries
+// skip repeated SQLite SQL parsing overhead.
+func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if s == nil || s.R == nil {
+		return nil, errors.New("store: read pool unavailable")
+	}
+	s.stmtMu.RLock()
+	closed := s.closed
+	stmt := s.readStmts[query]
+	full := len(s.readStmts) >= maxReadStmtCache
+	s.stmtMu.RUnlock()
+
+	if stmt != nil {
+		return stmt.QueryContext(ctx, args...)
+	}
+	if closed || full {
+		return s.R.QueryContext(ctx, query, args...)
+	}
+
+	prepared, err := s.R.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+
+	s.stmtMu.Lock()
+	if s.closed {
+		s.stmtMu.Unlock()
+		_ = prepared.Close()
+		return s.R.QueryContext(ctx, query, args...)
+	}
+	if existing := s.readStmts[query]; existing != nil {
+		s.stmtMu.Unlock()
+		_ = prepared.Close()
+		return existing.QueryContext(ctx, args...)
+	}
+	if len(s.readStmts) >= maxReadStmtCache {
+		s.stmtMu.Unlock()
+		_ = prepared.Close()
+		return s.R.QueryContext(ctx, query, args...)
+	}
+	if s.readStmts == nil {
+		s.readStmts = make(map[string]*sql.Stmt, 32)
+	}
+	s.readStmts[query] = prepared
+	s.stmtMu.Unlock()
+	return prepared.QueryContext(ctx, args...)
 }
 
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
@@ -98,9 +154,22 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-// Close closes both pools.
+// Close closes cached prepared statements and both pools.
 func (s *Store) Close() error {
-	return errors.Join(s.R.Close(), s.W.Close())
+	s.stmtMu.Lock()
+	s.closed = true
+	stmts := s.readStmts
+	s.readStmts = nil
+	s.stmtMu.Unlock()
+
+	errs := make([]error, 0, len(stmts)+2)
+	for _, st := range stmts {
+		if st != nil {
+			errs = append(errs, st.Close())
+		}
+	}
+	errs = append(errs, s.R.Close(), s.W.Close())
+	return errors.Join(errs...)
 }
 
 // Tx runs fn in one write transaction, committing when fn returns nil.
