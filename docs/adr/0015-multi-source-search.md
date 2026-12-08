@@ -1,6 +1,11 @@
-# 多源搜索与外部源入库协议（方案 B）
+# 多源搜索与外部源入库协议（方案 A+ 数据面解耦）
 
-支持用户手动添加多个兼容 BookRoom API 的外部搜索源（他人 BookRoom、免登录公开库或第三方聚合搜索端），在客户端并发搜索、详情页换源，并通过主 BookRoom 服务端流式代拉入库或自动降级中转。
+Status: implemented
+Check: `go test ./internal/proxy/... ./internal/httpapi/...` (`POST /api/v1/books/import`, `POST /api/search-source/proxy`, `GET /api/v1/search-sources/recommendations`, `POST /api/v1/search-sources/{sourceId}/token`)
+
+> **架构收敛说明（方案 A+，`ARCH-013/014`）**：最初的“方案 B”已演进定型为**方案 A+（数据面严格解耦 + 控制面推荐挂载）**，详见 [ADR 0020](0020-ecosystem-sdk-contract-and-modular-channels.md)。`BookRoom`（SRV）只负责本地馆藏、同步、刮削与安全透传代理/代拉入库，**绝不在服务端聚合或混排外部搜索源结果**；所有多源并发搜索与跨源排序均在客户端及独立外部搜索端（`bookroom-search` 或社区 `bookroom-sdk/provider` 服务）完成。同时主库可通过 `/api/v1/search-sources/recommendations` 与 `/{sourceId}/token` 下发推荐外部搜索源并代签专用搜索凭证。
+
+支持用户手动添加或由主库推荐挂载多个兼容 BookRoom API 的外部搜索源（他人 BookRoom、免登录公开库或第三方聚合搜索端），在客户端并发搜索、详情页换源，并通过主 BookRoom 服务端流式代拉入库或自动降级中转。
 
 ## 决策
 

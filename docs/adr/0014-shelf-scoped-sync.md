@@ -1,5 +1,8 @@
 # 大书库与小书单：按需物化 Readest 书记录
 
+Status: implemented
+Check: `go test ./internal/library/... ./internal/readest/...` (`EnsureUserBook`, `00004_shelf_scoped_books.sql`, `auth.New` decoupled from `library`)
+
 > 演进说明：[ADR 0018](0018-multi-format-works.md) 引入多格式作品层后，入库与设书单延续按需单代表物化，并通过 `user_work_states` 与 `SyncWorkStateTx` 在同一作品的多个已物化格式行之间同步书单和阅读状态。
 
 取代 ADR 0013 的全量投影。共享书库（`library_books`）可以放几万到几十万本书；若把整座书库全部投影进每个用户的 `books` 表，客户端首次登录就会拉取全量书记录和封面、改写几十 MB 的 `library.json`，在移动端与墨水屏上直接卡死。

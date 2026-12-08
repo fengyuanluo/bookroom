@@ -40,7 +40,8 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `PUBLIC_URL` | 空 | 外部访问地址，用于签名下载链接和 OPDS 绝对链接；为空时取请求的 Host（仅当配置 `TRUSTED_PROXIES` 且来源 IP 命中时采信 `X-Forwarded-Proto/Host`） |
 | `TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `127.0.0.1,10.0.0.0/8`）；未配置时不采信 `X-Forwarded-Proto/Host` |
 | `WEB_DIR` | 空 | BookRoom Reader（Readest 分叉）Web 静态导出目录（`pnpm build-web` 产出的 `out/`）；设置后在 `/` 提供，无扩展名的未知路径回退到 `index.html`，带扩展名的缺失文件返回 404。所有文件带 `Cross-Origin-Opener-Policy: same-origin` 与 `Cross-Origin-Embedder-Policy: require-corp`（书内与书库搜索依赖 SharedArrayBuffer），反向代理不能去掉这两个头 |
-| `JWT_SECRET` | 自动生成 | ≥32 字符；为空时生成并保存到 `DATA_DIR/jwt.key`。更换会让所有访问令牌和签名链接失效 |
+| `JWT_SECRET` | 自动生成 | ≥32 字符；为空时生成并保存到 `DATA_DIR/jwt.key`。更换会让所有访问令牌失效 |
+| `STORAGE_SECRET` | 自动生成 | ≥32 字符，必须与 `JWT_SECRET` 不同；为空时生成并保存到 `DATA_DIR/storage.key`，专门签发 `/api/storage` 下载/上传能力令牌 |
 | `ACCESS_TTL` | `1h` | 访问令牌有效期 |
 | `REFRESH_TTL` | `720h` | 刷新令牌有效期 |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | 空 | 首次启动时的管理员 |
@@ -48,9 +49,14 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `MAX_UPLOAD_BYTES` | `2147483648` | 单个上传上限 |
 | `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 | `LOG_FORMAT` | `text` | `text` 或 `json` |
-| `PROXY_ALLOW_PRIVATE` | `false` | 允许代理访问私网地址（局域网里的 Komga、Calibre 等）；回环地址始终禁止 |
-| `PROXY_TRUSTED_HOSTS` | 空 | 逗号分隔的主机名，代理访问它们时不做 SSRF 检查 |
+| `PROXY_ALLOW_PRIVATE` | `false` | 仅允许代理访问 RFC 1918 / ULA 私网地址（局域网里的 Komga、Calibre 等）；回环、链路本地与 CGNAT（`100.64.0.0/10`）始终禁止 |
+| `PROXY_ALLOW_INTERNAL_NAMES` | `false` | 允许代理解析单标签主机名或 `.local`/`.lan`/`.internal` 等内网后缀（`localhost` 仍始终禁止） |
+| `PROXY_TRUSTED_HOSTS` | 空 | 逗号分隔的 `host` 或 `host:port`（启动校验禁止回环、链路本地、CGNAT、私网 IP 及 `localhost`；未写端口时默认仅放行 `80`/`443`），代理访问命中项时跳过私网与端口限制，但仍阻止回环/链路本地 |
 | `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
+| `DELEGATED_SEARCH_SECRET` | 空 | ≥16 字符，必须与 `JWT_SECRET` 和 `STORAGE_SECRET` 不同；用于为推荐外部搜索源（如 `bookroom-search`）签发专用 HS256 搜索 JWT（`iss="bookroom"`, `aud="bookroom-search"`, `scope="search"`） |
+| `DELEGATED_SEARCH_TTL` | `15m` | 代签搜索 JWT 有效期 |
+| `PAIR_SEARCH_URL` | 空 | 方案 A+ 一键推荐挂载的配对外部搜索服务 URL（如 `https://bs.example.com`）；配合 `PAIR_SEARCH_ID`（默认 `bookroom-search`）、`PAIR_SEARCH_NAME`（默认 `BookRoom Search`）、`PAIR_SEARCH_AUTH_MODE`（`public`/`token`/`account`/`delegated`）、`PAIR_SEARCH_ENABLED_BY_DEFAULT`（默认 `true`）使用 |
+| `RECOMMENDED_SEARCH_SOURCES` | 空 | JSON 数组形式的自定义推荐外部搜索源列表，会与 `PAIR_SEARCH_*` 合并由 `GET /api/v1/search-sources/recommendations` 下发 |
 | `SCRAPE_AUTO` | `true` | 入库后自动补缺元数据 |
 | `SCRAPE_INTERVAL` | `2s` | 两个刮削任务之间的间隔 |
 

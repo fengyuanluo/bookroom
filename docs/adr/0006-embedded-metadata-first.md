@@ -1,5 +1,8 @@
 # 元数据以内嵌为准，刮削只异步补缺
 
+Status: implemented
+Check: `go test ./internal/scrape/...` (`applyFill` non-empty / `locked_fields` guard, `workType` isolation)
+
 入库时读取文件自带的元数据（EPUB 的 OPF、PDF 的 Info、CBZ 的 ComicInfo；TXT 只能从文件名取书名和作者），这就是这本书的元数据记录。缺失的字段交给后台一个限速 goroutine 按元数据源链去补，以下情况才自动套用：
 
 - 出版书：ISBN 精确匹配。

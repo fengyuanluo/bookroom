@@ -1,5 +1,8 @@
 # 0019. 模块化 28 源元数据刮削架构、安全配置分离与 Agent 诊断探针
 
+Status: implemented
+Check: `go test ./internal/scrape/...` (`internal/scrape/providers/*`, `internal/scrape/all`, `00008_provider_configs.sql`)
+
 此前 `internal/scrape` 将 Google Books、Open Library、Hardcover、豆瓣与小说汇硬编码在单包文件里，增删源需同时修改 `config.Config`、`cmd/bookroom/main.go` 与集中测试，且无法在运行时开关、重排优先级或独立探活。为在保留原有 `Provider` 契约的前提下扩展至 28 个元数据源并支持运行时治理与 Agent 诊断，将刮削子系统重构为自注册独立子包插件架构。
 
 ## 决策

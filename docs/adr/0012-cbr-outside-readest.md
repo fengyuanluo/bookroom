@@ -1,5 +1,8 @@
 # CBR 书只进书库，不进 Readest 书库
 
+Status: implemented
+Check: `go test ./internal/library/... ./internal/httpapi/... -run CBR` (`ReadestCanOpen`, pure-CBR `PUT /state` -> `409`)
+
 Readest 的格式表（`libs/document.ts` 的 `EXTS`）没有 CBR，foliate-js 也读不了 RAR。所以 CBR 书只出现在原生 API 和 OPDS 里，不投影进任何用户的 Readest 书记录；没有书记录就没有书单和阅读状态，`PUT /api/v1/books/{hash}/state` 对 CBR 返回 409，上传时附带的书单被忽略。KOReader 等 OPDS 阅读器照常从目录下载 CBR。
 
 ## 考虑过的方案

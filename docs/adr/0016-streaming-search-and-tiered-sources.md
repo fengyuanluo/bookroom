@@ -1,6 +1,9 @@
 # 0016. 流式多源搜索、分层候选与安全导入加固
 
-在 ADR 0015 多源搜索与代拉入库的基础上，针对外部聚合搜索源（如按需封装章节或带账户配额的多源服务）补充流式搜索透传、分层候选扩展字段以及主服务端导入路径的可靠性与隔离保证。
+Status: implemented
+Check: `go test ./internal/proxy/... ./internal/httpapi/...` (`Proxy.SearchSource` stream passthrough, `ImportBook` singleflight + `BOOKROOM_IMPORT_HEADER_TIMEOUT`)
+
+在 ADR 0015（方案 A+）的多源搜索与代拉入库基础上，针对外部聚合搜索源（如 `bookroom-search` 等独立搜索端）补充流式搜索**代理零缓冲透传**、分层候选扩展字段以及主服务端导入路径的可靠性与隔离保证。按方案 A+ 边界，BookRoom 主库仅在 `POST /api/search-source/proxy` 中透传外部 NDJSON 流，自身绝不在服务端执行多源聚合搜索。
 
 ## 决策
 
