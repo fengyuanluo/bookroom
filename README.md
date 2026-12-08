@@ -55,6 +55,7 @@ KOReader：在 BookRoom 里 `POST /api/v1/devices` 生成设备密钥，KOSync �
 | [docs/search-protocol.md](docs/search-protocol.md) | 外部搜索源接入、流式搜索、代拉入库与 Explore 协议说明 |
 | [docs/operations.md](docs/operations.md) | 部署、全部配置项、28 个元数据源参数与环境变量表、备份、反向代理 |
 | [docs/development.md](docs/development.md) | 代码生成流程、加端点 / 加迁移 / 新增元数据源子包、测试与基准 |
+| [docs/agent-skills.md](docs/agent-skills.md) | BookRoom 生态 4 仓 12 个 Agent Skills 目录（使用端与开发端）与各 CLI 安装接入 |
 | [docs/adr/](docs/adr/) | 架构决策记录（为什么这样设计） |
 | [GLOSSARY.md](GLOSSARY.md) | 领域术语 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本演进记录 |
