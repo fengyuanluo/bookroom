@@ -48,25 +48,18 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_CROSSREF_ENABLED", descriptor.DefaultEnabled)
-		contact := rc.Setting("contact", "BOOKROOM_CROSSREF_CONTACT", "")
-		p := New(enabled, contact)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(
+			rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled),
+			rc.Setting("contact", "BOOKROOM_CROSSREF_CONTACT", ""),
+		), nil
 	})
 }
 
 // Provider queries api.crossref.org.
 type Provider struct {
-	On   bool
-	Base string
-	c    *scrape.HTTPClient
+	scrape.BaseProvider
+	c *scrape.HTTPClient
 }
 
 // New constructs a Crossref provider.
@@ -75,24 +68,9 @@ func New(enabled bool, contact string) *Provider {
 	if contact = strings.TrimSpace(contact); contact != "" {
 		ua = fmt.Sprintf("BookRoom/1.0 (mailto:%s)", contact)
 	}
-	return &Provider{
-		On:   enabled,
-		Base: defaultBase,
-		c:    scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, ua),
-	}
-}
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_CROSSREF_ENABLED"
-	}
-	return true, ""
+	p := &Provider{}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, defaultBase, ua)
+	return p
 }
 
 type crDateParts struct {

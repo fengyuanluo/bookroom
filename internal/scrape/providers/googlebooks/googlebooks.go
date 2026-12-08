@@ -53,43 +53,24 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		key := rc.GetEnv("BOOKROOM_GOOGLE_BOOKS_KEY")
-		p := New(key)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(rc.GetEnv("BOOKROOM_GOOGLE_BOOKS_KEY")), nil
 	})
 }
 
 // Provider queries the Google Books API. A key is mandatory: the keyless daily quota is 0.
 type Provider struct {
-	Key  string
-	Base string
-	c    *scrape.HTTPClient
+	scrape.BaseProvider
+	Key string
+	c   *scrape.HTTPClient
 }
 
 // New constructs a Google Books provider with the given API key.
 func New(key string) *Provider {
-	return &Provider{
-		Key:  key,
-		Base: defaultBase,
-		c:    scrape.NewHTTPClient("googlebooks", 1, "", key),
-	}
+	p := &Provider{Key: key}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, true, defaultBase, "", key)
+	return p
 }
-
-func (g *Provider) ID() string                    { return descriptor.ID }
-func (g *Provider) Name() string                  { return descriptor.Name }
-func (g *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (g *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (g *Provider) ResetPause()                   { g.c.ResetPause() }
-
-// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
-func (g *Provider) SetHTTPClient(hc *http.Client) { g.c.SetHTTPClient(hc) }
 
 func (g *Provider) Enabled() (bool, string) {
 	if g.Key == "" {

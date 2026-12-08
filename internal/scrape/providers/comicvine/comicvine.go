@@ -55,41 +55,25 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		key := rc.GetEnv("BOOKROOM_COMICVINE_KEY")
-		p := New(key)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(rc.GetEnv("BOOKROOM_COMICVINE_KEY")), nil
 	})
 }
 
 // Provider queries the Comic Vine API using a user-supplied API key.
 type Provider struct {
-	Key  string
-	Base string
-	c    *scrape.HTTPClient
+	scrape.BaseProvider
+	Key string
+	c   *scrape.HTTPClient
 }
 
 // New constructs a Comic Vine provider with the given API key.
 func New(key string) *Provider {
 	key = strings.TrimSpace(key)
-	return &Provider{
-		Key:  key,
-		Base: defaultBase,
-		c:    scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, defaultUserAgent, key),
-	}
+	p := &Provider{Key: key}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, true, defaultBase, defaultUserAgent, key)
+	return p
 }
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
 
 func (p *Provider) Enabled() (bool, string) {
 	if p.Key == "" {

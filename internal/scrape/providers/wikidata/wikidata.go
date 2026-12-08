@@ -40,48 +40,24 @@ var descriptor = scrape.Descriptor{
 	},
 }
 
-func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_WIKIDATA_ENABLED", descriptor.DefaultEnabled)
-		p := New(enabled)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Endpoint = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
-	})
-}
+func init() { scrape.RegisterSimple(descriptor, New) }
 
 // Provider queries the Wikidata Action API.
 type Provider struct {
-	On       bool
+	scrape.BaseProvider
 	Endpoint string
 	c        *scrape.HTTPClient
 }
 
 // New constructs a Wikidata provider.
 func New(enabled bool) *Provider {
-	return &Provider{
-		On:       enabled,
-		Endpoint: defaultEndpoint,
-		c:        scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, defaultUserAgent),
-	}
+	p := &Provider{Endpoint: defaultEndpoint}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, "", defaultUserAgent)
+	return p
 }
 
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_WIKIDATA_ENABLED"
-	}
-	return true, ""
-}
+// SetBaseURL overrides the Action API endpoint URL from runtime configuration.
+func (p *Provider) SetBaseURL(u string) { p.Endpoint = u }
 
 type wbSearchResult struct {
 	Search []struct {

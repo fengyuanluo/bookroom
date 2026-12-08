@@ -58,21 +58,14 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		tok := rc.GetEnv("BOOKROOM_HARDCOVER_TOKEN")
-		p := New(tok)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Endpoint = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(rc.GetEnv("BOOKROOM_HARDCOVER_TOKEN")), nil
 	})
 }
 
 // Provider queries the Hardcover GraphQL API with a personal access token.
 type Provider struct {
+	scrape.BaseProvider
 	Token    string
 	Endpoint string
 	c        *scrape.HTTPClient
@@ -81,18 +74,13 @@ type Provider struct {
 // New constructs a Hardcover provider with the given personal access token.
 func New(token string) *Provider {
 	token = strings.TrimSpace(token)
-	return &Provider{
-		Token:    token,
-		Endpoint: defaultEndpoint,
-		c:        scrape.NewHTTPClient(descriptor.ID, 1, "", token),
-	}
+	p := &Provider{Token: token, Endpoint: defaultEndpoint}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, true, "", "", token)
+	return p
 }
 
-func (h *Provider) ID() string                    { return descriptor.ID }
-func (h *Provider) Name() string                  { return descriptor.Name }
-func (h *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (h *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (h *Provider) ResetPause()                   { h.c.ResetPause() }
+// SetBaseURL overrides the GraphQL endpoint URL from runtime configuration.
+func (h *Provider) SetBaseURL(u string) { h.Endpoint = u }
 
 func (h *Provider) Enabled() (bool, string) {
 	if h.Token == "" {
@@ -102,24 +90,18 @@ func (h *Provider) Enabled() (bool, string) {
 }
 
 func (h *Provider) query(ctx context.Context, q string, vars map[string]any, out any) error {
-	body, _ := json.Marshal(map[string]any{"query": q, "variables": vars})
-	req, err := http.NewRequest(http.MethodPost, h.Endpoint, bytes.NewReader(body))
-	if err != nil {
-		return scrape.RedactError(err, h.Token)
-	}
 	auth := h.Token
 	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		auth = "Bearer " + auth
 	}
-	req.Header.Set("Authorization", auth)
-	req.Header.Set("Content-Type", "application/json")
+	hdr := http.Header{"Authorization": {auth}}
 	var res struct {
 		Data   json.RawMessage `json:"data"`
 		Errors []struct {
 			Message string `json:"message"`
 		} `json:"errors"`
 	}
-	if err := h.c.DecodeJSON(ctx, req, &res); err != nil {
+	if err := h.c.PostJSON(ctx, h.Endpoint, hdr, map[string]any{"query": q, "variables": vars}, &res); err != nil {
 		var abe *scrape.AntiBotError
 		if errors.As(err, &abe) && abe.StatusCode == http.StatusForbidden {
 			lower := strings.ToLower(abe.Reason)

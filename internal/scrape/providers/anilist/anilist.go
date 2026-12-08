@@ -39,48 +39,24 @@ var descriptor = scrape.Descriptor{
 	},
 }
 
-func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_ANILIST_ENABLED", descriptor.DefaultEnabled)
-		p := New(enabled)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Endpoint = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
-	})
-}
+func init() { scrape.RegisterSimple(descriptor, New) }
 
 // Provider queries the AniList GraphQL API.
 type Provider struct {
-	On       bool
+	scrape.BaseProvider
 	Endpoint string
 	c        *scrape.HTTPClient
 }
 
 // New constructs an AniList provider.
 func New(enabled bool) *Provider {
-	return &Provider{
-		On:       enabled,
-		Endpoint: defaultEndpoint,
-		c:        scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, ""),
-	}
+	p := &Provider{Endpoint: defaultEndpoint}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, "", "")
+	return p
 }
 
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_ANILIST_ENABLED"
-	}
-	return true, ""
-}
+// SetBaseURL overrides the GraphQL endpoint URL from runtime configuration.
+func (p *Provider) SetBaseURL(u string) { p.Endpoint = u }
 
 const searchQuery = `query ($q: String) {
   Page(perPage: 10) {

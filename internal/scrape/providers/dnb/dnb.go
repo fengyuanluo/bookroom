@@ -49,49 +49,20 @@ var descriptor = scrape.Descriptor{
 	},
 }
 
-func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_DNB_ENABLED", descriptor.DefaultEnabled)
-		p := New(enabled)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
-	})
-}
+func init() { scrape.RegisterSimple(descriptor, New) }
 
 // Provider queries services.dnb.de SRU MARC21-XML.
 type Provider struct {
-	On        bool
-	Base      string
+	scrape.BaseProvider
 	CoverBase string
 	c         *scrape.HTTPClient
 }
 
 // New constructs a DNB provider.
 func New(enabled bool) *Provider {
-	return &Provider{
-		On:        enabled,
-		Base:      defaultBase,
-		CoverBase: defaultCoverBase,
-		c:         scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, ""),
-	}
-}
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_DNB_ENABLED"
-	}
-	return true, ""
+	p := &Provider{CoverBase: defaultCoverBase}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, defaultBase, "")
+	return p
 }
 
 type sruResponse struct {

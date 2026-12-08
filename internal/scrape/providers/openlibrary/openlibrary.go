@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -58,56 +57,33 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_OPENLIBRARY_ENABLED", descriptor.DefaultEnabled)
-		contact := rc.Setting("contact", "BOOKROOM_OPENLIBRARY_CONTACT", "")
-		p := New(enabled, contact)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(
+			rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled),
+			rc.Setting("contact", "BOOKROOM_OPENLIBRARY_CONTACT", ""),
+		), nil
 	})
 }
 
 // Provider queries openlibrary.org (1 req/s, 3 req/s with a contact address in the User-Agent).
 type Provider struct {
-	On     bool
-	Base   string
+	scrape.BaseProvider
 	Covers string
 	c      *scrape.HTTPClient
 }
 
 // New constructs an Open Library provider.
 func New(enabled bool, contact string) *Provider {
-	ua, perSecond := "", 1.0
+	ua := ""
 	if contact != "" {
-		ua, perSecond = "BookRoom ("+contact+")", 3
+		ua = "BookRoom (" + contact + ")"
 	}
-	return &Provider{
-		On:     enabled,
-		Base:   defaultBase,
-		Covers: defaultCovers,
-		c:      scrape.NewHTTPClient(descriptor.ID, perSecond, ua),
+	p := &Provider{Covers: defaultCovers}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, defaultBase, ua)
+	if contact != "" {
+		p.c.SetRateLimit(3)
 	}
-}
-
-func (o *Provider) ID() string                    { return descriptor.ID }
-func (o *Provider) Name() string                  { return descriptor.Name }
-func (o *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (o *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (o *Provider) ResetPause()                   { o.c.ResetPause() }
-
-// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
-func (o *Provider) SetHTTPClient(hc *http.Client) { o.c.SetHTTPClient(hc) }
-
-func (o *Provider) Enabled() (bool, string) {
-	if !o.On {
-		return false, "disabled by BOOKROOM_OPENLIBRARY_ENABLED"
-	}
-	return true, ""
+	return p
 }
 
 func coverByID(coversBase string, id int) string {

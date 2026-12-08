@@ -49,51 +49,24 @@ var descriptor = scrape.Descriptor{
 	},
 }
 
-func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_LUBIMYCZYTAC_ENABLED", descriptor.DefaultEnabled)
-		p := New(enabled)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
-	})
-}
+func init() { scrape.RegisterSimple(descriptor, New) }
 
 // Provider scrapes lubimyczytac.pl.
 type Provider struct {
-	On   bool
-	Base string
-	c    *scrape.HTTPClient
+	scrape.BaseProvider
+	c *scrape.HTTPClient
 }
 
 // New constructs a Lubimyczytac provider.
 func New(enabled bool) *Provider {
-	return &Provider{
-		On:   enabled,
-		Base: defaultBase,
-		c: scrape.NewHTTPClient(
-			descriptor.ID,
-			descriptor.DefaultRateLimit,
-			"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
-		),
-	}
-}
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "scraping; enable with BOOKROOM_LUBIMYCZYTAC_ENABLED at your own risk"
-	}
-	return true, ""
+	p := &Provider{}
+	p.BaseProvider, p.c = scrape.NewBase(
+		descriptor,
+		enabled,
+		defaultBase,
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+	)
+	return p
 }
 
 func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candidate, error) {

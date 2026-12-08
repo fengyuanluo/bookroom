@@ -59,28 +59,18 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_BANGUMI_ENABLED", descriptor.DefaultEnabled)
-		base := defaultBase
-		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_BANGUMI_URL")); v != "" {
-			base = v
-		}
-		if rc.BaseURL != "" {
-			base = rc.BaseURL
-		}
-		token := rc.GetEnv("BOOKROOM_BANGUMI_TOKEN")
-		p := New(enabled, base, token)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(
+			rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled),
+			rc.ResolveBase("BOOKROOM_BANGUMI_URL", defaultBase),
+			rc.GetEnv("BOOKROOM_BANGUMI_TOKEN"),
+		), nil
 	})
 }
 
 // Provider queries the Bangumi v0 REST API.
 type Provider struct {
-	On    bool
-	Base  string
+	scrape.BaseProvider
 	Token string
 	c     *scrape.HTTPClient
 }
@@ -91,26 +81,9 @@ func New(enabled bool, base, token string) *Provider {
 		base = defaultBase
 	}
 	token = strings.TrimSpace(token)
-	c := scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, userAgent, token)
-	return &Provider{
-		On:    enabled,
-		Base:  strings.TrimRight(base, "/"),
-		Token: token,
-		c:     c,
-	}
-}
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_BANGUMI_ENABLED"
-	}
-	return true, ""
+	p := &Provider{Token: token}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, base, userAgent, token)
+	return p
 }
 
 func (p *Provider) headers() http.Header {

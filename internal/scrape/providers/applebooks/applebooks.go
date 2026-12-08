@@ -50,8 +50,7 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_APPLEBOOKS_ENABLED", descriptor.DefaultEnabled)
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
 		country := strings.ToLower(strings.TrimSpace(rc.Setting("country", "BOOKROOM_APPLEBOOKS_COUNTRY", "us")))
 		if country == "" {
 			country = "us"
@@ -59,21 +58,13 @@ func init() {
 		if !scrape.ValidCountryCode(country) {
 			return nil, fmt.Errorf("applebooks: invalid country code %q", country)
 		}
-		p := New(enabled, country)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+		return New(rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled), country), nil
 	})
 }
 
 // Provider queries the Apple Books / iTunes Search API.
 type Provider struct {
-	On      bool
-	Base    string
+	scrape.BaseProvider
 	Country string
 	c       *scrape.HTTPClient
 }
@@ -84,25 +75,9 @@ func New(enabled bool, country string) *Provider {
 	if !scrape.ValidCountryCode(country) {
 		country = "us"
 	}
-	return &Provider{
-		On:      enabled,
-		Base:    defaultBase,
-		Country: country,
-		c:       scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, ""),
-	}
-}
-
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_APPLEBOOKS_ENABLED"
-	}
-	return true, ""
+	p := &Provider{Country: country}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, defaultBase, "")
+	return p
 }
 
 type itunesItem struct {

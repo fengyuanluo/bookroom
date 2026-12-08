@@ -50,8 +50,7 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_WIKISOURCE_ENABLED", descriptor.DefaultEnabled)
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
 		lang := strings.ToLower(strings.TrimSpace(rc.Setting("language", "BOOKROOM_WIKISOURCE_LANGUAGE", "zh")))
 		if lang == "" {
 			lang = "zh"
@@ -59,20 +58,13 @@ func init() {
 		if !scrape.ValidWikiLanguage(lang) {
 			return nil, fmt.Errorf("wikisource: invalid language %q", lang)
 		}
-		p := New(enabled, lang)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Endpoint = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
+		return New(rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled), lang), nil
 	})
 }
 
 // Provider queries a Wikisource MediaWiki API endpoint.
 type Provider struct {
-	On       bool
+	scrape.BaseProvider
 	Language string
 	Endpoint string
 	c        *scrape.HTTPClient
@@ -84,26 +76,16 @@ func New(enabled bool, language string) *Provider {
 	if !scrape.ValidWikiLanguage(lang) {
 		lang = "zh"
 	}
-	return &Provider{
-		On:       enabled,
+	p := &Provider{
 		Language: lang,
 		Endpoint: fmt.Sprintf("https://%s.wikisource.org/w/api.php", lang),
-		c:        scrape.NewHTTPClient(descriptor.ID, descriptor.DefaultRateLimit, defaultUserAgent),
 	}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, "", defaultUserAgent)
+	return p
 }
 
-func (p *Provider) ID() string                    { return descriptor.ID }
-func (p *Provider) Name() string                  { return descriptor.Name }
-func (p *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (p *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (p *Provider) ResetPause()                   { p.c.ResetPause() }
-
-func (p *Provider) Enabled() (bool, string) {
-	if !p.On {
-		return false, "disabled by BOOKROOM_WIKISOURCE_ENABLED"
-	}
-	return true, ""
-}
+// SetBaseURL overrides the MediaWiki API endpoint URL from runtime configuration.
+func (p *Provider) SetBaseURL(u string) { p.Endpoint = u }
 
 type wsSearchResp struct {
 	Query struct {

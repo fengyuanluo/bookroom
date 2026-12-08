@@ -52,53 +52,27 @@ var descriptor = scrape.Descriptor{
 	},
 }
 
-func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_DOUBAN_ENABLED", descriptor.DefaultEnabled)
-		p := New(enabled)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		if rc.BaseURL != "" {
-			p.Base = strings.TrimRight(rc.BaseURL, "/")
-		}
-		return p, nil
-	})
-}
+func init() { scrape.RegisterSimple(descriptor, New) }
 
 // Provider scrapes book.douban.com. It has no API anymore and its terms forbid scraping, so it is off unless
 // the operator enables it (docs/adr/0006-embedded-metadata-first.md).
 type Provider struct {
-	On         bool
-	Base       string
+	scrape.BaseProvider
 	MobileBase string
 	c          *scrape.HTTPClient
 }
 
 // New constructs a Douban provider.
 func New(enabled bool) *Provider {
-	return &Provider{
-		On:   enabled,
-		Base: defaultBase,
-		c: scrape.NewHTTPClient(
-			descriptor.ID,
-			1.0/3,
-			"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
-		),
-	}
-}
-
-func (d *Provider) ID() string                    { return descriptor.ID }
-func (d *Provider) Name() string                  { return descriptor.Name }
-func (d *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (d *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (d *Provider) ResetPause()                   { d.c.ResetPause() }
-
-func (d *Provider) Enabled() (bool, string) {
-	if !d.On {
-		return false, "scraping; enable with BOOKROOM_DOUBAN_ENABLED at your own risk"
-	}
-	return true, ""
+	p := &Provider{}
+	p.BaseProvider, p.c = scrape.NewBase(
+		descriptor,
+		enabled,
+		defaultBase,
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+	)
+	p.c.SetRateLimit(1.0 / 3)
+	return p
 }
 
 // CoverHeaders adds the required Referer header only for whitelisted Douban CDN hosts.

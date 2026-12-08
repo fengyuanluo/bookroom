@@ -68,30 +68,20 @@ var descriptor = scrape.Descriptor{
 }
 
 func init() {
-	scrape.Register(descriptor, func(rc scrape.RuntimeConfig) (scrape.Provider, error) {
-		enabled := rc.ResolveEnabled("BOOKROOM_XIAOSHUOHUB_ENABLED", descriptor.DefaultEnabled)
-		base := defaultBase
-		if v := strings.TrimSpace(rc.GetEnv("BOOKROOM_XIAOSHUOHUB_URL")); v != "" {
-			base = v
-		}
-		if rc.BaseURL != "" {
-			base = rc.BaseURL
-		}
-		key := rc.GetEnv("BOOKROOM_XIAOSHUOHUB_APP_KEY")
-		secret := rc.GetEnv("BOOKROOM_XIAOSHUOHUB_APP_SECRET")
-		p := New(enabled, base, key, secret)
-		if rc.RateLimit > 0 {
-			p.c.SetRateLimit(rc.RateLimit)
-		}
-		return p, nil
+	scrape.RegisterConfigured(descriptor, func(rc scrape.RuntimeConfig) (*Provider, error) {
+		return New(
+			rc.ResolveEnabled(scrape.EnabledEnvVar(descriptor.ID), descriptor.DefaultEnabled),
+			rc.ResolveBase("BOOKROOM_XIAOSHUOHUB_URL", defaultBase),
+			rc.GetEnv("BOOKROOM_XIAOSHUOHUB_APP_KEY"),
+			rc.GetEnv("BOOKROOM_XIAOSHUOHUB_APP_SECRET"),
+		), nil
 	})
 }
 
 // Provider queries the xiaoshuohub developer API (web novels only: no ISBN). Without app credentials it
 // runs anonymously (200 calls/day per IP); with them 1000 calls per rolling 24 h.
 type Provider struct {
-	On     bool
-	Base   string
+	scrape.BaseProvider
 	Key    string
 	Secret string
 	c      *scrape.HTTPClient
@@ -103,35 +93,21 @@ type Provider struct {
 
 // New constructs a xiaoshuohub provider.
 func New(enabled bool, base, key, secret string) *Provider {
-	c := scrape.NewHTTPClient(descriptor.ID, 2, "", key, secret)
-	c.SetQuotaFunc(func(r *http.Response) time.Time {
+	p := &Provider{Key: key, Secret: secret}
+	p.BaseProvider, p.c = scrape.NewBase(descriptor, enabled, base, "", key, secret)
+	p.c.SetQuotaFunc(func(r *http.Response) time.Time {
 		if rem, err := strconv.Atoi(r.Header.Get("Ratelimit-Remaining")); err == nil && rem < xshLowWater {
 			// The window rolls over 24 h; an hour later enough calls have aged out to continue slowly.
 			return time.Now().Add(time.Hour)
 		}
 		return time.Time{}
 	})
-	return &Provider{
-		On:     enabled,
-		Base:   strings.TrimRight(base, "/"),
-		Key:    key,
-		Secret: secret,
-		c:      c,
-	}
+	return p
 }
 
-func (x *Provider) ID() string                    { return descriptor.ID }
-func (x *Provider) Name() string                  { return descriptor.Name }
-func (x *Provider) WorkType() model.WorkType      { return descriptor.WorkType }
-func (x *Provider) Descriptor() scrape.Descriptor { return descriptor }
-func (x *Provider) ResetPause()                   { x.c.ResetPause() }
-
-// SetHTTPClient overrides the underlying HTTP client (intended for httptest tests).
-func (x *Provider) SetHTTPClient(hc *http.Client) { x.c.SetHTTPClient(hc) }
-
 func (x *Provider) Enabled() (bool, string) {
-	if !x.On {
-		return false, "disabled by BOOKROOM_XIAOSHUOHUB_ENABLED"
+	if ok, reason := x.BaseProvider.Enabled(); !ok {
+		return ok, reason
 	}
 	if x.Base == "" {
 		return false, "set BOOKROOM_XIAOSHUOHUB_URL"
