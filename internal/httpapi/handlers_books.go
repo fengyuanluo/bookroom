@@ -833,12 +833,29 @@ func (s *Server) DownloadBook(ctx context.Context, r api.DownloadBookRequestObje
 	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable"}, nil
 }
 
-func (s *Server) GetBookCover(ctx context.Context, r api.GetBookCoverRequestObject) (api.GetBookCoverResponseObject, error) {
-	f, etag, err := s.Lib.CoverFile(rc(ctx), r.Hash)
-	if err != nil {
-		return nil, err
+func coverCacheControl(v *string, coverHash string) string {
+	if v != nil && *v != "" && coverHash != "" && *v == coverHash {
+		return "public, max-age=31536000, immutable"
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: etag, cache: "private, max-age=86400"}, nil
+	return "public, max-age=300"
+}
+
+func (s *Server) coverResponse(ctx context.Context, hash string, v *string, w *int) (fileResponse, error) {
+	cov, err := s.Lib.CoverRepresentation(rc(ctx), hash, w)
+	if err != nil {
+		return fileResponse{}, err
+	}
+	return fileResponse{
+		req:   ginCtx(ctx).Request,
+		file:  cov.File,
+		data:  cov.Data,
+		etag:  cov.ETag,
+		cache: coverCacheControl(v, cov.CoverHash),
+	}, nil
+}
+
+func (s *Server) GetBookCover(ctx context.Context, r api.GetBookCoverRequestObject) (api.GetBookCoverResponseObject, error) {
+	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 
 // optionalNullable decodes a json.RawMessage member: absent → (nil, false); null → (nil, true).

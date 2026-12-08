@@ -141,11 +141,7 @@ func (s *Server) OpdsDownload(ctx context.Context, r api.OpdsDownloadRequestObje
 }
 
 func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (api.OpdsCoverResponseObject, error) {
-	f, etag, err := s.Lib.CoverFile(rc(ctx), r.Hash)
-	if err != nil {
-		return nil, err
-	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: etag, cache: "private, max-age=86400"}, nil
+	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 
 // ── proxies ──

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"mime"
@@ -24,23 +25,30 @@ func (r rawJSONResponse) VisitGetOpenAPIResponse(w http.ResponseWriter) error {
 	return err
 }
 
-// fileResponse serves a file with Range, conditional requests and HEAD via http.ServeContent. It satisfies
-// every generated response interface that returns file bytes.
+// fileResponse serves a file (or pre-rendered bytes) with Range, conditional requests and HEAD via
+// http.ServeContent. It satisfies every generated response interface that returns file bytes.
 type fileResponse struct {
 	req        *http.Request
 	file       library.File
+	data       []byte
 	etag       string
 	attachment bool
 	cache      string
 }
 
 func (f fileResponse) write(w http.ResponseWriter) error {
-	fh, err := os.Open(f.file.Path)
-	if err != nil {
-		http.Error(w, "file not found", http.StatusNotFound)
-		return nil
+	var rs io.ReadSeeker
+	if f.data != nil {
+		rs = bytes.NewReader(f.data)
+	} else {
+		fh, err := os.Open(f.file.Path)
+		if err != nil {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return nil
+		}
+		defer fh.Close()
+		rs = fh
 	}
-	defer fh.Close()
 	h := w.Header()
 	h.Set("Content-Type", f.file.MIME)
 	if f.etag != "" {
@@ -52,7 +60,7 @@ func (f fileResponse) write(w http.ResponseWriter) error {
 	if f.attachment {
 		h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.file.Name}))
 	}
-	http.ServeContent(w, f.req, f.file.Name, f.file.Modified, fh)
+	http.ServeContent(w, f.req, f.file.Name, f.file.Modified, rs)
 	return nil
 }
 

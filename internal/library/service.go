@@ -38,6 +38,7 @@ type Service struct {
 	autoScrape bool
 
 	scorer *relevance.Scorer
+	thumbs thumbCache
 	locks  [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
@@ -941,24 +942,11 @@ func coverMIME(coverFile string) string {
 
 // CoverFile returns the stored cover of the work owning hash.
 func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, error) {
-	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
-	if store.IsNotFound(err) {
-		return File{}, "", apperr.NotFound("no such book")
-	}
+	res, err := s.CoverRepresentation(ctx, hash, nil)
 	if err != nil {
 		return File{}, "", err
 	}
-	w := row.Work
-	if w.CoverFile == "" {
-		return File{}, "", apperr.NotFound("book has no cover")
-	}
-	ext := strings.TrimPrefix(filepath.Ext(w.CoverFile), ".")
-	return File{
-		Path:     s.workCoverPath(w.CoverFile),
-		Name:     "cover." + ext,
-		MIME:     coverMIME(w.CoverFile),
-		Modified: time.UnixMilli(w.UpdatedAt),
-	}, w.CoverHash, nil
+	return res.File, res.CoverHash, nil
 }
 
 // CoverMIMEs resolves cover image MIME types for a batch of book hashes (used by OPDS feeds).

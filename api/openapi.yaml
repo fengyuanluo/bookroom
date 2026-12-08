@@ -570,15 +570,28 @@ paths:
       tags: [books]
       operationId: getBookCover
       summary: The cover image
+      description: |
+        Serves the cover image of the work owning `{hash}`. Passing `v` matching the stored `coverHash` marks
+        the response `immutable`; passing `w` generates a safe bucketed thumbnail (`160`, `320`, or `640` px wide,
+        never upscaled) and falls back to the stored original if `w` is omitted or the format cannot be re-encoded.
+      parameters:
+        - $ref: '#/components/parameters/CoverVersion'
+        - $ref: '#/components/parameters/CoverWidth'
       responses:
         '200':
-          description: Image bytes (JPEG, PNG, GIF or WebP as stored).
+          description: Image bytes (original cover or resized JPEG/PNG thumbnail).
           content:
             image/*:
               schema: {type: string, format: binary}
         '304': {description: Not modified.}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '422':
+          description: Cover image exceeds thumbnail dimension/pixel safety limits (`/problems/image-too-large`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
     put:
       tags: [books]
       operationId: putBookCover
@@ -1805,6 +1818,9 @@ paths:
       tags: [opds]
       operationId: opdsCover
       summary: Image and thumbnail link target
+      parameters:
+        - $ref: '#/components/parameters/CoverVersion'
+        - $ref: '#/components/parameters/CoverWidth'
       security:
         - basicAuth: []
       responses:
@@ -1814,8 +1830,10 @@ paths:
             image/*:
               schema: {type: string, format: binary}
         '304': {description: Not modified.}
+        '400': {description: Invalid cover parameters.}
         '401': {$ref: '#/components/responses/OpdsUnauthorized'}
         '404': {description: No cover.}
+        '422': {description: Cover image exceeds thumbnail dimension/pixel safety limits.}
 
   # ───────────────────────── proxies ─────────────────────────
   /api/opds/proxy:
@@ -2121,6 +2139,16 @@ components:
       name: page
       in: query
       schema: {type: integer, minimum: 1, maximum: 1000000, default: 1}
+    CoverVersion:
+      name: v
+      in: query
+      description: Optional cover content hash cache-buster; when it matches the stored `coverHash`, `Cache-Control` becomes `immutable`.
+      schema: {type: string, maxLength: 64}
+    CoverWidth:
+      name: w
+      in: query
+      description: Optional requested thumbnail width in pixels (`1..2048`; bucketed to `160`, `320`, or `640` without upscaling).
+      schema: {type: integer, minimum: 1, maximum: 2048}
     ProxyUrl:
       name: url
       in: query
