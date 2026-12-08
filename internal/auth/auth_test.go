@@ -30,10 +30,10 @@ func TestDeviceTouchThrottlingAndClose(t *testing.T) {
 	d, key, err := svc.CreateDevice(ctx, u.ID, "Kobo")
 	require.NoError(t, err)
 
-	// Device key has exact format xxxx-xxxx-xxxx-xxxx from keyAlphabet.
-	assert.Len(t, key, 19)
+	// Device key has exact format xxxx-xxxx-xxxx-xxxx-xxxx-xxxx-xxxx from keyAlphabet (~138.7 bits >= 128 bits).
+	assert.Len(t, key, 34)
 	for i, ch := range key {
-		if i == 4 || i == 9 || i == 14 {
+		if i == 4 || i == 9 || i == 14 || i == 19 || i == 24 || i == 29 {
 			assert.Equal(t, '-', ch)
 		} else {
 			assert.True(t, strings.ContainsRune(keyAlphabet, ch), "unexpected char %q", ch)
@@ -74,4 +74,60 @@ func TestCreateUserPropagatesDBErrorInsteadOfIgnoring(t *testing.T) {
 	_, err = svc.CreateUser(ctx, "bob", "password123", "bob@example.com", false)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "taken")
+}
+
+func TestAccessRevocationTokenVersionAndBasicUsernameCheck(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "revocation.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	svc := New(st, strings.Repeat("k", 40), time.Hour, time.Hour, nil)
+	defer svc.Close()
+
+	alice, err := svc.CreateUser(ctx, "alice", "password123", "alice@example.com", false)
+	require.NoError(t, err)
+	bob, err := svc.CreateUser(ctx, "bob", "password123", "bob@example.com", false)
+	require.NoError(t, err)
+
+	// Session 1 and Session 2 for alice.
+	t1, err := svc.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+	t2, err := svc.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+
+	_, err = svc.VerifyAccess(ctx, t1.Access)
+	require.NoError(t, err)
+	_, err = svc.VerifyAccess(ctx, t2.Access)
+	require.NoError(t, err)
+
+	// Single Logout revokes t1.Access immediately via JTI while t2.Access remains valid.
+	require.NoError(t, svc.Logout(ctx, t1.Refresh))
+	_, err = svc.VerifyAccess(ctx, t1.Access)
+	require.Error(t, err)
+	_, err = svc.VerifyAccess(ctx, t2.Access)
+	require.NoError(t, err)
+
+	// RevokeAll bumps token_version, revoking t2.Access immediately.
+	require.NoError(t, svc.RevokeAll(ctx, alice.ID))
+	_, err = svc.VerifyAccess(ctx, t2.Access)
+	require.Error(t, err)
+
+	// New login gets incremented token_version and works; SetPassword revokes it.
+	t3, err := svc.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+	_, err = svc.VerifyAccess(ctx, t3.Access)
+	require.NoError(t, err)
+	require.NoError(t, svc.SetPassword(ctx, alice.ID, "newpass456"))
+	_, err = svc.VerifyAccess(ctx, t3.Access)
+	require.Error(t, err)
+
+	// Basic device-key auth requires matching device owner username.
+	_, bobKey, err := svc.CreateDevice(ctx, bob.ID, "Kobo")
+	require.NoError(t, err)
+	_, err = svc.Basic(ctx, "alice", bobKey)
+	require.Error(t, err, "device key must not authenticate a different username")
+	gotBob, err := svc.Basic(ctx, "bob", bobKey)
+	require.NoError(t, err)
+	assert.Equal(t, bob.ID, gotBob.ID)
 }

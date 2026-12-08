@@ -3,6 +3,8 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	"strings"
+	"time"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -33,7 +35,33 @@ func (s *Server) GetOpenAPI(context.Context, api.GetOpenAPIRequestObject) (api.G
 	return rawJSONResponse(s.openapiJSON), nil
 }
 
+func (s *Server) checkLoginRateLimit(ctx context.Context, login string) error {
+	ip := "unknown"
+	if c := ginCtx(ctx); c != nil {
+		ip = c.ClientIP()
+	}
+	acct := strings.ToLower(strings.TrimSpace(login))
+	if retryAfter, ok := s.authLimiter.allowTwo("login:ip:"+ip, 10, 2*time.Second, "login:acct:"+acct, 6, 5*time.Second); !ok {
+		return rateLimitedError(retryAfter)
+	}
+	return nil
+}
+
+func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) error {
+	ip := "unknown"
+	if c := ginCtx(ctx); c != nil {
+		ip = c.ClientIP()
+	}
+	if retryAfter, ok := s.authLimiter.allowTwo("refresh:ip:"+ip, 15, 2*time.Second, "refresh:tok:"+shortHashKey(refresh), 6, 5*time.Second); !ok {
+		return rateLimitedError(retryAfter)
+	}
+	return nil
+}
+
 func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.LoginResponseObject, error) {
+	if err := s.checkLoginRateLimit(ctx, r.Body.Username); err != nil {
+		return nil, err
+	}
 	t, err := s.Auth.Login(rc(ctx), r.Body.Username, r.Body.Password)
 	if err != nil {
 		return nil, err
@@ -42,6 +70,9 @@ func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.Login
 }
 
 func (s *Server) RefreshToken(ctx context.Context, r api.RefreshTokenRequestObject) (api.RefreshTokenResponseObject, error) {
+	if err := s.checkRefreshRateLimit(ctx, r.Body.RefreshToken); err != nil {
+		return nil, err
+	}
 	t, err := s.Auth.Refresh(rc(ctx), r.Body.RefreshToken)
 	if err != nil {
 		return nil, err
@@ -50,7 +81,15 @@ func (s *Server) RefreshToken(ctx context.Context, r api.RefreshTokenRequestObje
 }
 
 func (s *Server) Logout(ctx context.Context, r api.LogoutRequestObject) (api.LogoutResponseObject, error) {
-	if err := s.Auth.Logout(rc(ctx), r.Body.RefreshToken); err != nil {
+	var accessToken string
+	if c := ginCtx(ctx); c != nil {
+		if tok, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+			accessToken = strings.TrimSpace(tok)
+		} else if tok, ok := strings.CutPrefix(c.GetHeader("Authorization"), "bearer "); ok {
+			accessToken = strings.TrimSpace(tok)
+		}
+	}
+	if err := s.Auth.LogoutSession(rc(ctx), r.Body.RefreshToken, accessToken); err != nil {
 		return nil, err
 	}
 	return api.Logout204Response{}, nil
@@ -159,6 +198,9 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 		if r.Body.Email == nil || r.Body.Password == nil {
 			return nil, apperr.BadRequest("email and password are required")
 		}
+		if err := s.checkLoginRateLimit(ctx, *r.Body.Email); err != nil {
+			return nil, err
+		}
 		t, err = s.Auth.Login(rc(ctx), *r.Body.Email, *r.Body.Password)
 		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusUnauthorized {
 			err = apperr.BadRequest("Invalid login credentials")
@@ -166,6 +208,9 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 	case api.RefreshToken:
 		if r.Body.RefreshToken == nil {
 			return nil, apperr.BadRequest("refresh_token is required")
+		}
+		if err := s.checkRefreshRateLimit(ctx, *r.Body.RefreshToken); err != nil {
+			return nil, err
 		}
 		t, err = s.Auth.Refresh(rc(ctx), *r.Body.RefreshToken)
 	default:
@@ -179,15 +224,31 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 }
 
 func (s *Server) GotrueLogout(ctx context.Context, r api.GotrueLogoutRequestObject) (api.GotrueLogoutResponseObject, error) {
-	// Access tokens are stateless JWTs not bound to individual refresh tokens, so GoTrue's scope
-	// parameter (global/local/others) is accepted for wire compatibility and always revokes every
-	// refresh token of the user; single-session revocation uses POST /api/v1/auth/logout.
+	scope := api.Global
 	if r.Params.Scope != nil {
 		switch *r.Params.Scope {
 		case api.Global, api.Local, api.Others:
+			scope = *r.Params.Scope
 		default:
 			return nil, apperr.BadRequest("unsupported logout scope")
 		}
+	}
+	var accessToken string
+	if c := ginCtx(ctx); c != nil {
+		if tok, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
+			accessToken = strings.TrimSpace(tok)
+		} else if tok, ok := strings.CutPrefix(c.GetHeader("Authorization"), "bearer "); ok {
+			accessToken = strings.TrimSpace(tok)
+		}
+	}
+	if scope == api.Local {
+		if accessToken != "" {
+			s.Auth.RevokeAccessToken(accessToken)
+		}
+		if err := s.Store.WQ.DeleteUserRefreshTokens(rc(ctx), currentUser(ctx).ID); err != nil {
+			return nil, err
+		}
+		return api.GotrueLogout204Response{}, nil
 	}
 	if err := s.Auth.RevokeAll(rc(ctx), currentUser(ctx).ID); err != nil {
 		return nil, err

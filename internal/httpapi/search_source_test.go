@@ -48,7 +48,7 @@ func TestImportBookTXTMetaCoverAndDeduplication(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// 1. Import TXT with full external metadata & coverUrl (filename must NOT overwrite external metadata).
 	var imported api.Book
@@ -161,7 +161,7 @@ func TestImportBookTXTMetaCoverAndDeduplication(t *testing.T) {
 }
 
 func TestImportBookTombstoneRevivalEmptyShelfAndCBR(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	_, alice := e.user("alice")
 
 	epub1 := testutil.WriteEPUB(t, t.TempDir(), "empty_shelf.epub", testutil.EPUB{Title: "Empty Shelf Book", Author: "Author"})
@@ -330,7 +330,7 @@ func TestImportBookValidationSSRFRedirectsAndSingleflight(t *testing.T) {
 	assert.Equal(t, "/problems/ssrf-blocked", prob.Type)
 
 	// 2. Trusted proxy tests format validation, 502, 504, 413, 302 auth stripping, and singleflight.
-	px := proxy.New(false, []string{"127.0.0.1"})
+	px := proxy.NewForTest(false, []string{"127.0.0.1"})
 	px.IdleTimeout = 60 * time.Millisecond
 	e := newEnv(t, envOptions{proxy: px})
 
@@ -488,7 +488,7 @@ func TestProxySearchSourceAndSearchSourceReplica(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// 1. Login via search-source proxy.
 	var loginRes map[string]any
@@ -633,7 +633,7 @@ func TestStreamingNDJSONFlushCBZMIMEAndTruncationAbort(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	px := proxy.New(false, []string{"127.0.0.1"})
+	px := proxy.NewForTest(false, []string{"127.0.0.1"})
 	px.IdleTimeout = 60 * time.Millisecond
 	e := newEnv(t, envOptions{proxy: px})
 
@@ -713,7 +713,7 @@ func TestImportBookErrorPropagationTXTValidationAndAuthScopedSingleflight(t *tes
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// 1. Non-fallback 409 & 429 propagation (with Retry-After).
 	var prob struct {

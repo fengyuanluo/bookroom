@@ -155,7 +155,7 @@ func TestImportBookAuthScopeCoverRaceAndRefresh409(t *testing.T) {
 
 	e := newEnv(t, envOptions{
 		providers: []scrape.Provider{prov},
-		proxy:     proxy.New(false, []string{"127.0.0.1"}),
+		proxy:     proxy.NewForTest(false, []string{"127.0.0.1"}),
 	})
 	e.scrape.SetCoverHTTPClient(srv.Client())
 
@@ -332,7 +332,7 @@ func TestOPDSComplianceBR16BR17AndBR24(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 
 	// Seed a shelf hierarchy Cat -> Cat/Sub with 0 direct books in Cat and 1 in Cat/Sub, plus a tag "Sci Fi".
 	ep := testutil.WriteEPUB(t, t.TempDir(), "sub.epub", testutil.EPUB{Title: "CatBook", Author: "A", Subjects: []string{"Sci Fi"}})

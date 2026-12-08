@@ -4,8 +4,11 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,10 +20,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
+	"github.com/getkin/kin-openapi/routers"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/requestid"
 	"github.com/gin-gonic/gin"
@@ -69,6 +75,7 @@ type Server struct {
 	trustedProxies []netip.Prefix
 	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
 	importGroup    singleflight.Group
+	authLimiter    *authRateLimiter
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)
@@ -95,7 +102,7 @@ func New(d Deps) (*Server, error) {
 	}
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
-		security: map[string]openapi3.SecurityRequirements{},
+		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
 	}
 	for path, item := range spec.Paths.Map() {
 		ginPath := toGinPath(path)
@@ -158,23 +165,44 @@ func toGinPath(p string) string {
 func (s *Server) Handler() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
+	if s.Cfg != nil && len(s.Cfg.TrustedProxies) > 0 {
+		_ = r.SetTrustedProxies(s.Cfg.TrustedProxies)
+	} else {
+		_ = r.SetTrustedProxies(nil)
+	}
 	// readest.koplugin joins "<supabase_url>/auth/v1/" with "/token", producing "//token".
 	r.RemoveExtraSlash = true
-	r.Use(s.recovery, requestid.New(), sloggin.NewWithConfig(s.Log, sloggin.Config{
+	r.HandleMethodNotAllowed = true
+	r.NoMethod(func(c *gin.Context) {
+		s.renderError(c, apperr.New(http.StatusMethodNotAllowed, "method-not-allowed", "method not allowed"))
+	})
+	reqLogger := slog.New(redactQueryHandler{next: s.Log.Handler()})
+	r.Use(s.recovery, requestid.New(), sloggin.NewWithConfig(reqLogger, sloggin.Config{
 		WithRequestID: true, DefaultLevel: slog.LevelInfo, ClientErrorLevel: slog.LevelWarn, ServerErrorLevel: slog.LevelError,
 		Filters: []sloggin.Filter{sloggin.IgnorePath("/healthz")},
 	}))
-	r.Use(cors.New(s.corsConfig()), s.limitBody, s.validator())
+	r.Use(cors.New(s.corsConfig()), s.authenticate, s.limitBody, s.validator())
 	strict := api.NewStrictHandlerWithOptions(s, nil, api.StrictGinServerOptions{
-		RequestErrorHandlerFunc: func(c *gin.Context, err error) { s.renderError(c, apperr.BadRequest(err.Error())) },
-		HandlerErrorFunc:        s.renderError,
+		RequestErrorHandlerFunc: func(c *gin.Context, err error) {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				s.renderError(c, apperr.TooLarge("request body too large"))
+				return
+			}
+			s.renderError(c, apperr.BadRequest(err.Error()))
+		},
+		HandlerErrorFunc: s.renderError,
 		ResponseErrorHandlerFunc: func(c *gin.Context, err error) {
 			s.Log.Warn("response write failed", "path", c.Request.URL.Path, "err", err)
 		},
 	})
 	api.RegisterHandlersWithOptions(r, strict, api.GinServerOptions{
-		Middlewares: []api.MiddlewareFunc{s.authenticate},
 		ErrorHandler: func(c *gin.Context, err error, status int) {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				s.renderError(c, apperr.TooLarge("request body too large"))
+				return
+			}
 			s.renderError(c, apperr.New(status, "bad-request", err.Error()))
 		},
 	})
@@ -217,16 +245,50 @@ func cleanRequestPath(p string) string {
 	return cleaned
 }
 
+const maxBytesCtxKey = "bookroom.maxBytesTooLarge"
+
+type trackedMaxBytesReader struct {
+	rc       io.ReadCloser
+	tooLarge *atomic.Bool
+}
+
+func (r *trackedMaxBytesReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			r.tooLarge.Store(true)
+		}
+	}
+	return n, err
+}
+
+func (r *trackedMaxBytesReader) Close() error {
+	return r.rc.Close()
+}
+
 // limitBody bounds request bodies: uploads up to the configured maximum, everything else to 32 MiB
 // (Readest pushes up to ~8 MB of books in one sync).
 func (s *Server) limitBody(c *gin.Context) {
+	cp := canonicalPath(c)
+	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp)
+	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/opds/proxy" || cp == "/api/search-source/proxy"
+	if isLongOp {
+		rc := http.NewResponseController(c.Writer)
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
+		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+	}
 	if c.Request.Body != nil {
-		cp := canonicalPath(c)
 		limit := int64(32 << 20)
-		if strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp) {
+		if isUpload {
 			limit = s.Cfg.MaxUpload + 1<<20
 		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		flag := &atomic.Bool{}
+		c.Set(maxBytesCtxKey, flag)
+		c.Request.Body = &trackedMaxBytesReader{
+			rc:       http.MaxBytesReader(c.Writer, c.Request.Body, limit),
+			tooLarge: flag,
+		}
 	}
 	c.Next()
 }
@@ -258,12 +320,33 @@ func (s *Server) validator() gin.HandlerFunc {
 			MultiError:         false,
 		},
 		ErrorHandler: func(c *gin.Context, message string, status int) {
+			if flagVal, ok := c.Get(maxBytesCtxKey); ok {
+				if flag, ok := flagVal.(*atomic.Bool); ok && flag.Load() {
+					s.renderError(c, apperr.TooLarge("request body too large"))
+					c.Abort()
+					return
+				}
+			}
+			if strings.Contains(message, "http: request body too large") {
+				s.renderError(c, apperr.TooLarge("request body too large"))
+				c.Abort()
+				return
+			}
+			if message == routers.ErrMethodNotAllowed.Error() {
+				s.renderError(c, apperr.New(http.StatusMethodNotAllowed, "method-not-allowed", "method not allowed"))
+				c.Abort()
+				return
+			}
 			message = strings.TrimPrefix(message, "error in openapi3filter.RequestError: ")
 			s.renderError(c, apperr.New(status, "invalid-request", message))
 			c.Abort()
 		},
 	})
 	return func(c *gin.Context) {
+		if c.FullPath() == "" {
+			c.Next()
+			return
+		}
 		cp := canonicalPath(c)
 		if !strings.HasPrefix(cp, "/api/v1/") || isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
@@ -311,7 +394,11 @@ func (s *Server) recovery(c *gin.Context) {
 // authenticate enforces the operation's `security` from the spec: alternatives are OR-ed, schemes inside one
 // requirement AND-ed, and the bearerAuth scope "admin" requires an admin.
 func (s *Server) authenticate(c *gin.Context) {
-	reqs := s.security[c.Request.Method+" "+c.FullPath()]
+	fp := c.FullPath()
+	if fp == "" {
+		return
+	}
+	reqs := s.security[c.Request.Method+" "+fp]
 	if len(reqs) == 0 {
 		return
 	}
@@ -320,19 +407,26 @@ func (s *Server) authenticate(c *gin.Context) {
 		if len(req) == 0 {
 			return
 		}
-		u, err := s.satisfy(c, req)
+		u, callerTok, err := s.satisfy(c, req)
 		if err == nil {
 			c.Set(userKey, u)
+			if callerTok != "" {
+				c.Request = c.Request.WithContext(proxy.WithCallerToken(c.Request.Context(), callerTok))
+			}
 			return
 		}
 		lastErr = err
+	}
+	if c.Request.ContentLength != 0 {
+		c.Header("Connection", "close")
 	}
 	s.renderError(c, lastErr)
 	c.Abort()
 }
 
-func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth.User, error) {
+func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth.User, string, error) {
 	var user auth.User
+	var callerTok string
 	ctx := c.Request.Context()
 	for scheme, scopes := range req {
 		var u auth.User
@@ -343,49 +437,81 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 			if !ok {
 				token, ok = strings.CutPrefix(c.GetHeader("Authorization"), "bearer ")
 			}
+			token = strings.TrimSpace(token)
 			if !ok || token == "" {
-				return user, apperr.Unauthorized("Not authenticated")
+				return user, "", apperr.Unauthorized("Not authenticated")
 			}
-			u, err = s.Auth.VerifyAccess(ctx, strings.TrimSpace(token))
+			u, err = s.Auth.VerifyAccess(ctx, token)
+			if err == nil {
+				callerTok = token
+			}
 		case "accessTokenQuery":
-			if c.Query("access_token") == "" {
-				return user, apperr.Unauthorized("Not authenticated")
+			token := strings.TrimSpace(c.Query("access_token"))
+			if token == "" {
+				return user, "", apperr.Unauthorized("Not authenticated")
 			}
-			u, err = s.Auth.VerifyAccess(ctx, c.Query("access_token"))
+			u, err = s.Auth.VerifyAccess(ctx, token)
+			if err == nil {
+				callerTok = token
+			}
 		case "kosyncKey":
-			if c.GetHeader("x-auth-key") == "" {
-				return user, apperr.Unauthorized("Unauthorized")
+			rawKey := strings.TrimSpace(c.GetHeader("x-auth-key"))
+			if rawKey == "" {
+				return user, "", apperr.Unauthorized("Unauthorized")
 			}
-			u, err = s.Auth.UserByDeviceKeyMD5(ctx, c.GetHeader("x-auth-key"))
+			ipKey := "kosync:ip:" + c.ClientIP()
+			keyBucket := "kosync:key:" + shortHashKey(rawKey)
+			userHeader := strings.ToLower(strings.TrimSpace(c.GetHeader("x-auth-user")))
+			if c.FullPath() == "/kosync/users/auth" {
+				if retryAfter, ok := s.authLimiter.allowTwo(ipKey, 15, 2*time.Second, "kosync:user:"+userHeader, 10, 3*time.Second); !ok {
+					return user, "", rateLimitedError(retryAfter)
+				}
+			} else if retryAfter, ok := s.authLimiter.peekTwo(ipKey, 12, 5*time.Second, keyBucket, 8, 5*time.Second); !ok {
+				return user, "", rateLimitedError(retryAfter)
+			}
+			u, err = s.Auth.UserByDeviceKeyMD5(ctx, rawKey)
+			if err != nil {
+				s.authLimiter.penalize(ipKey, 12, 5*time.Second)
+				s.authLimiter.penalize(keyBucket, 8, 5*time.Second)
+			}
 		case "kosyncUser":
 			if name := c.GetHeader("x-auth-user"); name == "" || strings.Contains(name, ":") {
-				return user, apperr.Unauthorized("Unauthorized")
+				return user, "", apperr.Unauthorized("Unauthorized")
 			}
 			continue
 		case "basicAuth":
 			name, pass, ok := c.Request.BasicAuth()
 			if !ok {
-				return user, apperr.Unauthorized("credentials required")
+				return user, "", apperr.Unauthorized("credentials required")
+			}
+			ipKey := "basic:ip:" + c.ClientIP()
+			acctKey := "basic:acct:" + strings.ToLower(strings.TrimSpace(name))
+			if retryAfter, ok := s.authLimiter.peekTwo(ipKey, 12, 5*time.Second, acctKey, 8, 5*time.Second); !ok {
+				return user, "", rateLimitedError(retryAfter)
 			}
 			u, err = s.Auth.Basic(ctx, name, pass)
+			if err != nil {
+				s.authLimiter.penalize(ipKey, 12, 5*time.Second)
+				s.authLimiter.penalize(acctKey, 8, 5*time.Second)
+			}
 		default:
-			return user, apperr.Unauthorized("unsupported security scheme " + scheme)
+			return user, "", apperr.Unauthorized("unsupported security scheme " + scheme)
 		}
 		if err != nil {
-			return user, err
+			return user, "", err
 		}
 		if slices.Contains(scopes, "admin") && !u.IsAdmin {
-			return user, apperr.Forbidden("admin only")
+			return user, "", apperr.Forbidden("admin only")
 		}
 		if user.ID != "" && user.ID != u.ID {
-			return user, apperr.Unauthorized("credentials disagree")
+			return user, "", apperr.Unauthorized("credentials disagree")
 		}
 		user = u
 	}
 	if user.ID == "" {
-		return user, apperr.Unauthorized("Not authenticated")
+		return user, "", apperr.Unauthorized("Not authenticated")
 	}
-	return user, nil
+	return user, callerTok, nil
 }
 
 // currentUser is the authenticated user of a request (set by authenticate).
@@ -530,6 +656,10 @@ func validPort(p string) bool {
 // and its workers carry COOP same-origin and COEP require-corp. Without them search returns nothing.
 func (s *Server) serveWeb(r *gin.Engine) {
 	root := s.Cfg.WebDir
+	realRoot, rootErr := filepath.EvalSymlinks(root)
+	if rootErr != nil {
+		realRoot, _ = filepath.Abs(root)
+	}
 	r.NoRoute(func(c *gin.Context) {
 		p := canonicalPath(c)
 		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
@@ -541,12 +671,16 @@ func (s *Server) serveWeb(r *gin.Engine) {
 			s.renderError(c, apperr.NotFound("no such route"))
 			return
 		}
-		clean := filepath.Join(root, filepath.FromSlash(filepath.Clean("/"+p)))
+		if hasDotSegment(c.Request.URL.Path) || hasDotSegment(p) {
+			s.renderError(c, apperr.NotFound("no such file"))
+			return
+		}
+		clean := filepath.Join(realRoot, filepath.FromSlash(filepath.Clean("/"+p)))
 		c.Header("Cross-Origin-Opener-Policy", "same-origin")
 		c.Header("Cross-Origin-Embedder-Policy", "require-corp")
+		c.Header("X-Content-Type-Options", "nosniff")
 		for _, candidate := range []string{clean, clean + ".html", filepath.Join(clean, "index.html")} {
-			if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
-				c.File(candidate)
+			if serveSafeWebFile(c, realRoot, candidate) {
 				return
 			}
 		}
@@ -554,6 +688,236 @@ func (s *Server) serveWeb(r *gin.Engine) {
 			s.renderError(c, apperr.NotFound("no such file"))
 			return
 		}
-		c.File(filepath.Join(root, "index.html"))
+		if serveSafeWebFile(c, realRoot, filepath.Join(realRoot, "index.html")) {
+			return
+		}
+		s.renderError(c, apperr.NotFound("no such file"))
 	})
+}
+
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" {
+			continue
+		}
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+		if dec, err := url.PathUnescape(seg); err == nil && strings.HasPrefix(dec, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func serveSafeWebFile(c *gin.Context, realRoot, candidate string) bool {
+	if realRoot == "" {
+		return false
+	}
+	st, err := os.Stat(candidate)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realTarget)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+	c.File(realTarget)
+	return true
+}
+
+// ── Log query redaction (SEC-002) ──
+
+type redactQueryHandler struct {
+	next slog.Handler
+}
+
+func (h redactQueryHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h redactQueryHandler) Handle(ctx context.Context, r slog.Record) error {
+	clone := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key == "request" && a.Value.Kind() == slog.KindGroup {
+			attrs := a.Value.Group()
+			rewritten := make([]slog.Attr, len(attrs))
+			for i, sub := range attrs {
+				switch sub.Key {
+				case "query":
+					rewritten[i] = slog.String("query", redactRawQuery(sub.Value.String()))
+				case "referer":
+					rewritten[i] = slog.String("referer", redactURLQuery(sub.Value.String()))
+				default:
+					rewritten[i] = sub
+				}
+			}
+			clone.AddAttrs(slog.Attr{Key: "request", Value: slog.GroupValue(rewritten...)})
+			return true
+		}
+		clone.AddAttrs(a)
+		return true
+	})
+	return h.next.Handle(ctx, clone)
+}
+
+func (h redactQueryHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return redactQueryHandler{next: h.next.WithAttrs(attrs)}
+}
+
+func (h redactQueryHandler) WithGroup(name string) slog.Handler {
+	return redactQueryHandler{next: h.next.WithGroup(name)}
+}
+
+func redactURLQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	base, q, ok := strings.Cut(raw, "?")
+	if !ok {
+		return raw
+	}
+	return base + "?" + redactRawQuery(q)
+}
+
+func redactRawQuery(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "&")
+	for i, part := range parts {
+		k, _, hasEq := strings.Cut(part, "=")
+		decKey, err := url.QueryUnescape(k)
+		if err != nil {
+			decKey = k
+		}
+		switch strings.ToLower(strings.TrimSpace(decKey)) {
+		case "access_token", "refresh_token", "auth", "headers":
+			if hasEq {
+				parts[i] = k + "=[REDACTED]"
+			}
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+// ── Token-bucket auth rate limiter (SEC-004, SRV-HTTP-009, SRV-SYNC-009) ──
+
+type tokenBucket struct {
+	tokens   float64
+	lastFill time.Time
+	lastSeen time.Time
+}
+
+type authRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+}
+
+func newAuthRateLimiter() *authRateLimiter {
+	return &authRateLimiter{buckets: make(map[string]*tokenBucket)}
+}
+
+func (l *authRateLimiter) allowTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.maybeSweepLocked(now)
+	b1 := l.getLocked(k1, cap1, refill1, now)
+	b2 := l.getLocked(k2, cap2, refill2, now)
+	if b1.tokens < 1 || b2.tokens < 1 {
+		return max(retrySecondsFor(b1, refill1), retrySecondsFor(b2, refill2)), false
+	}
+	b1.tokens -= 1
+	b2.tokens -= 1
+	return 0, true
+}
+
+func (l *authRateLimiter) peekTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	b1 := l.getLocked(k1, cap1, refill1, now)
+	b2 := l.getLocked(k2, cap2, refill2, now)
+	if b1.tokens < 1 || b2.tokens < 1 {
+		return max(retrySecondsFor(b1, refill1), retrySecondsFor(b2, refill2)), false
+	}
+	return 0, true
+}
+
+func (l *authRateLimiter) penalize(k string, capacity float64, refill time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	l.maybeSweepLocked(now)
+	b := l.getLocked(k, capacity, refill, now)
+	if b.tokens >= 1 {
+		b.tokens -= 1
+	} else {
+		b.tokens = 0
+	}
+}
+
+func (l *authRateLimiter) getLocked(k string, capacity float64, refill time.Duration, now time.Time) *tokenBucket {
+	b, ok := l.buckets[k]
+	if !ok {
+		b = &tokenBucket{tokens: capacity, lastFill: now, lastSeen: now}
+		l.buckets[k] = b
+		return b
+	}
+	refillBucket(b, capacity, refill, now)
+	b.lastSeen = now
+	return b
+}
+
+func retrySecondsFor(b *tokenBucket, refill time.Duration) int {
+	if b.tokens >= 1 || refill <= 0 {
+		return 0
+	}
+	need := 1 - b.tokens
+	secs := int((need * refill.Seconds()) + 0.999)
+	return max(1, secs)
+}
+
+func refillBucket(b *tokenBucket, capacity float64, refill time.Duration, now time.Time) {
+	if refill <= 0 {
+		return
+	}
+	elapsed := now.Sub(b.lastFill)
+	if elapsed <= 0 {
+		return
+	}
+	b.tokens = min(capacity, b.tokens+elapsed.Seconds()/refill.Seconds())
+	b.lastFill = now
+}
+
+func (l *authRateLimiter) maybeSweepLocked(now time.Time) {
+	if len(l.buckets) < 4096 {
+		return
+	}
+	for k, b := range l.buckets {
+		if now.Sub(b.lastSeen) > 15*time.Minute {
+			delete(l.buckets, k)
+		}
+	}
+}
+
+func shortHashKey(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func rateLimitedError(retryAfterSecs int) *apperr.Error {
+	ae := apperr.New(http.StatusTooManyRequests, "rate-limited", "too many authentication attempts")
+	ae.Header = http.Header{"Retry-After": {strconv.Itoa(max(1, retryAfterSecs))}}
+	return ae
 }

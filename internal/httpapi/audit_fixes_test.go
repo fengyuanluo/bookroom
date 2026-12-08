@@ -337,7 +337,7 @@ func TestTrustedProxiesBaseURLAndMiscEndpoints(t *testing.T) {
 		_, _ = io.WriteString(w, `<feed><title>OK</title></feed>`)
 	}))
 	defer upstream.Close()
-	pxEnv := newEnv(t, envOptions{proxy: proxy.New(false, []string{"127.0.0.1"})})
+	pxEnv := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
 	body := pxEnv.expect(pxEnv.call("GET", "/api/opds/proxy?foo_url=http://ignored.invalid&url="+url.QueryEscape(upstream.URL+"/feed"), pxEnv.admin, nil), 200, nil)
 	assert.Equal(t, `<feed><title>OK</title></feed>`, string(body))
 
