@@ -67,8 +67,10 @@ type Service struct {
 	basicMu    sync.Mutex
 	basicCache map[[32]byte]basicEntry
 
-	revokedMu   sync.Mutex
-	revokedJTIs map[string]time.Time
+	revokedMu       sync.Mutex
+	revokedJTIs     map[string]time.Time
+	revokedOverflow bool
+	lastJTIPrune    time.Time
 
 	touchMu     sync.Mutex
 	lastTouched map[string]time.Time
@@ -84,14 +86,26 @@ type basicEntry struct {
 const (
 	basicCacheTTL       = 5 * time.Minute
 	deviceTouchInterval = time.Minute
+	maxInMemRevokedJTIs = 2048
+	jtiPruneInterval    = 10 * time.Minute
 )
 
-// New builds the service. onCreate may be nil.
+// New builds the service, loading persisted unexpired JTIs into memory. onCreate may be nil.
 func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, onCreate UserHook) *Service {
-	return &Service{
+	now := time.Now()
+	s := &Service{
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
-		basicCache: map[[32]byte]basicEntry{}, revokedJTIs: map[string]time.Time{}, lastTouched: map[string]time.Time{},
+		basicCache: map[[32]byte]basicEntry{}, revokedJTIs: map[string]time.Time{}, lastJTIPrune: now,
+		lastTouched: map[string]time.Time{},
 	}
+	if st != nil && st.Q != nil {
+		if rows, err := st.Q.ListActiveRevokedJTIs(context.Background(), now.UnixMilli()); err == nil {
+			for _, r := range rows {
+				s.cacheRevokedJTI(r.Jti, time.UnixMilli(r.ExpiresAt))
+			}
+		}
+	}
+	return s
 }
 
 // Close stops scheduling asynchronous device-touch writes and waits for any in-flight ones to finish.
@@ -300,72 +314,199 @@ func (s *Service) Logout(ctx context.Context, refresh string) error {
 
 // LogoutSession revokes one refresh token (and its paired access JTI) plus any caller-supplied access token.
 func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string) error {
-	if accessToken != "" {
-		s.RevokeAccessToken(accessToken)
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	type jtiExp struct {
+		jti string
+		exp time.Time
 	}
-	row, err := s.st.WQ.TakeRefreshTokenForLogout(ctx, hashToken(refresh))
-	if err != nil {
-		if store.IsNotFound(err) {
-			return nil
+	var toRevoke []jtiExp
+	if jti, exp, ok := s.parseAccessJTI(accessToken); ok && exp.After(now) {
+		toRevoke = append(toRevoke, jtiExp{jti: jti, exp: exp})
+	}
+	var pairedJTI string
+	var pairedExp time.Time
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		if refresh != "" {
+			row, err := q.TakeRefreshTokenForLogout(ctx, hashToken(refresh))
+			if err != nil && !store.IsNotFound(err) {
+				return err
+			}
+			if err == nil && row.AccessJti != "" && row.AccessExpiresAt > nowMs {
+				pairedJTI = row.AccessJti
+				pairedExp = time.UnixMilli(row.AccessExpiresAt)
+			}
 		}
+		for _, item := range toRevoke {
+			if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+				Jti: item.jti, ExpiresAt: item.exp.UnixMilli(),
+			}); err != nil {
+				return err
+			}
+		}
+		if pairedJTI != "" {
+			duplicate := false
+			for _, item := range toRevoke {
+				if item.jti == pairedJTI {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+					Jti: pairedJTI, ExpiresAt: pairedExp.UnixMilli(),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if row.AccessJti != "" && row.AccessExpiresAt > 0 {
-		s.revokeJTI(row.AccessJti, time.UnixMilli(row.AccessExpiresAt))
+	for _, item := range toRevoke {
+		s.cacheRevokedJTI(item.jti, item.exp)
 	}
+	if pairedJTI != "" {
+		s.cacheRevokedJTI(pairedJTI, pairedExp)
+	}
+	s.maybePruneExpiredJTIs(ctx)
 	return nil
 }
 
-// RevokeAccessToken adds an access token's JTI to the in-memory revocation deny-list until it expires.
+// RevokeAccessToken adds an access token's JTI to the persisted and in-memory revocation deny-list until it expires.
 func (s *Service) RevokeAccessToken(token string) {
+	jti, exp, ok := s.parseAccessJTI(token)
+	if !ok || !exp.After(time.Now()) {
+		return
+	}
+	s.revokeJTI(context.Background(), jti, exp)
+}
+
+// PruneExpiredJTIs removes expired entries from both the in-memory map and SQLite revoked_jtis table.
+func (s *Service) PruneExpiredJTIs(ctx context.Context) error {
+	now := time.Now()
+	s.revokedMu.Lock()
+	for k, v := range s.revokedJTIs {
+		if !v.After(now) {
+			delete(s.revokedJTIs, k)
+		}
+	}
+	s.lastJTIPrune = now
+	s.revokedMu.Unlock()
+	if s.st == nil || s.st.WQ == nil {
+		return nil
+	}
+	return s.st.WQ.DeleteExpiredRevokedJTIs(ctx, now.UnixMilli())
+}
+
+func (s *Service) parseAccessJTI(token string) (string, time.Time, bool) {
+	if token == "" {
+		return "", time.Time{}, false
+	}
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return s.secret, nil },
 		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("bookroom"), jwt.WithExpirationRequired())
 	if err != nil {
-		return
+		return "", time.Time{}, false
 	}
 	claims, ok := parsed.Claims.(jwt.MapClaims)
 	if !ok {
-		return
+		return "", time.Time{}, false
 	}
 	jti, _ := claims["jti"].(string)
 	exp, err := parsed.Claims.GetExpirationTime()
-	if err != nil || exp == nil {
-		return
+	if err != nil || exp == nil || jti == "" {
+		return "", time.Time{}, false
 	}
-	s.revokeJTI(jti, exp.Time)
+	return jti, exp.Time, true
 }
 
-func (s *Service) revokeJTI(jti string, exp time.Time) {
+func (s *Service) revokeJTI(ctx context.Context, jti string, exp time.Time) {
 	if jti == "" || !exp.After(time.Now()) {
+		return
+	}
+	if s.st != nil && s.st.WQ != nil {
+		_ = s.st.WQ.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+			Jti: jti, ExpiresAt: exp.UnixMilli(),
+		})
+	}
+	s.cacheRevokedJTI(jti, exp)
+	s.maybePruneExpiredJTIs(ctx)
+}
+
+func (s *Service) cacheRevokedJTI(jti string, exp time.Time) {
+	now := time.Now()
+	if jti == "" || !exp.After(now) {
 		return
 	}
 	s.revokedMu.Lock()
 	defer s.revokedMu.Unlock()
-	if len(s.revokedJTIs) >= 2048 {
-		now := time.Now()
+	if len(s.revokedJTIs) >= maxInMemRevokedJTIs {
 		for k, v := range s.revokedJTIs {
 			if !v.After(now) {
 				delete(s.revokedJTIs, k)
 			}
 		}
 	}
+	if _, exists := s.revokedJTIs[jti]; !exists && len(s.revokedJTIs) >= maxInMemRevokedJTIs {
+		// Evict one entry so memory stays bounded; mark overflow so misses consult SQLite.
+		for k := range s.revokedJTIs {
+			delete(s.revokedJTIs, k)
+			break
+		}
+		s.revokedOverflow = true
+	}
 	s.revokedJTIs[jti] = exp
 }
 
-func (s *Service) isJTIRevoked(jti string) bool {
+func (s *Service) maybePruneExpiredJTIs(ctx context.Context) {
+	now := time.Now()
+	s.revokedMu.Lock()
+	due := now.Sub(s.lastJTIPrune) >= jtiPruneInterval
+	if due {
+		for k, v := range s.revokedJTIs {
+			if !v.After(now) {
+				delete(s.revokedJTIs, k)
+			}
+		}
+		s.lastJTIPrune = now
+	}
+	s.revokedMu.Unlock()
+	if due && s.st != nil && s.st.WQ != nil {
+		_ = s.st.WQ.DeleteExpiredRevokedJTIs(ctx, now.UnixMilli())
+	}
+}
+
+func (s *Service) isJTIRevoked(ctx context.Context, jti string) bool {
 	if jti == "" {
 		return false
 	}
+	now := time.Now()
 	s.revokedMu.Lock()
-	defer s.revokedMu.Unlock()
 	exp, ok := s.revokedJTIs[jti]
-	if !ok {
+	if ok {
+		if !exp.After(now) {
+			delete(s.revokedJTIs, jti)
+			s.revokedMu.Unlock()
+			return false
+		}
+		s.revokedMu.Unlock()
+		return true
+	}
+	overflow := s.revokedOverflow
+	s.revokedMu.Unlock()
+	if !overflow || s.st == nil || s.st.Q == nil {
 		return false
 	}
-	if !exp.After(time.Now()) {
-		delete(s.revokedJTIs, jti)
+	expMs, err := s.st.Q.GetRevokedJTI(ctx, jti)
+	if err != nil {
 		return false
 	}
+	if expMs <= now.UnixMilli() {
+		return false
+	}
+	s.cacheRevokedJTI(jti, time.UnixMilli(expMs))
 	return true
 }
 
@@ -422,7 +563,7 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 		return User{}, apperr.Unauthorized("invalid access token claims")
 	}
 	jti, _ := claims["jti"].(string)
-	if jti == "" || s.isJTIRevoked(jti) {
+	if jti == "" || s.isJTIRevoked(ctx, jti) {
 		return User{}, apperr.Unauthorized("access token has been revoked")
 	}
 	tvFloat, ok := claims["tv"].(float64)

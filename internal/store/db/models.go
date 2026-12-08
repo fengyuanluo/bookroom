@@ -164,6 +164,11 @@ type ReplicaKey struct {
 	CreatedAt int64
 }
 
+type RevokedJti struct {
+	Jti       string
+	ExpiresAt int64
+}
+
 type ScrapeJob struct {
 	WorkID    string
 	Status    string

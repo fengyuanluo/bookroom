@@ -126,7 +126,7 @@ sequenceDiagram
 
 | 表 | 主键 | 说明 |
 |---|---|---|
-| `users` `refresh_tokens` `devices` | | 账号与凭据 |
+| `users` `refresh_tokens` `devices` `revoked_jtis` | | 账号、凭据与持久化 JTI 吊销表（迁移 `00011`） |
 | `works` | `id`（`wk_<32hex>`） | 共享作品元数据、独占封面、锁定字段、刮削来源、主版本与置顶哈希 |
 | `library_books` | `hash` | 共享书库物理文件表（关联 `work_id`） |
 | `user_work_states` | `(user_id, work_id)` | 保存作品级书单、阅读状态并缓存最新进度 |

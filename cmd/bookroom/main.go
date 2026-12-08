@@ -235,6 +235,7 @@ func (a *app) housekeeping(ctx context.Context) {
 	defer t.Stop()
 	for {
 		_ = a.store.WQ.DeleteExpiredRefreshTokens(ctx, time.Now().UnixMilli())
+		_ = a.auth.PruneExpiredJTIs(ctx)
 		if err := a.store.Optimize(ctx); err != nil && ctx.Err() == nil {
 			a.log.Warn("optimize database", "err", err)
 		}

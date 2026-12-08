@@ -26,6 +26,26 @@ func (q *Queries) BumpUserTokenVersion(ctx context.Context, arg BumpUserTokenVer
 	return result.RowsAffected()
 }
 
+const deleteExpiredRevokedJTIs = `-- name: DeleteExpiredRevokedJTIs :exec
+DELETE FROM revoked_jtis WHERE expires_at <= ?
+`
+
+func (q *Queries) DeleteExpiredRevokedJTIs(ctx context.Context, expiresAt int64) error {
+	_, err := q.db.ExecContext(ctx, deleteExpiredRevokedJTIs, expiresAt)
+	return err
+}
+
+const getRevokedJTI = `-- name: GetRevokedJTI :one
+SELECT expires_at FROM revoked_jtis WHERE jti = ?
+`
+
+func (q *Queries) GetRevokedJTI(ctx context.Context, jti string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, getRevokedJTI, jti)
+	var expires_at int64
+	err := row.Scan(&expires_at)
+	return expires_at, err
+}
+
 const insertRefreshTokenWithJTI = `-- name: InsertRefreshTokenWithJTI :exec
 INSERT INTO refresh_tokens (token_hash, user_id, expires_at, created_at, access_jti, access_expires_at)
 VALUES (?, ?, ?, ?, ?, ?)
@@ -50,6 +70,51 @@ func (q *Queries) InsertRefreshTokenWithJTI(ctx context.Context, arg InsertRefre
 		arg.AccessExpiresAt,
 	)
 	return err
+}
+
+const insertRevokedJTI = `-- name: InsertRevokedJTI :exec
+INSERT INTO revoked_jtis (jti, expires_at) VALUES (?, ?)
+ON CONFLICT(jti) DO UPDATE SET expires_at = CASE
+  WHEN excluded.expires_at > revoked_jtis.expires_at THEN excluded.expires_at
+  ELSE revoked_jtis.expires_at
+END
+`
+
+type InsertRevokedJTIParams struct {
+	Jti       string
+	ExpiresAt int64
+}
+
+func (q *Queries) InsertRevokedJTI(ctx context.Context, arg InsertRevokedJTIParams) error {
+	_, err := q.db.ExecContext(ctx, insertRevokedJTI, arg.Jti, arg.ExpiresAt)
+	return err
+}
+
+const listActiveRevokedJTIs = `-- name: ListActiveRevokedJTIs :many
+SELECT jti, expires_at FROM revoked_jtis WHERE expires_at > ?
+`
+
+func (q *Queries) ListActiveRevokedJTIs(ctx context.Context, expiresAt int64) ([]RevokedJti, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveRevokedJTIs, expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RevokedJti{}
+	for rows.Next() {
+		var i RevokedJti
+		if err := rows.Scan(&i.Jti, &i.ExpiresAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const setUserPasswordAndBumpTokenVersion = `-- name: SetUserPasswordAndBumpTokenVersion :execrows

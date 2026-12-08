@@ -123,3 +123,71 @@ func TestLoginAndRevokeAllConcurrentNoOrphanTokens(t *testing.T) {
 		require.NoError(t, svc.RevokeAll(ctx, alice.ID))
 	}
 }
+
+// regression: INV-3.2 — LogoutSession / RevokeAccessToken persist JTIs to revoked_jtis across restarts,
+// remain enforceable above maxInMemRevokedJTIs, and prune expired rows cleanly.
+func TestRevokedJTIsPersistAcrossRestartAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "jti-persist.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	secret := strings.Repeat("k", 40)
+	svc1 := New(st, secret, time.Hour, time.Hour, nil)
+	_, err = svc1.CreateUser(ctx, "alice", "password123", "", false)
+	require.NoError(t, err)
+
+	s1, err := svc1.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+	s2, err := svc1.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+	s3, err := svc1.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+
+	// Revoke s1 via LogoutSession (refresh+access) and s2 via RevokeAccessToken (Gotrue local scope path).
+	require.NoError(t, svc1.LogoutSession(ctx, s1.Refresh, s1.Access))
+	svc1.RevokeAccessToken(s2.Access)
+	svc1.Close()
+
+	// Insert one already-expired row directly into revoked_jtis to verify startup skips it and prune removes it.
+	past := time.Now().Add(-time.Minute).UnixMilli()
+	_, err = st.W.ExecContext(ctx, `INSERT INTO revoked_jtis (jti, expires_at) VALUES (?, ?)`, "expired-jti", past)
+	require.NoError(t, err)
+
+	// Simulate process restart with a fresh Service backed by the same SQLite store.
+	svc2 := New(st, secret, time.Hour, time.Hour, nil)
+	defer svc2.Close()
+
+	_, err = svc2.VerifyAccess(ctx, s1.Access)
+	require.Error(t, err, "LogoutSession JTI revocation must survive restart")
+	_, err = svc2.VerifyAccess(ctx, s2.Access)
+	require.Error(t, err, "RevokeAccessToken JTI revocation must survive restart")
+	_, err = svc2.VerifyAccess(ctx, s3.Access)
+	require.NoError(t, err, "unrevoked session s3 must stay valid after restart")
+
+	// Periodic pruning removes expired rows while retaining active revocations.
+	require.NoError(t, svc2.PruneExpiredJTIs(ctx))
+	var expiredCount, activeCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_jtis WHERE jti = 'expired-jti'`).Scan(&expiredCount))
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM revoked_jtis`).Scan(&activeCount))
+	assert.Zero(t, expiredCount)
+	assert.Equal(t, 2, activeCount)
+
+	// Force memory overflow eviction and confirm SQLite fallback still rejects s1.Access.
+	future := time.Now().Add(time.Hour)
+	for i := range maxInMemRevokedJTIs + 10 {
+		svc2.cacheRevokedJTI("pad-"+string(rune('a'+i%26))+"-"+time.Now().Format("150405")+strings.Repeat("x", 0)+func() string {
+			return strings.Repeat("0", 4) + string([]byte{byte('0' + (i/1000)%10), byte('0' + (i/100)%10), byte('0' + (i/10)%10), byte('0' + i%10)})
+		}(), future)
+	}
+	svc2.revokedMu.Lock()
+	delete(svc2.revokedJTIs, func() string {
+		jti, _, _ := svc2.parseAccessJTI(s1.Access)
+		return jti
+	}())
+	assert.True(t, svc2.revokedOverflow)
+	svc2.revokedMu.Unlock()
+
+	_, err = svc2.VerifyAccess(ctx, s1.Access)
+	require.Error(t, err, "SQLite fallback must catch evicted JTI when memory map overflows")
+}
