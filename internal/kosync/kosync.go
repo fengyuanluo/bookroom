@@ -146,7 +146,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 					readestMovedAhead := !hasPrev || newLink || !isSame ||
 						(rAt != nil && *rAt > prev.Timestamp) ||
 						(cfg.Xpointer == nil || *cfg.Xpointer != prev.Progress) ||
-						readestPct > prev.Percentage+0.01
+						rPair[0] > math.Max(1, math.Round(prev.Percentage*rPair[1]))
 					if readestMovedAhead {
 						return nil
 					}
