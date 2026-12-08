@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"maps"
 	"slices"
 	"time"
 
@@ -25,14 +26,27 @@ func mapPtrSlice[A, B any](in *[]A, fn func(A) B) *[]B {
 	if in == nil {
 		return nil
 	}
-	out := make([]B, len(*in))
-	for i, v := range *in {
-		out[i] = fn(v)
-	}
+	out := mapSlice(*in, fn)
 	return &out
 }
 
-func cloneStringSlicePtr(in *[]string) *[]string {
+func mapPtr[A, B any](in *A, fn func(A) B) *B {
+	if in == nil {
+		return nil
+	}
+	v := fn(*in)
+	return &v
+}
+
+func mapPtrEnum[A, B ~string](in *A) *B {
+	if in == nil {
+		return nil
+	}
+	v := B(*in)
+	return &v
+}
+
+func cloneSlicePtr[T any](in *[]T) *[]T {
 	if in == nil {
 		return nil
 	}
@@ -41,57 +55,36 @@ func cloneStringSlicePtr(in *[]string) *[]string {
 }
 
 func datePtrToTimePtr(d *openapi_types.Date) *time.Time {
-	if d == nil {
-		return nil
-	}
-	t := d.Time
-	return &t
+	return mapPtr(d, func(v openapi_types.Date) time.Time { return v.Time })
 }
 
 func modelWebnovelToAPI(w *model.WebnovelInfo) *api.WebnovelInfo {
-	if w == nil {
-		return nil
-	}
-	var st *api.WebnovelInfoStatus
-	if w.Status != nil {
-		v := api.WebnovelInfoStatus(*w.Status)
-		st = &v
-	}
-	return &api.WebnovelInfo{
-		ChapterCount:  w.ChapterCount,
-		LatestChapter: w.LatestChapter,
-		LatestUpdate:  w.LatestUpdate,
-		SourceUrl:     w.SourceUrl,
-		Status:        st,
-		WordCount:     w.WordCount,
-	}
+	return mapPtr(w, func(v model.WebnovelInfo) api.WebnovelInfo {
+		return api.WebnovelInfo{
+			ChapterCount:  v.ChapterCount,
+			LatestChapter: v.LatestChapter,
+			LatestUpdate:  v.LatestUpdate,
+			SourceUrl:     v.SourceUrl,
+			Status:        mapPtrEnum[model.WebnovelInfoStatus, api.WebnovelInfoStatus](v.Status),
+			WordCount:     v.WordCount,
+		}
+	})
 }
 
 func apiWebnovelToModel(w *api.WebnovelInfo) *model.WebnovelInfo {
-	if w == nil {
-		return nil
-	}
-	var st *model.WebnovelInfoStatus
-	if w.Status != nil {
-		v := model.WebnovelInfoStatus(*w.Status)
-		st = &v
-	}
-	return &model.WebnovelInfo{
-		ChapterCount:  w.ChapterCount,
-		LatestChapter: w.LatestChapter,
-		LatestUpdate:  w.LatestUpdate,
-		SourceUrl:     w.SourceUrl,
-		Status:        st,
-		WordCount:     w.WordCount,
-	}
+	return mapPtr(w, func(v api.WebnovelInfo) model.WebnovelInfo {
+		return model.WebnovelInfo{
+			ChapterCount:  v.ChapterCount,
+			LatestChapter: v.LatestChapter,
+			LatestUpdate:  v.LatestUpdate,
+			SourceUrl:     v.SourceUrl,
+			Status:        mapPtrEnum[api.WebnovelInfoStatus, model.WebnovelInfoStatus](v.Status),
+			WordCount:     v.WordCount,
+		}
+	})
 }
 
 func modelBookFileToAPI(f model.BookFile) api.BookFile {
-	var prog *[]float64
-	if f.Progress != nil {
-		cp := slices.Clone(*f.Progress)
-		prog = &cp
-	}
 	return api.BookFile{
 		AddedAt:          f.AddedAt,
 		Format:           api.BookFormat(f.Format),
@@ -101,65 +94,25 @@ func modelBookFileToAPI(f model.BookFile) api.BookFile {
 		LastReadAt:       f.LastReadAt,
 		OriginalFilename: f.OriginalFilename,
 		PageCount:        f.PageCount,
-		Progress:         prog,
+		Progress:         cloneSlicePtr(f.Progress),
 		Size:             f.Size,
 	}
 }
 
 func modelBookStateToAPI(s model.BookState) api.BookState {
-	var prog *[]float64
-	if s.Progress != nil {
-		cp := slices.Clone(*s.Progress)
-		prog = &cp
-	}
-	var rs *api.ReadingStatus
-	if s.ReadingStatus != nil {
-		v := api.ReadingStatus(*s.ReadingStatus)
-		rs = &v
-	}
 	return api.BookState{
 		LastReadAt:    s.LastReadAt,
 		LastReadHash:  s.LastReadHash,
-		Progress:      prog,
-		ReadingStatus: rs,
+		Progress:      cloneSlicePtr(s.Progress),
+		ReadingStatus: mapPtrEnum[model.ReadingStatus, api.ReadingStatus](s.ReadingStatus),
 		Shelf:         s.Shelf,
 	}
 }
 
-func modelQuotaToAPI(q *model.QuotaInfo) *api.QuotaInfo {
-	if q == nil {
-		return nil
-	}
-	return &api.QuotaInfo{
-		Cost:      q.Cost,
-		Label:     q.Label,
-		Limit:     q.Limit,
-		Remaining: q.Remaining,
-		ResetAt:   q.ResetAt,
-	}
-}
-
-func modelBookSourceLabelToAPI(s *model.BookSourceLabel) *api.BookSourceLabel {
-	if s == nil {
-		return nil
-	}
-	return &api.BookSourceLabel{Id: s.Id, Name: s.Name}
-}
-
 func modelBookAlternateToAPI(a model.BookAlternate) api.BookAlternate {
-	var sk *api.SourceKind
-	if a.SourceKind != nil {
-		v := api.SourceKind(*a.SourceKind)
-		sk = &v
-	}
-	var tier *api.CandidateTier
-	if a.Tier != nil {
-		v := api.CandidateTier(*a.Tier)
-		tier = &v
-	}
 	return api.BookAlternate{
-		Authors:            cloneStringSlicePtr(a.Authors),
-		AvailableFormats:   cloneStringSlicePtr(a.AvailableFormats),
+		Authors:            cloneSlicePtr(a.Authors),
+		AvailableFormats:   cloneSlicePtr(a.AvailableFormats),
 		Cached:             a.Cached,
 		ChapterCount:       a.ChapterCount,
 		CoverPath:          a.CoverPath,
@@ -172,13 +125,13 @@ func modelBookAlternateToAPI(a model.BookAlternate) api.BookAlternate {
 		Id:                 a.Id,
 		LatestChapter:      a.LatestChapter,
 		Quality:            a.Quality,
-		Quota:              modelQuotaToAPI(a.Quota),
+		Quota:              mapPtr(a.Quota, func(q model.QuotaInfo) api.QuotaInfo { return api.QuotaInfo(q) }),
 		Score:              a.Score,
 		Size:               a.Size,
 		SourceId:           a.SourceId,
-		SourceKind:         sk,
+		SourceKind:         mapPtrEnum[model.SourceKind, api.SourceKind](a.SourceKind),
 		SourceName:         a.SourceName,
-		Tier:               tier,
+		Tier:               mapPtrEnum[model.CandidateTier, api.CandidateTier](a.Tier),
 		Title:              a.Title,
 		VerifiedPartialMd5: a.VerifiedPartialMd5,
 		WordCount:          a.WordCount,
@@ -186,13 +139,8 @@ func modelBookAlternateToAPI(a model.BookAlternate) api.BookAlternate {
 }
 
 func modelSearchWarningToAPI(w model.SearchWarning) api.SearchWarning {
-	var ck *api.ChallengeKind
-	if w.ChallengeKind != nil {
-		v := api.ChallengeKind(*w.ChallengeKind)
-		ck = &v
-	}
 	return api.SearchWarning{
-		ChallengeKind:     ck,
+		ChallengeKind:     mapPtrEnum[string, api.ChallengeKind](w.ChallengeKind),
 		Code:              api.ProblemCode(w.Code),
 		Message:           w.Message,
 		Provider:          w.Provider,
@@ -202,21 +150,11 @@ func modelSearchWarningToAPI(w model.SearchWarning) api.SearchWarning {
 }
 
 func modelBookToAPI(b model.Book) api.Book {
-	var sk *api.SourceKind
-	if b.SourceKind != nil {
-		v := api.SourceKind(*b.SourceKind)
-		sk = &v
-	}
-	var tier *api.CandidateTier
-	if b.Tier != nil {
-		v := api.CandidateTier(*b.Tier)
-		tier = &v
-	}
 	return api.Book{
 		AddedAt:            b.AddedAt,
 		Alternates:         mapPtrSlice(b.Alternates, modelBookAlternateToAPI),
 		Authors:            slices.Clone(b.Authors),
-		AvailableFormats:   cloneStringSlicePtr(b.AvailableFormats),
+		AvailableFormats:   cloneSlicePtr(b.AvailableFormats),
 		Cached:             b.Cached,
 		ChapterCount:       b.ChapterCount,
 		CoverHash:          b.CoverHash,
@@ -238,18 +176,18 @@ func modelBookToAPI(b model.Book) api.Book {
 		PageCount:          b.PageCount,
 		Published:          b.Published,
 		Publisher:          b.Publisher,
-		Quota:              modelQuotaToAPI(b.Quota),
+		Quota:              mapPtr(b.Quota, func(q model.QuotaInfo) api.QuotaInfo { return api.QuotaInfo(q) }),
 		Score:              b.Score,
 		Series:             b.Series,
 		SeriesIndex:        b.SeriesIndex,
 		Size:               b.Size,
-		Source:             modelBookSourceLabelToAPI(b.Source),
+		Source:             mapPtr(b.Source, func(s model.BookSourceLabel) api.BookSourceLabel { return api.BookSourceLabel(s) }),
 		SourceId:           b.SourceId,
-		SourceKind:         sk,
+		SourceKind:         mapPtrEnum[model.SourceKind, api.SourceKind](b.SourceKind),
 		SourceName:         b.SourceName,
 		State:              modelBookStateToAPI(b.State),
 		Tags:               slices.Clone(b.Tags),
-		Tier:               tier,
+		Tier:               mapPtrEnum[model.CandidateTier, api.CandidateTier](b.Tier),
 		Title:              b.Title,
 		UniqueSources:      b.UniqueSources,
 		UpdatedAt:          b.UpdatedAt,
@@ -272,13 +210,8 @@ func modelBookPageToAPI(p model.BookPage) api.BookPage {
 }
 
 func apiBookMetadataPatchToModel(p api.BookMetadataPatch) model.BookMetadataPatch {
-	var wt *model.WorkType
-	if p.WorkType != nil {
-		v := model.WorkType(*p.WorkType)
-		wt = &v
-	}
 	return model.BookMetadataPatch{
-		Authors:     cloneStringSlicePtr(p.Authors),
+		Authors:     cloneSlicePtr(p.Authors),
 		Description: p.Description,
 		Isbn:        p.Isbn,
 		Language:    p.Language,
@@ -286,9 +219,9 @@ func apiBookMetadataPatchToModel(p api.BookMetadataPatch) model.BookMetadataPatc
 		Publisher:   p.Publisher,
 		Series:      p.Series,
 		SeriesIndex: p.SeriesIndex,
-		Tags:        cloneStringSlicePtr(p.Tags),
+		Tags:        cloneSlicePtr(p.Tags),
 		Title:       p.Title,
-		WorkType:    wt,
+		WorkType:    mapPtrEnum[api.WorkType, model.WorkType](p.WorkType),
 	}
 }
 
@@ -297,15 +230,11 @@ func apiMetadataFieldsToModel(fs []api.MetadataField) []model.MetadataField {
 }
 
 func modelShelvesToAPI(items []model.ShelfNode) []api.Shelf {
-	return mapSlice(items, func(s model.ShelfNode) api.Shelf {
-		return api.Shelf{Count: s.Count, Depth: s.Depth, Name: s.Name, Path: s.Path, TotalCount: s.TotalCount}
-	})
+	return mapSlice(items, func(s model.ShelfNode) api.Shelf { return api.Shelf(s) })
 }
 
 func modelTagsToAPI(items []model.TagCount) []api.Tag {
-	return mapSlice(items, func(t model.TagCount) api.Tag {
-		return api.Tag{Count: t.Count, Name: t.Name}
-	})
+	return mapSlice(items, func(t model.TagCount) api.Tag { return api.Tag(t) })
 }
 
 func modelDuplicatePageToAPI(p model.DuplicateWorkGroupPage) api.DuplicateWorkGroupPage {
@@ -341,20 +270,8 @@ func modelMergeWorksResponseToAPI(r model.MergeWorksResponse) api.MergeWorksResp
 }
 
 func modelExploreKindToAPI(k model.ExploreKind) api.ExploreKind {
-	var st *api.FlexChildStyle
-	if k.Style != nil {
-		st = &api.FlexChildStyle{
-			LayoutAlignSelf:        k.Style.LayoutAlignSelf,
-			LayoutFlexBasisPercent: k.Style.LayoutFlexBasisPercent,
-			LayoutFlexGrow:         k.Style.LayoutFlexGrow,
-			LayoutFlexShrink:       k.Style.LayoutFlexShrink,
-			LayoutJustifySelf:      k.Style.LayoutJustifySelf,
-			LayoutWrapBefore:       k.Style.LayoutWrapBefore,
-			Span:                   k.Style.Span,
-		}
-	}
 	return api.ExploreKind{
-		Chars:       cloneStringSlicePtr(k.Chars),
+		Chars:       cloneSlicePtr(k.Chars),
 		Default:     k.Default,
 		DisplayName: k.DisplayName,
 		Error:       k.Error,
@@ -363,7 +280,7 @@ func modelExploreKindToAPI(k model.ExploreKind) api.ExploreKind {
 		HasAction:   k.HasAction,
 		Id:          k.Id,
 		Interactive: k.Interactive,
-		Style:       st,
+		Style:       mapPtr(k.Style, func(s model.FlexChildStyle) api.FlexChildStyle { return api.FlexChildStyle(s) }),
 		Title:       k.Title,
 		Type:        api.ExploreKindType(k.Type),
 		Value:       k.Value,
@@ -375,47 +292,38 @@ func modelExploreKindsToAPI(ks []model.ExploreKind) []api.ExploreKind {
 }
 
 func modelExploreCatalogToAPI(c model.ExploreCatalogResponse) api.ExploreCatalogResponse {
-	filters := mapPtrSlice(c.Filters, func(g model.ExploreFilterGroup) api.ExploreFilterGroup {
-		return api.ExploreFilterGroup{
-			Key:   g.Key,
-			Label: g.Label,
-			Type:  g.Type,
-			Options: mapSlice(g.Options, func(o model.ExploreFilterOption) api.ExploreFilterOption {
-				return api.ExploreFilterOption{Count: o.Count, Label: o.Label, Value: o.Value}
-			}),
-		}
-	})
-	sources := mapSlice(c.Sources, func(src model.ExploreSource) api.ExploreSource {
-		return api.ExploreSource{
-			Description: src.Description,
-			Group:       src.Group,
-			HasKinds:    src.HasKinds,
-			Id:          src.Id,
-			Kind:        api.SubSourceKind(src.Kind),
-			Kinds:       mapPtrSlice(src.Kinds, modelExploreKindToAPI),
-			Name:        src.Name,
-		}
-	})
 	return api.ExploreCatalogResponse{
-		Filters:         filters,
+		Filters: mapPtrSlice(c.Filters, func(g model.ExploreFilterGroup) api.ExploreFilterGroup {
+			return api.ExploreFilterGroup{
+				Key:     g.Key,
+				Label:   g.Label,
+				Type:    g.Type,
+				Options: mapSlice(g.Options, func(o model.ExploreFilterOption) api.ExploreFilterOption { return api.ExploreFilterOption(o) }),
+			}
+		}),
 		Mode:            api.ExploreMode(c.Mode),
 		ProtocolVersion: c.ProtocolVersion,
-		Sources:         sources,
+		Sources: mapSlice(c.Sources, func(src model.ExploreSource) api.ExploreSource {
+			return api.ExploreSource{
+				Description: src.Description,
+				Group:       src.Group,
+				HasKinds:    src.HasKinds,
+				Id:          src.Id,
+				Kind:        api.SubSourceKind(src.Kind),
+				Kinds:       mapPtrSlice(src.Kinds, modelExploreKindToAPI),
+				Name:        src.Name,
+			}
+		}),
 	}
 }
 
 func apiMetadataQueryToModel(q api.MetadataQuery) model.MetadataQuery {
-	var wt *model.WorkType
-	if q.WorkType != nil {
-		v := model.WorkType(*q.WorkType)
-		wt = &v
-	}
 	return model.MetadataQuery{
 		Author:   q.Author,
 		Isbn:     q.Isbn,
 		Provider: q.Provider,
 		Title:    q.Title,
-		WorkType: wt,
+		WorkType: mapPtrEnum[api.WorkType, model.WorkType](q.WorkType),
 	}
 }
 
@@ -445,9 +353,7 @@ func modelMetadataCandidateToAPI(c model.MetadataCandidate) api.MetadataCandidat
 func modelCandidateListToAPI(l model.CandidateList) api.CandidateList {
 	return api.CandidateList{
 		Candidates: mapSlice(l.Candidates, modelMetadataCandidateToAPI),
-		Errors: mapSlice(l.Errors, func(e model.ProviderError) api.ProviderError {
-			return api.ProviderError{Message: e.Message, Provider: e.Provider, RetryAt: e.RetryAt}
-		}),
+		Errors:     mapSlice(l.Errors, func(e model.ProviderError) api.ProviderError { return api.ProviderError(e) }),
 	}
 }
 
@@ -469,44 +375,15 @@ func modelScrapeJobToAPI(j model.ScrapeJob) api.ScrapeJob {
 }
 
 func modelMetadataProviderToAPI(p model.MetadataProviderInfo) api.MetadataProvider {
-	var caps *api.ProviderCapabilities
-	if p.Capabilities != nil {
-		caps = &api.ProviderCapabilities{
-			Cover:       p.Capabilities.Cover,
-			Isbn:        p.Capabilities.Isbn,
-			Series:      p.Capabilities.Series,
-			TitleAuthor: p.Capabilities.TitleAuthor,
-			Webnovel:    p.Capabilities.Webnovel,
-		}
-	}
-	var rl *api.MetadataProviderRiskLevel
-	if p.RiskLevel != nil {
-		v := api.MetadataProviderRiskLevel(*p.RiskLevel)
-		rl = &v
-	}
 	var settings *map[string]string
 	if p.Settings != nil {
 		cp := make(map[string]string, len(*p.Settings))
-		for k, v := range *p.Settings {
-			cp[k] = v
-		}
+		maps.Copy(cp, *p.Settings)
 		settings = &cp
 	}
-	schema := mapPtrSlice(p.SettingsSchema, func(f model.ProviderSettingField) api.ProviderSettingField {
-		return api.ProviderSettingField{
-			DefaultValue: f.DefaultValue,
-			Description:  f.Description,
-			EnvVar:       f.EnvVar,
-			Key:          f.Key,
-			Label:        f.Label,
-			Secret:       f.Secret,
-			Type:         f.Type,
-		}
-	})
-	wts := mapPtrSlice(p.WorkTypes, func(wt model.WorkType) api.WorkType { return api.WorkType(wt) })
 	return api.MetadataProvider{
-		AuthEnvVars:      cloneStringSlicePtr(p.AuthEnvVars),
-		Capabilities:     caps,
+		AuthEnvVars:      cloneSlicePtr(p.AuthEnvVars),
+		Capabilities:     mapPtr(p.Capabilities, func(c model.ProviderCapabilities) api.ProviderCapabilities { return api.ProviderCapabilities(c) }),
 		Configured:       p.Configured,
 		DefaultEnabled:   p.DefaultEnabled,
 		DefaultPriority:  p.DefaultPriority,
@@ -516,7 +393,7 @@ func modelMetadataProviderToAPI(p model.MetadataProviderInfo) api.MetadataProvid
 		Enabled:          p.Enabled,
 		EnabledOverride:  p.EnabledOverride,
 		Id:               p.Id,
-		Languages:        cloneStringSlicePtr(p.Languages),
+		Languages:        cloneSlicePtr(p.Languages),
 		LastError:        p.LastError,
 		Name:             p.Name,
 		PausedUntil:      p.PausedUntil,
@@ -524,12 +401,12 @@ func modelMetadataProviderToAPI(p model.MetadataProviderInfo) api.MetadataProvid
 		RateLimit:        p.RateLimit,
 		Reason:           p.Reason,
 		RequiresAuth:     p.RequiresAuth,
-		RiskLevel:        rl,
+		RiskLevel:        mapPtrEnum[model.MetadataProviderRiskLevel, api.MetadataProviderRiskLevel](p.RiskLevel),
 		Settings:         settings,
-		SettingsSchema:   schema,
+		SettingsSchema:   mapPtrSlice(p.SettingsSchema, func(f model.ProviderSettingField) api.ProviderSettingField { return api.ProviderSettingField(f) }),
 		SourceProject:    p.SourceProject,
 		WorkType:         api.WorkType(p.WorkType),
-		WorkTypes:        wts,
+		WorkTypes:        mapPtrSlice(p.WorkTypes, func(wt model.WorkType) api.WorkType { return api.WorkType(wt) }),
 	}
 }
 
@@ -538,44 +415,17 @@ func modelMetadataProvidersToAPI(ps []model.MetadataProviderInfo) []api.Metadata
 }
 
 func apiUpdateMetadataProviderToModel(r api.UpdateMetadataProviderRequest) model.UpdateMetadataProviderRequest {
-	return model.UpdateMetadataProviderRequest{
-		Enabled:   r.Enabled,
-		Priority:  r.Priority,
-		RateLimit: r.RateLimit,
-		Settings:  r.Settings,
-	}
+	return model.UpdateMetadataProviderRequest(r)
 }
 
 func apiTestMetadataProviderToModel(r api.TestMetadataProviderRequest) model.TestMetadataProviderRequest {
-	return model.TestMetadataProviderRequest{
-		Author:      r.Author,
-		FetchDetail: r.FetchDetail,
-		Isbn:        r.Isbn,
-		ProbeCover:  r.ProbeCover,
-		Title:       r.Title,
-	}
+	return model.TestMetadataProviderRequest(r)
 }
 
 func modelTestMetadataProviderResponseToAPI(r model.TestMetadataProviderResponse) api.TestMetadataProviderResponse {
-	var cp *api.CoverProbeResult
-	if r.CoverProbe != nil {
-		cp = &api.CoverProbeResult{
-			Bytes:       r.CoverProbe.Bytes,
-			ContentType: r.CoverProbe.ContentType,
-			Error:       r.CoverProbe.Error,
-			Ok:          r.CoverProbe.Ok,
-			Status:      r.CoverProbe.Status,
-			Url:         r.CoverProbe.Url,
-		}
-	}
-	var top *api.MetadataCandidate
-	if r.TopCandidate != nil {
-		v := modelMetadataCandidateToAPI(*r.TopCandidate)
-		top = &v
-	}
 	return api.TestMetadataProviderResponse{
 		CandidateCount: r.CandidateCount,
-		CoverProbe:     cp,
+		CoverProbe:     mapPtr(r.CoverProbe, func(c model.CoverProbeResult) api.CoverProbeResult { return api.CoverProbeResult(c) }),
 		Diagnosis: api.ProviderDiagnosis{
 			Category:   api.ProviderDiagnosisCategory(r.Diagnosis.Category),
 			Hint:       r.Diagnosis.Hint,
@@ -585,7 +435,7 @@ func modelTestMetadataProviderResponseToAPI(r model.TestMetadataProviderResponse
 		DurationMs:   r.DurationMs,
 		Ok:           r.Ok,
 		ProviderId:   r.ProviderId,
-		TopCandidate: top,
+		TopCandidate: mapPtr(r.TopCandidate, modelMetadataCandidateToAPI),
 	}
 }
 
@@ -617,51 +467,23 @@ func modelDailyStatsToAPI(d model.DailyStats) api.DailyStats {
 
 func modelBookStatsToAPI(b model.BookStats) api.BookStats {
 	return api.BookStats{
-		Items: mapSlice(b.Items, func(it model.BookStat) api.BookStat {
-			return api.BookStat{
-				Authors:    it.Authors,
-				BookHash:   it.BookHash,
-				LastReadAt: it.LastReadAt,
-				Pages:      it.Pages,
-				Seconds:    it.Seconds,
-				Title:      it.Title,
-			}
-		}),
+		Items: mapSlice(b.Items, func(it model.BookStat) api.BookStat { return api.BookStat(it) }),
 	}
 }
 
 func apiKosyncProgressInToModel(in api.KosyncProgressIn) model.KosyncProgressIn {
-	return model.KosyncProgressIn{
-		Device:     in.Device,
-		DeviceId:   in.DeviceId,
-		Document:   in.Document,
-		Metadata:   in.Metadata,
-		Percentage: in.Percentage,
-		Progress:   in.Progress,
-	}
+	return model.KosyncProgressIn(in)
 }
 
 func modelKosyncPutResultToAPI(r model.KosyncPutResult) api.KosyncPutResult {
-	return api.KosyncPutResult{Document: r.Document, Timestamp: r.Timestamp}
+	return api.KosyncPutResult(r)
 }
 
 func modelKosyncProgressToAPI(p model.KosyncProgress) api.KosyncProgress {
-	return api.KosyncProgress{
-		Device:     p.Device,
-		DeviceId:   p.DeviceId,
-		Document:   p.Document,
-		Percentage: p.Percentage,
-		Progress:   p.Progress,
-		Timestamp:  p.Timestamp,
-	}
+	return api.KosyncProgress(p)
 }
 
 func modelReadestBookRowToAPI(b model.ReadestBookRow) api.ReadestBookRow {
-	var prog *[]float64
-	if b.Progress != nil {
-		cp := slices.Clone(*b.Progress)
-		prog = &cp
-	}
 	return api.ReadestBookRow{
 		Author:                 b.Author,
 		BookHash:               b.BookHash,
@@ -678,12 +500,12 @@ func modelReadestBookRowToAPI(b model.ReadestBookRow) api.ReadestBookRow {
 		MetadataUpdatedAt:      b.MetadataUpdatedAt,
 		OriginalFilename:       b.OriginalFilename,
 		PageCount:              b.PageCount,
-		Progress:               prog,
+		Progress:               cloneSlicePtr(b.Progress),
 		ReadingStatus:          b.ReadingStatus,
 		ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt,
 		SourceTitle:            b.SourceTitle,
 		SyncedAt:               b.SyncedAt,
-		Tags:                   cloneStringSlicePtr(b.Tags),
+		Tags:                   cloneSlicePtr(b.Tags),
 		Title:                  b.Title,
 		UpdatedAt:              b.UpdatedAt,
 		UploadedAt:             b.UploadedAt,
@@ -692,103 +514,19 @@ func modelReadestBookRowToAPI(b model.ReadestBookRow) api.ReadestBookRow {
 }
 
 func modelReadestConfigRowToAPI(c model.ReadestConfigRow) api.ReadestConfigRow {
-	return api.ReadestConfigRow{
-		BookHash:     c.BookHash,
-		CreatedAt:    c.CreatedAt,
-		DeletedAt:    c.DeletedAt,
-		Location:     c.Location,
-		MetaHash:     c.MetaHash,
-		Progress:     c.Progress,
-		RsvpPosition: c.RsvpPosition,
-		SearchConfig: c.SearchConfig,
-		TtsPacks:     c.TtsPacks,
-		UpdatedAt:    c.UpdatedAt,
-		UserId:       c.UserId,
-		ViewSettings: c.ViewSettings,
-		Xpointer:     c.Xpointer,
-	}
+	return api.ReadestConfigRow(c)
 }
 
 func modelReadestNoteRowToAPI(n model.ReadestNoteRow) api.ReadestNoteRow {
-	return api.ReadestNoteRow{
-		BookHash:   n.BookHash,
-		Cfi:        n.Cfi,
-		Color:      n.Color,
-		CreatedAt:  n.CreatedAt,
-		Crosspoint: n.Crosspoint,
-		DeletedAt:  n.DeletedAt,
-		Global:     n.Global,
-		Id:         n.Id,
-		Ink:        n.Ink,
-		MetaHash:   n.MetaHash,
-		Note:       n.Note,
-		Page:       n.Page,
-		Style:      n.Style,
-		Text:       n.Text,
-		Type:       n.Type,
-		UpdatedAt:  n.UpdatedAt,
-		UserId:     n.UserId,
-		Xpointer0:  n.Xpointer0,
-		Xpointer1:  n.Xpointer1,
-	}
+	return api.ReadestNoteRow(n)
 }
 
 func modelReadestStatBookToAPI(s model.ReadestStatBook) api.ReadestStatBook {
-	return api.ReadestStatBook{
-		Authors:     s.Authors,
-		BookHash:    s.BookHash,
-		DeletedAt:   s.DeletedAt,
-		DeletedAtMs: s.DeletedAtMs,
-		Title:       s.Title,
-		UpdatedAt:   s.UpdatedAt,
-		UpdatedAtMs: s.UpdatedAtMs,
-		UserId:      s.UserId,
-	}
-}
-
-func apiReadestStatBookToModel(s api.ReadestStatBook) model.ReadestStatBook {
-	return model.ReadestStatBook{
-		Authors:     s.Authors,
-		BookHash:    s.BookHash,
-		DeletedAt:   s.DeletedAt,
-		DeletedAtMs: s.DeletedAtMs,
-		Title:       s.Title,
-		UpdatedAt:   s.UpdatedAt,
-		UpdatedAtMs: s.UpdatedAtMs,
-		UserId:      s.UserId,
-	}
+	return api.ReadestStatBook(s)
 }
 
 func modelReadestStatPageToAPI(p model.ReadestStatPage) api.ReadestStatPage {
-	return api.ReadestStatPage{
-		BookHash:    p.BookHash,
-		DeletedAt:   p.DeletedAt,
-		DeletedAtMs: p.DeletedAtMs,
-		Duration:    p.Duration,
-		Ext:         p.Ext,
-		Page:        p.Page,
-		StartTime:   p.StartTime,
-		TotalPages:  p.TotalPages,
-		UpdatedAt:   p.UpdatedAt,
-		UpdatedAtMs: p.UpdatedAtMs,
-		UserId:      p.UserId,
-	}
-}
-
-func apiReadestStatPageToModel(p api.ReadestStatPage) model.ReadestStatPage {
-	return model.ReadestStatPage{
-		BookHash:    p.BookHash,
-		DeletedAt:   p.DeletedAt,
-		DeletedAtMs: p.DeletedAtMs,
-		Duration:    p.Duration,
-		Ext:         p.Ext,
-		Page:        p.Page,
-		StartTime:   p.StartTime,
-		TotalPages:  p.TotalPages,
-		UpdatedAt:   p.UpdatedAt,
-		UpdatedAtMs: p.UpdatedAtMs,
-		UserId:      p.UserId,
-	}
+	return api.ReadestStatPage(p)
 }
 
 func modelReadestPullResponseToAPI(r model.ReadestPullResponse) api.ReadestPullResponse {
@@ -804,11 +542,6 @@ func modelReadestPullResponseToAPI(r model.ReadestPullResponse) api.ReadestPullR
 func apiReadestPushRequestToModel(r api.ReadestPushRequest) model.ReadestPushRequest {
 	return model.ReadestPushRequest{
 		Books: mapPtrSlice(r.Books, func(b api.ReadestBookIn) model.ReadestBookIn {
-			var prog *[]float64
-			if b.Progress != nil {
-				cp := slices.Clone(*b.Progress)
-				prog = &cp
-			}
 			return model.ReadestBookIn{
 				Author:                 b.Author,
 				CoverHash:              b.CoverHash,
@@ -825,57 +558,21 @@ func apiReadestPushRequestToModel(r api.ReadestPushRequest) model.ReadestPushReq
 				MetadataUpdatedAt:      b.MetadataUpdatedAt,
 				OriginalFilename:       b.OriginalFilename,
 				PageCount:              b.PageCount,
-				Progress:               prog,
+				Progress:               cloneSlicePtr(b.Progress),
 				ReadingStatus:          b.ReadingStatus,
 				ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt,
 				SourceTitle:            b.SourceTitle,
-				Tags:                   cloneStringSlicePtr(b.Tags),
+				Tags:                   cloneSlicePtr(b.Tags),
 				Title:                  b.Title,
 				UpdatedAt:              b.UpdatedAt,
 				UploadedAt:             b.UploadedAt,
 				AdditionalProperties:   b.AdditionalProperties,
 			}
 		}),
-		Configs: mapPtrSlice(r.Configs, func(c api.ReadestConfigIn) model.ReadestConfigIn {
-			return model.ReadestConfigIn{
-				BookHash:             c.BookHash,
-				Location:             c.Location,
-				MetaHash:             c.MetaHash,
-				Progress:             c.Progress,
-				RsvpPosition:         c.RsvpPosition,
-				SearchConfig:         c.SearchConfig,
-				TtsPacks:             c.TtsPacks,
-				UpdatedAt:            c.UpdatedAt,
-				ViewSettings:         c.ViewSettings,
-				Xpointer:             c.Xpointer,
-				AdditionalProperties: c.AdditionalProperties,
-			}
-		}),
-		Notes: mapPtrSlice(r.Notes, func(n api.ReadestNoteIn) model.ReadestNoteIn {
-			return model.ReadestNoteIn{
-				BookHash:             n.BookHash,
-				Cfi:                  n.Cfi,
-				Color:                n.Color,
-				CreatedAt:            n.CreatedAt,
-				Crosspoint:           n.Crosspoint,
-				DeletedAt:            n.DeletedAt,
-				Global:               n.Global,
-				Id:                   n.Id,
-				Ink:                  n.Ink,
-				MetaHash:             n.MetaHash,
-				Note:                 n.Note,
-				Page:                 n.Page,
-				Style:                n.Style,
-				Text:                 n.Text,
-				Type:                 n.Type,
-				UpdatedAt:            n.UpdatedAt,
-				Xpointer0:            n.Xpointer0,
-				Xpointer1:            n.Xpointer1,
-				AdditionalProperties: n.AdditionalProperties,
-			}
-		}),
-		StatBooks: mapPtrSlice(r.StatBooks, apiReadestStatBookToModel),
-		StatPages: mapPtrSlice(r.StatPages, apiReadestStatPageToModel),
+		Configs:   mapPtrSlice(r.Configs, func(c api.ReadestConfigIn) model.ReadestConfigIn { return model.ReadestConfigIn(c) }),
+		Notes:     mapPtrSlice(r.Notes, func(n api.ReadestNoteIn) model.ReadestNoteIn { return model.ReadestNoteIn(n) }),
+		StatBooks: mapPtrSlice(r.StatBooks, func(s api.ReadestStatBook) model.ReadestStatBook { return model.ReadestStatBook(s) }),
+		StatPages: mapPtrSlice(r.StatPages, func(p api.ReadestStatPage) model.ReadestStatPage { return model.ReadestStatPage(p) }),
 	}
 }
 
@@ -887,48 +584,16 @@ func modelReadestPushResponseToAPI(r model.ReadestPushResponse) api.ReadestPushR
 	}
 }
 
-func modelReplicaRowToAPI(r model.ReplicaRow) api.ReplicaRow {
-	return api.ReplicaRow{
-		CreatedAt:     r.CreatedAt,
-		DeletedAtTs:   r.DeletedAtTs,
-		FieldsJsonb:   r.FieldsJsonb,
-		Kind:          r.Kind,
-		ManifestJsonb: r.ManifestJsonb,
-		ModifiedAt:    r.ModifiedAt,
-		Reincarnation: r.Reincarnation,
-		ReplicaId:     r.ReplicaId,
-		SchemaVersion: r.SchemaVersion,
-		UpdatedAtTs:   r.UpdatedAtTs,
-		UserId:        r.UserId,
-	}
-}
-
 func modelReplicaRowsToAPI(rows []model.ReplicaRow) []api.ReplicaRow {
-	return mapSlice(rows, modelReplicaRowToAPI)
+	return mapSlice(rows, func(r model.ReplicaRow) api.ReplicaRow { return api.ReplicaRow(r) })
 }
 
 func apiReplicaRowsToModel(rows []api.ReplicaRow) []model.ReplicaRow {
-	return mapSlice(rows, func(r api.ReplicaRow) model.ReplicaRow {
-		return model.ReplicaRow{
-			CreatedAt:     r.CreatedAt,
-			DeletedAtTs:   r.DeletedAtTs,
-			FieldsJsonb:   r.FieldsJsonb,
-			Kind:          r.Kind,
-			ManifestJsonb: r.ManifestJsonb,
-			ModifiedAt:    r.ModifiedAt,
-			Reincarnation: r.Reincarnation,
-			ReplicaId:     r.ReplicaId,
-			SchemaVersion: r.SchemaVersion,
-			UpdatedAtTs:   r.UpdatedAtTs,
-			UserId:        r.UserId,
-		}
-	})
+	return mapSlice(rows, func(r api.ReplicaRow) model.ReplicaRow { return model.ReplicaRow(r) })
 }
 
 func apiReplicaCursorsToModel(cs []api.ReplicaCursor) []model.ReplicaCursor {
-	return mapSlice(cs, func(c api.ReplicaCursor) model.ReplicaCursor {
-		return model.ReplicaCursor{Kind: c.Kind, Since: c.Since}
-	})
+	return mapSlice(cs, func(c api.ReplicaCursor) model.ReplicaCursor { return model.ReplicaCursor(c) })
 }
 
 func modelReplicaPullResultsToAPI(rs []model.ReplicaPullResult) []api.ReplicaPullResult {
@@ -937,16 +602,14 @@ func modelReplicaPullResultsToAPI(rs []model.ReplicaPullResult) []api.ReplicaPul
 	})
 }
 
-func modelReplicaKeyToAPI(k model.ReplicaKey) api.ReplicaKey {
-	return api.ReplicaKey{Alg: k.Alg, CreatedAt: k.CreatedAt, Salt: k.Salt, SaltId: k.SaltId}
-}
+func modelReplicaKeyToAPI(k model.ReplicaKey) api.ReplicaKey { return api.ReplicaKey(k) }
 
 func modelReplicaKeysToAPI(ks []model.ReplicaKey) []api.ReplicaKey {
 	return mapSlice(ks, modelReplicaKeyToAPI)
 }
 
 func apiReadestPullVocabularyParamsToModel(p api.ReadestPullVocabularyParams) model.ReadestPullVocabularyParams {
-	return model.ReadestPullVocabularyParams{SinceTs: p.SinceTs, SinceId: p.SinceId, Limit: p.Limit}
+	return model.ReadestPullVocabularyParams(p)
 }
 
 func modelVocabularyRowToAPI(r model.VocabularyRow) api.VocabularyRow {
@@ -982,40 +645,16 @@ func modelVocabularyPushResponseToAPI(r model.VocabularyPushResponse) api.Vocabu
 }
 
 func apiUploadUrlRequestToModel(r api.UploadUrlRequest) model.UploadUrlRequest {
-	return model.UploadUrlRequest{
-		BookHash:    r.BookHash,
-		FileName:    r.FileName,
-		FileSize:    r.FileSize,
-		Media:       r.Media,
-		ReplicaId:   r.ReplicaId,
-		ReplicaKind: r.ReplicaKind,
-		Temp:        r.Temp,
-	}
+	return model.UploadUrlRequest(r)
 }
 
 func modelUploadUrlResponseToAPI(r model.UploadUrlResponse) api.UploadUrlResponse {
-	return api.UploadUrlResponse{
-		DownloadUrl: r.DownloadUrl,
-		FileKey:     r.FileKey,
-		Quota:       r.Quota,
-		UploadUrl:   r.UploadUrl,
-		Usage:       r.Usage,
-	}
+	return api.UploadUrlResponse(r)
 }
 
 func modelStorageListResponseToAPI(r model.StorageListResponse) api.StorageListResponse {
 	return api.StorageListResponse{
-		Files: mapSlice(r.Files, func(f model.StorageFile) api.StorageFile {
-			return api.StorageFile{
-				BookHash:    f.BookHash,
-				CreatedAt:   f.CreatedAt,
-				FileKey:     f.FileKey,
-				FileSize:    f.FileSize,
-				ReplicaId:   f.ReplicaId,
-				ReplicaKind: f.ReplicaKind,
-				UpdatedAt:   f.UpdatedAt,
-			}
-		}),
+		Files:      mapSlice(r.Files, func(f model.StorageFile) api.StorageFile { return api.StorageFile(f) }),
 		Page:       r.Page,
 		PageSize:   r.PageSize,
 		Total:      r.Total,
