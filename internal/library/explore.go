@@ -132,23 +132,28 @@ func buildRelevanceExactFilter(rawQuery string) filter {
 	var args []any
 
 	if isbn13, ok := protocol.NormalizeISBN(q); ok {
-		parts = append(parts, `w.isbn = ?`)
+		parts = append(parts, `(w.isbn != '' AND w.isbn = ?)`)
 		args = append(args, isbn13)
 	}
 	if nt := store.NormWorkTitle(q); nt != "" {
-		parts = append(parts, `w.norm_title = ?`)
+		parts = append(parts, `(w.norm_title != '' AND w.norm_title = ?)`)
 		args = append(args, nt)
 	}
-	if na := store.NormWorkAuthor(q); na != "" {
-		parts = append(parts, `w.norm_author = ?`)
+	na := store.NormWorkAuthor(q)
+	if na != "" {
+		parts = append(parts, `(w.norm_author != '' AND w.norm_author = ?)`)
 		args = append(args, na)
 	}
 	parts = append(parts, `w.title = ? COLLATE NOCASE`)
 	args = append(args, q)
 
 	if ft := relevance.NormalizeTitleForMatch(q); ft != "" && ft != strings.ToLower(q) {
-		parts = append(parts, `w.norm_title = ?`, `w.title = ? COLLATE NOCASE`)
+		parts = append(parts, `(w.norm_title != '' AND w.norm_title = ?)`, `w.title = ? COLLATE NOCASE`)
 		args = append(args, ft, ft)
+	}
+	if fa := relevance.NormalizeAuthorForMatch([]string{q}); fa != "" && fa != na && fa != strings.ToLower(q) {
+		parts = append(parts, `(w.norm_author != '' AND w.norm_author = ?)`)
+		args = append(args, fa)
 	}
 
 	if len(parts) > 0 {
@@ -175,30 +180,99 @@ func buildRelevancePrefixFilter(rawQuery string) filter {
 	return pf
 }
 
-func (s *Service) scanRelevanceRows(ctx context.Context, query string, args []any, capHint int) ([]db.Work, []workUserRow, error) {
-	rows, err := s.st.R.QueryContext(ctx, query, args...)
+// relevanceCandSelectCols projects strictly the columns required by candidateRelevance
+// plus w.id and w.created_at for deduplication and deterministic tie-breaking, deferring full
+// work + user_work_states hydration until after pagination selects the final <= 50 winners.
+const relevanceCandSelectCols = `w.id, w.title, w.authors, w.series, w.description, w.isbn, w.tags, (w.cover_file != ''), w.created_at`
+
+type relevanceCandRow struct {
+	id          string
+	title       string
+	authorsJSON string
+	series      string
+	description string
+	isbn        string
+	tagsJSON    string
+	hasCover    bool
+	createdAt   int64
+}
+
+func (s *Service) scanRelevanceCandRows(ctx context.Context, query string, args []any, capHint int) ([]relevanceCandRow, error) {
+	rows, err := s.st.QueryRead(ctx, query, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 
-	candWorks := make([]db.Work, 0, capHint)
-	candStates := make([]workUserRow, 0, capHint)
+	cands := make([]relevanceCandRow, 0, capHint)
 	for rows.Next() {
-		w, u, err := scanWorkWithState(rows)
+		var r relevanceCandRow
+		if err := rows.Scan(
+			&r.id, &r.title, &r.authorsJSON, &r.series, &r.description,
+			&r.isbn, &r.tagsJSON, &r.hasCover, &r.createdAt,
+		); err != nil {
+			return nil, err
+		}
+		cands = append(cands, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return cands, nil
+}
+
+func (s *Service) loadWorksWithStateOrdered(ctx context.Context, userID string, workIDs []string) ([]db.Work, []workUserRow, error) {
+	if len(workIDs) == 0 {
+		return nil, nil, nil
+	}
+	byIDWork := make(map[string]db.Work, len(workIDs))
+	byIDState := make(map[string]workUserRow, len(workIDs))
+	const batch = 500
+	for i := 0; i < len(workIDs); i += batch {
+		chunk := workIDs[i:min(i+batch, len(workIDs))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, 0, 1+len(chunk))
+		args = append(args, userID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		query := `SELECT ` + workUserSelectCols + workUserJoin + ` WHERE w.id IN (` + placeholders + `)`
+		rows, err := s.st.QueryRead(ctx, query, args...)
 		if err != nil {
 			return nil, nil, err
 		}
-		candWorks = append(candWorks, w)
-		candStates = append(candStates, u)
+		for rows.Next() {
+			w, u, err := scanWorkWithState(rows)
+			if err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			byIDWork[w.ID] = w
+			byIDState[w.ID] = u
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
+	works := make([]db.Work, 0, len(workIDs))
+	states := make([]workUserRow, 0, len(workIDs))
+	for _, id := range workIDs {
+		w, ok := byIDWork[id]
+		if !ok {
+			continue
+		}
+		works = append(works, w)
+		states = append(states, byIDState[id])
 	}
-	if err := rows.Close(); err != nil {
-		return nil, nil, err
-	}
-	return candWorks, candStates, nil
+	return works, states, nil
 }
 
 func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery) (model.BookPage, error) {
@@ -217,126 +291,162 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	}
 
 	lib, user, unshelved := buildListFilters(lq)
-	sqlTotal, err := s.count(ctx, userID, &lib, &user, unshelved)
+
+	var fromJoin string
+	var baseWhere []string
+	var baseArgs []any
+	switch {
+	case len(user.where) == 0:
+		// No user shelf/status filter: skip user_work_states LEFT JOIN until final page hydration.
+		fromJoin = ` FROM works w`
+		baseWhere = slices.Clone(lib.where)
+		baseArgs = slices.Clone(lib.args)
+	case unshelved:
+		fromJoin = workUserJoin
+		baseWhere = append(slices.Clone(lib.where), user.where...)
+		baseArgs = make([]any, 0, 1+len(lib.args)+len(user.args))
+		baseArgs = append(baseArgs, userID)
+		baseArgs = append(baseArgs, lib.args...)
+		baseArgs = append(baseArgs, user.args...)
+	default:
+		fromJoin = ` FROM works w JOIN user_work_states u ON u.user_id = ? AND u.work_id = w.id`
+		baseWhere = append(slices.Clone(lib.where), user.where...)
+		baseArgs = make([]any, 0, 1+len(lib.args)+len(user.args))
+		baseArgs = append(baseArgs, userID)
+		baseArgs = append(baseArgs, lib.args...)
+		baseArgs = append(baseArgs, user.args...)
+	}
+
+	baseWhereSQL := ""
+	if len(baseWhere) > 0 {
+		baseWhereSQL = " WHERE " + strings.Join(baseWhere, " AND ")
+	}
+
+	// Single unordered probe scan up to maxRelevanceCandidate+1 avoids 20k random index lookups
+	// on rare/zero-hit searches while resolving <= 2000 matches in 1 sequential SQL pass.
+	probeQuery := `SELECT ` + relevanceCandSelectCols + fromJoin + baseWhereSQL + ` LIMIT ?`
+	candRows, err := s.scanRelevanceCandRows(ctx, probeQuery, append(slices.Clone(baseArgs), maxRelevanceCandidate+1), 64)
 	if err != nil {
 		return model.BookPage{}, err
 	}
-	if sqlTotal == 0 {
+	if len(candRows) == 0 {
 		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
 
-	base := filter{args: []any{userID}}
-	base.where = append(base.where, lib.where...)
-	base.args = append(base.args, lib.args...)
-	base.where = append(base.where, user.where...)
-	base.args = append(base.args, user.args...)
-
-	var candWorks []db.Work
-	var candStates []workUserRow
-
-	if sqlTotal <= maxRelevanceCandidate {
-		where := ""
-		if len(base.where) > 0 {
-			where = " WHERE " + strings.Join(base.where, " AND ")
-		}
-		query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` LIMIT ?`
-		candWorks, candStates, err = s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), sqlTotal)
-		if err != nil {
-			return model.BookPage{}, err
-		}
-	} else {
-		// Multi-stage candidate pre-filtering (SRV-LIB-002): pull indexed exact title/author/ISBN matches first,
-		// then indexed title-prefix matches, then remaining matches up to window size so exact matches never get
-		// drowned out by >2000 prefix fillers.
+	if len(candRows) > maxRelevanceCandidate {
+		// Multi-stage candidate pre-filtering (SRV-LIB-002): pull indexed exact title/author/ISBN
+		// and title-prefix matches first via a single UNION ALL pass, then newest works by created_at DESC.
+		candRows = make([]relevanceCandRow, 0, maxRelevanceCandidate)
 		seen := make(map[string]bool, maxRelevanceCandidate)
-		appendUnique := func(w []db.Work, st []workUserRow) {
-			for i := range w {
-				if seen[w[i].ID] {
+		appendUnique := func(rows []relevanceCandRow) {
+			for i := range rows {
+				if seen[rows[i].id] {
 					continue
 				}
-				seen[w[i].ID] = true
-				candWorks = append(candWorks, w[i])
-				candStates = append(candStates, st[i])
-				if len(candWorks) >= maxRelevanceCandidate {
+				seen[rows[i].id] = true
+				candRows = append(candRows, rows[i])
+				if len(candRows) >= maxRelevanceCandidate {
 					break
 				}
 			}
 		}
 
+		var unionParts []string
+		var unionArgs []any
 		for _, pf := range []filter{buildRelevanceExactFilter(lq.Q), buildRelevancePrefixFilter(lq.Q)} {
-			if len(candWorks) >= maxRelevanceCandidate || len(pf.where) == 0 {
+			if len(pf.where) == 0 {
 				continue
 			}
-			pWhere := append(slices.Clone(base.where), pf.where...)
-			pArgs := append(slices.Clone(base.args), pf.args...)
-			query := `SELECT ` + workUserSelectCols + workUserJoin +
-				` WHERE ` + strings.Join(pWhere, " AND ") + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
-			pw, ps, err := s.scanRelevanceRows(ctx, query, append(pArgs, maxRelevanceCandidate), 64)
-			if err != nil {
-				return model.BookPage{}, err
-			}
-			appendUnique(pw, ps)
+			pWhere := append(slices.Clone(baseWhere), pf.where...)
+			unionParts = append(unionParts, `SELECT * FROM (SELECT `+relevanceCandSelectCols+fromJoin+
+				` WHERE `+strings.Join(pWhere, " AND ")+` ORDER BY w.created_at DESC, w.id DESC LIMIT ?)`)
+			unionArgs = append(unionArgs, baseArgs...)
+			unionArgs = append(unionArgs, pf.args...)
+			unionArgs = append(unionArgs, maxRelevanceCandidate)
 		}
-		if len(candWorks) < maxRelevanceCandidate {
-			where := ""
-			if len(base.where) > 0 {
-				where = " WHERE " + strings.Join(base.where, " AND ")
-			}
-			query := `SELECT ` + workUserSelectCols + workUserJoin + where + ` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
-			rw, rs, err := s.scanRelevanceRows(ctx, query, append(slices.Clone(base.args), maxRelevanceCandidate), maxRelevanceCandidate)
+		if len(unionParts) > 0 {
+			unionQuery := strings.Join(unionParts, ` UNION ALL `) + ` LIMIT ?`
+			pr, err := s.scanRelevanceCandRows(ctx, unionQuery, append(unionArgs, maxRelevanceCandidate), 64)
 			if err != nil {
 				return model.BookPage{}, err
 			}
-			appendUnique(rw, rs)
+			appendUnique(pr)
+		}
+		if len(candRows) < maxRelevanceCandidate {
+			query := `SELECT ` + relevanceCandSelectCols + fromJoin + baseWhereSQL +
+				` ORDER BY w.created_at DESC, w.id DESC LIMIT ?`
+			rr, err := s.scanRelevanceCandRows(ctx, query, append(slices.Clone(baseArgs), maxRelevanceCandidate), maxRelevanceCandidate)
+			if err != nil {
+				return model.BookPage{}, err
+			}
+			appendUnique(rr)
 		}
 	}
 
-	type scoredWork struct {
-		work   db.Work
-		state  workUserRow
-		detail relevance.ScoreBreakdown
+	scorer := s.relScorer()
+	pq := scorer.PrepareQuery(lq.Q)
+	listCache := make(map[string][]string, 128)
+	type scoredRow struct {
+		id        string
+		createdAt int64
+		detail    relevance.ScoreBreakdown
 	}
 	prec := lq.precisionEnabled()
-	scored := make([]scoredWork, 0, len(candWorks))
-	for i := range candWorks {
-		detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&candWorks[i]))
+	scored := make([]scoredRow, 0, len(candRows))
+	for i := range candRows {
+		r := &candRows[i]
+		detail := scorer.ScorePrepared(pq, relevanceCandFromFields(
+			r.title, r.authorsJSON, r.series, r.description, r.isbn, r.tagsJSON, r.hasCover, listCache,
+		))
 		if prec && detail.Bucket == relevance.BucketNone {
 			continue
 		}
-		scored = append(scored, scoredWork{
-			work:   candWorks[i],
-			state:  candStates[i],
-			detail: detail,
+		scored = append(scored, scoredRow{
+			id:        r.id,
+			createdAt: r.createdAt,
+			detail:    detail,
 		})
 	}
-	slices.SortStableFunc(scored, func(a, b scoredWork) int {
+	slices.SortStableFunc(scored, func(a, b scoredRow) int {
 		if c := cmp.Compare(b.detail.Bucket, a.detail.Bucket); c != 0 {
 			return c
 		}
 		if c := cmp.Compare(b.detail.Score, a.detail.Score); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(b.work.CreatedAt, a.work.CreatedAt); c != 0 {
+		if c := cmp.Compare(b.createdAt, a.createdAt); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.work.ID, b.work.ID)
+		return cmp.Compare(a.id, b.id)
 	})
 
 	total := len(scored)
 	start := min(cur.Offset, total)
 	end := min(start+lq.Limit, total)
-	pageWorks := make([]db.Work, 0, end-start)
-	pageStates := make([]workUserRow, 0, end-start)
+	pageIDs := make([]string, 0, end-start)
+	detailByID := make(map[string]relevance.ScoreBreakdown, end-start)
 	for i := start; i < end; i++ {
-		pageWorks = append(pageWorks, scored[i].work)
-		pageStates = append(pageStates, scored[i].state)
+		pageIDs = append(pageIDs, scored[i].id)
+		detailByID[scored[i].id] = scored[i].detail
+	}
+	if len(pageIDs) == 0 {
+		return model.BookPage{Items: []model.Book{}, Total: total}, nil
+	}
+
+	pageWorks, pageStates, err := s.loadWorksWithStateOrdered(ctx, userID, pageIDs)
+	if err != nil {
+		return model.BookPage{}, err
 	}
 	items, err := s.hydrateWorks(ctx, userID, pageWorks, pageStates, lq.Format, "", false)
 	if err != nil {
 		return model.BookPage{}, err
 	}
 	for i := range items {
-		attachRelevanceScore(&items[i], scored[start+i].detail)
+		if items[i].WorkId != nil {
+			if detail, ok := detailByID[*items[i].WorkId]; ok {
+				attachRelevanceScore(&items[i], detail)
+			}
+		}
 	}
 	out := model.BookPage{Items: items, Total: total}
 	if end < total {
@@ -359,23 +469,33 @@ func attachRelevanceScore(b *model.Book, detail relevance.ScoreBreakdown) {
 	}
 }
 
+func candidateDesc(series, description string) string {
+	if series == "" {
+		return description
+	}
+	if description == "" {
+		return series
+	}
+	return series + "\n" + description
+}
+
+func relevanceCandFromFields(title, authorsJSON, series, description, isbn, tagsJSON string, hasCover bool, cache map[string][]string) relevance.Candidate {
+	return relevance.Candidate{
+		Title:       title,
+		Authors:     decodeCachedList(cache, authorsJSON),
+		ISBN:        isbn,
+		Description: candidateDesc(series, description),
+		Tags:        decodeCachedList(cache, tagsJSON),
+		HasCover:    hasCover,
+	}
+}
+
 func workRelevanceCandidate(w *db.Work) relevance.Candidate {
-	var desc string
-	if w.Series != "" {
-		desc = w.Series
-	}
-	if w.Description != "" {
-		if desc != "" {
-			desc += "\n" + w.Description
-		} else {
-			desc = w.Description
-		}
-	}
 	return relevance.Candidate{
 		Title:       w.Title,
 		Authors:     decodeList(w.Authors),
 		ISBN:        w.Isbn,
-		Description: desc,
+		Description: candidateDesc(w.Series, w.Description),
 		Tags:        decodeList(w.Tags),
 		HasCover:    w.CoverFile != "",
 	}
@@ -411,9 +531,10 @@ func scoreFilterAndRankBooks(rawQuery string, books []model.Book, precision, sor
 	if len(books) == 0 || strings.TrimSpace(rawQuery) == "" {
 		return books
 	}
+	pq := relevance.PrepareQuery(rawQuery)
 	scored := make([]scoredBook, 0, len(books))
 	for _, b := range books {
-		detail := relevance.ScoreDetail(rawQuery, bookRelevanceCandidate(b))
+		detail := relevance.ScorePrepared(pq, bookRelevanceCandidate(b))
 		if precision && detail.Bucket == relevance.BucketNone {
 			continue
 		}

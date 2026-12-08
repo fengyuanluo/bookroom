@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"bookroom/internal/model"
 	"bookroom/internal/store"
@@ -149,11 +150,100 @@ func encodeList(in []string) string {
 }
 
 func decodeList(s string) []string {
+	if s == "" || s == "[]" {
+		return []string{}
+	}
+	if fast, ok := decodeJSONListFast(s); ok {
+		if fast == nil {
+			return []string{}
+		}
+		return fast
+	}
 	var out []string
-	if s == "" || json.Unmarshal([]byte(s), &out) != nil || out == nil {
+	if json.Unmarshal([]byte(s), &out) != nil || out == nil {
 		return []string{}
 	}
 	return out
+}
+
+func decodeCachedList(cache map[string][]string, raw string) []string {
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	if cached, ok := cache[raw]; ok {
+		return cached
+	}
+	var out []string
+	if fast, ok := decodeJSONListFast(raw); ok {
+		out = fast
+	} else if json.Unmarshal([]byte(raw), &out) != nil {
+		out = nil
+	}
+	cache[raw] = out
+	return out
+}
+
+func decodeJSONListFast(s string) ([]string, bool) {
+	if s == "" || s == "[]" {
+		return nil, true
+	}
+	n := len(s)
+	if n < 2 || s[0] != '[' || s[n-1] != ']' || !utf8.ValidString(s) {
+		return nil, false
+	}
+	i := 1
+	endLimit := n - 1
+	skipSpace := func() {
+		for i < endLimit {
+			switch s[i] {
+			case ' ', '\t', '\n', '\r':
+				i++
+			default:
+				return
+			}
+		}
+	}
+	skipSpace()
+	if i == endLimit {
+		return nil, true
+	}
+	capHint := 1
+	if strings.IndexByte(s[i:endLimit], ',') >= 0 {
+		capHint = strings.Count(s[i:endLimit], ",") + 1
+	}
+	out := make([]string, 0, capHint)
+	for i < endLimit {
+		if s[i] != '"' {
+			return nil, false
+		}
+		i++
+		start := i
+		for i < endLimit && s[i] != '"' {
+			if s[i] == '\\' || s[i] < 0x20 {
+				return nil, false
+			}
+			i++
+		}
+		if i >= endLimit || s[i] != '"' {
+			return nil, false
+		}
+		out = append(out, s[start:i])
+		i++
+		skipSpace()
+		if i == endLimit {
+			return out, true
+		}
+		if s[i] != ',' {
+			return nil, false
+		}
+		i++
+		skipSpace()
+		if i == endLimit {
+			// Trailing comma is invalid JSON.
+			return nil, false
+		}
+	}
+	return nil, false
 }
 
 func decodeFields(s string) []model.MetadataField {

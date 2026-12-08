@@ -474,7 +474,7 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 	}
 	query := `SELECT ` + workUserSelectCols + workUserJoin +
 		where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ? OFFSET ?`
-	rows, err := s.st.R.QueryContext(ctx, query, append(page.args, lq.Limit+1, cur.Offset)...)
+	rows, err := s.st.QueryRead(ctx, query, append(page.args, lq.Limit+1, cur.Offset)...)
 	if err != nil {
 		return model.BookPage{}, err
 	}
@@ -550,7 +550,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		}
 		query := `SELECT ` + workUserSelectCols + workUserJoin +
 			where + ` ORDER BY ` + key.orderExpr + dir + `, w.id` + dir + ` LIMIT ?`
-		rows, err := s.st.R.QueryContext(ctx, query, append(base.args, maxRelevanceCandidate)...)
+		rows, err := s.st.QueryRead(ctx, query, append(base.args, maxRelevanceCandidate)...)
 		if err != nil {
 			return model.BookPage{}, err
 		}
@@ -561,13 +561,17 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			state  workUserRow
 			detail relevance.ScoreBreakdown
 		}
+		scorer := s.relScorer()
+		pq := scorer.PrepareQuery(lq.Q)
+		listCache := make(map[string][]string, 64)
 		matched := make([]matchedWork, 0, min(sqlTotal, maxRelevanceCandidate))
 		for rows.Next() {
 			w, u, err := scanWorkWithState(rows)
 			if err != nil {
 				return model.BookPage{}, err
 			}
-			detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&w))
+			cand := relevanceCandFromFields(w.Title, w.Authors, w.Series, w.Description, w.Isbn, w.Tags, w.CoverFile != "", listCache)
+			detail := scorer.ScorePrepared(pq, cand)
 			if detail.Bucket == relevance.BucketNone {
 				continue
 			}
@@ -638,6 +642,9 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		state  workUserRow
 		detail relevance.ScoreBreakdown
 	}
+	scorer := s.relScorer()
+	pq := scorer.PrepareQuery(lq.Q)
+	listCache := make(map[string][]string, 64)
 	collected := make([]matchedWork, 0, lq.Limit+1)
 	curBatch := cur
 	useKeyset := keyset
@@ -666,7 +673,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		if !useKeyset {
 			offsetArg = sqlOffset
 		}
-		rows, err := s.st.R.QueryContext(ctx, query, append(page.args, batchSize, offsetArg)...)
+		rows, err := s.st.QueryRead(ctx, query, append(page.args, batchSize, offsetArg)...)
 		if err != nil {
 			return model.BookPage{}, err
 		}
@@ -682,7 +689,8 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			}
 			lastRaw = w
 			if len(collected) < lq.Limit+1 {
-				detail := relevance.ScoreDetail(lq.Q, workRelevanceCandidate(&w))
+				cand := relevanceCandFromFields(w.Title, w.Authors, w.Series, w.Description, w.Isbn, w.Tags, w.CoverFile != "", listCache)
+				detail := scorer.ScorePrepared(pq, cand)
 				if detail.Bucket != relevance.BucketNone {
 					collected = append(collected, matchedWork{work: w, state: u, detail: detail})
 				}
