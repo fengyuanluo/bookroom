@@ -219,10 +219,10 @@ func TestImportBookTombstoneRevivalEmptyShelfAndCBR(t *testing.T) {
 	// Update library metadata while tombstoned to verify revival refreshes it.
 	e.expect(e.call("PATCH", "/api/v1/books/"+b1.Hash, e.admin, map[string]any{"title": "Revived Title"}), 200, nil)
 
-	// Re-import using expectedHash fast-path (no network needed) with new shelf.
+	// Re-import with expectedHash (verifying full_sha256 against library book) and new shelf.
 	var revived api.Book
 	e.expect(e.call("POST", "/api/v1/books/import", alice, map[string]any{
-		"url":          "http://127.0.0.1:1/should-not-be-fetched",
+		"url":          srv.URL + "/b1.epub",
 		"expectedHash": b1.Hash,
 		"shelf":        "重温",
 	}), 200, &revived)

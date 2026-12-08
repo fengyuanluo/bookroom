@@ -426,8 +426,8 @@ paths:
         Streams an ebook file from an external BookRoom-compatible source through the SSRF-guarded proxy,
         computes its authoritative partial MD5, and ingests it into the shared library. Explicitly setting `workId`
         requires an admin (`403` for non-admins, `404` when `workId` does not exist, `409` when the file hash already
-        belongs to a different work), checked before cache fast-paths and `singleflight`. Concurrent imports of the
-        same `(url, expectedHash, workId)` are coalesced. When `materialize` is true (default), ensures the calling
+        belongs to a different work), checked before `singleflight`. Expected-hash matches stream and verify `size` and
+        `full_sha256` against existing library files (`409` on collision). Concurrent imports of the same `(url, expectedHash, workId)` are coalesced. When `materialize` is true (default), ensures the calling
         user has a Readest `books` row (reviving tombstones, skipping CBR). Top-level file fields always project the
         imported file `{hash}`.
       requestBody:
@@ -1531,6 +1531,7 @@ paths:
         '200': {description: Stored.}
         '400': {$ref: '#/components/responses/ReadestError'}
         '403': {$ref: '#/components/responses/ReadestError'}
+        '409': {$ref: '#/components/responses/ReadestError'}
         '413': {$ref: '#/components/responses/ReadestError'}
     get:
       tags: [readest-storage]

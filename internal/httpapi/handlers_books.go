@@ -265,38 +265,19 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		hdrs = *req.Headers
 	}
 
-	if expectedHash != "" {
+	if expectedHash != "" && workID != "" {
 		has, err := s.Lib.HasBook(rc(ctx), expectedHash)
 		if err != nil {
 			return nil, err
 		}
 		if has {
-			if workID != "" {
-				existingWorkID, err := s.Lib.WorkIDForHash(rc(ctx), expectedHash)
-				if err != nil {
-					return nil, err
-				}
-				if existingWorkID != workID {
-					return nil, apperr.Conflict("file already belongs to another work")
-				}
-			}
-			if seedMeta != nil {
-				if err := s.Lib.FillMetadata(rc(ctx), expectedHash, seedMeta); err != nil {
-					return nil, err
-				}
-			}
-			if req.CoverUrl != nil && *req.CoverUrl != "" {
-				if _, hasCover, err := s.Lib.Metadata(rc(ctx), expectedHash); err == nil && !hasCover {
-					if data, ext := s.fetchImportCover(rc(ctx), expectedHash, req.Url, *req.CoverUrl, hdrs); len(data) > 0 {
-						_ = s.Lib.FillMetadata(rc(ctx), expectedHash, &library.Metadata{Cover: data, CoverExt: ext})
-					}
-				}
-			}
-			book, err := s.Lib.EnsureUserBook(rc(ctx), u.ID, expectedHash, shelf, status, materialize)
+			existingWorkID, err := s.Lib.WorkIDForHash(rc(ctx), expectedHash)
 			if err != nil {
 				return nil, err
 			}
-			return api.ImportBook200JSONResponse(modelBookToAPI(book)), nil
+			if existingWorkID != workID {
+				return nil, apperr.Conflict("file already belongs to another work")
+			}
 		}
 	}
 

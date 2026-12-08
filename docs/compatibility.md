@@ -13,7 +13,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 | `GET/POST /api/sync/replicas` | 兼容 | 推送、单类拉取、`cursors` 批量拉取；错误码 `AUTH/VALIDATION/UNKNOWN_KIND/SCHEMA_TOO_NEW/CLOCK_SKEW/SERVER`；HLC 时钟偏差 ±60 s |
 | `GET/POST/DELETE /api/sync/replica-keys` | 兼容 | 仅 `pbkdf2-600k-sha256`；遗忘时同时删除依赖这些盐的加密字段 |
 | `GET/POST /api/sync/vocabulary` | 完全兼容 | 生词本：`since_ts`/`since_id` 键集分页（`updated_at` 服务端毫秒戳）；推送按 Readest `mergeEntries` 合并（`modified_at` 新者赢状态/提示/墓碑，例句并集，删除抹掉之前的例句）；格式错误的行跳过并在 `rejected` 里返回；每次最多 100 行 |
-| `POST /api/storage/upload` | 兼容 | 返回签名 PUT URL（`/api/storage/objects/<token>`，30 分钟） |
+| `POST /api/storage/upload` | 兼容 | 返回签名 PUT URL（`/api/storage/objects/<token>`，30 分钟）；上传书文件（`Readest/Books/<哈希>/...`）若同 `partialMD5` 但 `size`/`full_sha256` 与书库既有文件冲突，返回 `409 Conflict` (`{"error": "..."}`，`ReadestError`，不可重试完整性冲突) |
 | `GET/POST /api/storage/download` | 兼容 | 包括 Readest 对未编码 `&`、`+` 的容错，以及"按书哈希 + 扩展名"的回退匹配 |
 | `GET /api/storage/list`、`DELETE /api/storage/delete` | 兼容 | 见下文差异 |
 
@@ -49,6 +49,8 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 3. 用 BookRoom 用户名（或邮箱）和密码登录。
 
 "用代码登录"（`requestDeviceCode`/`pollDeviceToken`）未实现，用密码登录即可。插件自己生成的路径里有双斜杠（`/auth/v1//token`），服务端已兼容。
+
+当 Readest 客户端或 `readest.koplugin` 上传书文件至 `/api/storage/objects/<token>`（`Readest/Books/<哈希>/<文件名>`）时，服务端同样核对真实字节的 `partialMD5`、字节大小与 `full_sha256`；若 `partialMD5` 命中既有书库文件但 `size` 或 `full_sha256` 不一致，服务端返回 `409 Conflict`（JSON `{"error": "..."}`，对应 `ReadestError`），客户端应视为不可重试的完整性冲突并直接提示用户，不得静默吞错或无限重试；若内容与路径中的 `bookHash` 不一致，则返回 `400 Bad Request`。
 
 ## KOSync（KOReader、CrossPoint 等）
 

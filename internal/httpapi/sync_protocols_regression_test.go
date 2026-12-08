@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +109,8 @@ func TestStorageListPaginationSearchAndPutSizeCheck(t *testing.T) {
 	e.expect(e.call("GET", "/api/v1/me", alice, nil), 200, &me)
 
 	p := testutil.WriteEPUB(t, t.TempDir(), "s.epub", testutil.EPUB{Title: "S", Author: "A", Cover: true})
+	pBytes, err := os.ReadFile(p)
+	require.NoError(t, err)
 	var b book
 	e.expect(e.upload(e.admin, p), 201, &b)
 
@@ -152,10 +155,11 @@ func TestStorageListPaginationSearchAndPutSizeCheck(t *testing.T) {
 		UploadURL string `json:"uploadUrl"`
 	}
 	e.expect(e.call("POST", "/api/storage/upload", alice, map[string]any{
-		"fileName": "Readest/Books/" + b.Hash + "/dup.epub", "fileSize": 100, "bookHash": b.Hash,
+		"fileName": "Readest/Books/" + b.Hash + "/dup.epub", "fileSize": len(pBytes), "bookHash": b.Hash,
 	}), 200, &up)
 	e.expect(e.call("PUT", up.UploadURL, "", []byte("short")), 400, nil)
-	e.expect(e.call("PUT", up.UploadURL, "", make([]byte, 100)), 200, nil)
+	e.expect(e.call("PUT", up.UploadURL, "", make([]byte, len(pBytes))), 400, nil)
+	e.expect(e.call("PUT", up.UploadURL, "", pBytes), 200, nil)
 
 	e.expect(e.call("POST", "/api/storage/upload", alice, map[string]any{
 		"fileName": "Readest/Fonts/a&b c.ttf", "fileSize": 4,

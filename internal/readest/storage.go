@@ -298,29 +298,6 @@ func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 	userID, fileName, _ := strings.Cut(g.Key, "/")
 	switch kind, hash := classify(fileName); kind {
 	case kindBook:
-		if ok, err := s.lib.HasBook(ctx, hash); err != nil {
-			return err
-		} else if ok {
-			// Already in the library; bound the drained body and verify declared grant size.
-			limit := maxUpload
-			if limit <= 0 {
-				limit = math.MaxInt64 - 1
-			}
-			if g.Size > 0 && g.Size < limit {
-				limit = g.Size
-			}
-			n, err := io.Copy(io.Discard, io.LimitReader(body, limit+1))
-			if err != nil {
-				return err
-			}
-			if maxUpload > 0 && n > maxUpload {
-				return Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
-			}
-			if g.Size > 0 && n != g.Size {
-				return Fail(http.StatusBadRequest, "Uploaded size does not match declared fileSize")
-			}
-			return nil
-		}
 		if g.Size > 0 {
 			body = &exactSizeReader{r: body, want: g.Size}
 		}
