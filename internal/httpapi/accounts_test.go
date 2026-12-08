@@ -261,8 +261,18 @@ func TestUnreachableSourcePausesInsteadOfGivingUp(t *testing.T) {
 	xsh := xiaoshuohub.New(true, deadURL, "", "")
 	xsh.SetHTTPClient(deadClient)
 	e := newEnv(t, envOptions{providers: []scrape.Provider{xsh}})
-	var b1, b2 book
-	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《甲》作者：某.txt", []byte("一"))), 201, &b1)
+	var b0, b1, b2 book
+	ctx := context.Background()
+	// Single transport failure must NOT trigger a 10m pause (SRV-SCR-005); 3 consecutive failures
+	// trigger a bounded jittered backoff pause (>= ~1m).
+	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《零》作者：某.txt", []byte("零"))), 201, &b0)
+	require.Eventually(t, func() bool {
+		job, err := e.deps.Store.Q.GetScrapeJob(ctx, b0.WorkId)
+		return err == nil && job.Attempts >= 1
+	}, 5*time.Second, 20*time.Millisecond)
+	for range 2 {
+		e.expect(e.call("POST", "/api/v1/books/"+b0.Hash+"/metadata/search", e.admin, map[string]any{}), 200, nil)
+	}
 
 	var providers struct {
 		Items []struct {
@@ -270,20 +280,18 @@ func TestUnreachableSourcePausesInsteadOfGivingUp(t *testing.T) {
 			PausedUntil *time.Time `json:"pausedUntil"`
 		}
 	}
-	require.Eventually(t, func() bool {
-		e.expect(e.call("GET", "/api/v1/metadata/providers", e.admin, nil), 200, &providers)
-		return providers.Items[0].PausedUntil != nil
-	}, 5*time.Second, 20*time.Millisecond)
-	assert.WithinDuration(t, time.Now().Add(10*time.Minute), *providers.Items[0].PausedUntil, time.Minute)
+	e.expect(e.call("GET", "/api/v1/metadata/providers", e.admin, nil), 200, &providers)
+	require.NotNil(t, providers.Items[0].PausedUntil)
+	assert.WithinDuration(t, time.Now().Add(time.Minute), *providers.Items[0].PausedUntil, 30*time.Second)
 
-	// A book queued while the source is paused waits for it rather than being marked no_match.
+	// Books queued while the source is paused wait for it rather than burning attempts or marking no_match.
+	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《甲》作者：某.txt", []byte("一"))), 201, &b1)
 	e.expect(e.upload(e.admin, testutil.WriteFile(t, t.TempDir(), "《乙》作者：某.txt", []byte("二"))), 201, &b2)
-	ctx := context.Background()
-	require.Eventually(t, func() bool {
-		job, err := e.deps.Store.Q.GetScrapeJob(ctx, b2.WorkId)
-		return err == nil && job.NextRunAt > time.Now().Add(5*time.Minute).UnixMilli()
-	}, 5*time.Second, 20*time.Millisecond)
 	for _, wid := range []string{b1.WorkId, b2.WorkId} {
+		require.Eventually(t, func() bool {
+			job, err := e.deps.Store.Q.GetScrapeJob(ctx, wid)
+			return err == nil && job.NextRunAt > time.Now().Add(30*time.Second).UnixMilli()
+		}, 5*time.Second, 20*time.Millisecond)
 		job, err := e.deps.Store.Q.GetScrapeJob(ctx, wid)
 		require.NoError(t, err)
 		assert.Equal(t, "pending", job.Status)
