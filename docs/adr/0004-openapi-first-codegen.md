@@ -1,5 +1,8 @@
 # 以 OpenAPI 规格为准，手写代码只写业务逻辑
 
+Status: implemented
+Check: `make check-contract && make check-generated` (`api/openapi.yaml` -> `internal/api/api.gen.go`, `internal/store/db/*`, client `contract.gen.ts`)
+
 `api/openapi.yaml` 是唯一的契约来源，其余代码从它和 SQL 生成：
 
 - Go 接口与类型：oapi-codegen v2 的 `strict-server` + `gin`。

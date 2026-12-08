@@ -1,5 +1,8 @@
 # TXT 原样存储，客户端打开时转换
 
+Status: implemented
+Check: `go test ./internal/library/... -run TXT` (`extractTxtFilenameMetadata`, `ValidateBookFile` TXT/HTML challenge guard)
+
 书库里的 TXT 存原文件，书哈希就是这个 TXT 文件的 partialMD5，服务端、KOReader、Readest 三方算出的值相同。服务端可以直接导入整个目录的 TXT，书名和作者从文件名提取，规则照 Readest `utils/txt.ts` 里的 `extractTxtFilenameMetadata`（`《书名》作者：X.txt`、`【书名】… 作者：X.txt` 等）移植到 Go。客户端打开 TXT 时在本机用 `TxtToEpubConverter` 转成 EPUB 来显示；服务端不转换，也不渲染。
 
 Readest 现在的做法是导入时先把 TXT 转成 EPUB，再对 EPUB 算哈希并存下 EPUB（`services/bookService.ts:617-620,742,919-923`）。它的阅读器本来就能直接打开原始 TXT，打开时临时转换（`libs/document.ts:623-627`，Android 的"用其他应用打开"走的就是这条路径），所以 fork 只需要改导入：对原文件算哈希，存原文件。

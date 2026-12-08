@@ -1,5 +1,8 @@
 # 搜索只对书名和作者做 LIKE，不用全文索引
 
+Status: implemented
+Check: `make bench` (`internal/library/query.go` `LIKE` + two-stage relevance pre-filter `maxRelevanceCandidate = 2000`)
+
 搜索只对书名、作者、丛书名做 `LIKE '%词%'`。2 万本书时实测约 4–5 ms（`research/ScalePerf.md:24`），1–2 个汉字的查询也能查到。
 
 ## 考虑过的方案

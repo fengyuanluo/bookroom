@@ -26,27 +26,33 @@ flowchart LR
 
 | 层 | 包 | 职责 | 手写还是生成 |
 |---|---|---|---|
-| 契约 | `api/openapi.yaml` | 全部 97 个操作、请求响应结构、鉴权方式 | 手写，唯一真相源 |
-| 路由与类型 | `internal/api` | Gin 路由、参数绑定、`StrictServerInterface`、内嵌规格 | oapi-codegen 生成 |
-| HTTP 适配 | `internal/httpapi` | 实现 `StrictServerInterface`：把 API 类型翻译成服务调用；按规格的 `security` 鉴权；按协议族渲染错误；规格校验中间件 | 手写，薄 |
-| 服务 | `internal/{auth,library,readest,kosync,opds,stats,scrape,proxy}` | 业务规则，不依赖 Gin | 手写 |
+| 契约 | `api/openapi.yaml` | 全部 99 个操作、请求响应结构、鉴权方式（共享 Schema 与 `bookroom-sdk/schema/common.openapi.yaml` 同步，见 ADR 0020） | 共享部分机械同步 + 私有操作手写，唯一真相源 |
+| 路由与类型 | `internal/api` | Gin 路由、参数绑定、`StrictServerInterface`、内嵌规格（**仅允许 `httpapi` 与 `cmd/bookroom` 引用**，由 `internal/arch_test.go` 守卫） | oapi-codegen 生成 |
+| HTTP 适配 | `internal/httpapi` | 实现 `StrictServerInterface`：把 API 类型与 `internal/model` 领域对象互转；按规格 `security` 鉴权；按协议族渲染错误；规格校验中间件 | 手写，薄 |
+| 领域模型 | `internal/model` | 跨服务共享的纯 Go 领域结构（`Work`、`BookFile`、`WorkState`、`Candidate` 等），**零 Gin 与零 `internal/api` 依赖** | 手写 |
+| 服务 | `internal/{auth,library,readest,kosync,opds,stats,scrape,proxy}` | 业务规则，仅依赖 `internal/model` 与 `bookroom-sdk`，不依赖 Gin 或 `internal/api` | 手写 |
 | 数据访问 | `internal/store` + `internal/store/db` | 连接池、事务、迁移；类型安全的查询 | 迁移与查询 SQL 手写，Go 代码 sqlc 生成 |
 | 入口 | `cmd/bookroom` | `serve`、`import`、`user`、`backup` 命令，依赖装配 | 手写 |
 
-规则：服务只返回 `apperr.Error`（带 HTTP 状态和稳定代码）或普通 error；HTTP 层决定线格式。服务之间只有 `scrape → library`、`readest → library` 两条依赖。
+规则：服务只返回 `apperr.Error`（带 HTTP 状态和稳定代码）或普通 error；HTTP 层决定线格式，并负责 `internal/api` ↔ `internal/model` 的双向映射（`internal/arch_test.go` 永久禁止任何非传输层包 import `internal/api`）。服务之间只有 `scrape → library`、`readest → library` 两条依赖。
+
+### 方案 A+ 搜索与生态边界（ADR 0020）
+
+- **数据面严格解耦**：BookRoom 主库仅提供本地单馆藏的浏览、搜索（`/api/v1/sources` 固定只返回 `id: "library"`）与受 SSRF 守卫的流式/导入代理，**绝不在服务端聚合或混排外部搜索源结果**；多源聚合搜索与社区源托管由 `bookroom-search` 或基于 `bookroom-sdk/provider` 的独立服务承担。
+- **控制面推荐挂载与代签凭证**：当管理员配置 `BOOKROOM_PAIR_SEARCH_URL` / `BOOKROOM_RECOMMENDED_SEARCH_SOURCES` 与独立 `BOOKROOM_DELEGATED_SEARCH_SECRET` 时，已登录用户可通过 `GET /api/v1/search-sources/recommendations` 与 `POST /api/v1/search-sources/{sourceId}/token` 获取推荐外部搜索源并签发短生命周期的专用搜索 JWT（`iss="bookroom"`、`aud="bookroom-search"`、`scope="search"`），与主库登录/存储令牌物理隔离。
 
 ## 服务一览
 
 | 包 | 拥有的数据 | 要点 |
 |---|---|---|
-| `auth` | `users` `refresh_tokens` `devices` | Argon2id 密码；HS256 访问令牌（默认 1 h）+ 轮换的刷新令牌（只存 SHA-256，用过即删）；设备密钥只存 `sha256(md5hex(key))`，正好对上 KOSync 发来的 `x-auth-key`；OPDS Basic 认证的口令校验结果缓存 5 分钟，改密码或吊销即清空 |
-| `library` | `works` `library_books` `user_work_states`，文件与封面 | partialMD5（与 KOReader 金向量一致）；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；多格式作品保守自动归组、主版本选择、重复扫描与合并拆分（ADR 0018）；按需物化与跨格式同步用户的 Readest 书单和阅读状态（ADR 0014、ADR 0018）；元数据编辑、锁定和传播；列表、书单、标签、发现分面 |
+| `auth` | `users` `refresh_tokens` `devices` `revoked_jtis` | Argon2id 密码；HS256 访问令牌（默认 1 h，绑定 `users.token_version` 登出/改密即时吊销）+ 轮换的刷新令牌（只存 SHA-256，用过即删）；独立存储签名密钥（`BOOKROOM_STORAGE_SECRET` / `storage.key`）与独立代签搜索密钥（`BOOKROOM_DELEGATED_SEARCH_SECRET`）；设备密钥只存 `sha256(md5hex(key))`，正好对上 KOSync 发来的 `x-auth-key`；OPDS Basic 认证校验用户名匹配且缓存 5 分钟，改密码或吊销即清空 |
+| `library` | `works` `library_books` `user_work_states`，文件与封面 | `bookroom-sdk/hash.PartialMD5`（与 KOReader 金向量一致）+ `full_sha256`/`size` 409 碰撞守卫（`SRV-LIB-001`）；`protocol.ComputeWorkKey` 与 `VerifiedPartialMd5`；EPUB OPF / PDF Info / CBZ·CBR ComicInfo / 文件名解析；多格式作品保守自动归组、主版本选择、重复扫描与合并拆分（ADR 0018）；按需物化与跨格式同步用户的 Readest 书单和阅读状态（ADR 0014、ADR 0018）；元数据编辑、锁定和传播；列表、书单、标签、发现分面 |
 | `readest` | `books` `book_configs` `book_notes` `stat_*` `replicas` `replica_keys` `vocabulary` `files` | `/api/sync` 合并规则逐函数移植自 Readest v0.12.26（`merge.go` 与 `pages/api/sync.ts` 同名对照）；推送落库后调 `SyncWorkStateTx` 同步同作品其他活文件状态；存储签名 URL；副本 CRDT；生词本同步 |
 | `kosync` | `kosync_progress` `kosync_links` | 协议逐字节兼容；EPUB XPointer 写进 Readest 的书配置并同步作品进度，防回退规则照搬 Readest 的 CrossPoint 实现 |
 | `opds` | — | OPDS 1.2 Atom：根导航、最新、按书名、在读、书单层级、标签、OpenSearch，25 部作品一页，单条目输出多格式获取链接 |
 | `stats` | — | 从 `stat_pages` 实时聚合，按时区切天，连续天数取全部历史 |
 | `scrape` | `scrape_jobs` `provider_state` | 28 个自注册元数据源（`internal/scrape/providers/*` + `all/batch_*.go`），统一 `Provider` 与可选 `Describable`/`Configurable`/`CoverHeaderProvider`/`PauseResetter` 接口；每源独立令牌桶限流与双层密钥脱敏；支持运行时非密钥配置、优先级重排与 Agent `/test` 探针；后台按动态优先级级联精确匹配补缺（ADR 0019） |
-| `proxy` | — | Readest Web 版的跨域代理；拨号时 SSRF 校验（`code.dny.dev/ssrf`），每次重定向重查，跨源去掉凭据 |
+| `proxy` | — | Readest Web 版的跨域代理与外部导入代拉；拨号时 SSRF 校验（`code.dny.dev/ssrf`，`PROXY_ALLOW_PRIVATE` 不含 CGNAT `100.64.0.0/10`，内网域名由 `BOOKROOM_PROXY_ALLOW_INTERNAL_NAMES` 单独控制，`PROXY_TRUSTED_HOSTS` 拒绝对回环/私网放行且默认限 `80/443`），每次重定向重查，跨源去掉凭据，`import` 时拒绝与主库令牌相同的 `X-Upstream-Authorization`（`400`） |
 
 ## 关键数据流
 
@@ -111,8 +117,8 @@ sequenceDiagram
 ## 安全
 
 - 鉴权完全由规格的 `security` 驱动：同一操作的多个方案取或，方案内取与；`bearerAuth: [admin]` 表示仅管理员。共享书库的删除和元数据写入仅管理员可做。
-- 存储 URL 是 HS256 签名的 30 分钟能力令牌（独立密钥前缀），绑定用户、对象键和读写方向。
-- 代理：仅 http(s)；拨号时拒绝回环、链路本地、私网（可通过 `BOOKROOM_PROXY_ALLOW_PRIVATE` 放行私网，回环始终拒绝）；响应头白名单、非安全 MIME 改为 `application/octet-stream`、加 `CSP: sandbox`。
+- 存储 URL 是 HS256 签名的 30 分钟能力令牌（独立 `BOOKROOM_STORAGE_SECRET` / `DATA_DIR/storage.key` 密钥，禁止与 `JWT_SECRET` 共用），绑定用户、对象键和读写方向；代签搜索令牌使用独立 `BOOKROOM_DELEGATED_SEARCH_SECRET`（禁止与 `JWT_SECRET`、`STORAGE_SECRET` 共用）。
+- 代理：仅 http(s)；拨号时拒绝回环、链路本地、CGNAT（`100.64.0.0/10`）与私网（可通过 `BOOKROOM_PROXY_ALLOW_PRIVATE` 仅放行 RFC 1918 / ULA 私网；回环、链路本地与 CGNAT 始终拒绝；单标签/内网后缀域名需显式配置 `BOOKROOM_PROXY_ALLOW_INTERNAL_NAMES`）；`BOOKROOM_PROXY_TRUSTED_HOSTS` 启动校验禁止回环/链路本地/私网/CGNAT 字面量及 `localhost`，未指定端口默认仅放行 `80/443`；响应头白名单（剥离 `WWW-Authenticate`）、非安全 MIME 改为 `application/octet-stream`、加 `CSP: sandbox`。
 - 刷新令牌、设备密钥只存哈希；登录对不存在的用户也做一次 Argon2 运算，避免按耗时探测用户名。
 - 请求体：上传受配置上限约束，其余 32 MiB。
 

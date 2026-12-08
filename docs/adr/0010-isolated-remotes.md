@@ -1,6 +1,9 @@
 # 客户端连接多个互相隔离的远程
 
-客户端可以连接多个远程：BookRoom、网盘（WebDAV、GDrive、S3 等）、OPDS 书库（可搭配 KOSync）、Grimmory、BookOrbit 以及本机。一本书只属于一个远程，它的书单、进度、批注都只同步回所属远程；客户端只消费，不提供跨远程转移。首屏显示当前远程的书单，当前远程在设置中切换。客户端配置只同步到 BookRoom（ADR 0001）。
+Status: implemented
+Check: `BookRoom-Reader` `bookroom-kosync-guard.test.ts` + `importPipeline.ts` (`remote === 'bookroom'` ownership invariant on imported external books)
+
+客户端可以连接多个远程：BookRoom、网盘（WebDAV、GDrive、S3 等）、OPDS 书库（可搭配 KOSync）、Grimmory、BookOrbit 以及本机。一本书只属于一个远程，它的书单、进度、批注都只同步回所属远程；客户端只消费，不提供跨远程转移。从外部搜索源或 OPDS 发现导入 BookRoom 主书库的书一旦入库成功，归属权立即转为 `remote = 'bookroom'`（由 BookRoom 远程托管并同步书单/进度/批注，禁止保留 `opds` 或外部搜索源标识导致双通道进度乒乓，见 `ARCH-007`）。首屏显示当前远程的书单，当前远程在设置中切换。客户端配置只同步到 BookRoom（ADR 0001）。
 
 Readest 现在的做法正相反：只有一个本地书库，同时镜像到所有已启用的后端（`services/sync/cloudSyncProvider.ts:174`），从 OPDS 下载的书也会并入同一个书库（`services/opds/autoDownload.ts:144`）。这样同一本书的数据可能散落在几个后端，以哪个为准要每个功能单独决定。隔离之后不会出现跨远程冲突，各远程按自己的能力提供功能：
 

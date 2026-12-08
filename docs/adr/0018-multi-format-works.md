@@ -1,5 +1,8 @@
 # 0018. 多格式作品聚合、正交存储与单代表同步
 
+Status: implemented
+Check: `go test ./internal/library/... ./internal/readest/... ./internal/opds/...` (`works` + `library_books` + `user_work_states`, `00006_works.sql`, `SyncWorkStateTx`)
+
 在保留 [ADR 0002](0002-content-addressed-library.md) 按 `partialMD5` 内容寻址文件存储和 [ADR 0014](0014-shelf-scoped-sync.md) 按需物化 Readest 书记录的前提下，在物理文件之上引入**作品（Work）**书目聚合层，消除同一部书存在 EPUB、MOBI、PDF、TXT 等多格式文件时的重复卡片、元数据割裂与书单状态漂移。
 
 ## 决策
