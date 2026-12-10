@@ -5,7 +5,7 @@ info:
   description: |
     BookRoom is a self-hosted library server for the Readest reader ecosystem.
 
-    One binary serves five protocol families, all described here:
+    One binary serves four protocol families, all described here:
 
     | Family | Prefix | Auth | Consumers |
     |---|---|---|---|
@@ -13,7 +13,6 @@ info:
     | Readest cloud contract | `/api/sync`, `/api/storage`, `/auth/v1` | Bearer JWT | Readest fork, `readest.koplugin` |
     | KOSync | `/kosync` | `x-auth-user` + `x-auth-key` (device key) | KOReader, CrossPoint and other KOSync clients |
     | OPDS 1.2 | `/opds` | HTTP Basic (password or device key) | KOReader, Readest, any OPDS reader |
-    | Web proxies | `/api/opds/proxy`, `/api/kosync`, ... | Bearer JWT or `access_token` query | Readest web build (CORS) |
 
     Conventions of the native API:
 
@@ -63,8 +62,6 @@ tags:
     description: KOReader sync protocol (progress only).
   - name: opds
     description: OPDS 1.2 Atom catalog.
-  - name: proxy
-    description: SSRF-guarded pass-through proxies for the Readest web build.
 
 paths:
   /healthz:
@@ -1078,36 +1075,6 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/SubSourceListResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
-  /api/v1/search-sources/recommendations:
-    get:
-      tags: [sources]
-      operationId: listRecommendedSearchSources
-      summary: List server-recommended external search sources
-      description: Returns pre-configured external search sources recommended by this BookRoom server for one-click client mounting.
-      responses:
-        '200':
-          description: Recommended external search sources.
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/RecommendedSearchSourceList'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-  /api/v1/search-sources/{sourceId}/token:
-    parameters:
-      - $ref: '#/components/parameters/ExploreSourceId'
-    post:
-      tags: [sources]
-      operationId: createDelegatedSearchToken
-      summary: Mint a delegated search token for a recommended search source
-      description: Mints a short-lived delegated search JWT signed with the dedicated search-delegation secret for the specified recommended source.
-      responses:
-        '200':
-          description: Delegated search token.
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/DelegatedSearchTokenResponse'}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '404': {$ref: '#/components/responses/NotFound'}
-        '409': {$ref: '#/components/responses/Conflict'}
   /api/v1/explore/catalog:
     get:
       tags: [explore]
@@ -1835,225 +1802,6 @@ paths:
         '404': {description: No cover.}
         '422': {description: Cover image exceeds thumbnail dimension/pixel safety limits.}
 
-  # ───────────────────────── proxies ─────────────────────────
-  /api/opds/proxy:
-    get:
-      tags: [proxy]
-      operationId: proxyOpds
-      summary: Fetch an external OPDS feed, cover or book
-      description: |
-        Mirrors Readest's `/api/opds/proxy`. Every redirect hop is re-checked against the SSRF policy; credentials are
-        dropped on a cross-origin redirect. Upstream credentials go in `auth` or `X-Upstream-Authorization`, never in
-        `Authorization` (that carries the BookRoom token).
-      security:
-        - bearerAuth: []
-        - accessTokenQuery: []
-      parameters:
-        - $ref: '#/components/parameters/ProxyUrl'
-        - $ref: '#/components/parameters/ProxyAuth'
-        - $ref: '#/components/parameters/ProxyStream'
-        - $ref: '#/components/parameters/ProxyHeaders'
-        - $ref: '#/components/parameters/ProxyUpstreamAuthorization'
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '504': {$ref: '#/components/responses/ProxyError'}
-    head:
-      tags: [proxy]
-      operationId: proxyOpdsHead
-      summary: HEAD variant of the OPDS proxy
-      security:
-        - bearerAuth: []
-        - accessTokenQuery: []
-      parameters:
-        - $ref: '#/components/parameters/ProxyUrl'
-        - $ref: '#/components/parameters/ProxyAuth'
-        - $ref: '#/components/parameters/ProxyStream'
-        - $ref: '#/components/parameters/ProxyHeaders'
-        - $ref: '#/components/parameters/ProxyUpstreamAuthorization'
-      responses:
-        '200': {description: Upstream headers.}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-  /api/kosync:
-    post:
-      tags: [proxy]
-      operationId: proxyKosync
-      summary: Forward a KOSync call to an external server
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProxyForwardRequest'}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '500': {$ref: '#/components/responses/ProxyError'}
-  /api/bookorbit:
-    post:
-      tags: [proxy]
-      operationId: proxyBookorbit
-      summary: Forward a BookOrbit KOReader-plugin call
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/ProxyForwardRequest'}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '500': {$ref: '#/components/responses/ProxyError'}
-  /api/grimmory:
-    post:
-      tags: [proxy]
-      operationId: proxyGrimmory
-      summary: Forward a Grimmory API call
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/GrimmoryProxyRequest'}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '500': {$ref: '#/components/responses/ProxyError'}
-  /api/hardcover/graphql:
-    post:
-      tags: [proxy]
-      operationId: proxyHardcover
-      summary: Forward a Hardcover GraphQL request
-      description: The Hardcover token goes in `X-Upstream-Authorization`.
-      parameters:
-        - {name: X-Upstream-Authorization, in: header, required: true, schema: {type: string}}
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: true}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '502': {$ref: '#/components/responses/ProxyError'}
-  /api/notion/{collection}:
-    parameters:
-      - $ref: '#/components/parameters/NotionA'
-    post:
-      tags: [proxy]
-      operationId: proxyNotion1Post
-      summary: Notion `POST /pages`
-      parameters:
-        - $ref: '#/components/parameters/NotionToken'
-      requestBody:
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: true}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-  /api/notion/{collection}/{id}:
-    parameters:
-      - $ref: '#/components/parameters/NotionA'
-      - $ref: '#/components/parameters/NotionB'
-      - $ref: '#/components/parameters/NotionToken'
-    get:
-      tags: [proxy]
-      operationId: proxyNotion2Get
-      summary: Notion `GET /users/me`, `/data_sources/{id}`, `/databases/{id}`, `/pages/{id}`
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-    patch:
-      tags: [proxy]
-      operationId: proxyNotion2Patch
-      summary: Notion `PATCH /pages/{id}`
-      requestBody:
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: true}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-    delete:
-      tags: [proxy]
-      operationId: proxyNotion2Delete
-      summary: Notion `DELETE /blocks/{id}`
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-  /api/notion/{collection}/{id}/{action}:
-    parameters:
-      - $ref: '#/components/parameters/NotionA'
-      - $ref: '#/components/parameters/NotionB'
-      - {name: action, in: path, required: true, schema: {type: string}}
-      - $ref: '#/components/parameters/NotionToken'
-    get:
-      tags: [proxy]
-      operationId: proxyNotion3Get
-      summary: Notion `GET /blocks/{id}/children`
-      parameters:
-        - {name: page_size, in: query, schema: {type: integer, minimum: 1, maximum: 100}}
-        - {name: start_cursor, in: query, schema: {type: string, maxLength: 512}}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-    post:
-      tags: [proxy]
-      operationId: proxyNotion3Post
-      summary: Notion `POST /data_sources/{id}/query`
-      requestBody:
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: true}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-    patch:
-      tags: [proxy]
-      operationId: proxyNotion3Patch
-      summary: Notion `PATCH /blocks/{id}/children`
-      requestBody:
-        content:
-          application/json:
-            schema: {type: object, additionalProperties: true}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '404': {$ref: '#/components/responses/ProxyError'}
-  /api/search-source/proxy:
-    post:
-      tags: [proxy]
-      operationId: proxySearchSource
-      summary: Forward an allow-listed request to an external BookRoom search source
-      description: |
-        Web CORS proxy for external BookRoom-compatible search sources. Validates paths against a strict
-        allowlist, enforces SSRF checks on every redirect hop, strips credentials on cross-origin redirects,
-        forbids credentialed HTTPS-to-HTTP downgrades, preserves upstream 401 and 206 Partial Content responses
-        with `X-Proxy-Upstream-Status`, and strips `Set-Cookie` and `WWW-Authenticate`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: {$ref: '#/components/schemas/SearchSourceProxyRequest'}
-      responses:
-        '200': {$ref: '#/components/responses/Passthrough'}
-        '400': {$ref: '#/components/responses/ProxyError'}
-        '401': {$ref: '#/components/responses/ProxyError'}
-        '413': {$ref: '#/components/responses/ProxyError'}
-        '500': {$ref: '#/components/responses/ProxyError'}
-        '502': {$ref: '#/components/responses/ProxyError'}
-        '504': {$ref: '#/components/responses/ProxyError'}
-
 components:
   securitySchemes:
     bearerAuth:
@@ -2149,47 +1897,6 @@ components:
       in: query
       description: Optional requested thumbnail width in pixels (`1..2048`; bucketed to `160`, `320`, or `640` without upscaling).
       schema: {type: integer, minimum: 1, maximum: 2048}
-    ProxyUrl:
-      name: url
-      in: query
-      required: true
-      schema: {type: string}
-    ProxyAuth:
-      name: auth
-      in: query
-      description: Upstream `Authorization` value.
-      schema: {type: string}
-    ProxyStream:
-      name: stream
-      in: query
-      schema: {type: string, enum: ['true', 'false']}
-    ProxyHeaders:
-      name: headers
-      in: query
-      description: JSON object of extra upstream headers.
-      schema: {type: string}
-    ProxyUpstreamAuthorization:
-      name: X-Upstream-Authorization
-      in: header
-      required: false
-      description: Optional upstream `Authorization` header (takes precedence over `auth` query parameter).
-      schema: {type: string}
-    NotionA:
-      name: collection
-      in: path
-      required: true
-      schema: {type: string}
-    NotionB:
-      name: id
-      in: path
-      required: true
-      schema: {type: string}
-    NotionToken:
-      name: x-notion-token
-      in: header
-      required: true
-      description: '`Bearer secret_…` or `Bearer ntn_…`'
-      schema: {type: string}
 
   responses:
     BadRequest:
@@ -2262,16 +1969,6 @@ components:
       content:
         text/plain:
           schema: {type: string}
-    Passthrough:
-      description: Upstream status, body and safe headers passed through.
-      content:
-        '*/*':
-          schema: {type: string, format: binary}
-    ProxyError:
-      description: Proxy-level failure.
-      content:
-        application/json:
-          schema: {$ref: '#/components/schemas/ProxyError'}
 
   schemas:
     # ── shared ──
@@ -3036,39 +2733,12 @@ components:
           type: array
           items: {type: string}
         total: {type: integer}
-    RecommendedSearchSourceAuthMode:
-      type: string
-      enum: [public, token, account, delegated]
-    RecommendedSearchSource:
-      type: object
-      required: [id, name, url, authMode, delegatedTokenAvailable, enabledByDefault]
-      properties:
-        id: {type: string}
-        name: {type: string}
-        url: {type: string}
-        authMode: {$ref: '#/components/schemas/RecommendedSearchSourceAuthMode'}
-        delegatedTokenAvailable: {type: boolean}
-        enabledByDefault: {type: boolean}
-    RecommendedSearchSourceList:
-      type: object
-      required: [items]
-      properties:
-        items:
-          type: array
-          items: {$ref: '#/components/schemas/RecommendedSearchSource'}
-    DelegatedSearchTokenResponse:
-      type: object
-      required: [accessToken, tokenType, expiresAt]
-      properties:
-        accessToken: {type: string}
-        tokenType: {type: string, example: Bearer}
-        expiresAt: {type: string, format: date-time}
     ExploreMode:
       type: string
       enum: [library, passthrough, hybrid]
     ExploreKindType:
       type: string
-      enum: [url, text, button, toggle, select, section]
+      enum: [url, text, button, toggle, select]
     FlexChildStyle:
       type: object
       required: [layout_flexGrow, layout_flexShrink, layout_flexBasisPercent]
@@ -3861,48 +3531,3 @@ components:
         device: {type: string}
         device_id: {type: string}
         timestamp: {type: integer, format: int64}
-
-    # ── proxies ──
-    ProxyForwardRequest:
-      type: object
-      required: [serverUrl, endpoint, method]
-      properties:
-        serverUrl: {type: string}
-        endpoint: {type: string}
-        method: {type: string, enum: [GET, POST, PUT, DELETE]}
-        headers:
-          type: object
-          additionalProperties: {type: string}
-        body:
-          x-go-type: json.RawMessage
-          x-go-type-skip-optional-pointer: true
-    GrimmoryProxyRequest:
-      type: object
-      required: [serverUrl, path, method]
-      properties:
-        serverUrl: {type: string}
-        path: {type: string}
-        method: {type: string, enum: [GET, POST, PUT, DELETE]}
-        headers:
-          type: object
-          additionalProperties: {type: string}
-        body: {type: string, nullable: true}
-    SearchSourceProxyRequest:
-      type: object
-      required: [serverUrl, path, method]
-      properties:
-        serverUrl: {type: string}
-        path: {type: string}
-        method: {type: string, enum: [GET, POST]}
-        headers:
-          type: object
-          additionalProperties: {type: string}
-        body:
-          x-go-type: json.RawMessage
-          x-go-type-skip-optional-pointer: true
-    ProxyError:
-      type: object
-      required: [error]
-      properties:
-        error: {type: string}
-        details: {type: string}

@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 )
 
 // rawJSONResponse writes pre-serialized JSON bytes without re-encoding per request.
@@ -87,62 +85,3 @@ func (f feedResponse) VisitOpdsShelfResponse(w http.ResponseWriter) error      {
 func (f feedResponse) VisitOpdsTagsResponse(w http.ResponseWriter) error       { return f.write(w) }
 func (f feedResponse) VisitOpdsSearchResponse(w http.ResponseWriter) error     { return f.write(w) }
 func (f feedResponse) VisitOpdsOpenSearchResponse(w http.ResponseWriter) error { return f.write(w) }
-
-// passthrough streams an upstream answer from the proxies.
-type passthrough struct{ *proxy.Response }
-
-func (p passthrough) write(w http.ResponseWriter) error {
-	defer p.Body.Close()
-	for k, vs := range p.Header {
-		w.Header()[k] = vs
-	}
-	w.WriteHeader(p.Status)
-
-	var rc *http.ResponseController
-	if p.Stream {
-		rc = http.NewResponseController(w)
-		_ = rc.Flush()
-	}
-
-	buf := make([]byte, 8*1024)
-	for {
-		n, rerr := p.Body.Read(buf)
-		if n > 0 {
-			nw, werr := w.Write(buf[:n])
-			if werr != nil {
-				return werr
-			}
-			if nw != n {
-				return io.ErrShortWrite
-			}
-			if rc != nil {
-				_ = rc.Flush()
-			}
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return nil
-			}
-			// Upstream aborted or truncated after headers were sent; abort the HTTP response instead
-			// of returning cleanly and emitting a bogus EOF to the downstream client.
-			panic(http.ErrAbortHandler)
-		}
-	}
-}
-
-func (p passthrough) VisitProxyOpdsResponse(w http.ResponseWriter) error         { return p.write(w) }
-func (p passthrough) VisitProxyOpdsHeadResponse(w http.ResponseWriter) error     { return p.write(w) }
-func (p passthrough) VisitProxyKosyncResponse(w http.ResponseWriter) error       { return p.write(w) }
-func (p passthrough) VisitProxyBookorbitResponse(w http.ResponseWriter) error    { return p.write(w) }
-func (p passthrough) VisitProxyGrimmoryResponse(w http.ResponseWriter) error     { return p.write(w) }
-func (p passthrough) VisitProxyHardcoverResponse(w http.ResponseWriter) error    { return p.write(w) }
-func (p passthrough) VisitProxyNotion1PostResponse(w http.ResponseWriter) error  { return p.write(w) }
-func (p passthrough) VisitProxyNotion2GetResponse(w http.ResponseWriter) error   { return p.write(w) }
-func (p passthrough) VisitProxyNotion2PatchResponse(w http.ResponseWriter) error { return p.write(w) }
-func (p passthrough) VisitProxyNotion2DeleteResponse(w http.ResponseWriter) error {
-	return p.write(w)
-}
-func (p passthrough) VisitProxyNotion3GetResponse(w http.ResponseWriter) error   { return p.write(w) }
-func (p passthrough) VisitProxyNotion3PostResponse(w http.ResponseWriter) error  { return p.write(w) }
-func (p passthrough) VisitProxyNotion3PatchResponse(w http.ResponseWriter) error { return p.write(w) }
-func (p passthrough) VisitProxySearchSourceResponse(w http.ResponseWriter) error { return p.write(w) }

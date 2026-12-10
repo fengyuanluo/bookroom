@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
 	"bookroom/internal/testutil"
 )
 
@@ -87,7 +86,7 @@ func TestHTTPImportFilenameTraversalRFC5987AndEPUBScriptRejection(t *testing.T) 
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 
 	// Traversal in upstream Content-Disposition is rejected with 400.
 	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{

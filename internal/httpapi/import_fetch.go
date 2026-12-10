@@ -1,0 +1,424 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"bookroom/internal/apperr"
+	"bookroom/internal/netutil"
+)
+
+const (
+	importUserAgent        = "BookRoom (book importer)"
+	defaultImportHeaderTO  = 120 * time.Second
+	defaultImportIdleTO    = 60 * time.Second
+	maxImportRedirects     = 5
+)
+
+var (
+	errImportTimeout  = errors.New("upstream read timed out")
+	errImportTooLarge = errors.New("upstream response exceeds size limit")
+)
+
+type callerTokenCtxKey struct{}
+
+func withCallerToken(ctx context.Context, token string) context.Context {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, callerTokenCtxKey{}, token)
+}
+
+func callerTokenFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(callerTokenCtxKey{}).(string)
+	return v
+}
+
+func matchesCallerToken(ctx context.Context, headerVal string) bool {
+	caller := callerTokenFromContext(ctx)
+	if caller == "" {
+		return false
+	}
+	v := strings.TrimSpace(headerVal)
+	if v == "" {
+		return false
+	}
+	if strings.EqualFold(v, caller) {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(strings.ToLower(v), "bearer "); ok {
+		return strings.TrimSpace(rest) == strings.ToLower(caller)
+	}
+	return false
+}
+
+// ImportFetcher opens SSRF-guarded GET streams for importing books and covers via /api/v1/books/import.
+type ImportFetcher struct {
+	guard         *netutil.Guard
+	headerTimeout time.Duration
+	idleTimeoutNs atomic.Int64
+}
+
+// SetIdleTimeout updates the stream idle read timeout safely.
+func (f *ImportFetcher) SetIdleTimeout(d time.Duration) {
+	f.idleTimeoutNs.Store(int64(d))
+}
+
+func (f *ImportFetcher) idleTimeout() time.Duration {
+	return time.Duration(f.idleTimeoutNs.Load())
+}
+
+// ImportFetchOptions configures ImportFetcher.
+type ImportFetchOptions struct {
+	AllowLoopback bool // tests only
+	TrustedHosts  []string
+	HeaderTimeout time.Duration
+	IdleTimeout   time.Duration
+}
+
+// NewImportFetcher constructs an SSRF-guarded ImportFetcher backed by internal/netutil.
+func NewImportFetcher(opts ImportFetchOptions) *ImportFetcher {
+	g := netutil.MustGuard(netutil.Policy{
+		AllowLoopback:        opts.AllowLoopback,
+		AllowTrustedInternal: len(opts.TrustedHosts) > 0,
+		TrustedHosts:         opts.TrustedHosts,
+		DialTimeout:          15 * time.Second,
+	})
+	ht := opts.HeaderTimeout
+	if ht <= 0 {
+		ht = defaultImportHeaderTO
+	}
+	it := opts.IdleTimeout
+	if it <= 0 {
+		it = defaultImportIdleTO
+	}
+	f := &ImportFetcher{guard: g, headerTimeout: ht}
+	f.idleTimeoutNs.Store(int64(it))
+	return f
+}
+
+type importFetchRequest struct {
+	URL      string
+	Headers  map[string]string
+	MaxBytes int64
+	Accept   string
+}
+
+type importFetchResponse struct {
+	Status   int
+	Header   http.Header
+	Body     io.ReadCloser
+	FinalURL string
+}
+
+func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchRequest) (*importFetchResponse, error) {
+	start, err := url.Parse(strings.TrimSpace(r.URL))
+	if err != nil || start.Host == "" || start.User != nil {
+		return nil, apperr.BadRequest("invalid url")
+	}
+	if start.Scheme != "http" && start.Scheme != "https" {
+		return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "only http(s) URLs are supported")
+	}
+	header, err := buildImportHeaders(ctx, r.Headers, r.Accept)
+	if err != nil {
+		return nil, err
+	}
+	hadCreds := netutil.HasSensitiveHeaders(header) || len(r.Headers) > 0
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext:         f.guard.DialContext,
+			MaxIdleConns:        16,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	curURL := start
+	curHdr := header
+	var resp *http.Response
+
+	for hop := 0; ; hop++ {
+		if err := f.guard.ValidateURL(curURL); err != nil {
+			cancel()
+			return nil, mapImportNetErr(err)
+		}
+		var timedOut atomic.Bool
+		var state atomic.Int32
+		timer := time.AfterFunc(f.headerTimeout, func() {
+			if state.CompareAndSwap(0, 2) {
+				timedOut.Store(true)
+				cancel()
+			}
+		})
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, curURL.String(), nil)
+		if reqErr != nil {
+			timer.Stop()
+			cancel()
+			return nil, apperr.BadRequest("invalid url")
+		}
+		req.Header = curHdr.Clone()
+		rresp, doErr := client.Do(req)
+		won := state.CompareAndSwap(0, 1)
+		timer.Stop()
+		if !won || timedOut.Load() {
+			if rresp != nil {
+				rresp.Body.Close()
+			}
+			cancel()
+			return nil, apperr.New(http.StatusGatewayTimeout, "upstream-timeout", "upstream server timed out")
+		}
+		if doErr != nil {
+			cancel()
+			return nil, mapImportNetErr(doErr)
+		}
+		loc := rresp.Header.Get("Location")
+		if rresp.StatusCode < 300 || rresp.StatusCode >= 400 || loc == "" {
+			resp = rresp
+			break
+		}
+		rresp.Body.Close()
+		if hop >= maxImportRedirects {
+			cancel()
+			return nil, apperr.Upstream("upstream exceeded maximum redirects", nil)
+		}
+		next, perr := curURL.Parse(loc)
+		if perr != nil || next.User != nil || next.Host == "" {
+			cancel()
+			return nil, apperr.Upstream("upstream returned an invalid redirect", nil)
+		}
+		if next.Scheme != "http" && next.Scheme != "https" {
+			cancel()
+			return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "redirect scheme not allowed")
+		}
+		if hadCreds && strings.EqualFold(curURL.Scheme, "https") && strings.EqualFold(next.Scheme, "http") {
+			cancel()
+			return nil, apperr.Upstream("refusing credentialed https to http redirect", nil)
+		}
+		if !netutil.SameOrigin(curURL, next) {
+			accept := curHdr.Get("Accept")
+			nextHdr := http.Header{}
+			nextHdr.Set("User-Agent", importUserAgent)
+			if accept != "" {
+				nextHdr.Set("Accept", accept)
+			}
+			curHdr = nextHdr
+			hadCreds = false
+		}
+		curURL = next
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		uerr := importUpstreamStatusErr(resp)
+		resp.Body.Close()
+		cancel()
+		return nil, uerr
+	}
+	if r.MaxBytes > 0 && resp.ContentLength > r.MaxBytes {
+		resp.Body.Close()
+		cancel()
+		return nil, apperr.TooLarge(fmt.Sprintf("upstream file exceeds %d bytes", r.MaxBytes))
+	}
+	return &importFetchResponse{
+		Status:   resp.StatusCode,
+		Header:   resp.Header.Clone(),
+		Body:     wrapImportBody(resp.Body, cancel, f.idleTimeout(), r.MaxBytes),
+		FinalURL: netutil.SanitizeURL(curURL.String()),
+	}, nil
+}
+
+func buildImportHeaders(ctx context.Context, src map[string]string, accept string) (http.Header, error) {
+	h := http.Header{}
+	blocked := map[string]bool{
+		"Host": true, "Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true,
+		"Proxy-Authorization": true, "Te": true, "Trailers": true, "Transfer-Encoding": true,
+		"Upgrade": true, "Content-Length": true,
+	}
+	var upstreamAuth string
+	for k, v := range src {
+		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if blocked[ck] || strings.ContainsAny(k+v, "\r\n") {
+			continue
+		}
+		if ck == "X-Upstream-Authorization" {
+			if matchesCallerToken(ctx, v) {
+				return nil, apperr.BadRequest("refusing to forward BookRoom access token to external upstream")
+			}
+			upstreamAuth = v
+			continue
+		}
+		if ck == "Authorization" && matchesCallerToken(ctx, v) {
+			return nil, apperr.BadRequest("refusing to forward BookRoom access token to external upstream")
+		}
+		h.Set(ck, v)
+	}
+	if upstreamAuth != "" && h.Get("Authorization") == "" {
+		h.Set("Authorization", upstreamAuth)
+	}
+	h.Set("User-Agent", importUserAgent)
+	if h.Get("Accept") == "" {
+		if accept != "" {
+			h.Set("Accept", accept)
+		} else {
+			h.Set("Accept", "*/*")
+		}
+	}
+	return h, nil
+}
+
+func mapImportNetErr(err error) *apperr.Error {
+	if netutil.IsBlocked(err) {
+		return apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", err.Error())
+	}
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errImportTimeout) || (errors.As(err, &ne) && ne.Timeout()) {
+		return apperr.New(http.StatusGatewayTimeout, "upstream-timeout", "upstream server timed out")
+	}
+	return apperr.Upstream("failed to reach upstream server", nil)
+}
+
+var importDetailURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+func importUpstreamStatusErr(resp *http.Response) *apperr.Error {
+	var code string
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		code = "not-found"
+	case http.StatusConflict:
+		code = "conflict"
+	case http.StatusGone:
+		code = "gone"
+	case http.StatusUnsupportedMediaType:
+		code = "unsupported-format"
+	case http.StatusUnprocessableEntity:
+		code = "upstream-unprocessable"
+	case http.StatusTooManyRequests:
+		code = "rate-limited"
+	case http.StatusServiceUnavailable:
+		code = "service-unavailable"
+	default:
+		return apperr.Upstream(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), nil)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	detail := extractImportErrorDetail(resp, body)
+	ae := apperr.New(resp.StatusCode, code, detail)
+	if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" && !strings.ContainsAny(ra, "\r\n") && len(ra) <= 64 {
+		ae.Header = http.Header{"Retry-After": {ra}}
+	}
+	return ae
+}
+
+func extractImportErrorDetail(resp *http.Response, body []byte) string {
+	fallback := fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)
+	var candidate string
+	var obj map[string]any
+	if len(body) > 0 && json.Unmarshal(body, &obj) == nil {
+		for _, k := range []string{"detail", "message", "error", "title"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				candidate = s
+				break
+			}
+		}
+	} else if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); strings.EqualFold(mt, "text/plain") {
+		candidate = string(body)
+	}
+	s := strings.TrimSpace(candidate)
+	if s == "" || strings.HasPrefix(strings.ToLower(s), "<!doctype html") || strings.HasPrefix(strings.ToLower(s), "<html") {
+		return fallback
+	}
+	s = importDetailURLRe.ReplaceAllStringFunc(s, func(m string) string {
+		trimmed := strings.TrimRight(m, ".,);:")
+		suffix := m[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" {
+			return "[redacted-url]" + suffix
+		}
+		host := netutil.NormalizeHost(u.Hostname())
+		isInternal := host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+			strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+			strings.HasSuffix(host, ".lan") || !strings.Contains(host, ".")
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			isInternal = addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+		}
+		if isInternal {
+			return "[redacted-url]" + suffix
+		}
+		return netutil.SanitizeURL(trimmed) + suffix
+	})
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 300 {
+		n := 300
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
+}
+
+type boundedImportBody struct {
+	rc          io.ReadCloser
+	cancel      context.CancelFunc
+	idleTimeout time.Duration
+	maxBytes    int64
+	readBytes   int64
+	timedOut    atomic.Bool
+}
+
+func wrapImportBody(rc io.ReadCloser, cancel context.CancelFunc, idle time.Duration, maxBytes int64) io.ReadCloser {
+	return &boundedImportBody{rc: rc, cancel: cancel, idleTimeout: idle, maxBytes: maxBytes}
+}
+
+func (b *boundedImportBody) Read(p []byte) (int, error) {
+	var timer *time.Timer
+	if b.idleTimeout > 0 {
+		timer = time.AfterFunc(b.idleTimeout, func() {
+			b.timedOut.Store(true)
+			b.cancel()
+		})
+	}
+	n, err := b.rc.Read(p)
+	if timer != nil {
+		timer.Stop()
+	}
+	if b.timedOut.Load() {
+		return 0, errImportTimeout
+	}
+	if n > 0 {
+		b.readBytes += int64(n)
+		if b.maxBytes > 0 && b.readBytes > b.maxBytes {
+			return 0, errImportTooLarge
+		}
+	}
+	return n, err
+}
+
+func (b *boundedImportBody) Close() error {
+	b.cancel()
+	return b.rc.Close()
+}

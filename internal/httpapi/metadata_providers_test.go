@@ -24,7 +24,6 @@ import (
 	"bookroom/internal/library"
 	"bookroom/internal/model"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
 	_ "bookroom/internal/scrape/all"
@@ -548,7 +547,7 @@ func TestMetadataProvidersSecurityHardening(t *testing.T) {
 		Cfg: cfg, Store: st, Auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil), Lib: lib,
 		Sync: readest.NewSync(st), Storage: storage, Replicas: readest.NewReplicas(st),
 		Vocabulary: readest.NewVocabulary(st), Kosync: kosync.New(st),
-		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, Proxy: proxy.New(false, nil), Log: log, Version: "test",
+		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, Log: log, Version: "test",
 	}
 	defer deps.Auth.Close()
 

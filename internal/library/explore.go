@@ -7,12 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/fengyuanluo/bookroom-sdk/explore"
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
-	"github.com/fengyuanluo/bookroom-sdk/relevance"
-
 	"bookroom/internal/apperr"
 	"bookroom/internal/model"
+	"bookroom/internal/searchrank"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -31,10 +28,10 @@ const (
 )
 
 func queryHasSearchSignal(rawQuery string) bool {
-	if relevance.NormalizeTitleForMatch(rawQuery) != "" {
+	if searchrank.NormalizeTitleForMatch(rawQuery) != "" {
 		return true
 	}
-	_, ok := protocol.NormalizeISBN(rawQuery)
+	_, ok := searchrank.NormalizeISBN(rawQuery)
 	return ok
 }
 
@@ -47,11 +44,11 @@ func appendTokenMatchClause(lib *filter, tok string) {
 		`w.tags LIKE ? ESCAPE '\'`,
 	}
 	args := []any{like, like, like, like}
-	if isbn13, ok := protocol.NormalizeISBN(tok); ok {
+	if isbn13, ok := searchrank.NormalizeISBN(tok); ok {
 		parts = append(parts, `w.isbn = ?`)
 		args = append(args, isbn13)
 	}
-	if folded := relevance.NormalizeTitleForMatch(tok); folded != "" && folded != strings.ToLower(tok) {
+	if folded := searchrank.NormalizeTitleForMatch(tok); folded != "" && folded != strings.ToLower(tok) {
 		flike := "%" + escapeLike(folded) + "%"
 		parts = append(parts,
 			`w.title LIKE ? ESCAPE '\'`,
@@ -134,7 +131,7 @@ func buildRelevancePreFilterArms(rawQuery string) []filter {
 		arms = append(arms, f)
 	}
 
-	if isbn13, ok := protocol.NormalizeISBN(q); ok {
+	if isbn13, ok := searchrank.NormalizeISBN(q); ok {
 		addArm(`(w.isbn != '' AND w.isbn = ?)`, isbn13)
 	}
 	nt := store.NormWorkTitle(q)
@@ -147,14 +144,14 @@ func buildRelevancePreFilterArms(rawQuery string) []filter {
 	}
 	addArm(`w.title = ? COLLATE NOCASE`, q)
 
-	ft := relevance.NormalizeTitleForMatch(q)
+	ft := searchrank.NormalizeTitleForMatch(q)
 	if ft != "" && ft != strings.ToLower(q) {
 		if ft != nt {
 			addArm(`(w.norm_title != '' AND w.norm_title = ?)`, ft)
 		}
 		addArm(`w.title = ? COLLATE NOCASE`, ft)
 	}
-	if fa := relevance.NormalizeAuthorForMatch([]string{q}); fa != "" && fa != na && fa != strings.ToLower(q) {
+	if fa := searchrank.NormalizeAuthorForMatch([]string{q}); fa != "" && fa != na && fa != strings.ToLower(q) {
 		addArm(`(w.norm_author != '' AND w.norm_author = ?)`, fa)
 	}
 
@@ -363,22 +360,21 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		}
 	}
 
-	scorer := s.relScorer()
-	pq := scorer.PrepareQuery(lq.Q)
+	pq := searchrank.PrepareQuery(lq.Q)
 	listCache := make(map[string][]string, 128)
 	type scoredRow struct {
 		id        string
 		createdAt int64
-		detail    relevance.ScoreBreakdown
+		detail    searchrank.ScoreBreakdown
 	}
 	prec := lq.precisionEnabled()
 	scored := make([]scoredRow, 0, len(candRows))
 	for i := range candRows {
 		r := &candRows[i]
-		detail := scorer.ScorePrepared(pq, relevanceCandFromFields(
+		detail := searchrank.ScorePrepared(pq, relevanceCandFromFields(
 			r.title, r.authorsJSON, r.series, r.description, r.isbn, r.tagsJSON, r.hasCover, listCache,
 		))
-		if prec && detail.Bucket == relevance.BucketNone {
+		if prec && detail.Bucket == searchrank.BucketNone {
 			continue
 		}
 		scored = append(scored, scoredRow{
@@ -404,7 +400,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 	start := min(cur.Offset, total)
 	end := min(start+lq.Limit, total)
 	pageIDs := make([]string, 0, end-start)
-	detailByID := make(map[string]relevance.ScoreBreakdown, end-start)
+	detailByID := make(map[string]searchrank.ScoreBreakdown, end-start)
 	for i := start; i < end; i++ {
 		pageIDs = append(pageIDs, scored[i].id)
 		detailByID[scored[i].id] = scored[i].detail
@@ -437,10 +433,10 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 
 type scoredBook struct {
 	book   model.Book
-	detail relevance.ScoreBreakdown
+	detail searchrank.ScoreBreakdown
 }
 
-func attachRelevanceScore(b *model.Book, detail relevance.ScoreBreakdown) {
+func attachRelevanceScore(b *model.Book, detail searchrank.ScoreBreakdown) {
 	score := detail.Score
 	b.Score = &score
 	if detail.Bucket > 0 {
@@ -459,8 +455,8 @@ func candidateDesc(series, description string) string {
 	return series + "\n" + description
 }
 
-func relevanceCandFromFields(title, authorsJSON, series, description, isbn, tagsJSON string, hasCover bool, cache map[string][]string) relevance.Candidate {
-	return relevance.Candidate{
+func relevanceCandFromFields(title, authorsJSON, series, description, isbn, tagsJSON string, hasCover bool, cache map[string][]string) searchrank.ScoreCandidate {
+	return searchrank.ScoreCandidate{
 		Title:       title,
 		Authors:     decodeCachedList(cache, authorsJSON),
 		ISBN:        isbn,
@@ -470,8 +466,8 @@ func relevanceCandFromFields(title, authorsJSON, series, description, isbn, tags
 	}
 }
 
-func workRelevanceCandidate(w *db.Work) relevance.Candidate {
-	return relevance.Candidate{
+func workRelevanceCandidate(w *db.Work) searchrank.ScoreCandidate {
+	return searchrank.ScoreCandidate{
 		Title:       w.Title,
 		Authors:     decodeList(w.Authors),
 		ISBN:        w.Isbn,
@@ -481,7 +477,7 @@ func workRelevanceCandidate(w *db.Work) relevance.Candidate {
 	}
 }
 
-func bookRelevanceCandidate(b model.Book) relevance.Candidate {
+func bookRelevanceCandidate(b model.Book) searchrank.ScoreCandidate {
 	var desc string
 	if b.Series != nil && *b.Series != "" {
 		desc = *b.Series
@@ -497,7 +493,7 @@ func bookRelevanceCandidate(b model.Book) relevance.Candidate {
 	if b.Isbn != nil {
 		isbn = *b.Isbn
 	}
-	return relevance.Candidate{
+	return searchrank.ScoreCandidate{
 		Title:       b.Title,
 		Authors:     b.Authors,
 		ISBN:        isbn,
@@ -511,11 +507,11 @@ func scoreFilterAndRankBooks(rawQuery string, books []model.Book, precision, sor
 	if len(books) == 0 || strings.TrimSpace(rawQuery) == "" {
 		return books
 	}
-	pq := relevance.PrepareQuery(rawQuery)
+	pq := searchrank.PrepareQuery(rawQuery)
 	scored := make([]scoredBook, 0, len(books))
 	for _, b := range books {
-		detail := relevance.ScorePrepared(pq, bookRelevanceCandidate(b))
-		if precision && detail.Bucket == relevance.BucketNone {
+		detail := searchrank.ScorePrepared(pq, bookRelevanceCandidate(b))
+		if precision && detail.Bucket == searchrank.BucketNone {
 			continue
 		}
 		score := detail.Score
@@ -651,7 +647,7 @@ func (s *Service) ExploreCatalog(ctx context.Context, userID string) (model.Expl
 	filters := BuildExploreFilters(facets)
 	group := LibrarySourceGroup
 	return model.ExploreCatalogResponse{
-		ProtocolVersion: protocol.ProtocolVersion,
+		ProtocolVersion: model.ProtocolVersion,
 		Mode:            model.ExploreModeLibrary,
 		Sources: []model.ExploreSource{
 			{
@@ -676,32 +672,50 @@ func (s *Service) ExploreKinds(ctx context.Context, userID string) ([]model.Expl
 	return BuildExploreKinds(facets), nil
 }
 
-// BuildExploreKinds constructs 6-column flex-laid-out ExploreKind items from live library facets.
+// BuildExploreKinds constructs standard Legado 5-type ExploreKind items from live library facets.
 func BuildExploreKinds(facets ExploreFacets) []model.ExploreKind {
-	sectionStyle := func() *protocol.FlexChildStyle {
-		st := explore.DefaultFlexChildStyle()
-		st.LayoutFlexBasisPercent = 1
-		st.LayoutWrapBefore = true
-		return &st
+	headerStyle := func() *model.FlexChildStyle {
+		wrap := true
+		span := 6
+		return &model.FlexChildStyle{
+			LayoutFlexGrow:         0,
+			LayoutFlexShrink:       1,
+			LayoutFlexBasisPercent: 1,
+			LayoutWrapBefore:       &wrap,
+			Span:                   &span,
+		}
 	}
-	chipStyle := func() *protocol.FlexChildStyle {
-		st := explore.DefaultFlexChildStyle()
-		return &st
+	chipStyle := func() *model.FlexChildStyle {
+		span := 2
+		return &model.FlexChildStyle{
+			LayoutFlexGrow:         1,
+			LayoutFlexShrink:       1,
+			LayoutFlexBasisPercent: -1,
+			Span:                   &span,
+		}
+	}
+	mkChip := func(id, title, fk, fv string) model.ExploreKind {
+		k := model.ExploreKind{Id: id, Title: title, Type: model.ExploreKindTypeURL, Style: chipStyle()}
+		if fk != "" {
+			k.FilterKey = new(fk)
+			k.FilterValue = new(fv)
+		}
+		return k
 	}
 
-	protoKinds := []protocol.ExploreKind{
-		{ID: "section:browse", Title: "Browse", Type: protocol.ExploreKindSection, Style: sectionStyle()},
-		{ID: "all", Title: "All Books", Type: protocol.ExploreKindURL, Style: chipStyle()},
-		{ID: "sort:added", Title: "Recently Added", Type: protocol.ExploreKindURL, FilterKey: "sort", FilterValue: "added", Style: chipStyle()},
-		{ID: "sort:updated", Title: "Recently Updated", Type: protocol.ExploreKindURL, FilterKey: "sort", FilterValue: "updated", Style: chipStyle()},
-		{ID: "status:reading", Title: "Reading", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "reading", Style: chipStyle()},
-		{ID: "status:unread", Title: "Unread", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "unread", Style: chipStyle()},
-		{ID: "status:finished", Title: "Finished", Type: protocol.ExploreKindURL, FilterKey: "status", FilterValue: "finished", Style: chipStyle()},
+	out := []model.ExploreKind{
+		{Id: "section:browse", Title: "Browse", Type: model.ExploreKindTypeText, Style: headerStyle()},
+		mkChip("all", "All Books", "", ""),
+		mkChip("sort:added", "Recently Added", "sort", "added"),
+		mkChip("sort:updated", "Recently Updated", "sort", "updated"),
+		mkChip("status:reading", "Reading", "status", "reading"),
+		mkChip("status:unread", "Unread", "status", "unread"),
+		mkChip("status:finished", "Finished", "status", "finished"),
 	}
 
 	if len(facets.Shelves) > 0 {
-		protoKinds = append(protoKinds, protocol.ExploreKind{
-			ID: "section:shelves", Title: "Shelves", Type: protocol.ExploreKindSection, Style: sectionStyle(),
+		out = append(out, model.ExploreKind{
+			Id: "section:shelves", Title: "Shelves", Type: model.ExploreKindTypeText, Style: headerStyle(),
 		})
 		shelves := slices.Clone(facets.Shelves)
 		slices.SortFunc(shelves, func(a, b model.ShelfNode) int {
@@ -711,20 +725,13 @@ func BuildExploreKinds(facets ExploreFacets) []model.ExploreKind {
 			return cmp.Compare(a.Path, b.Path)
 		})
 		for _, sh := range shelves[:min(maxExploreKindItems, len(shelves))] {
-			protoKinds = append(protoKinds, protocol.ExploreKind{
-				ID:          "shelf:" + sh.Path,
-				Title:       sh.Path,
-				Type:        protocol.ExploreKindURL,
-				FilterKey:   "shelf",
-				FilterValue: sh.Path,
-				Style:       chipStyle(),
-			})
+			out = append(out, mkChip("shelf:"+sh.Path, sh.Path, "shelf", sh.Path))
 		}
 	}
 
 	if len(facets.Tags) > 0 {
-		protoKinds = append(protoKinds, protocol.ExploreKind{
-			ID: "section:tags", Title: "Tags", Type: protocol.ExploreKindSection, Style: sectionStyle(),
+		out = append(out, model.ExploreKind{
+			Id: "section:tags", Title: "Tags", Type: model.ExploreKindTypeText, Style: headerStyle(),
 		})
 		tags := slices.Clone(facets.Tags)
 		slices.SortFunc(tags, func(a, b model.TagCount) int {
@@ -734,87 +741,8 @@ func BuildExploreKinds(facets ExploreFacets) []model.ExploreKind {
 			return cmp.Compare(a.Name, b.Name)
 		})
 		for _, tg := range tags[:min(maxExploreKindItems, len(tags))] {
-			protoKinds = append(protoKinds, protocol.ExploreKind{
-				ID:          "tag:" + tg.Name,
-				Title:       tg.Name,
-				Type:        protocol.ExploreKindURL,
-				FilterKey:   "tag",
-				FilterValue: tg.Name,
-				Style:       chipStyle(),
-			})
+			out = append(out, mkChip("tag:"+tg.Name, tg.Name, "tag", tg.Name))
 		}
-	}
-
-	rows := explore.CalculateFlexRows(protoKinds, 6)
-	idx := 0
-	for _, row := range rows {
-		for _, item := range row {
-			if idx < len(protoKinds) && protoKinds[idx].Style != nil {
-				protoKinds[idx].Style.Span = item.Span
-			}
-			idx++
-		}
-	}
-
-	out := make([]model.ExploreKind, len(protoKinds))
-	for i, k := range protoKinds {
-		out[i] = toAPIExploreKind(k)
-	}
-	return out
-}
-
-func toAPIExploreKind(k protocol.ExploreKind) model.ExploreKind {
-	out := model.ExploreKind{
-		Id:    k.ID,
-		Title: k.Title,
-		Type:  model.ExploreKindType(k.Type),
-	}
-	if k.DisplayName != "" {
-		out.DisplayName = new(k.DisplayName)
-	}
-	if k.Interactive {
-		out.Interactive = new(true)
-	}
-	if k.HasAction {
-		out.HasAction = new(true)
-	}
-	if len(k.Chars) > 0 {
-		out.Chars = new(slices.Clone(k.Chars))
-	}
-	if k.Default != "" {
-		out.Default = new(k.Default)
-	}
-	if k.Value != "" {
-		out.Value = new(k.Value)
-	}
-	if k.Error != "" {
-		out.Error = new(k.Error)
-	}
-	if k.FilterKey != "" {
-		out.FilterKey = new(k.FilterKey)
-	}
-	if k.FilterValue != "" {
-		out.FilterValue = new(k.FilterValue)
-	}
-	if k.Style != nil {
-		st := model.FlexChildStyle{
-			LayoutFlexGrow:         k.Style.LayoutFlexGrow,
-			LayoutFlexShrink:       k.Style.LayoutFlexShrink,
-			LayoutFlexBasisPercent: k.Style.LayoutFlexBasisPercent,
-		}
-		if k.Style.LayoutAlignSelf != "" {
-			st.LayoutAlignSelf = new(k.Style.LayoutAlignSelf)
-		}
-		if k.Style.LayoutJustifySelf != "" {
-			st.LayoutJustifySelf = new(k.Style.LayoutJustifySelf)
-		}
-		if k.Style.LayoutWrapBefore {
-			st.LayoutWrapBefore = new(true)
-		}
-		if k.Style.Span > 0 {
-			st.Span = new(k.Style.Span)
-		}
-		out.Style = &st
 	}
 	return out
 }

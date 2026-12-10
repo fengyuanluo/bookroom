@@ -1,20 +1,13 @@
 package httpapi_test
 
 import (
-	"context"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 
-	sdkclient "github.com/fengyuanluo/bookroom-sdk/client"
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
 	"bookroom/internal/testutil"
 )
 
@@ -98,7 +91,7 @@ func TestExploreProtocolEndpointsAndSDKParity(t *testing.T) {
 		assert.GreaterOrEqual(t, *k.Style.Span, 1)
 		assert.LessOrEqual(t, *k.Style.Span, 6)
 	}
-	assert.Equal(t, api.ExploreKindTypeSection, kindsByID["section:browse"].Type)
+	assert.Equal(t, api.ExploreKindTypeText, kindsByID["section:browse"].Type)
 	assert.Equal(t, 6, *kindsByID["section:browse"].Style.Span)
 	assert.Contains(t, kindsByID, "all")
 	assert.Contains(t, kindsByID, "sort:added")
@@ -221,106 +214,4 @@ func TestExploreProtocolEndpointsAndSDKParity(t *testing.T) {
 	require.Len(t, rel2.Items, 1)
 	assert.Equal(t, b2.Hash, rel2.Items[0].Hash)
 	assert.Nil(t, rel2.NextCursor)
-
-	// 6. Verify bookroom-sdk/client talks directly to BookRoom's endpoints without any mismatch.
-	sdk, err := sdkclient.New(e.srv.URL, sdkclient.WithBearerToken(e.admin))
-	require.NoError(t, err)
-	ctx := context.Background()
-
-	sdkSources, err := sdk.ListSources(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, 1, sdkSources.Total)
-	assert.Equal(t, protocol.SubSourceKindLibrary, sdkSources.Items[0].Kind)
-
-	sdkCat, err := sdk.GetExploreCatalog(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, protocol.ExploreModeLibrary, sdkCat.Mode)
-	assert.Equal(t, protocol.ProtocolVersion, sdkCat.ProtocolVersion)
-
-	sdkKinds, err := sdk.GetExploreKinds(ctx, "library")
-	require.NoError(t, err)
-	assert.NotEmpty(t, sdkKinds.Kinds)
-
-	sdkAct, err := sdk.RunExploreAction(ctx, "library", protocol.ExploreActionRequest{KindID: "all"})
-	require.NoError(t, err)
-	assert.True(t, sdkAct.Refreshed)
-
-	sdkBooks, err := sdk.ExploreBooks(ctx, protocol.ExploreBooksQuery{
-		SourceID: "library",
-		KindID:   "status:finished",
-	})
-	require.NoError(t, err)
-	assert.Equal(t, 1, sdkBooks.Total)
-	require.Len(t, sdkBooks.Items, 1)
-	assert.Equal(t, b2.Hash, sdkBooks.Items[0].Hash)
-}
-
-func TestSearchSourceProxyExploreEndpoints(t *testing.T) {
-	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sources":
-			fmt.Fprint(w, `{"items":[{"id":"leg_1","name":"Legado Source","kind":"legado","enabled":true,"supportsSearch":true,"supportsExplore":true}],"total":1}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/explore/catalog":
-			fmt.Fprint(w, `{"protocolVersion":1,"mode":"passthrough","sources":[{"id":"leg_1","name":"Legado Source","kind":"legado","hasKinds":true}]}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/explore/sources/leg_1/kinds":
-			assert.Equal(t, "true", r.URL.Query().Get("refresh"))
-			fmt.Fprint(w, `{"sourceId":"leg_1","sourceName":"Legado Source","kinds":[{"id":"ek_1","title":"玄幻","type":"url"}]}`)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/explore/sources/leg_1/action":
-			fmt.Fprint(w, `{"sourceId":"leg_1","refreshed":true,"kinds":[{"id":"ek_1","title":"玄幻","type":"url"}]}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/explore/books":
-			assert.Equal(t, "leg_1", r.URL.Query().Get("sourceId"))
-			assert.Equal(t, "ek_1", r.URL.Query().Get("kindId"))
-			fmt.Fprint(w, `{"items":[{"hash":"a_0123456789abcdef","format":"TXT","size":10,"title":"凡人修仙传","authors":["忘语"],"tags":[],"workType":"webnovel","hasCover":false,"lockedFields":[],"addedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","state":{}}],"total":1}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer ext.Close()
-
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
-
-	// All 5 explore/source endpoints forward cleanly through /api/search-source/proxy.
-	var srcResp protocol.SubSourceListResponse
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL, "path": "/api/v1/sources", "method": "GET",
-	}), 200, &srcResp)
-	assert.Equal(t, 1, srcResp.Total)
-
-	var catResp protocol.ExploreCatalogResponse
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL, "path": "/api/v1/explore/catalog", "method": "GET",
-	}), 200, &catResp)
-	assert.Equal(t, protocol.ExploreModePassthrough, catResp.Mode)
-
-	var kindsResp protocol.ExploreKindsResponse
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL, "path": "/api/v1/explore/sources/leg_1/kinds?refresh=true", "method": "GET",
-	}), 200, &kindsResp)
-	require.Len(t, kindsResp.Kinds, 1)
-
-	var actResp protocol.ExploreActionResponse
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL, "path": "/api/v1/explore/sources/leg_1/action", "method": "POST", "body": map[string]any{"kindId": "ek_1"},
-	}), 200, &actResp)
-	assert.True(t, actResp.Refreshed)
-
-	var booksResp protocol.BookPage
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL, "path": "/api/v1/explore/books?sourceId=leg_1&kindId=ek_1", "method": "GET",
-	}), 200, &booksResp)
-	assert.Equal(t, 1, booksResp.Total)
-	assert.Equal(t, "凡人修仙传", booksResp.Items[0].Title)
-
-	// Path traversal & invalid method attempts are blocked with 400.
-	for _, tc := range []struct{ method, path string }{
-		{"GET", "/api/v1/explore/sources/../kinds"},
-		{"GET", "/api/v1/explore/sources/./kinds"},
-		{"POST", "/api/v1/explore/sources/%2e%2e/action"},
-		{"POST", "/api/v1/sources"},
-	} {
-		e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-			"serverUrl": ext.URL, "path": tc.path, "method": tc.method,
-		}), 400, nil)
-	}
 }

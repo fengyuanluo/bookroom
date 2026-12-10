@@ -8,41 +8,46 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
 )
 
 // WorkType classifies the publication nature of a book or work.
-type WorkType = protocol.WorkType
+type WorkType string
 
 // Canonical WorkType constants.
 const (
-	WorkTypeUnknown   WorkType = protocol.WorkTypeUnknown
-	WorkTypePublished WorkType = protocol.WorkTypePublished
-	WorkTypeWebnovel  WorkType = protocol.WorkTypeWebnovel
-	WorkTypeComic     WorkType = protocol.WorkTypeComic
-	WorkTypeDocument  WorkType = protocol.WorkTypeDocument
+	WorkTypeUnknown   WorkType = "unknown"
+	WorkTypePublished WorkType = "published"
+	WorkTypeWebnovel  WorkType = "webnovel"
+	WorkTypeComic     WorkType = "comic"
+	WorkTypeDocument  WorkType = "document"
 )
 
 // IsValidWorkType reports whether raw matches a supported WorkType enum value.
-func IsValidWorkType(raw string) bool { return protocol.IsValidWorkType(raw) }
+func IsValidWorkType(raw string) bool {
+	switch WorkType(raw) {
+	case WorkTypeUnknown, WorkTypePublished, WorkTypeWebnovel, WorkTypeComic, WorkTypeDocument:
+		return true
+	default:
+		return false
+	}
+}
 
 // BookFormat identifies a canonical ebook or comic container format.
-type BookFormat = protocol.BookFormat
+type BookFormat string
 
 // Canonical BookFormat constants.
 const (
-	BookFormatEPUB BookFormat = protocol.BookFormatEPUB
-	BookFormatPDF  BookFormat = protocol.BookFormatPDF
-	BookFormatMOBI BookFormat = protocol.BookFormatMOBI
-	BookFormatAZW  BookFormat = protocol.BookFormatAZW
-	BookFormatAZW3 BookFormat = protocol.BookFormatAZW3
-	BookFormatCBZ  BookFormat = protocol.BookFormatCBZ
-	BookFormatCBR  BookFormat = protocol.BookFormatCBR
-	BookFormatFB2  BookFormat = protocol.BookFormatFB2
-	BookFormatFBZ  BookFormat = protocol.BookFormatFBZ
-	BookFormatTXT  BookFormat = protocol.BookFormatTXT
-	BookFormatMD   BookFormat = protocol.BookFormatMD
+	BookFormatEPUB BookFormat = "EPUB"
+	BookFormatPDF  BookFormat = "PDF"
+	BookFormatMOBI BookFormat = "MOBI"
+	BookFormatAZW  BookFormat = "AZW"
+	BookFormatAZW3 BookFormat = "AZW3"
+	BookFormatCBZ  BookFormat = "CBZ"
+	BookFormatCBR  BookFormat = "CBR"
+	BookFormatFB2  BookFormat = "FB2"
+	BookFormatFBZ  BookFormat = "FBZ"
+	BookFormatTXT  BookFormat = "TXT"
+	BookFormatMD   BookFormat = "MD"
 )
 
 // ReadingStatus classifies a user's reading progress state for a work.
@@ -57,7 +62,14 @@ const (
 )
 
 // IsValidReadingStatus reports whether raw matches a supported ReadingStatus value.
-func IsValidReadingStatus(raw string) bool { return protocol.IsValidReadingStatus(raw) }
+func IsValidReadingStatus(raw string) bool {
+	switch ReadingStatus(raw) {
+	case ReadingStatusUnread, ReadingStatusReading, ReadingStatusFinished, ReadingStatusAbandoned:
+		return true
+	default:
+		return false
+	}
+}
 
 // MetadataField identifies a bibliographic field on a work.
 type MetadataField string

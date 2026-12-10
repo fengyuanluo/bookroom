@@ -2,37 +2,37 @@ package model
 
 import (
 	"time"
-
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
 )
 
+// ProtocolVersion identifies BookRoom's explore catalog protocol revision.
+const ProtocolVersion = 1
+
 // CandidateTier classifies availability of a search candidate.
-type CandidateTier = protocol.CandidateTier
+type CandidateTier string
 
 // SourceKind classifies the underlying upstream content kind of a search candidate.
-type SourceKind = protocol.SourceKind
+type SourceKind string
 
 // ExploreMode describes how a server exposes discovery/browse catalogs.
-type ExploreMode = protocol.ExploreMode
+type ExploreMode string
 
-// ExploreKindType identifies the UI/interaction role of an explore kind item.
-type ExploreKindType = protocol.ExploreKindType
+// ExploreKindType identifies the UI/interaction role of an explore kind item (standard Legado 5 types).
+type ExploreKindType string
 
 // SubSourceKind classifies a source exposed by a BookRoom-compatible server.
-type SubSourceKind = protocol.SubSourceKind
+type SubSourceKind string
 
-// Canonical enum constants re-exported from bookroom-sdk/protocol.
+// Canonical enum constants.
 const (
-	ExploreModeLibrary     ExploreMode     = protocol.ExploreModeLibrary
-	ExploreModePassthrough ExploreMode     = protocol.ExploreModePassthrough
-	ExploreModeHybrid      ExploreMode     = protocol.ExploreModeHybrid
-	ExploreKindTypeSection ExploreKindType = protocol.ExploreKindSection
-	ExploreKindTypeURL     ExploreKindType = protocol.ExploreKindURL
-	ExploreKindTypeText    ExploreKindType = protocol.ExploreKindText
-	ExploreKindTypeButton  ExploreKindType = protocol.ExploreKindButton
-	ExploreKindTypeToggle  ExploreKindType = protocol.ExploreKindToggle
-	ExploreKindTypeSelect  ExploreKindType = protocol.ExploreKindSelect
-	SubSourceKindLibrary   SubSourceKind   = protocol.SubSourceKindLibrary
+	ExploreModeLibrary     ExploreMode     = "library"
+	ExploreModePassthrough ExploreMode     = "passthrough"
+	ExploreModeHybrid      ExploreMode     = "hybrid"
+	ExploreKindTypeURL     ExploreKindType = "url"
+	ExploreKindTypeText    ExploreKindType = "text"
+	ExploreKindTypeButton  ExploreKindType = "button"
+	ExploreKindTypeToggle  ExploreKindType = "toggle"
+	ExploreKindTypeSelect  ExploreKindType = "select"
+	SubSourceKindLibrary   SubSourceKind   = "library"
 )
 
 // BookState represents per-user work-level shelf, reading status, and recent reading position.

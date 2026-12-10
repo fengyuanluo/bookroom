@@ -20,8 +20,9 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/fengyuanluo/bookroom-sdk/netutil"
 	"golang.org/x/time/rate"
+
+	"bookroom/internal/netutil"
 )
 
 const (

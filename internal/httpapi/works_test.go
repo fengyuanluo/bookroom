@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
@@ -511,7 +510,7 @@ func TestUploadAndImportExplicitWorkIdGuards(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 	_, alice := e.user("alice")
 
 	var bA, bB api.Book
@@ -600,7 +599,7 @@ func TestUploadAndImportExplicitWorkIdGuards(t *testing.T) {
 }
 
 func TestMultiFormatProtocolsSyncKosyncOPDSAndProxy(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 	_, alice := e.user("alice")
 	dir := t.TempDir()
 
@@ -767,29 +766,6 @@ func TestMultiFormatProtocolsSyncKosyncOPDSAndProxy(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"EPUB — ed_beta.epub", "EPUB — ed_alpha.epub", "PDF"}, acqTitles)
-
-	// 6. Search-source proxy allows `GET /api/v1/works/{workId}` and blocks `/api/v1/works/duplicates` & write methods.
-	var proxiedWork api.Book
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": e.srv.URL,
-		"path":      "/api/v1/works/" + workID,
-		"method":    "GET",
-		"headers":   map[string]string{"Authorization": "Bearer " + alice},
-	}), 200, &proxiedWork)
-	assert.Equal(t, workID, *proxiedWork.WorkId)
-
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": e.srv.URL,
-		"path":      "/api/v1/works/duplicates",
-		"method":    "GET",
-		"headers":   map[string]string{"Authorization": "Bearer " + e.admin},
-	}), 400, nil)
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": e.srv.URL,
-		"path":      "/api/v1/works/" + workID,
-		"method":    "DELETE",
-		"headers":   map[string]string{"Authorization": "Bearer " + e.admin},
-	}), 400, nil)
 }
 
 type failOnReadBody struct {
@@ -802,7 +778,7 @@ func (f *failOnReadBody) Read([]byte) (int, error) {
 }
 
 func TestRedTeamValidatorAndMixedCBRContracts(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 	_, alice := e.user("alice")
 	dir := t.TempDir()
 

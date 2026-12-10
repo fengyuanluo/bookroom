@@ -2,11 +2,9 @@ package httpapi_test
 
 import (
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
+	"bookroom/internal/httpapi"
 	"bookroom/internal/testutil"
 )
 
@@ -48,7 +46,7 @@ func TestImportBookTXTMetaCoverAndDeduplication(t *testing.T) {
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 
 	// 1. Import TXT with full external metadata & coverUrl (filename must NOT overwrite external metadata).
 	var imported api.Book
@@ -161,7 +159,7 @@ func TestImportBookTXTMetaCoverAndDeduplication(t *testing.T) {
 }
 
 func TestImportBookTombstoneRevivalEmptyShelfAndCBR(t *testing.T) {
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 	_, alice := e.user("alice")
 
 	epub1 := testutil.WriteEPUB(t, t.TempDir(), "empty_shelf.epub", testutil.EPUB{Title: "Empty Shelf Book", Author: "Author"})
@@ -329,10 +327,12 @@ func TestImportBookValidationSSRFRedirectsAndSingleflight(t *testing.T) {
 	eUntrusted.expect(resp, 422, &prob)
 	assert.Equal(t, "/problems/ssrf-blocked", prob.Type)
 
-	// 2. Trusted proxy tests format validation, 502, 504, 413, 302 auth stripping, and singleflight.
-	px := proxy.NewForTest(false, []string{"127.0.0.1"})
-	px.IdleTimeout = 60 * time.Millisecond
-	e := newEnv(t, envOptions{proxy: px})
+	// 2. Trusted fetcher tests format validation, 502, 504, 413, 302 auth stripping, and singleflight.
+	fetcher := httpapi.NewImportFetcher(httpapi.ImportFetchOptions{
+		AllowLoopback: true,
+		IdleTimeout:   60 * time.Millisecond,
+	})
+	e := newEnv(t, envOptions{importFetcher: fetcher})
 
 	for _, p := range []string{"/html-ct.epub", "/html-body.epub", "/bad-zip.epub", "/bad.pdf"} {
 		e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{"url": ext.URL + p}), 415, nil)
@@ -366,7 +366,7 @@ func TestImportBookValidationSSRFRedirectsAndSingleflight(t *testing.T) {
 	_, alice := e.user("alice")
 
 	// Singleflight: two concurrent callers for the same URL coalesce to 1 upstream fetch and materialize independently.
-	px.IdleTimeout = 5 * time.Second
+	fetcher.SetIdleTimeout(5 * time.Second)
 	var wg sync.WaitGroup
 	statuses := make([]int, 2)
 	wg.Add(2)
@@ -450,236 +450,6 @@ func TestUploadBookWithMetadataAndCoverParts(t *testing.T) {
 	assert.Equal(t, pngBytes, gotCover)
 }
 
-func TestProxySearchSourceAndSearchSourceReplica(t *testing.T) {
-	payload := []byte("0123456789ABCDEF")
-	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/login":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"accessToken":"ext-tok","refreshToken":"ext-ref"}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/books":
-			if r.Header.Get("Authorization") == "Bearer expired" {
-				w.Header().Set("Set-Cookie", "sid=bad")
-				w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				fmt.Fprint(w, `{"error":"invalid token"}`)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"items":[{"hash":"ext-1","format":"EPUB","size":16,"title":"三体","authors":["刘慈欣"],"tags":[],"workType":"published","hasCover":false,"lockedFields":[],"addedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","state":{},"source":{"id":"s1","name":"源1"}}],"total":1}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/books/ext-1/sources":
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"items":[{"id":"alt-1","sourceId":"s2","sourceName":"源2","format":"EPUB","size":2048,"quality":"精校"}]}`)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/books/ext-1/file":
-			if rng := r.Header.Get("Range"); rng == "bytes=0-3" {
-				w.Header().Set("Content-Type", "application/epub+zip")
-				w.Header().Set("Content-Range", "bytes 0-3/16")
-				w.Header().Set("Accept-Ranges", "bytes")
-				w.WriteHeader(http.StatusPartialContent)
-				_, _ = w.Write(payload[:4])
-				return
-			}
-			w.Header().Set("Content-Type", "application/epub+zip")
-			_, _ = w.Write(payload)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer ext.Close()
-
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
-
-	// 1. Login via search-source proxy.
-	var loginRes map[string]any
-	resp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/auth/login",
-		"method":    "POST",
-		"body":      map[string]string{"username": "u", "password": "p"},
-	})
-	assert.Equal(t, "200", resp.Header.Get("X-Proxy-Upstream-Status"))
-	e.expect(resp, 200, &loginRes)
-	assert.Equal(t, "ext-tok", loginRes["accessToken"])
-
-	// 2. Search returns Book with optional source label.
-	var searchRes struct {
-		Items []struct {
-			Hash   string `json:"hash"`
-			Source *struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			} `json:"source"`
-		} `json:"items"`
-	}
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books?q=三体",
-		"method":    "GET",
-	}), 200, &searchRes)
-	require.Len(t, searchRes.Items, 1)
-	require.NotNil(t, searchRes.Items[0].Source)
-	assert.Equal(t, "s1", searchRes.Items[0].Source.ID)
-
-	// 3. /sources endpoint allowed.
-	var sourcesRes struct {
-		Items []struct {
-			ID         string `json:"id"`
-			SourceName string `json:"sourceName"`
-		} `json:"items"`
-	}
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books/ext-1/sources",
-		"method":    "GET",
-	}), 200, &sourcesRes)
-	require.Len(t, sourcesRes.Items, 1)
-	assert.Equal(t, "alt-1", sourcesRes.Items[0].ID)
-
-	// 4. Range 206 streaming file pass-through.
-	rangeResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books/ext-1/file",
-		"method":    "GET",
-		"headers":   map[string]string{"Range": "bytes=0-3"},
-	})
-	assert.Equal(t, "206", rangeResp.Header.Get("X-Proxy-Upstream-Status"))
-	assert.Equal(t, "bytes 0-3/16", rangeResp.Header.Get("Content-Range"))
-	gotSlice := e.expect(rangeResp, 206, nil)
-	assert.Equal(t, []byte("0123"), gotSlice)
-
-	// 5. Upstream 401 is preserved (NOT rewritten to 403), strips Set-Cookie/WWW-Authenticate, sets X-Proxy-Upstream-Status,
-	//    and CORS exposes X-Proxy-Upstream-Status.
-	unauthResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books",
-		"method":    "GET",
-		"headers":   map[string]string{"Authorization": "Bearer expired"},
-	}, "Origin", "https://reader.example.com")
-	assert.Equal(t, "401", unauthResp.Header.Get("X-Proxy-Upstream-Status"))
-	assert.Empty(t, unauthResp.Header.Get("Set-Cookie"))
-	assert.Empty(t, unauthResp.Header.Get("Www-Authenticate"))
-	assert.Contains(t, unauthResp.Header.Get("Access-Control-Expose-Headers"), "X-Proxy-Upstream-Status")
-	e.expect(unauthResp, 401, nil)
-
-	// 6. Disallowed path is rejected with 400.
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books/../users",
-		"method":    "GET",
-	}), 400, nil)
-
-	// 7. search_source replica push & pull works end-to-end.
-	var me struct{ ID string }
-	e.expect(e.call("GET", "/api/v1/me", e.admin, nil), 200, &me)
-	hlc := fmt.Sprintf("%013x-00000001-dev1", time.Now().UnixMilli())
-	e.expect(e.call("POST", "/api/sync/replicas", e.admin, map[string]any{
-		"rows": []map[string]any{
-			{
-				"user_id":        me.ID,
-				"kind":           "search_source",
-				"replica_id":     "src-1",
-				"schema_version": 1,
-				"updated_at_ts":  hlc,
-				"fields_jsonb": map[string]any{
-					"name":    map[string]any{"v": "My Source", "t": hlc, "s": "dev1"},
-					"url":     map[string]any{"v": ext.URL, "t": hlc, "s": "dev1"},
-					"enabled": map[string]any{"v": true, "t": hlc, "s": "dev1"},
-				},
-			},
-		},
-	}), 200, nil)
-
-	var repPull struct {
-		Rows []struct {
-			Kind      string `json:"kind"`
-			ReplicaID string `json:"replica_id"`
-		} `json:"rows"`
-	}
-	e.expect(e.call("GET", "/api/sync/replicas?kind=search_source", e.admin, nil), 200, &repPull)
-	require.Equal(t, 1, len(repPull.Rows))
-	assert.Equal(t, "search_source", repPull.Rows[0].Kind)
-	assert.Equal(t, "src-1", repPull.Rows[0].ReplicaID)
-}
-
-func TestStreamingNDJSONFlushCBZMIMEAndTruncationAbort(t *testing.T) {
-	firstFrameRead := make(chan struct{})
-	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/books":
-			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"type":"start","protocolVersion":1}` + "\n"))
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-			select {
-			case <-firstFrameRead:
-			case <-time.After(3 * time.Second):
-			}
-			_, _ = w.Write([]byte(`{"type":"done","totalItems":0}` + "\n"))
-		case "/api/v1/books/cbz-1/file":
-			w.Header().Set("Content-Type", "application/vnd.comicbook+zip")
-			_, _ = w.Write([]byte("PK-cbz"))
-		case "/api/v1/books/trunc-1/file":
-			w.Header().Set("Content-Type", "application/epub+zip")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(bytes.Repeat([]byte("A"), 8192))
-			if f, ok := w.(http.Flusher); ok {
-				f.Flush()
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-	}))
-	defer ext.Close()
-
-	px := proxy.NewForTest(false, []string{"127.0.0.1"})
-	px.IdleTimeout = 60 * time.Millisecond
-	e := newEnv(t, envOptions{proxy: px})
-
-	// 1. Streaming NDJSON flushes first line immediately before upstream closes.
-	streamResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books?q=test&stream=1",
-		"method":    "GET",
-	})
-	defer streamResp.Body.Close()
-	require.Equal(t, 200, streamResp.StatusCode)
-	assert.Equal(t, "no", streamResp.Header.Get("X-Accel-Buffering"))
-	assert.Equal(t, "no-store, no-transform", streamResp.Header.Get("Cache-Control"))
-	assert.Empty(t, streamResp.Header.Get("Content-Length"))
-
-	br := bufio.NewReader(streamResp.Body)
-	line1, err := br.ReadString('\n')
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"type":"start","protocolVersion":1}`, line1)
-	close(firstFrameRead)
-	line2, err := br.ReadString('\n')
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"type":"done","totalItems":0}`, line2)
-	streamResp.Body.Close()
-
-	// 2. CBZ safeMIME preservation.
-	cbzResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books/cbz-1/file",
-		"method":    "GET",
-	})
-	assert.Equal(t, "application/vnd.comicbook+zip", cbzResp.Header.Get("Content-Type"))
-	assert.Equal(t, []byte("PK-cbz"), e.expect(cbzResp, 200, nil))
-
-	// 3. Truncation guard: upstream read error after WriteHeader aborts stream instead of clean EOF.
-	truncResp := e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": ext.URL,
-		"path":      "/api/v1/books/trunc-1/file",
-		"method":    "GET",
-	})
-	defer truncResp.Body.Close()
-	require.Equal(t, 200, truncResp.StatusCode)
-	_, readErr := io.ReadAll(truncResp.Body)
-	assert.Error(t, readErr, "truncated upstream body must abort downstream read rather than emitting clean EOF")
-}
-
 func TestImportBookErrorPropagationTXTValidationAndAuthScopedSingleflight(t *testing.T) {
 	var authHits atomic.Int32
 	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -713,7 +483,7 @@ func TestImportBookErrorPropagationTXTValidationAndAuthScopedSingleflight(t *tes
 	}))
 	defer ext.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 
 	// 1. Non-fallback 409 & 429 propagation (with Retry-After).
 	var prob struct {

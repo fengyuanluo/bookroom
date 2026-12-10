@@ -24,7 +24,6 @@ import (
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
-	"bookroom/internal/proxy"
 	"bookroom/internal/stats"
 )
 
@@ -298,7 +297,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
 		defer cancel()
 
-		resp, err := s.Proxy.FetchBookStream(sfCtx, proxy.FetchRequest{
+		resp, err := s.importFetcher().FetchBookStream(sfCtx, importFetchRequest{
 			URL:      req.Url,
 			Headers:  hdrs,
 			MaxBytes: s.Cfg.MaxUpload,
@@ -439,10 +438,10 @@ func (u *upstreamStreamReader) Read(p []byte) (int, error) {
 }
 
 func mapImportSpoolError(err error, maxUpload int64) error {
-	if errors.Is(err, proxy.ErrUpstreamTimeout) {
+	if errors.Is(err, errImportTimeout) {
 		return apperr.New(http.StatusGatewayTimeout, "upstream-timeout", "upstream read timed out")
 	}
-	if errors.Is(err, proxy.ErrTooLarge) {
+	if errors.Is(err, errImportTooLarge) {
 		return apperr.TooLarge(fmt.Sprintf("file exceeds %d bytes", maxUpload))
 	}
 	var ue upstreamReadErr
@@ -462,7 +461,7 @@ func (s *Server) fetchImportCover(ctx context.Context, hash, bookURL, coverURL s
 	if bErr == nil && sameImportOrigin(bookU, covU) {
 		covHeaders = bookHeaders
 	}
-	resp, err := s.Proxy.FetchBookStream(ctx, proxy.FetchRequest{
+	resp, err := s.importFetcher().FetchBookStream(ctx, importFetchRequest{
 		URL:      coverURL,
 		Headers:  covHeaders,
 		MaxBytes: maxImportCoverBytes,

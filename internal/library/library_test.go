@@ -627,7 +627,7 @@ func TestBuildExploreKindsLayoutAndDecode(t *testing.T) {
 		span := *k.Style.Span
 		assert.GreaterOrEqual(t, span, 1)
 		assert.LessOrEqual(t, span, 6)
-		if k.Type == model.ExploreKindTypeSection {
+		if k.Type == model.ExploreKindTypeText {
 			assert.Equal(t, 0, rowSum, "section header must start on a fresh row")
 			assert.Equal(t, 6, span)
 			continue

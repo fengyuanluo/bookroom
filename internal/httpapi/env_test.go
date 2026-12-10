@@ -25,7 +25,6 @@ import (
 	"bookroom/internal/kosync"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
 	"bookroom/internal/stats"
@@ -53,8 +52,12 @@ type env struct {
 }
 
 type envOptions struct {
-	providers []scrape.Provider
-	proxy     *proxy.Proxy
+	providers     []scrape.Provider
+	importFetcher *httpapi.ImportFetcher
+}
+
+func allowLoopbackImportFetcher() *httpapi.ImportFetcher {
+	return httpapi.NewImportFetcher(httpapi.ImportFetchOptions{AllowLoopback: true})
 }
 
 func newEnv(t *testing.T, opts ...envOptions) *env {
@@ -78,15 +81,11 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sc := scrape.New(st, lib, time.Millisecond, log, o.providers...)
 	lib.OnScrapeQueued = sc.Wake
-	px := o.proxy
-	if px == nil {
-		px = proxy.New(false, nil)
-	}
 	deps := httpapi.Deps{
 		Cfg: cfg, Store: st, Auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil), Lib: lib,
 		Sync: readest.NewSync(st), Storage: storage, Replicas: readest.NewReplicas(st),
 		Vocabulary: readest.NewVocabulary(st), Kosync: kosync.New(st),
-		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, Proxy: px, Log: log, Version: "test",
+		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, ImportFetcher: o.importFetcher, Log: log, Version: "test",
 	}
 	srv, err := httpapi.New(deps)
 	require.NoError(t, err)

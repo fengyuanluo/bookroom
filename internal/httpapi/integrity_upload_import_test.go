@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
 	"bookroom/internal/testutil"
 )
 
@@ -114,7 +113,7 @@ func TestImportBookExpectedHashEnforcesFullSHA256(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 	dir := t.TempDir()
 	fileA := testutil.WriteFile(t, dir, "a.txt", bytesA)
 	var bA api.Book

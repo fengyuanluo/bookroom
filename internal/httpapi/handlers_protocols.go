@@ -6,8 +6,9 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/gin-gonic/gin"
+
 	"bookroom/internal/api"
-	"bookroom/internal/apperr"
 	"bookroom/internal/kosync"
 	"bookroom/internal/opds"
 )
@@ -156,65 +157,35 @@ func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (a
 	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 
-// ── Retired third-party proxies (moved to standalone Web Next.js container; return 410 Gone) ──
+// ── Retired third-party proxies & delegated search endpoints (return 410 Gone) ──
 
-func retiredProxyErr(endpoint string) error {
-	return apperr.New(http.StatusGone, "endpoint_retired",
-		"proxy endpoint "+endpoint+" has been retired from BookRoom API; please upgrade BookRoom Client")
-}
-
-func (s *Server) ProxyOpds(context.Context, api.ProxyOpdsRequestObject) (api.ProxyOpdsResponseObject, error) {
-	return nil, retiredProxyErr("/api/opds/proxy")
-}
-
-func (s *Server) ProxyOpdsHead(context.Context, api.ProxyOpdsHeadRequestObject) (api.ProxyOpdsHeadResponseObject, error) {
-	return nil, retiredProxyErr("/api/opds/proxy")
-}
-
-func (s *Server) ProxyKosync(context.Context, api.ProxyKosyncRequestObject) (api.ProxyKosyncResponseObject, error) {
-	return nil, retiredProxyErr("/api/kosync")
-}
-
-func (s *Server) ProxyBookorbit(context.Context, api.ProxyBookorbitRequestObject) (api.ProxyBookorbitResponseObject, error) {
-	return nil, retiredProxyErr("/api/bookorbit")
-}
-
-func (s *Server) ProxyGrimmory(context.Context, api.ProxyGrimmoryRequestObject) (api.ProxyGrimmoryResponseObject, error) {
-	return nil, retiredProxyErr("/api/grimmory")
-}
-
-func (s *Server) ProxyHardcover(context.Context, api.ProxyHardcoverRequestObject) (api.ProxyHardcoverResponseObject, error) {
-	return nil, retiredProxyErr("/api/hardcover/graphql")
-}
-
-func (s *Server) ProxyNotion1Post(context.Context, api.ProxyNotion1PostRequestObject) (api.ProxyNotion1PostResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion2Get(context.Context, api.ProxyNotion2GetRequestObject) (api.ProxyNotion2GetResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion2Patch(context.Context, api.ProxyNotion2PatchRequestObject) (api.ProxyNotion2PatchResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion2Delete(context.Context, api.ProxyNotion2DeleteRequestObject) (api.ProxyNotion2DeleteResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion3Get(context.Context, api.ProxyNotion3GetRequestObject) (api.ProxyNotion3GetResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion3Post(context.Context, api.ProxyNotion3PostRequestObject) (api.ProxyNotion3PostResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxyNotion3Patch(context.Context, api.ProxyNotion3PatchRequestObject) (api.ProxyNotion3PatchResponseObject, error) {
-	return nil, retiredProxyErr("/api/notion")
-}
-
-func (s *Server) ProxySearchSource(context.Context, api.ProxySearchSourceRequestObject) (api.ProxySearchSourceResponseObject, error) {
-	return nil, retiredProxyErr("/api/search-source/proxy")
+func (s *Server) registerRetiredRoutes(r *gin.Engine) {
+	gone := func(endpoint string) gin.HandlerFunc {
+		return func(c *gin.Context) {
+			c.Header("Content-Type", "application/problem+json")
+			c.JSON(http.StatusGone, gin.H{
+				"type":      "/problems/endpoint_retired",
+				"title":     "Gone",
+				"status":    http.StatusGone,
+				"detail":    "endpoint " + endpoint + " has been retired from BookRoom API; please upgrade BookRoom Client",
+				"retryable": false,
+			})
+		}
+	}
+	r.GET("/api/opds/proxy", gone("/api/opds/proxy"))
+	r.HEAD("/api/opds/proxy", gone("/api/opds/proxy"))
+	r.POST("/api/kosync", gone("/api/kosync"))
+	r.POST("/api/bookorbit", gone("/api/bookorbit"))
+	r.POST("/api/grimmory", gone("/api/grimmory"))
+	r.POST("/api/hardcover/graphql", gone("/api/hardcover/graphql"))
+	r.POST("/api/notion/:s1", gone("/api/notion"))
+	r.GET("/api/notion/:s1/:s2", gone("/api/notion"))
+	r.PATCH("/api/notion/:s1/:s2", gone("/api/notion"))
+	r.DELETE("/api/notion/:s1/:s2", gone("/api/notion"))
+	r.GET("/api/notion/:s1/:s2/:s3", gone("/api/notion"))
+	r.POST("/api/notion/:s1/:s2/:s3", gone("/api/notion"))
+	r.PATCH("/api/notion/:s1/:s2/:s3", gone("/api/notion"))
+	r.POST("/api/search-source/proxy", gone("/api/search-source/proxy"))
+	r.GET("/api/v1/search-sources/recommendations", gone("/api/v1/search-sources/recommendations"))
+	r.POST("/api/v1/search-sources/:sourceId/token", gone("/api/v1/search-sources/{sourceId}/token"))
 }

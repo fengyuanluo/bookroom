@@ -14,10 +14,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/fengyuanluo/bookroom-sdk/hash"
 	"github.com/nwaples/rardecode/v2"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/hash"
 	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 )

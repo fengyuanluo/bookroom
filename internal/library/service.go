@@ -20,8 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fengyuanluo/bookroom-sdk/relevance"
-
 	"bookroom/internal/apperr"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
@@ -37,7 +35,6 @@ type Service struct {
 	maxUpload  int64
 	autoScrape bool
 
-	scorer *relevance.Scorer
 	thumbs thumbCache
 	locks  [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
 
@@ -50,7 +47,6 @@ func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Se
 	s := &Service{
 		st: st, libDir: filepath.Join(dataDir, "library"), coverDir: filepath.Join(dataDir, "covers"),
 		tmpDir: filepath.Join(dataDir, "tmp"), maxUpload: maxUpload, autoScrape: autoScrape,
-		scorer: relevance.New(),
 	}
 	for _, d := range []string{s.libDir, s.coverDir, s.tmpDir} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
@@ -65,15 +61,6 @@ func (s *Service) TmpDir() string { return s.tmpDir }
 
 // MaxUpload is the configured maximum upload size in bytes.
 func (s *Service) MaxUpload() int64 { return s.maxUpload }
-
-var fallbackRelevanceScorer = relevance.New()
-
-func (s *Service) relScorer() *relevance.Scorer {
-	if s != nil && s.scorer != nil {
-		return s.scorer
-	}
-	return fallbackRelevanceScorer
-}
 
 // AutoScrape reports whether background metadata scraping is enabled.
 func (s *Service) AutoScrape() bool { return s.autoScrape }

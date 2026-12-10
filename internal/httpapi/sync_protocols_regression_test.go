@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/proxy"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
@@ -395,21 +393,9 @@ func TestStatsSanitizationAndKosyncSameMsAndSkewE2E(t *testing.T) {
 	assert.Less(t, time.Until(parsedAt), 90*time.Second, "10y skewed Readest timestamp must be clamped near now+60s")
 }
 
-// regression: BR-16, BR-17, BR-24 — OPDS nested shelf navigation, URN escaping, page bounds, proxy MaxUpload.
-func TestOPDSNestedShelvesURNEscapingAndProxyLimits(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/feed":
-			w.Header().Set("Content-Type", "application/atom+xml")
-			_, _ = fmt.Fprintf(w, `<feed><title>%s</title></feed>`, r.URL.RawQuery)
-		case "/big":
-			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = io.WriteString(w, strings.Repeat("x", 300))
-		}
-	}))
-	defer upstream.Close()
-
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+// regression: BR-16, BR-17, BR-24 — OPDS nested shelf navigation, URN escaping, page bounds.
+func TestOPDSNestedShelvesURNEscapingAndLimits(t *testing.T) {
+	e := newEnv(t)
 
 	ep := testutil.WriteEPUB(t, t.TempDir(), "sub.epub", testutil.EPUB{Title: "CatBook", Author: "A", Subjects: []string{"Sci Fi"}})
 	var b book
@@ -462,14 +448,4 @@ func TestOPDSNestedShelvesURNEscapingAndProxyLimits(t *testing.T) {
 	// OPDS page > 1_000_000 returns 400.
 	code, _, _ = opdsGet("/opds/books?page=1000001")
 	assert.Equal(t, 400, code)
-
-	// /api/opds/proxy preserves unencoded c++ in query while decoding percent-encoded https%3A URL.
-	raw := e.expect(e.call("GET", "/api/opds/proxy?url="+upstream.URL+"/feed?q=c++&headers=%7B%7D", e.admin, nil), 200, nil)
-	assert.Contains(t, string(raw), "q=c++")
-	encRaw := e.expect(e.call("GET", "/api/opds/proxy?url="+url.QueryEscape(upstream.URL+"/feed?q=ok"), e.admin, nil), 200, nil)
-	assert.Contains(t, string(encRaw), "q=ok")
-
-	// /api/opds/proxy enforces MaxUpload limit (413 on oversized stream).
-	e.deps.Cfg.MaxUpload = 100
-	e.expect(e.call("GET", "/api/opds/proxy?stream=true&url="+url.QueryEscape(upstream.URL+"/big"), e.admin, nil), 413, nil)
 }

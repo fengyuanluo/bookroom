@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/library"
-	"bookroom/internal/proxy"
 	"bookroom/internal/scrape"
 	"bookroom/internal/scrape/providers/googlebooks"
 	"bookroom/internal/scrape/providers/openlibrary"
@@ -663,36 +661,28 @@ func TestVocabularySync(t *testing.T) {
 	assert.Equal(t, "Not authenticated", verr.Error)
 }
 
-func TestProxySSRFAndPassthrough(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/redirect" {
-			http.Redirect(w, r, "/feed", http.StatusFound)
-			return
-		}
-		assert.Equal(t, "Basic dXNlcjpwdw==", r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/atom+xml")
-		w.Header().Set("Set-Cookie", "secret=1")
-		_, _ = io.WriteString(w, `<feed><title>A & B</title></feed>`)
-	}))
-	defer upstream.Close()
-
+func TestRetiredProxyEndpointsReturn410(t *testing.T) {
 	e := newEnv(t)
-	q := "/api/opds/proxy?url=" + url.QueryEscape(upstream.URL+"/redirect") + "&auth=" + url.QueryEscape("Basic dXNlcjpwdw==")
-	var perr struct{ Error string }
-	e.expect(e.call("GET", q, e.admin, nil), 400, &perr) // loopback is never reachable by default
-	assert.Contains(t, perr.Error, "not allowed")
-	e.expect(e.call("GET", q, "", nil), 401, nil)
-
-	trusted := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
-	resp := trusted.call("GET", q+"&access_token="+trusted.admin, "", nil)
-	assert.Empty(t, resp.Header.Get("Set-Cookie"), "upstream cookies never pass")
-	assert.Contains(t, resp.Header.Get("Content-Security-Policy"), "sandbox")
-	body := trusted.expect(resp, 200, nil)
-	assert.Equal(t, `<feed><title>A &amp; B</title></feed>`, string(body))
-
-	e.expect(e.call("POST", "/api/kosync", e.admin, map[string]any{"serverUrl": "https://sync.example.com", "endpoint": "/etc/passwd", "method": "GET"}), 400, nil)
-	e.expect(e.call("POST", "/api/grimmory", e.admin, map[string]any{"serverUrl": "https://g.example.com", "path": "/api/v1/admin", "method": "GET"}), 400, nil)
-	e.expect(e.call("GET", "/api/notion/users/me", e.admin, nil, "x-notion-token", "Bearer nope"), 401, nil)
+	cases := []struct{ method, path string }{
+		{"GET", "/api/opds/proxy?url=https://example.com/feed"},
+		{"POST", "/api/kosync"},
+		{"POST", "/api/bookorbit"},
+		{"POST", "/api/grimmory"},
+		{"POST", "/api/hardcover/graphql"},
+		{"GET", "/api/notion/users/me"},
+		{"POST", "/api/search-source/proxy"},
+		{"GET", "/api/v1/search-sources/recommendations"},
+		{"POST", "/api/v1/search-sources/bookroom-search/token"},
+	}
+	for _, tc := range cases {
+		var prob struct {
+			Type   string `json:"type"`
+			Status int    `json:"status"`
+		}
+		e.expect(e.call(tc.method, tc.path, e.admin, map[string]any{}), http.StatusGone, &prob)
+		assert.Equal(t, http.StatusGone, prob.Status, tc.path)
+		assert.Contains(t, prob.Type, "endpoint_retired", tc.path)
+	}
 }
 
 // fakeOpenLibrary answers the two Open Library calls the scraper makes for an ISBN.

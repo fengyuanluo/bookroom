@@ -4,9 +4,6 @@ import (
 	"context"
 	"math"
 	"strings"
-	"time"
-
-	"github.com/fengyuanluo/bookroom-sdk/provider"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -36,70 +33,6 @@ func (s *Server) ListSources(_ context.Context, _ api.ListSourcesRequestObject) 
 		},
 		Groups: &groups,
 		Total:  1,
-	}, nil
-}
-
-func (s *Server) ListRecommendedSearchSources(_ context.Context, _ api.ListRecommendedSearchSourcesRequestObject) (api.ListRecommendedSearchSourcesResponseObject, error) {
-	var configured []api.RecommendedSearchSource
-	if s.Cfg != nil && len(s.Cfg.RecommendedSearchSources) > 0 {
-		hasSecret := s.Cfg.DelegatedSearchSecret != "" && s.Cfg.DelegatedSearchSecret != s.Cfg.JWTSecret
-		configured = make([]api.RecommendedSearchSource, 0, len(s.Cfg.RecommendedSearchSources))
-		for _, src := range s.Cfg.RecommendedSearchSources {
-			enabled := true
-			if src.EnabledByDefault != nil {
-				enabled = *src.EnabledByDefault
-			}
-			mode := api.RecommendedSearchSourceAuthMode(src.AuthMode)
-			if !mode.Valid() {
-				mode = api.Public
-			}
-			delegated := hasSecret && (mode == api.Delegated || src.DelegatedTokenAvailable)
-			configured = append(configured, api.RecommendedSearchSource{
-				Id:                      src.ID,
-				Name:                    src.Name,
-				Url:                     src.URL,
-				AuthMode:                mode,
-				DelegatedTokenAvailable: delegated,
-				EnabledByDefault:        enabled,
-			})
-		}
-	} else {
-		configured = []api.RecommendedSearchSource{}
-	}
-	return api.ListRecommendedSearchSources200JSONResponse{Items: configured}, nil
-}
-
-func (s *Server) CreateDelegatedSearchToken(ctx context.Context, r api.CreateDelegatedSearchTokenRequestObject) (api.CreateDelegatedSearchTokenResponseObject, error) {
-	if s.Cfg == nil {
-		return nil, apperr.NotFound("recommended search source not found")
-	}
-	var found bool
-	var allowDelegated bool
-	for _, src := range s.Cfg.RecommendedSearchSources {
-		if src.ID == r.SourceId {
-			found = true
-			allowDelegated = src.AuthMode == string(api.Delegated) || src.DelegatedTokenAvailable
-			break
-		}
-	}
-	if !found {
-		return nil, apperr.NotFound("recommended search source not found")
-	}
-	if !allowDelegated || s.Cfg.DelegatedSearchSecret == "" || s.Cfg.DelegatedSearchSecret == s.Cfg.JWTSecret {
-		return nil, apperr.Conflict("delegated search tokens are not available for this source")
-	}
-	ttl := s.Cfg.DelegatedSearchTTL
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
-	}
-	tok, claims, err := provider.MintDelegatedSearchToken([]byte(s.Cfg.DelegatedSearchSecret), currentUser(ctx).ID, ttl)
-	if err != nil {
-		return nil, err
-	}
-	return api.CreateDelegatedSearchToken200JSONResponse{
-		AccessToken: tok,
-		TokenType:   "Bearer",
-		ExpiresAt:   time.Unix(claims.ExpiresAt, 0).UTC(),
 	}, nil
 }
 

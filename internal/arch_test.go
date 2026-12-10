@@ -48,10 +48,16 @@ func TestArchitectureBoundaries(t *testing.T) {
 		"internal/opds",
 		"internal/stats",
 		"internal/auth",
-		"internal/proxy",
 		"internal/store",
 		"internal/apperr",
 		"internal/config",
+		"internal/legado",
+		"internal/legadoworker",
+		"internal/packager",
+		"internal/serial",
+		"internal/searchrank",
+		"internal/netutil",
+		"internal/hash",
 	}
 
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
@@ -112,6 +118,12 @@ func TestArchitectureBoundaries(t *testing.T) {
 				strings.HasPrefix(impPath, "github.com/getkin/kin-openapi") ||
 				strings.HasPrefix(impPath, "github.com/oapi-codegen/")) {
 				t.Errorf("%s: domain/service package must not import transport dependency %q", rel, impPath)
+			}
+
+			// 5. Retired bookroom-sdk and internal/proxy must never be re-introduced.
+			if strings.HasPrefix(impPath, "github.com/fengyuanluo/bookroom-sdk") ||
+				strings.HasPrefix(impPath, "bookroom/internal/proxy") {
+				t.Errorf("%s: forbidden retired dependency %q", rel, impPath)
 			}
 		}
 		return nil

@@ -35,7 +35,6 @@ import (
 	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
 	_ "bookroom/internal/scrape/all"
@@ -179,17 +178,6 @@ func (a *app) serve(ctx context.Context) error {
 	if n, _ := a.store.Q.CountUsers(ctx); n == 0 {
 		a.log.Warn("no accounts yet: run `bookroom user add -admin NAME` or set BOOKROOM_ADMIN_USER/BOOKROOM_ADMIN_PASSWORD")
 	}
-	px, err := proxy.NewChecked(proxy.Options{
-		AllowPrivate:       a.cfg.ProxyAllowPrivate,
-		AllowInternalNames: a.cfg.ProxyAllowInternalNames,
-		TrustedHosts:       a.cfg.ProxyTrustedHosts,
-	})
-	if err != nil {
-		return err
-	}
-	if a.cfg.ImportHeaderTimeout > 0 {
-		px.ImportHeaderTimeout = a.cfg.ImportHeaderTimeout
-	}
 	legadoRepo := legado.NewRepo(a.store, a.cfg.TrustedSourceHosts)
 	workerSup := legadoworker.NewSupervisor(legadoworker.Options{
 		TrustedHosts: a.cfg.TrustedSourceHosts,
@@ -203,7 +191,7 @@ func (a *app) serve(ctx context.Context) error {
 		Cfg: a.cfg, Store: a.store, Auth: a.auth, Lib: a.lib, Sync: readest.NewSync(a.store), Storage: a.storage,
 		Replicas: readest.NewReplicas(a.store), Vocabulary: readest.NewVocabulary(a.store),
 		Kosync: kosync.New(a.store), OPDS: &opds.Catalog{Lib: a.lib},
-		Stats: stats.New(a.store), Scrape: a.scrape, Proxy: px,
+		Stats: stats.New(a.store), Scrape: a.scrape,
 		Legado: legadoRepo, Worker: workerSup, Serial: serialSvc,
 		Log: a.log, Version: version,
 	})

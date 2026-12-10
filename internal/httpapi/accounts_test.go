@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -167,45 +166,6 @@ func TestReadestCoverUploadIsAdopted(t *testing.T) {
 	e.expect(e.call("GET", "/api/sync?since=0&type=books", e.admin, nil), 200, &pull)
 	require.Len(t, pull.Books, 1)
 	assert.NotNil(t, pull.Books[0].CoverHash, "the new cover reaches Readest through cover_hash")
-}
-
-func TestStaticWebBuild(t *testing.T) {
-	e := newEnv(t)
-	web := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>app</html>"), 0o644))
-	require.NoError(t, os.MkdirAll(filepath.Join(web, "library"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(web, "library", "index.html"), []byte("library page"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(web, "reader.html"), []byte("reader page"), 0o644))
-	e.deps.Cfg.WebDir = web
-	srv := newServer(t, e)
-	get := func(path string) (int, string) {
-		resp, err := http.Get(srv + path)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		if resp.StatusCode == 200 {
-			assert.Equal(t, "same-origin", resp.Header.Get("Cross-Origin-Opener-Policy"), path)
-			assert.Equal(t, "require-corp", resp.Header.Get("Cross-Origin-Embedder-Policy"), path)
-		}
-		b := make([]byte, 64)
-		n, _ := resp.Body.Read(b)
-		return resp.StatusCode, string(b[:n])
-	}
-	code, body := get("/library/")
-	assert.Equal(t, 200, code)
-	assert.Equal(t, "library page", body)
-	code, body = get("/reader?ids=x")
-	assert.Equal(t, 200, code)
-	assert.Equal(t, "reader page", body, "a Next.js export route is served from <route>.html")
-	code, body = get("/o/book/" + url.PathEscape("x"))
-	assert.Equal(t, 200, code)
-	assert.Equal(t, "<html>app</html>", body, "unknown client routes fall back to index.html")
-	code, body = get("/Readest/Books/abc/cover.png")
-	assert.Equal(t, 404, code, "a missing asset is not answered with the app shell")
-	assert.NotContains(t, body, "<html>app</html>")
-	code, _ = get("/api/nope")
-	assert.Equal(t, 404, code)
-	_, body = get("/../../etc/passwd")
-	assert.NotContains(t, body, "root:", "no file outside the web build is served")
 }
 
 func TestListPaging(t *testing.T) {

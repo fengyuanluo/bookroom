@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 
-	sdkhash "github.com/fengyuanluo/bookroom-sdk/hash"
+	sdkhash "bookroom/internal/hash"
 )
 
 // PartialMD5 is the book identity KOReader (util.partialMD5), Readest (utils/md5.ts) and BookRoom share.

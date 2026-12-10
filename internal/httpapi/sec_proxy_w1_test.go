@@ -2,60 +2,19 @@ package httpapi_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/fengyuanluo/bookroom-sdk/provider"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/api"
-	"bookroom/internal/config"
-	"bookroom/internal/proxy"
 )
-
-func TestServeWebRejectsDotfilesAndSymlinkEscapes(t *testing.T) {
-	webDir := t.TempDir()
-	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
-	require.NoError(t, os.WriteFile(outsideFile, []byte("OUTSIDE-SECRET"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(webDir, ".env"), []byte("JWT_SECRET=leak"), 0o600))
-	require.NoError(t, os.MkdirAll(filepath.Join(webDir, ".git"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(webDir, ".git", "config"), []byte("[core]"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>app</html>"), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(webDir, "ok.txt"), []byte("OK"), 0o600))
-	require.NoError(t, os.Symlink(outsideFile, filepath.Join(webDir, "escape.txt")))
-	require.NoError(t, os.Symlink(filepath.Join(webDir, ".env"), filepath.Join(webDir, "dotlink.txt")))
-
-	e := newEnv(t)
-	e.deps.Cfg.WebDir = webDir
-	base := newServer(t, e)
-
-	for _, bad := range []string{"/.env", "/.git/config", "/%2eenv", "/escape.txt", "/dotlink.txt"} {
-		resp, err := http.Get(base + bad)
-		require.NoError(t, err)
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		assert.Equal(t, http.StatusNotFound, resp.StatusCode, "path %s leaked: %s", bad, string(body))
-	}
-
-	resp, err := http.Get(base + "/ok.txt")
-	require.NoError(t, err)
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "OK", string(body))
-}
 
 func TestAuthBeforeBodyValidation413And405(t *testing.T) {
 	e := newEnv(t)
@@ -73,13 +32,12 @@ func TestAuthBeforeBodyValidation413And405(t *testing.T) {
 		e.expect(r, http.StatusMethodNotAllowed, nil)
 	}
 
-	// SRV-HTTP-004 / SRV-HTTP-017: >32MiB JSON body returns 413 Problem on /api/v1/* and 413 on /api/sync/replicas & /api/search-source/proxy.
+	// SRV-HTTP-004 / SRV-HTTP-017: >32MiB JSON body returns 413 Problem on /api/v1/* and 413 on /api/sync/replicas.
 	huge := `{"url":"https://example.com/a.epub","pad":"` + strings.Repeat("a", 33<<20) + `"}`
 	var prob api.Problem
 	e.expect(e.call("POST", "/api/v1/books/import", e.admin, huge), http.StatusRequestEntityTooLarge, &prob)
 	assert.Equal(t, "/problems/too-large", prob.Type)
 
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, huge), http.StatusRequestEntityTooLarge, nil)
 	e.expect(e.call("POST", "/api/sync/replicas", e.admin, huge), http.StatusRequestEntityTooLarge, nil)
 }
 
@@ -91,7 +49,6 @@ func TestImmediateAccessTokenRevocationAndLogRedaction(t *testing.T) {
 	e.deps.Log = slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	base := newServer(t, e)
 
-	// Login two sessions as admin.
 	login := func() (string, string) {
 		var tp struct {
 			AccessToken  string `json:"accessToken"`
@@ -117,7 +74,6 @@ func TestImmediateAccessTokenRevocationAndLogRedaction(t *testing.T) {
 	// SRV-HTTP-003: single Logout without Authorization header still revokes paired access token immediately.
 	e.expect(e.call("POST", base+"/api/v1/auth/logout", "", map[string]string{"refreshToken": rt1}), 204, nil)
 	e.expect(e.call("GET", base+"/api/v1/me", at1, nil), 401, nil)
-	// Second session still valid.
 	e.expect(e.call("GET", base+"/api/v1/me", at2, nil), 200, nil)
 
 	// Password change bumps token_version, revoking at2 immediately.
@@ -127,7 +83,6 @@ func TestImmediateAccessTokenRevocationAndLogRedaction(t *testing.T) {
 	}), 204, nil)
 	e.expect(e.call("GET", base+"/api/v1/users", at2, nil), 401, nil)
 
-	// Re-login with new password succeeds, and GoTrue /auth/v1/logout bumps token_version too.
 	var tp3 struct {
 		AccessToken string `json:"accessToken"`
 	}
@@ -150,7 +105,6 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 func TestRateLimitingAndOPDSBasicDeviceUsernameCheck(t *testing.T) {
 	e := newEnv(t)
 
-	// SRV-HTTP-009: OPDS Basic device key requires matching username.
 	var dev struct{ Key string }
 	e.expect(e.call("POST", "/api/v1/devices", e.admin, map[string]string{"name": "Reader"}), 201, &dev)
 	assert.GreaterOrEqual(t, len(dev.Key), 34)
@@ -167,7 +121,6 @@ func TestRateLimitingAndOPDSBasicDeviceUsernameCheck(t *testing.T) {
 	require.NoError(t, err)
 	e.expect(respMatch, 200, nil)
 
-	// SEC-004: login brute-force triggers 429 with Retry-After.
 	var got429 bool
 	for i := 0; i < 15; i++ {
 		r := e.call("POST", "/api/v1/auth/login", "", map[string]string{"username": "admin", "password": "wrong"})
@@ -181,7 +134,6 @@ func TestRateLimitingAndOPDSBasicDeviceUsernameCheck(t *testing.T) {
 	}
 	assert.True(t, got429, "login endpoint must rate-limit repeated attempts")
 
-	// SRV-SYNC-009: /kosync/users/auth brute-force triggers 429.
 	var gotKosync429 bool
 	for i := 0; i < 20; i++ {
 		r := e.call("GET", "/kosync/users/auth", "", nil, "x-auth-user", "admin", "x-auth-key", "00000000000000000000000000000000")
@@ -203,28 +155,15 @@ func TestUpstreamAuthTokenLeakGuardAndExploreHardening(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	e := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
+	e := newEnv(t, envOptions{importFetcher: allowLoopbackImportFetcher()})
 
-	// SRV-PROXY-007: caller's own SRV bearer token in X-Upstream-Authorization is rejected with 400.
+	// Caller's own BookRoom bearer token in X-Upstream-Authorization is rejected with 400.
 	e.expect(e.call("POST", "/api/v1/books/import", e.admin, map[string]any{
 		"url":     upstream.URL + "/book.epub",
 		"headers": map[string]string{"X-Upstream-Authorization": "Bearer " + e.admin},
 	}), 400, nil)
 
-	e.expect(e.call("GET", "/api/opds/proxy?url="+url.QueryEscape(upstream.URL+"/feed"), e.admin, nil,
-		"X-Upstream-Authorization", "Bearer "+e.admin), 400, nil)
-
-	e.expect(e.call("POST", "/api/search-source/proxy", e.admin, map[string]any{
-		"serverUrl": upstream.URL,
-		"path":      "/api/v1/sources",
-		"method":    "GET",
-		"headers":   map[string]string{"X-Upstream-Authorization": "Bearer " + e.admin},
-	}), 400, nil)
-
-	e.expect(e.call("POST", "/api/hardcover/graphql", e.admin, map[string]any{"query": "{}"},
-		"X-Upstream-Authorization", "Bearer "+e.admin), 400, nil)
-
-	// SRV-HTTP-008 / 012: GetExploreKinds honors refresh, RunExploreAction rejects oversized maps and clears unsupported values.
+	// GetExploreKinds honors refresh, RunExploreAction clears unsupported values.
 	rNoRef := e.call("GET", "/api/v1/explore/sources/library/kinds", e.admin, nil)
 	assert.Equal(t, "no-cache", rNoRef.Header.Get("Cache-Control"))
 	e.expect(rNoRef, 200, nil)
@@ -239,70 +178,4 @@ func TestUpstreamAuthTokenLeakGuardAndExploreHardening(t *testing.T) {
 		"values": map[string]string{"unsupported": "val"},
 	}), 200, &act)
 	assert.Nil(t, act.Values)
-}
-
-func TestPlanAPlusRecommendedSourcesAndDelegatedToken(t *testing.T) {
-	e := newEnv(t)
-
-	// Empty by default.
-	var emptyList api.RecommendedSearchSourceList
-	e.expect(e.call("GET", "/api/v1/search-sources/recommendations", e.admin, nil), 200, &emptyList)
-	assert.Empty(t, emptyList.Items)
-	e.expect(e.call("POST", "/api/v1/search-sources/bookroom-search/token", e.admin, nil), 404, nil)
-
-	// Configure Plan A+ recommended sources + dedicated delegated secret.
-	const delegatedSecret = "brs-delegated-secret-999999"
-	enabledTrue := true
-	e.deps.Cfg.DelegatedSearchSecret = delegatedSecret
-	e.deps.Cfg.DelegatedSearchTTL = 10 * time.Minute
-	e.deps.Cfg.RecommendedSearchSources = []config.RecommendedSearchSource{
-		{
-			ID:                      "bookroom-search",
-			Name:                    "BookRoom Search",
-			URL:                     "https://bs.example.com",
-			AuthMode:                "delegated",
-			DelegatedTokenAvailable: true,
-			EnabledByDefault:        &enabledTrue,
-		},
-		{
-			ID:                      "public-community",
-			Name:                    "Public Community",
-			URL:                     "https://comm.example.com",
-			AuthMode:                "public",
-			DelegatedTokenAvailable: false,
-			EnabledByDefault:        &enabledTrue,
-		},
-	}
-	base := newServer(t, e)
-
-	// Recommendations endpoint requires auth.
-	e.expect(e.call("GET", base+"/api/v1/search-sources/recommendations", "", nil), 401, nil)
-
-	var recList api.RecommendedSearchSourceList
-	e.expect(e.call("GET", base+"/api/v1/search-sources/recommendations", e.admin, nil), 200, &recList)
-	require.Len(t, recList.Items, 2)
-	assert.Equal(t, "bookroom-search", recList.Items[0].Id)
-	assert.Equal(t, api.Delegated, recList.Items[0].AuthMode)
-	assert.True(t, recList.Items[0].DelegatedTokenAvailable)
-	assert.False(t, recList.Items[1].DelegatedTokenAvailable)
-
-	// Public source cannot mint a delegated token -> 409 Conflict.
-	e.expect(e.call("POST", base+"/api/v1/search-sources/public-community/token", e.admin, nil), 409, nil)
-
-	// Delegated source mints a short-lived JWT verifiable by bookroom-sdk/provider.
-	raw := e.expect(e.call("POST", base+"/api/v1/search-sources/bookroom-search/token", e.admin, nil), 200, nil)
-	var tokResp api.DelegatedSearchTokenResponse
-	require.NoError(t, json.Unmarshal(raw, &tokResp))
-	assert.Equal(t, "Bearer", tokResp.TokenType)
-	assert.True(t, tokResp.ExpiresAt.After(time.Now()))
-
-	claims, err := provider.VerifyDelegatedSearchToken([]byte(delegatedSecret), tokResp.AccessToken)
-	require.NoError(t, err)
-	assert.Equal(t, provider.DelegatedIssuer, claims.Issuer)
-	assert.Equal(t, provider.DelegatedAudience, claims.Audience)
-	assert.Equal(t, provider.DelegatedScope, claims.Scope)
-	assert.NotEmpty(t, claims.Subject)
-
-	// Delegated search token MUST NOT be accepted as a BookRoom SRV login token!
-	e.expect(e.call("GET", base+"/api/v1/me", tokResp.AccessToken, nil), 401, nil)
 }

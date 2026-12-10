@@ -3,13 +3,11 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +19,6 @@ import (
 
 	"bookroom/internal/library"
 	"bookroom/internal/model"
-	"bookroom/internal/proxy"
 	"bookroom/internal/scrape"
 	"bookroom/internal/testutil"
 )
@@ -63,17 +60,6 @@ func TestHTTPMiddlewareDoubleSlashCanonicalization(t *testing.T) {
 	}
 	e.expect(e.call("GET", "/api//sync?since=0", "", nil), 403, &rErr)
 	assert.Equal(t, "Not authenticated", rErr.Error)
-
-	web := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>spa</html>"), 0o644))
-	e.deps.Cfg.WebDir = web
-	webSrv := newServer(t, e)
-	resp, err = http.Get(webSrv + "//opds/missing")
-	require.NoError(t, err)
-	raw, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	assert.NotContains(t, string(raw), "<html>spa</html>")
 
 	ep := testutil.WriteEPUB(t, t.TempDir(), "clean.epub", testutil.EPUB{Title: "CleanPath", Author: "A"})
 	var buf bytes.Buffer
@@ -149,8 +135,8 @@ func TestImportBookAuthScopeCoverRaceAndRefresh409(t *testing.T) {
 	}
 
 	e := newEnv(t, envOptions{
-		providers: []scrape.Provider{prov},
-		proxy:     proxy.NewForTest(false, []string{"127.0.0.1"}),
+		providers:     []scrape.Provider{prov},
+		importFetcher: allowLoopbackImportFetcher(),
 	})
 	e.scrape.SetCoverHTTPClient(srv.Client())
 
@@ -291,33 +277,6 @@ func TestStatsBooksTimezoneValidation(t *testing.T) {
 	e := newEnv(t)
 	e.expect(e.call("GET", "/api/v1/stats/books?tz=Asia/Shanghai", e.admin, nil), 200, nil)
 	e.expect(e.call("GET", "/api/v1/stats/books?tz=Mars/Base", e.admin, nil), 400, nil)
-}
-
-// regression: BE-P3-1 — OPDS proxy selects exact url parameter when unrelated foo_url query params are present.
-func TestOPDSProxyQueryParamSelection(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/atom+xml")
-		_, _ = io.WriteString(w, `<feed><title>OK</title></feed>`)
-	}))
-	defer upstream.Close()
-	pxEnv := newEnv(t, envOptions{proxy: proxy.NewForTest(false, []string{"127.0.0.1"})})
-	body := pxEnv.expect(pxEnv.call("GET", "/api/opds/proxy?foo_url=http://ignored.invalid&url="+url.QueryEscape(upstream.URL+"/feed"), pxEnv.admin, nil), 200, nil)
-	assert.Equal(t, `<feed><title>OK</title></feed>`, string(body))
-}
-
-// regression: BE-P3-1 — SPA WebDir serves index.html for frontend routes and 404 for unknown /opds subpaths.
-func TestSPAWebDirFallbackRouting(t *testing.T) {
-	e := newEnv(t)
-	web := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>spa</html>"), 0o644))
-	e.deps.Cfg.WebDir = web
-	webSrv := newServer(t, e)
-	resp, err := http.Get(webSrv + "/opds-guide")
-	require.NoError(t, err)
-	assert.Equal(t, "<html>spa</html>", string(e.expect(resp, 200, nil)))
-	resp, err = http.Get(webSrv + "/opds/does-not-exist")
-	require.NoError(t, err)
-	e.expect(resp, 404, nil)
 }
 
 // regression: ListBooks query searches match tags in addition to title/author/series.

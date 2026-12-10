@@ -9,12 +9,10 @@ import (
 	"strings"
 	"time"
 
-	sdkhash "github.com/fengyuanluo/bookroom-sdk/hash"
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
-	"github.com/fengyuanluo/bookroom-sdk/relevance"
-
 	"bookroom/internal/apperr"
+	sdkhash "bookroom/internal/hash"
 	"bookroom/internal/model"
+	"bookroom/internal/searchrank"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -235,7 +233,7 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles []model.BookFile, u *workUserRow) model.Book {
 	wid := w.ID
 	authors := decodeList(w.Authors)
-	wk := protocol.ComputeWorkKey(protocol.WorkKeyInput{
+	wk := searchrank.ComputeWorkKey(searchrank.WorkKeyInput{
 		Title:       w.Title,
 		Authors:     authors,
 		ISBN:        w.Isbn,
@@ -567,10 +565,9 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		type matchedWork struct {
 			work   db.Work
 			state  workUserRow
-			detail relevance.ScoreBreakdown
+			detail searchrank.ScoreBreakdown
 		}
-		scorer := s.relScorer()
-		pq := scorer.PrepareQuery(lq.Q)
+		pq := searchrank.PrepareQuery(lq.Q)
 		listCache := make(map[string][]string, 64)
 		matched := make([]matchedWork, 0, min(sqlTotal, maxRelevanceCandidate))
 		for rows.Next() {
@@ -579,8 +576,8 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 				return model.BookPage{}, err
 			}
 			cand := relevanceCandFromFields(w.Title, w.Authors, w.Series, w.Description, w.Isbn, w.Tags, w.CoverFile != "", listCache)
-			detail := scorer.ScorePrepared(pq, cand)
-			if detail.Bucket == relevance.BucketNone {
+			detail := searchrank.ScorePrepared(pq, cand)
+			if detail.Bucket == searchrank.BucketNone {
 				continue
 			}
 			matched = append(matched, matchedWork{work: w, state: u, detail: detail})
@@ -648,10 +645,9 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 	type matchedWork struct {
 		work   db.Work
 		state  workUserRow
-		detail relevance.ScoreBreakdown
+		detail searchrank.ScoreBreakdown
 	}
-	scorer := s.relScorer()
-	pq := scorer.PrepareQuery(lq.Q)
+	pq := searchrank.PrepareQuery(lq.Q)
 	listCache := make(map[string][]string, 64)
 	collected := make([]matchedWork, 0, lq.Limit+1)
 	curBatch := cur
@@ -698,8 +694,8 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			lastRaw = w
 			if len(collected) < lq.Limit+1 {
 				cand := relevanceCandFromFields(w.Title, w.Authors, w.Series, w.Description, w.Isbn, w.Tags, w.CoverFile != "", listCache)
-				detail := scorer.ScorePrepared(pq, cand)
-				if detail.Bucket != relevance.BucketNone {
+				detail := searchrank.ScorePrepared(pq, cand)
+				if detail.Bucket != searchrank.BucketNone {
 					collected = append(collected, matchedWork{work: w, state: u, detail: detail})
 				}
 			}

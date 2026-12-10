@@ -14,9 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,7 +41,6 @@ import (
 	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
 	"bookroom/internal/serial"
@@ -63,10 +60,10 @@ type Deps struct {
 	Vocabulary *readest.Vocabulary
 	Kosync     *kosync.Service
 	OPDS       *opds.Catalog
-	Stats      *stats.Service
-	Scrape     *scrape.Service
-	Proxy      *proxy.Proxy
-	Legado     *legado.Repo
+	Stats         *stats.Service
+	Scrape        *scrape.Service
+	ImportFetcher *ImportFetcher
+	Legado        *legado.Repo
 	Worker     *legadoworker.Supervisor
 	Serial     *serial.Service
 	Log        *slog.Logger
@@ -105,6 +102,18 @@ func New(d Deps) (*Server, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if d.ImportFetcher == nil {
+		var trusted []string
+		var ht time.Duration
+		if d.Cfg != nil {
+			trusted = d.Cfg.TrustedSourceHosts
+			ht = d.Cfg.ImportHeaderTimeout
+		}
+		d.ImportFetcher = NewImportFetcher(ImportFetchOptions{
+			TrustedHosts:  trusted,
+			HeaderTimeout: ht,
+		})
 	}
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
@@ -212,10 +221,18 @@ func (s *Server) Handler() http.Handler {
 			s.renderError(c, apperr.New(status, "bad-request", err.Error()))
 		},
 	})
-	// Phase 0: register pure-API discover, Legado source/RuleSub/ReplaceRule, cover proxy, and serial endpoints.
+	// Register pure-API discover, Legado source/RuleSub/ReplaceRule, cover proxy, serial, and retired 410 routes.
 	s.registerDiscoverRoutes(r)
+	s.registerRetiredRoutes(r)
 	// Pure API server: BOOKROOM_WEB_DIR static hosting removed (Web runs in standalone Next.js container).
 	return r
+}
+
+func (s *Server) importFetcher() *ImportFetcher {
+	if s.ImportFetcher != nil {
+		return s.ImportFetcher
+	}
+	return NewImportFetcher(ImportFetchOptions{})
 }
 
 func (s *Server) corsConfig() cors.Config {
@@ -396,6 +413,7 @@ func (s *Server) validator() gin.HandlerFunc {
 		if !strings.HasPrefix(cp, "/api/v1/") ||
 			strings.HasPrefix(cp, "/api/v1/discover/") ||
 			strings.HasPrefix(cp, "/api/v1/legado/") ||
+			strings.HasPrefix(cp, "/api/v1/search-sources/") ||
 			cp == "/api/v1/works/:workId/check-update" ||
 			isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
@@ -460,7 +478,7 @@ func (s *Server) authenticate(c *gin.Context) {
 		if err == nil {
 			c.Set(userKey, u)
 			if callerTok != "" {
-				c.Request = c.Request.WithContext(proxy.WithCallerToken(c.Request.Context(), callerTok))
+				c.Request = c.Request.WithContext(withCallerToken(c.Request.Context(), callerTok))
 			}
 			return
 		}
@@ -694,105 +712,6 @@ func validPort(p string) bool {
 	}
 	n, err := strconv.Atoi(p)
 	return err == nil && n >= 1 && n <= 65535
-}
-
-// serveWeb serves a static Readest web build. A Next.js export writes each route as `<route>.html`
-// (or `<route>/index.html`); other extensionless paths fall back to the root index.html, while a
-// missing file with an extension (an image, a script) is a 404 rather than the app shell.
-//
-// Every file of the build is cross-origin isolated: Readest's in-book and library search runs on a
-// Turso WASM thread pool that needs SharedArrayBuffer, which the browser only grants when the page
-// and its workers carry COOP same-origin and COEP require-corp. Without them search returns nothing.
-func (s *Server) serveWeb(r *gin.Engine) {
-	root := s.Cfg.WebDir
-	realRoot, rootErr := filepath.EvalSymlinks(root)
-	if rootErr != nil {
-		realRoot, _ = filepath.Abs(root)
-	}
-	r.NoRoute(func(c *gin.Context) {
-		p := canonicalPath(c)
-		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
-			s.renderError(c, apperr.NotFound("no such route"))
-			return
-		}
-		if p == "/opds" || strings.HasPrefix(p, "/opds/") ||
-			strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/kosync/") || strings.HasPrefix(p, "/auth/v1/") {
-			s.renderError(c, apperr.NotFound("no such route"))
-			return
-		}
-		if hasDotSegment(c.Request.URL.Path) || hasDotSegment(p) {
-			s.renderError(c, apperr.NotFound("no such file"))
-			return
-		}
-		clean := filepath.Join(realRoot, filepath.FromSlash(filepath.Clean("/"+p)))
-		c.Header("Cross-Origin-Opener-Policy", "same-origin")
-		c.Header("Cross-Origin-Embedder-Policy", "require-corp")
-		c.Header("X-Content-Type-Options", "nosniff")
-		for _, candidate := range []string{clean, clean + ".html", filepath.Join(clean, "index.html")} {
-			if serveSafeWebFile(c, p, realRoot, candidate) {
-				return
-			}
-		}
-		if path.Ext(p) != "" {
-			s.renderError(c, apperr.NotFound("no such file"))
-			return
-		}
-		if serveSafeWebFile(c, p, realRoot, filepath.Join(realRoot, "index.html")) {
-			return
-		}
-		s.renderError(c, apperr.NotFound("no such file"))
-	})
-}
-
-func hasDotSegment(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "" {
-			continue
-		}
-		if strings.HasPrefix(seg, ".") {
-			return true
-		}
-		if dec, err := url.PathUnescape(seg); err == nil && strings.HasPrefix(dec, ".") {
-			return true
-		}
-	}
-	return false
-}
-
-func webAssetCacheControl(reqPath, relSlash string) string {
-	if strings.HasPrefix(reqPath, "/_next/static/") &&
-		strings.HasPrefix(relSlash, "_next/static/") &&
-		!strings.EqualFold(path.Ext(relSlash), ".html") {
-		return "public, max-age=31536000, immutable"
-	}
-	return "no-cache"
-}
-
-func serveSafeWebFile(c *gin.Context, reqPath, realRoot, candidate string) bool {
-	if realRoot == "" {
-		return false
-	}
-	st, err := os.Stat(candidate)
-	if err != nil || st.IsDir() {
-		return false
-	}
-	realTarget, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		return false
-	}
-	rel, err := filepath.Rel(realRoot, realTarget)
-	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	relSlash := filepath.ToSlash(rel)
-	for _, seg := range strings.Split(relSlash, "/") {
-		if strings.HasPrefix(seg, ".") {
-			return false
-		}
-	}
-	c.Header("Cache-Control", webAssetCacheControl(reqPath, relSlash))
-	c.File(realTarget)
-	return true
 }
 
 // ── Log query redaction (SEC-002) ──

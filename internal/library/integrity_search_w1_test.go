@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fengyuanluo/bookroom-sdk/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/apperr"
 	"bookroom/internal/model"
+	"bookroom/internal/searchrank"
 	"bookroom/internal/store/db"
 	"bookroom/internal/testutil"
 )
@@ -110,7 +110,7 @@ func TestWorkKeyVerifiedPartialMD5AndTraditionalChineseSearch(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, created)
 
-	wantWK := protocol.ComputeWorkKey(protocol.WorkKeyInput{
+	wantWK := searchrank.ComputeWorkKey(searchrank.WorkKeyInput{
 		Title:   "三体",
 		Authors: []string{"刘慈欣"},
 		ISBN:    "9787536692930",
