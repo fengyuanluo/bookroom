@@ -85,6 +85,27 @@ type LoginActionResult struct {
 	State   SourceState `json:"state"`
 }
 
+func unmarshalRuleObject[T any](data []byte, dst *T) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" || trimmed == `""` {
+		return nil
+	}
+	// Real Legado Android 3.x / MD3 / legado-E exports frequently serialize ruleSearch,
+	// ruleExplore, ruleBookInfo, ruleToc, and ruleContent as JSON-encoded strings.
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var embedded string
+		if err := json.Unmarshal(data, &embedded); err != nil {
+			return err
+		}
+		embedded = strings.TrimSpace(embedded)
+		if embedded == "" || embedded == "null" {
+			return nil
+		}
+		return json.Unmarshal([]byte(embedded), dst)
+	}
+	return json.Unmarshal(data, dst)
+}
+
 type SearchRule struct {
 	BookList    string `json:"bookList,omitempty"`
 	Name        string `json:"name,omitempty"`
@@ -95,6 +116,16 @@ type SearchRule struct {
 	WordCount   string `json:"wordCount,omitempty"`
 	LastChapter string `json:"lastChapter,omitempty"`
 	BookURL     string `json:"bookUrl,omitempty"`
+}
+
+func (r *SearchRule) UnmarshalJSON(data []byte) error {
+	type alias SearchRule
+	var out alias
+	if err := unmarshalRuleObject(data, &out); err != nil {
+		return err
+	}
+	*r = SearchRule(out)
+	return nil
 }
 
 type BookInfoRule struct {
@@ -113,6 +144,16 @@ type BookInfoRule struct {
 	RelatedBooks string `json:"relatedBooks,omitempty"`
 }
 
+func (r *BookInfoRule) UnmarshalJSON(data []byte) error {
+	type alias BookInfoRule
+	var out alias
+	if err := unmarshalRuleObject(data, &out); err != nil {
+		return err
+	}
+	*r = BookInfoRule(out)
+	return nil
+}
+
 type TocRule struct {
 	ChapterList string `json:"chapterList,omitempty"`
 	ChapterName string `json:"chapterName,omitempty"`
@@ -121,10 +162,30 @@ type TocRule struct {
 	NextTocURL  string `json:"nextTocUrl,omitempty"`
 }
 
+func (r *TocRule) UnmarshalJSON(data []byte) error {
+	type alias TocRule
+	var out alias
+	if err := unmarshalRuleObject(data, &out); err != nil {
+		return err
+	}
+	*r = TocRule(out)
+	return nil
+}
+
 type ContentRule struct {
 	Content        string `json:"content,omitempty"`
 	NextContentURL string `json:"nextContentUrl,omitempty"`
 	ReplaceRegex   string `json:"replaceRegex,omitempty"`
+}
+
+func (r *ContentRule) UnmarshalJSON(data []byte) error {
+	type alias ContentRule
+	var out alias
+	if err := unmarshalRuleObject(data, &out); err != nil {
+		return err
+	}
+	*r = ContentRule(out)
+	return nil
 }
 
 // BookSource represents a full Legado 3.x / MD3 / Sigma text book source.
