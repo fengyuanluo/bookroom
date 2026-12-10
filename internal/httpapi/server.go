@@ -50,24 +50,24 @@ import (
 
 // Deps are the services the handlers call.
 type Deps struct {
-	Cfg        *config.Config
-	Store      *store.Store
-	Auth       *auth.Service
-	Lib        *library.Service
-	Sync       *readest.Sync
-	Storage    *readest.Storage
-	Replicas   *readest.Replicas
-	Vocabulary *readest.Vocabulary
-	Kosync     *kosync.Service
-	OPDS       *opds.Catalog
+	Cfg           *config.Config
+	Store         *store.Store
+	Auth          *auth.Service
+	Lib           *library.Service
+	Sync          *readest.Sync
+	Storage       *readest.Storage
+	Replicas      *readest.Replicas
+	Vocabulary    *readest.Vocabulary
+	Kosync        *kosync.Service
+	OPDS          *opds.Catalog
 	Stats         *stats.Service
 	Scrape        *scrape.Service
 	ImportFetcher *ImportFetcher
 	Legado        *legado.Repo
-	Worker     *legadoworker.Supervisor
-	Serial     *serial.Service
-	Log        *slog.Logger
-	Version    string
+	Worker        *legadoworker.Supervisor
+	Serial        *serial.Service
+	Log           *slog.Logger
+	Version       string
 }
 
 // Server implements api.StrictServerInterface.
@@ -221,8 +221,7 @@ func (s *Server) Handler() http.Handler {
 			s.renderError(c, apperr.New(status, "bad-request", err.Error()))
 		},
 	})
-	// Register pure-API discover, Legado source/RuleSub/ReplaceRule, cover proxy, serial, and retired 410 routes.
-	s.registerDiscoverRoutes(r)
+	// Register retired v1 410 routes (all discover/legado/serial endpoints are OpenAPI-generated above).
 	s.registerRetiredRoutes(r)
 	// Pure API server: BOOKROOM_WEB_DIR static hosting removed (Web runs in standalone Next.js container).
 	return r
@@ -326,7 +325,8 @@ func (r *trackedMaxBytesReader) Close() error {
 func (s *Server) limitBody(c *gin.Context) {
 	cp := canonicalPath(c)
 	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp)
-	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/opds/proxy" || cp == "/api/search-source/proxy" ||
+	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/v1/discover/search" || cp == "/api/v1/discover/import" ||
+		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
 		isBookDownload(c.Request.Method, cp)
 	if isLongOp {
 		rc := http.NewResponseController(c.Writer)
@@ -411,11 +411,7 @@ func (s *Server) validator() gin.HandlerFunc {
 		}
 		cp := canonicalPath(c)
 		if !strings.HasPrefix(cp, "/api/v1/") ||
-			strings.HasPrefix(cp, "/api/v1/discover/") ||
-			strings.HasPrefix(cp, "/api/v1/legado/") ||
 			strings.HasPrefix(cp, "/api/v1/search-sources/") ||
-			cp == "/api/v1/works/:workId/check-update" ||
-			cp == "/api/v1/works/:workId/rescrape" ||
 			isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
 			return

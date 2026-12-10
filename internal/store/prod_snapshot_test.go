@@ -2,6 +2,10 @@ package store_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,20 +13,46 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
 
 	"bookroom/internal/store"
 )
 
-// TestProductionSnapshotMigration00013 verifies goose migration 00013 applies cleanly onto
-// a copied 56idc-de-xn production SQLite snapshot (8,185 works / 8,272 files) without altering
-// a single existing work, file, progress, or annotation row.
+func tableDigest(t *testing.T, db *sql.DB, query string) (int, string) {
+	t.Helper()
+	rows, err := db.Query(query)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	h := sha256.New()
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	count := 0
+	for rows.Next() {
+		require.NoError(t, rows.Scan(ptrs...))
+		count++
+		for _, v := range vals {
+			_, _ = fmt.Fprintf(h, "%v|", v)
+		}
+		_, _ = h.Write([]byte("\n"))
+	}
+	require.NoError(t, rows.Err())
+	return count, hex.EncodeToString(h.Sum(nil))
+}
+
+// TestProductionSnapshotMigration00013And00014 verifies goose migrations 00013 and 00014 apply
+// cleanly onto a copied 56idc-de-xn production SQLite snapshot (8,185 works / 8,272 files) with
+// bit-for-bit SHA-256 preservation of every existing work, file, book, config, and note row.
 func TestProductionSnapshotMigration00013(t *testing.T) {
 	snapPath := os.Getenv("BOOKROOM_PROD_SNAPSHOT_DB")
 	if snapPath == "" {
 		t.Skip("BOOKROOM_PROD_SNAPSHOT_DB not set")
 	}
 
-	// Copy snapshot into TempDir so the source snapshot file is never mutated.
 	dst := filepath.Join(t.TempDir(), "prod-copy.db")
 	in, err := os.Open(snapPath)
 	require.NoError(t, err)
@@ -33,23 +63,46 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, out.Close())
 
+	queries := map[string]string{
+		"works":         `SELECT id, primary_hash, title, authors, updated_at FROM works ORDER BY id`,
+		"library_books": `SELECT hash, work_id, format, size, file_name, full_sha256 FROM library_books ORDER BY hash`,
+		"books":         `SELECT user_id, book_hash, title, progress, deleted_at FROM books ORDER BY user_id, book_hash`,
+		"book_configs":  `SELECT user_id, book_hash, location, progress, deleted_at FROM book_configs ORDER BY user_id, book_hash`,
+		"book_notes":    `SELECT user_id, book_hash, id, cfi, note, deleted_at FROM book_notes ORDER BY user_id, book_hash, id`,
+	}
+
+	preCounts := map[string]int{}
+	preDigests := map[string]string{}
+	rawDB, err := sql.Open("sqlite", dst)
+	require.NoError(t, err)
+	for name, q := range queries {
+		preCounts[name], preDigests[name] = tableDigest(t, rawDB, q)
+	}
+	require.NoError(t, rawDB.Close())
+
 	ctx := context.Background()
 	st, err := store.Open(ctx, dst)
 	require.NoError(t, err)
 	defer st.Close()
 
-	var worksCount, booksCount, usersCount, gooseVer int
-	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM works`).Scan(&worksCount))
-	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books`).Scan(&booksCount))
-	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&usersCount))
+	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
+	assert.Equal(t, 14, gooseVer, "goose must cleanly advance production snapshot to 14")
 
-	assert.Equal(t, 13, gooseVer, "goose must cleanly advance production snapshot from 12 to 13")
-	assert.GreaterOrEqual(t, worksCount, 8185, "all production works must be preserved")
-	assert.GreaterOrEqual(t, booksCount, 8272, "all production library_books must be preserved")
-	assert.GreaterOrEqual(t, usersCount, 1)
+	for name, q := range queries {
+		postCount, postDigest := tableDigest(t, st.R, q)
+		assert.Equal(t, preCounts[name], postCount, "table %s row count changed after migration", name)
+		assert.Equal(t, preDigests[name], postDigest, "table %s row contents mutated after migration", name)
+	}
+	assert.GreaterOrEqual(t, preCounts["works"], 8185)
+	assert.GreaterOrEqual(t, preCounts["library_books"], 8272)
 
-	// Verify all 6 new Phase 2 tables exist and accept writes/reads cleanly.
+	// Verify all existing library_books rows default to superseded_at IS NULL.
+	var activeCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE superseded_at IS NULL`).Scan(&activeCount))
+	assert.Equal(t, preCounts["library_books"], activeCount)
+
+	// Verify all 6 new Phase 2 tables exist.
 	for _, tbl := range []string{
 		"legado_sources",
 		"legado_rule_subs",
@@ -61,6 +114,23 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 		var n int
 		require.NoError(t, st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&n), "table %s must exist", tbl)
 	}
-	t.Logf("Production snapshot migration 12->%d verified: works=%d, library_books=%d, users=%d",
-		gooseVer, worksCount, booksCount, usersCount)
+	t.Logf("Production snapshot migration verified bit-for-bit: goose=%d works=%d library_books=%d books=%d notes=%d",
+		gooseVer, preCounts["works"], preCounts["library_books"], preCounts["books"], preCounts["book_notes"])
+}
+
+// TestFreshMigrationsTo00014SchemaAndIndexes always runs in CI (no env required) to verify
+// all migrations 00001..00014 apply cleanly and expose the new superseded_at + legado tables.
+func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "fresh.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	var gooseVer int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
+	require.Equal(t, 14, gooseVer)
+
+	var colName string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('library_books') WHERE name = 'superseded_at'`).Scan(&colName))
+	require.Equal(t, "superseded_at", colName)
 }

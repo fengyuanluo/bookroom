@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/auth"
@@ -60,19 +62,25 @@ func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) erro
 
 const accessCookieName = "bookroom_access"
 
+func (s *Server) isSecureCookieRequest(c *gin.Context) bool {
+	if s.Cfg != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Cfg.PublicURL)), "https://") {
+		return true
+	}
+	return c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
 func (s *Server) setAccessCookie(ctx context.Context, token string, maxAgeSec int) {
 	c := ginCtx(ctx)
 	if c == nil {
 		return
 	}
-	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     accessCookieName,
 		Value:    token,
 		Path:     "/api",
 		MaxAge:   maxAgeSec,
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   s.isSecureCookieRequest(c),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -82,14 +90,13 @@ func (s *Server) clearAccessCookie(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     accessCookieName,
 		Value:    "",
 		Path:     "/api",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   secure,
+		Secure:   s.isSecureCookieRequest(c),
 		SameSite: http.SameSiteLaxMode,
 	})
 }

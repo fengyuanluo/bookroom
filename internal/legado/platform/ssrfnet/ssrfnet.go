@@ -1,0 +1,375 @@
+// Package ssrfnet provides dial-time SSRF protection, next-hop redirect enforcement,
+// cross-origin credential stripping, and sanitized URL/error formatting.
+package ssrfnet
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	"bookroom/internal/netutil"
+	"golang.org/x/net/proxy"
+
+	"bookroom/internal/legado/platform/redact"
+)
+
+var (
+	ErrBlocked               = errors.New("ssrfnet: target address not allowed")
+	ErrTooManyRedirects      = errors.New("ssrfnet: exceeded maximum redirects")
+	ErrCredentialedDowngrade = errors.New("ssrfnet: refusing credentialed https to http downgrade")
+)
+
+const defaultMaxRedirects = 5
+
+// Options configures SSRF validation and HTTP transport timeouts.
+type Options struct {
+	AllowPrivate          bool
+	AllowLoopback         bool // tests only; MUST remain false in production
+	TrustedHosts          []string
+	MaxRedirects          int
+	DisableRedirects      bool
+	DialTimeout           time.Duration
+	ResponseHeaderTimeout time.Duration
+	ProxyURL              string
+	TLSClientConfig       *tls.Config
+	ConfigureTransport    func(*http.Transport)
+	LookupIP              func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+// Guard validates target URLs and produces SSRF-hardened *http.Client instances.
+type Guard struct {
+	opts             Options
+	netGuard         *netutil.Guard
+	trustedHosts     map[string]bool
+	trustedHostPorts map[string]bool
+}
+
+// NewGuard constructs a Guard with dial-time IP protection and trusted-host exceptions.
+func NewGuard(opts Options) *Guard {
+	if opts.MaxRedirects < 0 {
+		opts.DisableRedirects = true
+		opts.MaxRedirects = 0
+	} else if opts.MaxRedirects == 0 && !opts.DisableRedirects {
+		opts.MaxRedirects = defaultMaxRedirects
+	}
+	if opts.DialTimeout <= 0 {
+		opts.DialTimeout = 10 * time.Second
+	}
+	if opts.ResponseHeaderTimeout <= 0 {
+		opts.ResponseHeaderTimeout = 30 * time.Second
+	}
+
+	g := &Guard{
+		opts: opts,
+		netGuard: netutil.MustGuard(netutil.Policy{
+			AllowPrivate:       opts.AllowPrivate,
+			AllowCGNAT:         opts.AllowPrivate,
+			AllowInternalNames: opts.AllowPrivate,
+			AllowLoopback:      opts.AllowLoopback,
+			DialTimeout:        opts.DialTimeout,
+		}),
+		trustedHosts:     make(map[string]bool),
+		trustedHostPorts: make(map[string]bool),
+	}
+	for _, raw := range opts.TrustedHosts {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if host, port, err := net.SplitHostPort(raw); err == nil && port != "" {
+			if h := netutil.NormalizeHost(host); h != "" {
+				g.trustedHostPorts[h+":"+port] = true
+			}
+			continue
+		}
+		if h := netutil.NormalizeHost(raw); h != "" {
+			g.trustedHosts[h] = true
+		}
+	}
+	return g
+}
+
+// ValidateURL validates an http(s) URL before issuing a request.
+func (g *Guard) ValidateURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid url", ErrBlocked)
+	}
+	if err := g.ValidateParsedURL(u); err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+// ValidateParsedURL checks scheme, userinfo, and hostname/literal-IP rules on u.
+func (g *Guard) ValidateParsedURL(u *url.URL) error {
+	if err := netutil.ValidHTTPURL(u); err != nil {
+		return wrapBlocked(err)
+	}
+	if g.isTrusted(u) {
+		return nil
+	}
+	return wrapBlocked(g.netGuard.ValidateURL(u))
+}
+
+// NewTransport builds an *http.Transport with dial-time SSRF protection (or configured proxy).
+func (g *Guard) NewTransport() (*http.Transport, error) {
+	tr := &http.Transport{
+		TLSHandshakeTimeout:   g.opts.DialTimeout,
+		ResponseHeaderTimeout: g.opts.ResponseHeaderTimeout,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	if g.opts.TLSClientConfig != nil {
+		tr.TLSClientConfig = g.opts.TLSClientConfig.Clone()
+	}
+	applyHook := func() (*http.Transport, error) {
+		if g.opts.ConfigureTransport != nil {
+			g.opts.ConfigureTransport(tr)
+		}
+		return tr, nil
+	}
+
+	if proxyRaw := strings.TrimSpace(g.opts.ProxyURL); proxyRaw != "" {
+		pu, err := url.Parse(proxyRaw)
+		if err != nil || pu.Host == "" {
+			return nil, fmt.Errorf("ssrfnet: invalid proxy url: %w", err)
+		}
+		switch strings.ToLower(pu.Scheme) {
+		case "http", "https":
+			// Validate target URL and DNS resolution before routing through HTTP/HTTPS proxies
+			// without blocking operator-configured local/Docker proxy endpoints themselves.
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if err := g.validateProxyTargetURL(req.Context(), req.URL); err != nil {
+					return nil, err
+				}
+				return pu, nil
+			}
+			return applyHook()
+		case "socks5", "socks5h":
+			dialer, err := proxy.FromURL(pu, &net.Dialer{Timeout: g.opts.DialTimeout})
+			if err != nil {
+				return nil, fmt.Errorf("ssrfnet: socks5 proxy: %w", err)
+			}
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				pinnedAddr, err := g.validateProxyTargetAddr(ctx, addr)
+				if err != nil {
+					return nil, err
+				}
+				if cd, ok := dialer.(proxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, pinnedAddr)
+				}
+				return dialer.Dial(network, pinnedAddr)
+			}
+			return applyHook()
+		default:
+			return nil, fmt.Errorf("ssrfnet: unsupported proxy scheme %q", pu.Scheme)
+		}
+	}
+
+	plainDialer := &net.Dialer{Timeout: g.opts.DialTimeout}
+	safeDialer := g.netGuard.Dialer()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if g.isTrustedAddr(addr) {
+			return plainDialer.DialContext(ctx, network, addr)
+		}
+		conn, err := safeDialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, wrapBlocked(err)
+		}
+		return conn, nil
+	}
+	return applyHook()
+}
+
+// NewClient builds an *http.Client enforcing dial-time SSRF protection and safe CheckRedirect.
+func (g *Guard) NewClient(timeout time.Duration) (*http.Client, error) {
+	tr, err := g.NewTransport()
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: g.CheckRedirect,
+	}, nil
+}
+
+// CheckRedirect validates the upcoming hop (`req.URL`), blocks credentialed https->http downgrades,
+// and strips credentials and custom headers across origins.
+func (g *Guard) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if g.opts.DisableRedirects {
+		return http.ErrUseLastResponse
+	}
+	if len(via) > g.opts.MaxRedirects {
+		return ErrTooManyRedirects
+	}
+	if err := g.ValidateParsedURL(req.URL); err != nil {
+		return err
+	}
+	if len(via) == 0 {
+		return nil
+	}
+
+	prev := via[len(via)-1]
+	first := via[0]
+
+	if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+		if hasSensitiveHeaders(prev.Header) || hasSensitiveHeaders(req.Header) {
+			return ErrCredentialedDowngrade
+		}
+	}
+
+	if !SameOrigin(prev.URL, req.URL) || !SameOrigin(first.URL, req.URL) {
+		hasBody := (req.Body != nil && req.Body != http.NoBody) ||
+			(req.GetBody != nil && req.Body != http.NoBody) ||
+			req.ContentLength > 0
+		if hasBody {
+			return fmt.Errorf("%w: refusing cross-origin redirect with request body", ErrBlocked)
+		}
+		stripCrossOriginHeaders(req.Header, req.Method)
+	}
+	return nil
+}
+
+func (g *Guard) validateProxyTargetURL(ctx context.Context, u *url.URL) error {
+	if err := g.ValidateParsedURL(u); err != nil {
+		return err
+	}
+	if g.isTrusted(u) {
+		return nil
+	}
+	_, err := g.lookupAndValidateHost(ctx, u.Hostname())
+	return err
+}
+
+func (g *Guard) validateProxyTargetAddr(ctx context.Context, addr string) (string, error) {
+	if g.isTrustedAddr(addr) {
+		return addr, nil
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid target address", ErrBlocked)
+	}
+	ips, err := g.lookupAndValidateHost(ctx, host)
+	if err != nil {
+		return "", err
+	}
+	return net.JoinHostPort(ips[0].String(), port), nil
+}
+
+func (g *Guard) lookupAndValidateHost(ctx context.Context, host string) ([]netip.Addr, error) {
+	ips, err := g.netGuard.LookupAndCheckHost(ctx, host, g.opts.LookupIP)
+	if err != nil {
+		return nil, wrapBlocked(err)
+	}
+	return ips, nil
+}
+
+// SameOrigin reports whether two URLs share scheme, normalized host, and effective port.
+func SameOrigin(a, b *url.URL) bool {
+	return netutil.SameOrigin(a, b)
+}
+
+func (g *Guard) isTrusted(u *url.URL) bool {
+	host := netutil.NormalizeHost(u.Hostname())
+	if g.trustedHosts[host] {
+		return true
+	}
+	if port := netutil.EffectivePort(u); port != "" {
+		return g.trustedHostPorts[host+":"+port]
+	}
+	return false
+}
+
+func (g *Guard) isTrustedAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return g.trustedHosts[netutil.NormalizeHost(addr)]
+	}
+	h := netutil.NormalizeHost(host)
+	return g.trustedHosts[h] || g.trustedHostPorts[h+":"+port]
+}
+
+func wrapBlocked(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrBlocked) {
+		return err
+	}
+	if netutil.IsBlocked(err) {
+		return fmt.Errorf("%w: %w", ErrBlocked, err)
+	}
+	return err
+}
+
+func hasSensitiveHeaders(h http.Header) bool {
+	for k, vals := range h {
+		hasVal := false
+		for _, v := range vals {
+			if v != "" {
+				hasVal = true
+				break
+			}
+		}
+		if !hasVal {
+			continue
+		}
+		ck := http.CanonicalHeaderKey(k)
+		switch ck {
+		case "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie":
+			return true
+		}
+		if strings.HasPrefix(ck, "X-") {
+			return true
+		}
+		lower := strings.ToLower(k)
+		for _, sub := range []string{"token", "secret", "key", "session", "auth", "cookie", "pass", "credential"} {
+			if strings.Contains(lower, sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripCrossOriginHeaders(h http.Header, method string) {
+	for k := range h {
+		ck := http.CanonicalHeaderKey(k)
+		switch ck {
+		case "User-Agent", "Accept", "Accept-Language", "Accept-Encoding":
+			continue
+		case "Range":
+			if method == http.MethodGet || method == http.MethodHead {
+				continue
+			}
+		}
+		h.Del(k)
+	}
+}
+
+// SanitizeURL strips userinfo, query parameters, and fragments from a URL string.
+func SanitizeURL(raw string) string {
+	return redact.URL(raw)
+}
+
+// SanitizeError removes query strings and userinfo from any wrapped *url.Error.
+func SanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{Op: ue.Op, URL: redact.URL(ue.URL), Err: ue.Err}
+	}
+	return err
+}

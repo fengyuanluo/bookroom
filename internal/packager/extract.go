@@ -113,12 +113,16 @@ func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOpt
 		res, _, err := extractRARWithSink(openRAR, opts, fileSink)
 		return res, err
 	case "7z":
+		fi, err := os.Stat(archivePath)
+		if err != nil {
+			return ExtractResult{}, apperr.Unsupported("cannot stat 7z archive")
+		}
 		zr, err := sevenzip.OpenReader(archivePath)
 		if err != nil {
 			return ExtractResult{}, mapSevenZipError(err)
 		}
 		defer zr.Close()
-		res, _, err := extractSevenZipWithSink(&zr.Reader, opts, fileSink)
+		res, _, err := extractSevenZipWithSink(&zr.Reader, fi.Size(), opts, fileSink)
 		return res, err
 	default:
 		return ExtractResult{}, apperr.Unsupported("unsupported archive format: " + ext)
@@ -163,7 +167,7 @@ func ExtractSingleBookBytes(data []byte, archiveExt string, opts ExtractOptions)
 		if err != nil {
 			return ExtractResult{}, nil, mapSevenZipError(err)
 		}
-		return extractSevenZipWithSink(zr, opts, memSink)
+		return extractSevenZipWithSink(zr, int64(len(data)), opts, memSink)
 	default:
 		return ExtractResult{}, nil, apperr.Unsupported("unsupported archive format: " + ext)
 	}
@@ -231,7 +235,7 @@ func extractZIPWithSink(zr *zip.Reader, opts ExtractOptions, writeFn archiveWrit
 	}, payload, nil
 }
 
-func extractSevenZipWithSink(zr *sevenzip.Reader, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+func extractSevenZipWithSink(zr *sevenzip.Reader, archiveSize int64, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
 	if len(zr.File) > opts.MaxEntries {
 		return ExtractResult{}, nil, errArchiveBomb(fmt.Sprintf("7z archive exceeds %d entries", opts.MaxEntries))
 	}
@@ -258,9 +262,15 @@ func extractSevenZipWithSink(zr *sevenzip.Reader, opts ExtractOptions, writeFn a
 		if totalUncompressed > uint64(opts.MaxBytes)*4 {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive total declared size exceeds safety limit")
 		}
+		if archiveSize > 0 && opts.MaxRatio > 0 && int64(sz/uint64(archiveSize)) > opts.MaxRatio {
+			return ExtractResult{}, nil, errArchiveBomb("7z archive entry compression ratio exceeds safety limit")
+		}
 		if c, ok := scoreBookCandidate(idx, f.Name, int64(sz)); ok {
 			candidates = append(candidates, c)
 		}
+	}
+	if archiveSize > 0 && opts.MaxRatio > 0 && int64(totalUncompressed/uint64(archiveSize)) > opts.MaxRatio {
+		return ExtractResult{}, nil, errArchiveBomb("7z archive total compression ratio exceeds safety limit")
 	}
 
 	best, ok := pickBestCandidate(candidates)
@@ -275,7 +285,8 @@ func extractSevenZipWithSink(zr *sevenzip.Reader, opts ExtractOptions, writeFn a
 	}
 	defer rc.Close()
 
-	size, payload, err := writeFn(rc, best, opts.MaxBytes)
+	maxRead := boundedEntryMaxRead(opts.MaxBytes, archiveSize, opts.MaxRatio)
+	size, payload, err := writeFn(rc, best, maxRead)
 	if err != nil {
 		return ExtractResult{}, nil, err
 	}

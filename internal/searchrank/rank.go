@@ -130,29 +130,53 @@ func WorkKey(name, author string) string {
 	return n + "|" + a
 }
 
-// Classify assigns a Legado SearchModel.kt 4-tier match bucket for query against (name, author, kind).
-func Classify(query, name, author, kind string, precision bool) Tier {
-	q := Fold(query)
-	if q == "" {
+// BucketToTier maps the unified 4-bucket relevance classification into Legado SearchModel.kt Tier ordering.
+func BucketToTier(b Bucket, precision bool) Tier {
+	switch b {
+	case BucketExact:
+		return TierExact
+	case BucketTag:
+		return TierTag
+	case BucketContains:
+		return TierContains
+	case BucketOther:
+		if precision {
+			return TierNone
+		}
+		return TierOther
+	default:
+		if precision {
+			return TierNone
+		}
 		return TierOther
 	}
-	n := Fold(name)
-	a := Fold(author)
-	k := Fold(kind)
+}
 
-	if n == q || (a != "" && a == q) {
-		return TierExact
+// Classify assigns a Legado SearchModel.kt 4-tier match bucket by delegating directly to the
+// unified ScorePrepared classifier shared by both BookRoom's local library and SSE discovery search.
+func Classify(query, name, author, kind string, precision bool) Tier {
+	pq := PrepareQuery(query)
+	if pq.Folded == "" && !pq.HasISBN {
+		return TierOther
 	}
-	if k != "" && strings.Contains(k, q) {
-		return TierTag
+	var authors []string
+	if strings.TrimSpace(author) != "" {
+		authors = []string{author}
 	}
-	if strings.Contains(n, q) || (a != "" && strings.Contains(a, q)) {
-		return TierContains
+	var tags []string
+	for _, tok := range strings.FieldsFunc(kind, func(r rune) bool {
+		return r == ',' || r == ';' || r == '，' || r == '；' || r == '/' || r == '|'
+	}) {
+		if t := strings.TrimSpace(tok); t != "" {
+			tags = append(tags, t)
+		}
 	}
-	if precision {
-		return TierNone
-	}
-	return TierOther
+	res := ScorePrepared(pq, ScoreCandidate{
+		Title:   name,
+		Authors: authors,
+		Tags:    tags,
+	})
+	return BucketToTier(res.Bucket, precision)
 }
 
 // MatchScore returns a deterministic descending numeric score derived from Tier (for sorting API compat).
@@ -293,7 +317,6 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 	return out
 }
 
-
 // Bucket ranks library search relevance (higher = stronger match; 0 = no match).
 type Bucket int
 
@@ -323,10 +346,10 @@ type ScoreBreakdown struct {
 
 // PreparedQuery holds pre-folded query tokens for fast repeated scoring across 20k+ works.
 type PreparedQuery struct {
-	Raw    string
-	Folded string
-	Tokens []string
-	ISBN   string
+	Raw     string
+	Folded  string
+	Tokens  []string
+	ISBN    string
 	HasISBN bool
 }
 

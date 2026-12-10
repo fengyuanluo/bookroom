@@ -34,17 +34,17 @@ func buildMinimal7zCopyArchive(t *testing.T, filename string, payload []byte) []
 	hdr.WriteByte(0x04)
 	// kPackInfo (0x06)
 	hdr.WriteByte(0x06)
-	writeUint64(&hdr, 0)                  // PackPos = 0
-	writeUint64(&hdr, 1)                  // NumPackStreams = 1
-	hdr.WriteByte(0x09)                   // kSize
+	writeUint64(&hdr, 0) // PackPos = 0
+	writeUint64(&hdr, 1) // NumPackStreams = 1
+	hdr.WriteByte(0x09)  // kSize
 	writeUint64(&hdr, uint64(len(payload)))
 	hdr.WriteByte(0x00) // kEnd PackInfo
 
 	// kUnPackInfo (0x07)
 	hdr.WriteByte(0x07)
-	hdr.WriteByte(0x0b) // kFolder
+	hdr.WriteByte(0x0b)  // kFolder
 	writeUint64(&hdr, 1) // NumFolders = 1
-	hdr.WriteByte(0x00) // External = 0
+	hdr.WriteByte(0x00)  // External = 0
 	// Folder: 1 coder, Copy (ID = {0x00})
 	writeUint64(&hdr, 1) // NumCoders = 1
 	hdr.WriteByte(0x01)  // CodecIdSize = 1, simple coder, no attrs
@@ -81,7 +81,7 @@ func buildMinimal7zCopyArchive(t *testing.T, filename string, payload []byte) []
 
 	var out bytes.Buffer
 	out.Write([]byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}) // signature
-	out.Write([]byte{0x00, 0x04})                        // version 0.4
+	out.Write([]byte{0x00, 0x04})                       // version 0.4
 	_ = binary.Write(&out, binary.LittleEndian, crc32.ChecksumIEEE(startHdr[:]))
 	out.Write(startHdr[:])
 	out.Write(payload)

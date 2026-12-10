@@ -125,6 +125,24 @@ func (e ChallengeKind) Valid() bool {
 	}
 }
 
+// Defines values for DiscoverImportRequestFormat.
+const (
+	Epub DiscoverImportRequestFormat = "epub"
+	Txt  DiscoverImportRequestFormat = "txt"
+)
+
+// Valid indicates whether the value is a known member of the DiscoverImportRequestFormat enum.
+func (e DiscoverImportRequestFormat) Valid() bool {
+	switch e {
+	case Epub:
+		return true
+	case Txt:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DuplicateWorkGroupConfidence.
 const (
 	High   DuplicateWorkGroupConfidence = "high"
@@ -206,6 +224,33 @@ func (e ExploreMode) Valid() bool {
 	case ExploreModeLibrary:
 		return true
 	case ExploreModePassthrough:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LegadoExploreKindType.
+const (
+	LegadoExploreKindTypeButton LegadoExploreKindType = "button"
+	LegadoExploreKindTypeSelect LegadoExploreKindType = "select"
+	LegadoExploreKindTypeText   LegadoExploreKindType = "text"
+	LegadoExploreKindTypeToggle LegadoExploreKindType = "toggle"
+	LegadoExploreKindTypeUrl    LegadoExploreKindType = "url"
+)
+
+// Valid indicates whether the value is a known member of the LegadoExploreKindType enum.
+func (e LegadoExploreKindType) Valid() bool {
+	switch e {
+	case LegadoExploreKindTypeButton:
+		return true
+	case LegadoExploreKindTypeSelect:
+		return true
+	case LegadoExploreKindTypeText:
+		return true
+	case LegadoExploreKindTypeToggle:
+		return true
+	case LegadoExploreKindTypeUrl:
 		return true
 	default:
 		return false
@@ -1226,6 +1271,88 @@ type DeviceList struct {
 	Items []Device `json:"items"`
 }
 
+// DiscoverBooksResponse defines model for DiscoverBooksResponse.
+type DiscoverBooksResponse struct {
+	HasMore  bool           `json:"hasMore"`
+	Items    []DiscoverWork `json:"items"`
+	Page     int            `json:"page"`
+	SourceId string         `json:"sourceId"`
+	Total    *int           `json:"total,omitempty"`
+}
+
+// DiscoverCatalogResponse defines model for DiscoverCatalogResponse.
+type DiscoverCatalogResponse struct {
+	Sources []DiscoverSource `json:"sources"`
+}
+
+// DiscoverImportRequest defines model for DiscoverImportRequest.
+type DiscoverImportRequest struct {
+	BookUrl  string                       `json:"bookUrl"`
+	Format   *DiscoverImportRequestFormat `json:"format,omitempty"`
+	Shelf    *string                      `json:"shelf,omitempty"`
+	SourceId string                       `json:"sourceId"`
+}
+
+// DiscoverImportRequestFormat defines model for DiscoverImportRequest.Format.
+type DiscoverImportRequestFormat string
+
+// DiscoverImportResponse defines model for DiscoverImportResponse.
+type DiscoverImportResponse struct {
+	AddedCount   *int    `json:"addedCount,omitempty"`
+	ChapterCount int     `json:"chapterCount"`
+	Format       string  `json:"format"`
+	Hash         string  `json:"hash"`
+	IsSerial     bool    `json:"isSerial"`
+	MetaHash     *string `json:"metaHash,omitempty"`
+	OldHash      *string `json:"oldHash,omitempty"`
+	WorkId       string  `json:"workId"`
+}
+
+// DiscoverOriginHit defines model for DiscoverOriginHit.
+type DiscoverOriginHit struct {
+	BookHash    *string `json:"bookHash,omitempty"`
+	BookUrl     *string `json:"bookUrl,omitempty"`
+	CoverUrl    *string `json:"coverUrl,omitempty"`
+	InLibrary   *bool   `json:"inLibrary,omitempty"`
+	Kind        *string `json:"kind,omitempty"`
+	LastChapter *string `json:"lastChapter,omitempty"`
+	SourceId    string  `json:"sourceId"`
+	SourceName  string  `json:"sourceName"`
+	WorkId      *string `json:"workId,omitempty"`
+}
+
+// DiscoverSource defines model for DiscoverSource.
+type DiscoverSource struct {
+	Builtin        *bool                `json:"builtin,omitempty"`
+	EnabledExplore bool                 `json:"enabledExplore"`
+	ExploreScreen  *string              `json:"exploreScreen,omitempty"`
+	Group          string               `json:"group"`
+	HasLoginUi     *bool                `json:"hasLoginUi,omitempty"`
+	Id             string               `json:"id"`
+	Kinds          *[]LegadoExploreKind `json:"kinds,omitempty"`
+	Name           string               `json:"name"`
+	SourceType     int                  `json:"sourceType"`
+}
+
+// DiscoverWork defines model for DiscoverWork.
+type DiscoverWork struct {
+	Author      *string             `json:"author,omitempty"`
+	BookHash    *string             `json:"bookHash,omitempty"`
+	CoverUrl    *string             `json:"coverUrl,omitempty"`
+	Format      *string             `json:"format,omitempty"`
+	InLibrary   bool                `json:"inLibrary"`
+	Intro       *string             `json:"intro,omitempty"`
+	IsSerial    *bool               `json:"isSerial,omitempty"`
+	Key         string              `json:"key"`
+	Kind        *string             `json:"kind,omitempty"`
+	LastChapter *string             `json:"lastChapter,omitempty"`
+	Name        string              `json:"name"`
+	Origins     []DiscoverOriginHit `json:"origins"`
+	Tier        int                 `json:"tier"`
+	WordCount   *string             `json:"wordCount,omitempty"`
+	WorkId      *string             `json:"workId,omitempty"`
+}
+
 // DownloadUrlResponse defines model for DownloadUrlResponse.
 type DownloadUrlResponse struct {
 	DownloadUrl string `json:"downloadUrl"`
@@ -1507,6 +1634,198 @@ type KosyncPutResult struct {
 
 	// Timestamp Server time, epoch seconds.
 	Timestamp int64 `json:"timestamp"`
+}
+
+// LegadoBookSource defines model for LegadoBookSource.
+type LegadoBookSource struct {
+	BookSourceComment    *string        `json:"bookSourceComment,omitempty"`
+	BookSourceGroup      *string        `json:"bookSourceGroup,omitempty"`
+	BookSourceName       *string        `json:"bookSourceName,omitempty"`
+	BookSourceType       *int           `json:"bookSourceType,omitempty"`
+	BookSourceUrl        *string        `json:"bookSourceUrl,omitempty"`
+	BookUrlPattern       *string        `json:"bookUrlPattern,omitempty"`
+	ConcurrentRate       *string        `json:"concurrentRate,omitempty"`
+	CoverDecodeJs        *string        `json:"coverDecodeJs,omitempty"`
+	CustomOrder          *int           `json:"customOrder,omitempty"`
+	Enabled              *bool          `json:"enabled,omitempty"`
+	EnabledCookieJar     *bool          `json:"enabledCookieJar,omitempty"`
+	EnabledExplore       *bool          `json:"enabledExplore,omitempty"`
+	ExploreScreen        *string        `json:"exploreScreen,omitempty"`
+	ExploreUrl           *string        `json:"exploreUrl,omitempty"`
+	Header               *string        `json:"header,omitempty"`
+	IsTrusted            *bool          `json:"isTrusted,omitempty"`
+	JsLib                *string        `json:"jsLib,omitempty"`
+	LastUpdateTime       *int64         `json:"lastUpdateTime,omitempty"`
+	LoginCheckJs         *string        `json:"loginCheckJs,omitempty"`
+	LoginUi              *string        `json:"loginUi,omitempty"`
+	LoginUrl             *string        `json:"loginUrl,omitempty"`
+	MainJs               *string        `json:"mainJs,omitempty"`
+	RespondTime          *int64         `json:"respondTime,omitempty"`
+	SearchUrl            *string        `json:"searchUrl,omitempty"`
+	SourceId             *string        `json:"sourceId,omitempty"`
+	SubId                *string        `json:"subId,omitempty"`
+	VariableComment      *string        `json:"variableComment,omitempty"`
+	Weight               *int           `json:"weight,omitempty"`
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+// LegadoExploreKind defines model for LegadoExploreKind.
+type LegadoExploreKind struct {
+	Action   *string                `json:"action,omitempty"`
+	Chars    *[]string              `json:"chars,omitempty"`
+	Default  *string                `json:"default,omitempty"`
+	Style    *LegadoFlexChildStyle  `json:"style,omitempty"`
+	Title    string                 `json:"title"`
+	Type     *LegadoExploreKindType `json:"type,omitempty"`
+	Url      *string                `json:"url,omitempty"`
+	ViewName *string                `json:"viewName,omitempty"`
+}
+
+// LegadoExploreKindType defines model for LegadoExploreKind.Type.
+type LegadoExploreKindType string
+
+// LegadoFlexChildStyle defines model for LegadoFlexChildStyle.
+type LegadoFlexChildStyle struct {
+	LayoutAlignSelf        *string  `json:"layout_alignSelf,omitempty"`
+	LayoutFlexBasisPercent *float64 `json:"layout_flexBasisPercent,omitempty"`
+	LayoutFlexGrow         *float64 `json:"layout_flexGrow,omitempty"`
+	LayoutFlexShrink       *float64 `json:"layout_flexShrink,omitempty"`
+	LayoutWrapBefore       *bool    `json:"layout_wrapBefore,omitempty"`
+}
+
+// LegadoLoginActionRequest defines model for LegadoLoginActionRequest.
+type LegadoLoginActionRequest struct {
+	Action  *string            `json:"action,omitempty"`
+	InfoMap *map[string]string `json:"infoMap,omitempty"`
+}
+
+// LegadoLoginActionResponse defines model for LegadoLoginActionResponse.
+type LegadoLoginActionResponse struct {
+	Message *string `json:"message,omitempty"`
+	Ok      bool    `json:"ok"`
+}
+
+// LegadoLoginUIResult defines model for LegadoLoginUIResult.
+type LegadoLoginUIResult struct {
+	InfoMap map[string]string `json:"infoMap"`
+	Rows    []LegadoRowUI     `json:"rows"`
+}
+
+// LegadoReplaceRule defines model for LegadoReplaceRule.
+type LegadoReplaceRule struct {
+	ExcludeScope         *string        `json:"excludeScope,omitempty"`
+	Group                *string        `json:"group,omitempty"`
+	Id                   *string        `json:"id,omitempty"`
+	IsEnabled            *bool          `json:"isEnabled,omitempty"`
+	IsRegex              *bool          `json:"isRegex,omitempty"`
+	Name                 *string        `json:"name,omitempty"`
+	Order                *int           `json:"order,omitempty"`
+	Pattern              *string        `json:"pattern,omitempty"`
+	Replacement          *string        `json:"replacement,omitempty"`
+	Scope                *string        `json:"scope,omitempty"`
+	ScopeContent         *bool          `json:"scopeContent,omitempty"`
+	ScopeTitle           *bool          `json:"scopeTitle,omitempty"`
+	TimeoutMillisecond   *int           `json:"timeoutMillisecond,omitempty"`
+	AdditionalProperties map[string]any `json:"-"`
+}
+
+// LegadoReplaceRuleImportResponse defines model for LegadoReplaceRuleImportResponse.
+type LegadoReplaceRuleImportResponse struct {
+	Imported int                 `json:"imported"`
+	Items    []LegadoReplaceRule `json:"items"`
+}
+
+// LegadoReplaceRuleListResponse defines model for LegadoReplaceRuleListResponse.
+type LegadoReplaceRuleListResponse struct {
+	Items []LegadoReplaceRule `json:"items"`
+}
+
+// LegadoRowUI defines model for LegadoRowUI.
+type LegadoRowUI struct {
+	Action   *string               `json:"action,omitempty"`
+	Chars    *[]string             `json:"chars,omitempty"`
+	Default  *string               `json:"default,omitempty"`
+	Name     string                `json:"name"`
+	Style    *LegadoFlexChildStyle `json:"style,omitempty"`
+	Type     string                `json:"type"`
+	ViewName *string               `json:"viewName,omitempty"`
+}
+
+// LegadoRuleSub defines model for LegadoRuleSub.
+type LegadoRuleSub struct {
+	AutoUpdate     *bool   `json:"autoUpdate,omitempty"`
+	CustomOrder    *int    `json:"customOrder,omitempty"`
+	Id             *string `json:"id,omitempty"`
+	IsTrusted      *bool   `json:"isTrusted,omitempty"`
+	Js             *string `json:"js,omitempty"`
+	Name           *string `json:"name,omitempty"`
+	ShowRule       *string `json:"showRule,omitempty"`
+	SilentUpdate   *bool   `json:"silentUpdate,omitempty"`
+	SourceUrl      *string `json:"sourceUrl,omitempty"`
+	Type           *int    `json:"type,omitempty"`
+	Update         *int64  `json:"update,omitempty"`
+	UpdateInterval *int    `json:"updateInterval,omitempty"`
+	Url            string  `json:"url"`
+}
+
+// LegadoRuleSubListResponse defines model for LegadoRuleSubListResponse.
+type LegadoRuleSubListResponse struct {
+	Items []LegadoRuleSub `json:"items"`
+}
+
+// LegadoRuleSubRefreshResponse defines model for LegadoRuleSubRefreshResponse.
+type LegadoRuleSubRefreshResponse struct {
+	Imported int    `json:"imported"`
+	SubId    string `json:"subId"`
+}
+
+// LegadoSearchBook defines model for LegadoSearchBook.
+type LegadoSearchBook struct {
+	Author      *string `json:"author,omitempty"`
+	BookUrl     string  `json:"bookUrl"`
+	CoverUrl    *string `json:"coverUrl,omitempty"`
+	Intro       *string `json:"intro,omitempty"`
+	Kind        *string `json:"kind,omitempty"`
+	LastChapter *string `json:"lastChapter,omitempty"`
+	Name        string  `json:"name"`
+	SourceId    string  `json:"sourceId"`
+	SourceName  string  `json:"sourceName"`
+	SourceType  int     `json:"sourceType"`
+	WordCount   *string `json:"wordCount,omitempty"`
+}
+
+// LegadoSourceImportResponse defines model for LegadoSourceImportResponse.
+type LegadoSourceImportResponse struct {
+	Imported int                `json:"imported"`
+	Items    []LegadoBookSource `json:"items"`
+}
+
+// LegadoSourceListResponse defines model for LegadoSourceListResponse.
+type LegadoSourceListResponse struct {
+	Items []LegadoBookSource `json:"items"`
+}
+
+// LegadoSourcePatch defines model for LegadoSourcePatch.
+type LegadoSourcePatch struct {
+	BookSourceGroup *string `json:"bookSourceGroup,omitempty"`
+	BookSourceName  *string `json:"bookSourceName,omitempty"`
+	CustomOrder     *int    `json:"customOrder,omitempty"`
+	Enabled         *bool   `json:"enabled,omitempty"`
+	EnabledExplore  *bool   `json:"enabledExplore,omitempty"`
+}
+
+// LegadoSourceTestRequest defines model for LegadoSourceTestRequest.
+type LegadoSourceTestRequest struct {
+	Query *string `json:"query,omitempty"`
+}
+
+// LegadoSourceTestResponse defines model for LegadoSourceTestResponse.
+type LegadoSourceTestResponse struct {
+	HitsCount int                 `json:"hitsCount"`
+	LatencyMs int64               `json:"latencyMs"`
+	Ok        bool                `json:"ok"`
+	Sample    *[]LegadoSearchBook `json:"sample,omitempty"`
+	SourceId  string              `json:"sourceId"`
 }
 
 // LoginRequest defines model for LoginRequest.
@@ -2041,6 +2360,18 @@ type SearchWarning struct {
 	RetryAfterSeconds *int           `json:"retryAfterSeconds,omitempty"`
 }
 
+// SerialCheckUpdateResponse defines model for SerialCheckUpdateResponse.
+type SerialCheckUpdateResponse struct {
+	AddedCount   int     `json:"addedCount"`
+	ChapterCount int     `json:"chapterCount"`
+	Hash         *string `json:"hash,omitempty"`
+	IsSerial     *bool   `json:"isSerial,omitempty"`
+	MetaHash     *string `json:"metaHash,omitempty"`
+	OldHash      *string `json:"oldHash,omitempty"`
+	Updated      bool    `json:"updated"`
+	WorkId       string  `json:"workId"`
+}
+
 // SetPrimaryFileRequest Pin a file of the work as its primary file, or pass `null` to clear the pin and restore automatic format priority.
 type SetPrimaryFileRequest struct {
 	// Hash Target file `partialMD5` within the work, or `null` to reset to automatic format priority.
@@ -2470,6 +2801,41 @@ type GetBookCoverParams struct {
 	W *CoverWidth `form:"w,omitempty" json:"w,omitempty"`
 }
 
+// ListDiscoverBooksParams defines parameters for ListDiscoverBooks.
+type ListDiscoverBooksParams struct {
+	// Source Source ID (defaults to library).
+	Source *string `form:"source,omitempty" json:"source,omitempty"`
+
+	// SourceId Alias for source.
+	SourceId *string `form:"sourceId,omitempty" json:"sourceId,omitempty"`
+
+	// Url Explore category URL or library explore kind ID.
+	Url  *string `form:"url,omitempty" json:"url,omitempty"`
+	Page *int    `form:"page,omitempty" json:"page,omitempty"`
+}
+
+// GetDiscoverCoverParams defines parameters for GetDiscoverCover.
+type GetDiscoverCoverParams struct {
+	Source   *string `form:"source,omitempty" json:"source,omitempty"`
+	SourceId *string `form:"sourceId,omitempty" json:"sourceId,omitempty"`
+	Url      string  `form:"url" json:"url"`
+}
+
+// ImportDiscoverBookParams defines parameters for ImportDiscoverBook.
+type ImportDiscoverBookParams struct {
+	// Stream Stream SSE progress events (progress, done, error) during import.
+	Stream *bool `form:"stream,omitempty" json:"stream,omitempty"`
+}
+
+// DiscoverSearchSSEParams defines parameters for DiscoverSearchSSE.
+type DiscoverSearchSSEParams struct {
+	Q         string `form:"q" json:"q"`
+	Precision *bool  `form:"precision,omitempty" json:"precision,omitempty"`
+
+	// Scope Optional sourceId or source group filter.
+	Scope *string `form:"scope,omitempty" json:"scope,omitempty"`
+}
+
 // ListExploreBooksParams defines parameters for ListExploreBooks.
 type ListExploreBooksParams struct {
 	// SourceId Optional source identifier (`library` when omitted).
@@ -2513,6 +2879,12 @@ type GetExploreKindsParams struct {
 	// Refresh Recompute explore kinds from live library state.
 	Refresh *bool `form:"refresh,omitempty" json:"refresh,omitempty"`
 }
+
+// ImportLegadoReplaceRulesJSONBody defines body for ImportLegadoReplaceRules for application/json ContentType.
+type ImportLegadoReplaceRulesJSONBody = json.RawMessage
+
+// ImportLegadoSourcesJSONBody defines body for ImportLegadoSources for application/json ContentType.
+type ImportLegadoSourcesJSONBody = json.RawMessage
 
 // GetStatsBooksParams defines parameters for GetStatsBooks.
 type GetStatsBooksParams struct {
@@ -2664,8 +3036,32 @@ type UpdateBookStateJSONRequestBody = BookStateUpdate
 // CreateDeviceJSONRequestBody defines body for CreateDevice for application/json ContentType.
 type CreateDeviceJSONRequestBody = CreateDeviceRequest
 
+// ImportDiscoverBookJSONRequestBody defines body for ImportDiscoverBook for application/json ContentType.
+type ImportDiscoverBookJSONRequestBody = DiscoverImportRequest
+
 // RunExploreActionJSONRequestBody defines body for RunExploreAction for application/json ContentType.
 type RunExploreActionJSONRequestBody = ExploreActionRequest
+
+// ImportLegadoReplaceRulesJSONRequestBody defines body for ImportLegadoReplaceRules for application/json ContentType.
+type ImportLegadoReplaceRulesJSONRequestBody = ImportLegadoReplaceRulesJSONBody
+
+// PatchLegadoReplaceRuleJSONRequestBody defines body for PatchLegadoReplaceRule for application/json ContentType.
+type PatchLegadoReplaceRuleJSONRequestBody = LegadoReplaceRule
+
+// UpsertLegadoRuleSubJSONRequestBody defines body for UpsertLegadoRuleSub for application/json ContentType.
+type UpsertLegadoRuleSubJSONRequestBody = LegadoRuleSub
+
+// ImportLegadoSourcesJSONRequestBody defines body for ImportLegadoSources for application/json ContentType.
+type ImportLegadoSourcesJSONRequestBody = ImportLegadoSourcesJSONBody
+
+// PatchLegadoSourceJSONRequestBody defines body for PatchLegadoSource for application/json ContentType.
+type PatchLegadoSourceJSONRequestBody = LegadoSourcePatch
+
+// RunLegadoLoginActionJSONRequestBody defines body for RunLegadoLoginAction for application/json ContentType.
+type RunLegadoLoginActionJSONRequestBody = LegadoLoginActionRequest
+
+// TestLegadoSourceJSONRequestBody defines body for TestLegadoSource for application/json ContentType.
+type TestLegadoSourceJSONRequestBody = LegadoSourceTestRequest
 
 // ChangePasswordJSONRequestBody defines body for ChangePassword for application/json ContentType.
 type ChangePasswordJSONRequestBody = ChangePasswordRequest
@@ -2702,6 +3098,727 @@ type KosyncPutProgressJSONRequestBody = KosyncProgressIn
 
 // KosyncCreateUserJSONRequestBody defines body for KosyncCreateUser for application/json ContentType.
 type KosyncCreateUserJSONRequestBody KosyncCreateUserJSONBody
+
+// Getter for additional properties for LegadoBookSource. Returns the specified
+// element and whether it was found
+func (a LegadoBookSource) Get(fieldName string) (value any, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for LegadoBookSource
+func (a *LegadoBookSource) Set(fieldName string, value any) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]any)
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for LegadoBookSource to handle AdditionalProperties
+func (a *LegadoBookSource) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := runtime.JSONUnmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["bookSourceComment"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookSourceComment)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookSourceComment': %w", err)
+		}
+		delete(object, "bookSourceComment")
+	}
+
+	if raw, found := object["bookSourceGroup"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookSourceGroup)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookSourceGroup': %w", err)
+		}
+		delete(object, "bookSourceGroup")
+	}
+
+	if raw, found := object["bookSourceName"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookSourceName)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookSourceName': %w", err)
+		}
+		delete(object, "bookSourceName")
+	}
+
+	if raw, found := object["bookSourceType"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookSourceType)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookSourceType': %w", err)
+		}
+		delete(object, "bookSourceType")
+	}
+
+	if raw, found := object["bookSourceUrl"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookSourceUrl)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookSourceUrl': %w", err)
+		}
+		delete(object, "bookSourceUrl")
+	}
+
+	if raw, found := object["bookUrlPattern"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.BookUrlPattern)
+		if err != nil {
+			return fmt.Errorf("error reading 'bookUrlPattern': %w", err)
+		}
+		delete(object, "bookUrlPattern")
+	}
+
+	if raw, found := object["concurrentRate"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ConcurrentRate)
+		if err != nil {
+			return fmt.Errorf("error reading 'concurrentRate': %w", err)
+		}
+		delete(object, "concurrentRate")
+	}
+
+	if raw, found := object["coverDecodeJs"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.CoverDecodeJs)
+		if err != nil {
+			return fmt.Errorf("error reading 'coverDecodeJs': %w", err)
+		}
+		delete(object, "coverDecodeJs")
+	}
+
+	if raw, found := object["customOrder"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.CustomOrder)
+		if err != nil {
+			return fmt.Errorf("error reading 'customOrder': %w", err)
+		}
+		delete(object, "customOrder")
+	}
+
+	if raw, found := object["enabled"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Enabled)
+		if err != nil {
+			return fmt.Errorf("error reading 'enabled': %w", err)
+		}
+		delete(object, "enabled")
+	}
+
+	if raw, found := object["enabledCookieJar"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.EnabledCookieJar)
+		if err != nil {
+			return fmt.Errorf("error reading 'enabledCookieJar': %w", err)
+		}
+		delete(object, "enabledCookieJar")
+	}
+
+	if raw, found := object["enabledExplore"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.EnabledExplore)
+		if err != nil {
+			return fmt.Errorf("error reading 'enabledExplore': %w", err)
+		}
+		delete(object, "enabledExplore")
+	}
+
+	if raw, found := object["exploreScreen"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ExploreScreen)
+		if err != nil {
+			return fmt.Errorf("error reading 'exploreScreen': %w", err)
+		}
+		delete(object, "exploreScreen")
+	}
+
+	if raw, found := object["exploreUrl"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ExploreUrl)
+		if err != nil {
+			return fmt.Errorf("error reading 'exploreUrl': %w", err)
+		}
+		delete(object, "exploreUrl")
+	}
+
+	if raw, found := object["header"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Header)
+		if err != nil {
+			return fmt.Errorf("error reading 'header': %w", err)
+		}
+		delete(object, "header")
+	}
+
+	if raw, found := object["isTrusted"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.IsTrusted)
+		if err != nil {
+			return fmt.Errorf("error reading 'isTrusted': %w", err)
+		}
+		delete(object, "isTrusted")
+	}
+
+	if raw, found := object["jsLib"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.JsLib)
+		if err != nil {
+			return fmt.Errorf("error reading 'jsLib': %w", err)
+		}
+		delete(object, "jsLib")
+	}
+
+	if raw, found := object["lastUpdateTime"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.LastUpdateTime)
+		if err != nil {
+			return fmt.Errorf("error reading 'lastUpdateTime': %w", err)
+		}
+		delete(object, "lastUpdateTime")
+	}
+
+	if raw, found := object["loginCheckJs"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.LoginCheckJs)
+		if err != nil {
+			return fmt.Errorf("error reading 'loginCheckJs': %w", err)
+		}
+		delete(object, "loginCheckJs")
+	}
+
+	if raw, found := object["loginUi"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.LoginUi)
+		if err != nil {
+			return fmt.Errorf("error reading 'loginUi': %w", err)
+		}
+		delete(object, "loginUi")
+	}
+
+	if raw, found := object["loginUrl"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.LoginUrl)
+		if err != nil {
+			return fmt.Errorf("error reading 'loginUrl': %w", err)
+		}
+		delete(object, "loginUrl")
+	}
+
+	if raw, found := object["mainJs"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.MainJs)
+		if err != nil {
+			return fmt.Errorf("error reading 'mainJs': %w", err)
+		}
+		delete(object, "mainJs")
+	}
+
+	if raw, found := object["respondTime"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.RespondTime)
+		if err != nil {
+			return fmt.Errorf("error reading 'respondTime': %w", err)
+		}
+		delete(object, "respondTime")
+	}
+
+	if raw, found := object["searchUrl"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.SearchUrl)
+		if err != nil {
+			return fmt.Errorf("error reading 'searchUrl': %w", err)
+		}
+		delete(object, "searchUrl")
+	}
+
+	if raw, found := object["sourceId"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.SourceId)
+		if err != nil {
+			return fmt.Errorf("error reading 'sourceId': %w", err)
+		}
+		delete(object, "sourceId")
+	}
+
+	if raw, found := object["subId"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.SubId)
+		if err != nil {
+			return fmt.Errorf("error reading 'subId': %w", err)
+		}
+		delete(object, "subId")
+	}
+
+	if raw, found := object["variableComment"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.VariableComment)
+		if err != nil {
+			return fmt.Errorf("error reading 'variableComment': %w", err)
+		}
+		delete(object, "variableComment")
+	}
+
+	if raw, found := object["weight"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Weight)
+		if err != nil {
+			return fmt.Errorf("error reading 'weight': %w", err)
+		}
+		delete(object, "weight")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]any)
+		for fieldName, fieldBuf := range object {
+			var fieldVal any
+			err := runtime.JSONUnmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for LegadoBookSource to handle AdditionalProperties
+func (a LegadoBookSource) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.BookSourceComment != nil {
+		object["bookSourceComment"], err = runtime.JSONMarshal(a.BookSourceComment)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookSourceComment': %w", err)
+		}
+	}
+
+	if a.BookSourceGroup != nil {
+		object["bookSourceGroup"], err = runtime.JSONMarshal(a.BookSourceGroup)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookSourceGroup': %w", err)
+		}
+	}
+
+	if a.BookSourceName != nil {
+		object["bookSourceName"], err = runtime.JSONMarshal(a.BookSourceName)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookSourceName': %w", err)
+		}
+	}
+
+	if a.BookSourceType != nil {
+		object["bookSourceType"], err = runtime.JSONMarshal(a.BookSourceType)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookSourceType': %w", err)
+		}
+	}
+
+	if a.BookSourceUrl != nil {
+		object["bookSourceUrl"], err = runtime.JSONMarshal(a.BookSourceUrl)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookSourceUrl': %w", err)
+		}
+	}
+
+	if a.BookUrlPattern != nil {
+		object["bookUrlPattern"], err = runtime.JSONMarshal(a.BookUrlPattern)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'bookUrlPattern': %w", err)
+		}
+	}
+
+	if a.ConcurrentRate != nil {
+		object["concurrentRate"], err = runtime.JSONMarshal(a.ConcurrentRate)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'concurrentRate': %w", err)
+		}
+	}
+
+	if a.CoverDecodeJs != nil {
+		object["coverDecodeJs"], err = runtime.JSONMarshal(a.CoverDecodeJs)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'coverDecodeJs': %w", err)
+		}
+	}
+
+	if a.CustomOrder != nil {
+		object["customOrder"], err = runtime.JSONMarshal(a.CustomOrder)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'customOrder': %w", err)
+		}
+	}
+
+	if a.Enabled != nil {
+		object["enabled"], err = runtime.JSONMarshal(a.Enabled)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'enabled': %w", err)
+		}
+	}
+
+	if a.EnabledCookieJar != nil {
+		object["enabledCookieJar"], err = runtime.JSONMarshal(a.EnabledCookieJar)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'enabledCookieJar': %w", err)
+		}
+	}
+
+	if a.EnabledExplore != nil {
+		object["enabledExplore"], err = runtime.JSONMarshal(a.EnabledExplore)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'enabledExplore': %w", err)
+		}
+	}
+
+	if a.ExploreScreen != nil {
+		object["exploreScreen"], err = runtime.JSONMarshal(a.ExploreScreen)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'exploreScreen': %w", err)
+		}
+	}
+
+	if a.ExploreUrl != nil {
+		object["exploreUrl"], err = runtime.JSONMarshal(a.ExploreUrl)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'exploreUrl': %w", err)
+		}
+	}
+
+	if a.Header != nil {
+		object["header"], err = runtime.JSONMarshal(a.Header)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'header': %w", err)
+		}
+	}
+
+	if a.IsTrusted != nil {
+		object["isTrusted"], err = runtime.JSONMarshal(a.IsTrusted)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'isTrusted': %w", err)
+		}
+	}
+
+	if a.JsLib != nil {
+		object["jsLib"], err = runtime.JSONMarshal(a.JsLib)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'jsLib': %w", err)
+		}
+	}
+
+	if a.LastUpdateTime != nil {
+		object["lastUpdateTime"], err = runtime.JSONMarshal(a.LastUpdateTime)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'lastUpdateTime': %w", err)
+		}
+	}
+
+	if a.LoginCheckJs != nil {
+		object["loginCheckJs"], err = runtime.JSONMarshal(a.LoginCheckJs)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'loginCheckJs': %w", err)
+		}
+	}
+
+	if a.LoginUi != nil {
+		object["loginUi"], err = runtime.JSONMarshal(a.LoginUi)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'loginUi': %w", err)
+		}
+	}
+
+	if a.LoginUrl != nil {
+		object["loginUrl"], err = runtime.JSONMarshal(a.LoginUrl)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'loginUrl': %w", err)
+		}
+	}
+
+	if a.MainJs != nil {
+		object["mainJs"], err = runtime.JSONMarshal(a.MainJs)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'mainJs': %w", err)
+		}
+	}
+
+	if a.RespondTime != nil {
+		object["respondTime"], err = runtime.JSONMarshal(a.RespondTime)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'respondTime': %w", err)
+		}
+	}
+
+	if a.SearchUrl != nil {
+		object["searchUrl"], err = runtime.JSONMarshal(a.SearchUrl)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'searchUrl': %w", err)
+		}
+	}
+
+	if a.SourceId != nil {
+		object["sourceId"], err = runtime.JSONMarshal(a.SourceId)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'sourceId': %w", err)
+		}
+	}
+
+	if a.SubId != nil {
+		object["subId"], err = runtime.JSONMarshal(a.SubId)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'subId': %w", err)
+		}
+	}
+
+	if a.VariableComment != nil {
+		object["variableComment"], err = runtime.JSONMarshal(a.VariableComment)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'variableComment': %w", err)
+		}
+	}
+
+	if a.Weight != nil {
+		object["weight"], err = runtime.JSONMarshal(a.Weight)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'weight': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = runtime.JSONMarshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return runtime.JSONMarshal(object)
+}
+
+// Getter for additional properties for LegadoReplaceRule. Returns the specified
+// element and whether it was found
+func (a LegadoReplaceRule) Get(fieldName string) (value any, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for LegadoReplaceRule
+func (a *LegadoReplaceRule) Set(fieldName string, value any) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]any)
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for LegadoReplaceRule to handle AdditionalProperties
+func (a *LegadoReplaceRule) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := runtime.JSONUnmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["excludeScope"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ExcludeScope)
+		if err != nil {
+			return fmt.Errorf("error reading 'excludeScope': %w", err)
+		}
+		delete(object, "excludeScope")
+	}
+
+	if raw, found := object["group"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Group)
+		if err != nil {
+			return fmt.Errorf("error reading 'group': %w", err)
+		}
+		delete(object, "group")
+	}
+
+	if raw, found := object["id"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Id)
+		if err != nil {
+			return fmt.Errorf("error reading 'id': %w", err)
+		}
+		delete(object, "id")
+	}
+
+	if raw, found := object["isEnabled"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.IsEnabled)
+		if err != nil {
+			return fmt.Errorf("error reading 'isEnabled': %w", err)
+		}
+		delete(object, "isEnabled")
+	}
+
+	if raw, found := object["isRegex"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.IsRegex)
+		if err != nil {
+			return fmt.Errorf("error reading 'isRegex': %w", err)
+		}
+		delete(object, "isRegex")
+	}
+
+	if raw, found := object["name"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Name)
+		if err != nil {
+			return fmt.Errorf("error reading 'name': %w", err)
+		}
+		delete(object, "name")
+	}
+
+	if raw, found := object["order"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Order)
+		if err != nil {
+			return fmt.Errorf("error reading 'order': %w", err)
+		}
+		delete(object, "order")
+	}
+
+	if raw, found := object["pattern"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Pattern)
+		if err != nil {
+			return fmt.Errorf("error reading 'pattern': %w", err)
+		}
+		delete(object, "pattern")
+	}
+
+	if raw, found := object["replacement"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Replacement)
+		if err != nil {
+			return fmt.Errorf("error reading 'replacement': %w", err)
+		}
+		delete(object, "replacement")
+	}
+
+	if raw, found := object["scope"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.Scope)
+		if err != nil {
+			return fmt.Errorf("error reading 'scope': %w", err)
+		}
+		delete(object, "scope")
+	}
+
+	if raw, found := object["scopeContent"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ScopeContent)
+		if err != nil {
+			return fmt.Errorf("error reading 'scopeContent': %w", err)
+		}
+		delete(object, "scopeContent")
+	}
+
+	if raw, found := object["scopeTitle"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.ScopeTitle)
+		if err != nil {
+			return fmt.Errorf("error reading 'scopeTitle': %w", err)
+		}
+		delete(object, "scopeTitle")
+	}
+
+	if raw, found := object["timeoutMillisecond"]; found {
+		err = runtime.JSONUnmarshal(raw, &a.TimeoutMillisecond)
+		if err != nil {
+			return fmt.Errorf("error reading 'timeoutMillisecond': %w", err)
+		}
+		delete(object, "timeoutMillisecond")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]any)
+		for fieldName, fieldBuf := range object {
+			var fieldVal any
+			err := runtime.JSONUnmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for LegadoReplaceRule to handle AdditionalProperties
+func (a LegadoReplaceRule) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	if a.ExcludeScope != nil {
+		object["excludeScope"], err = runtime.JSONMarshal(a.ExcludeScope)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'excludeScope': %w", err)
+		}
+	}
+
+	if a.Group != nil {
+		object["group"], err = runtime.JSONMarshal(a.Group)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'group': %w", err)
+		}
+	}
+
+	if a.Id != nil {
+		object["id"], err = runtime.JSONMarshal(a.Id)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'id': %w", err)
+		}
+	}
+
+	if a.IsEnabled != nil {
+		object["isEnabled"], err = runtime.JSONMarshal(a.IsEnabled)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'isEnabled': %w", err)
+		}
+	}
+
+	if a.IsRegex != nil {
+		object["isRegex"], err = runtime.JSONMarshal(a.IsRegex)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'isRegex': %w", err)
+		}
+	}
+
+	if a.Name != nil {
+		object["name"], err = runtime.JSONMarshal(a.Name)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'name': %w", err)
+		}
+	}
+
+	if a.Order != nil {
+		object["order"], err = runtime.JSONMarshal(a.Order)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'order': %w", err)
+		}
+	}
+
+	if a.Pattern != nil {
+		object["pattern"], err = runtime.JSONMarshal(a.Pattern)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'pattern': %w", err)
+		}
+	}
+
+	if a.Replacement != nil {
+		object["replacement"], err = runtime.JSONMarshal(a.Replacement)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'replacement': %w", err)
+		}
+	}
+
+	if a.Scope != nil {
+		object["scope"], err = runtime.JSONMarshal(a.Scope)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'scope': %w", err)
+		}
+	}
+
+	if a.ScopeContent != nil {
+		object["scopeContent"], err = runtime.JSONMarshal(a.ScopeContent)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'scopeContent': %w", err)
+		}
+	}
+
+	if a.ScopeTitle != nil {
+		object["scopeTitle"], err = runtime.JSONMarshal(a.ScopeTitle)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'scopeTitle': %w", err)
+		}
+	}
+
+	if a.TimeoutMillisecond != nil {
+		object["timeoutMillisecond"], err = runtime.JSONMarshal(a.TimeoutMillisecond)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'timeoutMillisecond': %w", err)
+		}
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = runtime.JSONMarshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return runtime.JSONMarshal(object)
+}
 
 // Getter for additional properties for ReadestBookIn. Returns the specified
 // element and whether it was found
@@ -3717,6 +4834,21 @@ type ServerInterface interface {
 	// DeleteDevice Revoke a device key
 	// (DELETE /api/v1/devices/{deviceId})
 	DeleteDevice(c *gin.Context, deviceId string)
+	// ListDiscoverBooks Browse books for a discover source and explore category URL
+	// (GET /api/v1/discover/books)
+	ListDiscoverBooks(c *gin.Context, params ListDiscoverBooksParams)
+	// GetDiscoverCatalog List built-in BookRoom library and enabled Legado sources with ExploreKind definitions
+	// (GET /api/v1/discover/catalog)
+	GetDiscoverCatalog(c *gin.Context)
+	// GetDiscoverCover Same-origin SSRF-guarded cover proxy executing optional coverDecodeJs in legado-worker
+	// (GET /api/v1/discover/cover)
+	GetDiscoverCover(c *gin.Context, params GetDiscoverCoverParams)
+	// ImportDiscoverBook Fetch and ingest a discover book into BookRoom (EPUB3 serial, one-shot TXT snapshot, or type=3 file download); supports SSE chapter progress when Accept: text/event-stream or ?stream=1
+	// (POST /api/v1/discover/import)
+	ImportDiscoverBook(c *gin.Context, params ImportDiscoverBookParams)
+	// DiscoverSearchSSE Multi-source concurrent discovery search streamed over Server-Sent Events (SSE)
+	// (GET /api/v1/discover/search)
+	DiscoverSearchSSE(c *gin.Context, params DiscoverSearchSSEParams)
 	// ListExploreBooks List works using the unified explore query contract
 	// (GET /api/v1/explore/books)
 	ListExploreBooks(c *gin.Context, params ListExploreBooksParams)
@@ -3729,6 +4861,57 @@ type ServerInterface interface {
 	// GetExploreKinds Get explore kinds for a source
 	// (GET /api/v1/explore/sources/{sourceId}/kinds)
 	GetExploreKinds(c *gin.Context, sourceId ExploreSourceId, params GetExploreKindsParams)
+	// ListLegadoReplaceRules List all Legado chapter purification replace rules (admin only)
+	// (GET /api/v1/legado/replace-rules)
+	ListLegadoReplaceRules(c *gin.Context)
+	// ImportLegadoReplaceRules Import one or an array of Legado ReplaceRules (admin only)
+	// (POST /api/v1/legado/replace-rules)
+	ImportLegadoReplaceRules(c *gin.Context)
+	// ExportLegadoReplaceRules Export all Legado ReplaceRules as JSON array (admin only)
+	// (GET /api/v1/legado/replace-rules/export)
+	ExportLegadoReplaceRules(c *gin.Context)
+	// DeleteLegadoReplaceRule Delete a Legado ReplaceRule (admin only)
+	// (DELETE /api/v1/legado/replace-rules/{ruleId})
+	DeleteLegadoReplaceRule(c *gin.Context, ruleId string)
+	// PatchLegadoReplaceRule Update a Legado ReplaceRule (admin only)
+	// (PATCH /api/v1/legado/replace-rules/{ruleId})
+	PatchLegadoReplaceRule(c *gin.Context, ruleId string)
+	// ListLegadoRuleSubs List configured Legado RuleSub subscriptions (admin only)
+	// (GET /api/v1/legado/rule-subs)
+	ListLegadoRuleSubs(c *gin.Context)
+	// UpsertLegadoRuleSub Create or update a Legado RuleSub subscription (admin only)
+	// (POST /api/v1/legado/rule-subs)
+	UpsertLegadoRuleSub(c *gin.Context)
+	// DeleteLegadoRuleSub Delete a RuleSub subscription (admin only)
+	// (DELETE /api/v1/legado/rule-subs/{subId})
+	DeleteLegadoRuleSub(c *gin.Context, subId string)
+	// RefreshLegadoRuleSub Fetch and import sources/rules from a RuleSub URL (admin only)
+	// (POST /api/v1/legado/rule-subs/{subId}/refresh)
+	RefreshLegadoRuleSub(c *gin.Context, subId string)
+	// ListLegadoSources List all stored Legado book sources (admin only)
+	// (GET /api/v1/legado/sources)
+	ListLegadoSources(c *gin.Context)
+	// ImportLegadoSources Import one or an array of Legado 3.x / MD3 / Sigma text book sources (admin only; manual imports are never marked trusted)
+	// (POST /api/v1/legado/sources)
+	ImportLegadoSources(c *gin.Context)
+	// ExportLegadoSources Export all stored Legado book sources as a standard JSON array (admin only)
+	// (GET /api/v1/legado/sources/export)
+	ExportLegadoSources(c *gin.Context)
+	// DeleteLegadoSource Delete a Legado book source (admin only)
+	// (DELETE /api/v1/legado/sources/{sourceId})
+	DeleteLegadoSource(c *gin.Context, sourceId string)
+	// PatchLegadoSource Update Legado source flags/order/group/name (admin only)
+	// (PATCH /api/v1/legado/sources/{sourceId})
+	PatchLegadoSource(c *gin.Context, sourceId string)
+	// RunLegadoLoginAction Execute a source loginUi JS action in legado-worker and persist cookies/variables (admin only)
+	// (POST /api/v1/legado/sources/{sourceId}/login-action)
+	RunLegadoLoginAction(c *gin.Context, sourceId string)
+	// GetLegadoLoginUI Fetch dynamic loginUi schema and persisted infoMap for a source (admin only)
+	// (GET /api/v1/legado/sources/{sourceId}/login-ui)
+	GetLegadoLoginUI(c *gin.Context, sourceId string)
+	// TestLegadoSource Run a live search smoke check against a Legado source (admin only)
+	// (POST /api/v1/legado/sources/{sourceId}/test)
+	TestLegadoSource(c *gin.Context, sourceId string)
 	// GetMe The authenticated user
 	// (GET /api/v1/me)
 	GetMe(c *gin.Context)
@@ -3795,9 +4978,15 @@ type ServerInterface interface {
 	// GetWork One work with all of its files and the current user's state
 	// (GET /api/v1/works/{workId})
 	GetWork(c *gin.Context, workId WorkId)
+	// CheckSerialWorkUpdate Check an EPUB3 serial work for newly published chapters and append them without shifting existing chapter CFI offsets
+	// (POST /api/v1/works/{workId}/check-update)
+	CheckSerialWorkUpdate(c *gin.Context, workId string)
 	// SetWorkPrimaryFile Pin or reset the primary file of a work
 	// (PUT /api/v1/works/{workId}/primary)
 	SetWorkPrimaryFile(c *gin.Context, workId WorkId)
+	// RescrapeSerialWork Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes)
+	// (POST /api/v1/works/{workId}/rescrape)
+	RescrapeSerialWork(c *gin.Context, workId string)
 	// GotrueLogout Revoke every refresh token of the user
 	// (POST /auth/v1/logout)
 	GotrueLogout(c *gin.Context, params GotrueLogoutParams)
@@ -4866,6 +6055,183 @@ func (siw *ServerInterfaceWrapper) DeleteDevice(c *gin.Context) {
 	siw.Handler.DeleteDevice(c, deviceId)
 }
 
+// ListDiscoverBooks operation middleware
+func (siw *ServerInterfaceWrapper) ListDiscoverBooks(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListDiscoverBooksParams
+
+	// ------------- Optional query parameter "source" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "source", c.Request.URL.Query(), &params.Source, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter source: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "sourceId" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "sourceId", c.Request.URL.Query(), &params.SourceId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "url" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "url", c.Request.URL.Query(), &params.Url, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter url: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "page", c.Request.URL.Query(), &params.Page, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter page: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListDiscoverBooks(c, params)
+}
+
+// GetDiscoverCatalog operation middleware
+func (siw *ServerInterfaceWrapper) GetDiscoverCatalog(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetDiscoverCatalog(c)
+}
+
+// GetDiscoverCover operation middleware
+func (siw *ServerInterfaceWrapper) GetDiscoverCover(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetDiscoverCoverParams
+
+	// ------------- Optional query parameter "source" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "source", c.Request.URL.Query(), &params.Source, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter source: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "sourceId" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "sourceId", c.Request.URL.Query(), &params.SourceId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Required query parameter "url" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "url", c.Request.URL.Query(), &params.Url, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter url: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetDiscoverCover(c, params)
+}
+
+// ImportDiscoverBook operation middleware
+func (siw *ServerInterfaceWrapper) ImportDiscoverBook(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ImportDiscoverBookParams
+
+	// ------------- Optional query parameter "stream" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "stream", c.Request.URL.Query(), &params.Stream, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter stream: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ImportDiscoverBook(c, params)
+}
+
+// DiscoverSearchSSE operation middleware
+func (siw *ServerInterfaceWrapper) DiscoverSearchSSE(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params DiscoverSearchSSEParams
+
+	// ------------- Required query parameter "q" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "q", c.Request.URL.Query(), &params.Q, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter q: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "precision" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "precision", c.Request.URL.Query(), &params.Precision, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter precision: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "scope" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "scope", c.Request.URL.Query(), &params.Scope, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter scope: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.DiscoverSearchSSE(c, params)
+}
+
 // ListExploreBooks operation middleware
 func (siw *ServerInterfaceWrapper) ListExploreBooks(c *gin.Context) {
 
@@ -5077,6 +6443,335 @@ func (siw *ServerInterfaceWrapper) GetExploreKinds(c *gin.Context) {
 	}
 
 	siw.Handler.GetExploreKinds(c, sourceId, params)
+}
+
+// ListLegadoReplaceRules operation middleware
+func (siw *ServerInterfaceWrapper) ListLegadoReplaceRules(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListLegadoReplaceRules(c)
+}
+
+// ImportLegadoReplaceRules operation middleware
+func (siw *ServerInterfaceWrapper) ImportLegadoReplaceRules(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ImportLegadoReplaceRules(c)
+}
+
+// ExportLegadoReplaceRules operation middleware
+func (siw *ServerInterfaceWrapper) ExportLegadoReplaceRules(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ExportLegadoReplaceRules(c)
+}
+
+// DeleteLegadoReplaceRule operation middleware
+func (siw *ServerInterfaceWrapper) DeleteLegadoReplaceRule(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "ruleId" -------------
+	var ruleId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "ruleId", c.Param("ruleId"), &ruleId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter ruleId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.DeleteLegadoReplaceRule(c, ruleId)
+}
+
+// PatchLegadoReplaceRule operation middleware
+func (siw *ServerInterfaceWrapper) PatchLegadoReplaceRule(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "ruleId" -------------
+	var ruleId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "ruleId", c.Param("ruleId"), &ruleId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter ruleId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.PatchLegadoReplaceRule(c, ruleId)
+}
+
+// ListLegadoRuleSubs operation middleware
+func (siw *ServerInterfaceWrapper) ListLegadoRuleSubs(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListLegadoRuleSubs(c)
+}
+
+// UpsertLegadoRuleSub operation middleware
+func (siw *ServerInterfaceWrapper) UpsertLegadoRuleSub(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.UpsertLegadoRuleSub(c)
+}
+
+// DeleteLegadoRuleSub operation middleware
+func (siw *ServerInterfaceWrapper) DeleteLegadoRuleSub(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "subId" -------------
+	var subId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "subId", c.Param("subId"), &subId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter subId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.DeleteLegadoRuleSub(c, subId)
+}
+
+// RefreshLegadoRuleSub operation middleware
+func (siw *ServerInterfaceWrapper) RefreshLegadoRuleSub(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "subId" -------------
+	var subId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "subId", c.Param("subId"), &subId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter subId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.RefreshLegadoRuleSub(c, subId)
+}
+
+// ListLegadoSources operation middleware
+func (siw *ServerInterfaceWrapper) ListLegadoSources(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListLegadoSources(c)
+}
+
+// ImportLegadoSources operation middleware
+func (siw *ServerInterfaceWrapper) ImportLegadoSources(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ImportLegadoSources(c)
+}
+
+// ExportLegadoSources operation middleware
+func (siw *ServerInterfaceWrapper) ExportLegadoSources(c *gin.Context) {
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ExportLegadoSources(c)
+}
+
+// DeleteLegadoSource operation middleware
+func (siw *ServerInterfaceWrapper) DeleteLegadoSource(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sourceId" -------------
+	var sourceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sourceId", c.Param("sourceId"), &sourceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.DeleteLegadoSource(c, sourceId)
+}
+
+// PatchLegadoSource operation middleware
+func (siw *ServerInterfaceWrapper) PatchLegadoSource(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sourceId" -------------
+	var sourceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sourceId", c.Param("sourceId"), &sourceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.PatchLegadoSource(c, sourceId)
+}
+
+// RunLegadoLoginAction operation middleware
+func (siw *ServerInterfaceWrapper) RunLegadoLoginAction(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sourceId" -------------
+	var sourceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sourceId", c.Param("sourceId"), &sourceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.RunLegadoLoginAction(c, sourceId)
+}
+
+// GetLegadoLoginUI operation middleware
+func (siw *ServerInterfaceWrapper) GetLegadoLoginUI(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sourceId" -------------
+	var sourceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sourceId", c.Param("sourceId"), &sourceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetLegadoLoginUI(c, sourceId)
+}
+
+// TestLegadoSource operation middleware
+func (siw *ServerInterfaceWrapper) TestLegadoSource(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sourceId" -------------
+	var sourceId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sourceId", c.Param("sourceId"), &sourceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter sourceId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.TestLegadoSource(c, sourceId)
 }
 
 // GetMe operation middleware
@@ -5569,6 +7264,31 @@ func (siw *ServerInterfaceWrapper) GetWork(c *gin.Context) {
 	siw.Handler.GetWork(c, workId)
 }
 
+// CheckSerialWorkUpdate operation middleware
+func (siw *ServerInterfaceWrapper) CheckSerialWorkUpdate(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "workId" -------------
+	var workId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "workId", c.Param("workId"), &workId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter workId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.CheckSerialWorkUpdate(c, workId)
+}
+
 // SetWorkPrimaryFile operation middleware
 func (siw *ServerInterfaceWrapper) SetWorkPrimaryFile(c *gin.Context) {
 
@@ -5592,6 +7312,31 @@ func (siw *ServerInterfaceWrapper) SetWorkPrimaryFile(c *gin.Context) {
 	}
 
 	siw.Handler.SetWorkPrimaryFile(c, workId)
+}
+
+// RescrapeSerialWork operation middleware
+func (siw *ServerInterfaceWrapper) RescrapeSerialWork(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "workId" -------------
+	var workId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "workId", c.Param("workId"), &workId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter workId: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.RescrapeSerialWork(c, workId)
 }
 
 // GotrueLogout operation middleware
@@ -6103,6 +7848,30 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/opds/opensearch.xml", wrapper.OpdsOpenSearch)
 	router.GET(options.BaseURL+"/opds/books/:hash/file", wrapper.OpdsDownload)
 	router.GET(options.BaseURL+"/opds/books/:hash/cover", wrapper.OpdsCover)
+	router.GET(options.BaseURL+"/api/v1/discover/catalog", wrapper.GetDiscoverCatalog)
+	router.GET(options.BaseURL+"/api/v1/discover/books", wrapper.ListDiscoverBooks)
+	router.GET(options.BaseURL+"/api/v1/discover/search", wrapper.DiscoverSearchSSE)
+	router.GET(options.BaseURL+"/api/v1/discover/cover", wrapper.GetDiscoverCover)
+	router.POST(options.BaseURL+"/api/v1/discover/import", wrapper.ImportDiscoverBook)
+	router.POST(options.BaseURL+"/api/v1/works/:workId/check-update", wrapper.CheckSerialWorkUpdate)
+	router.POST(options.BaseURL+"/api/v1/works/:workId/rescrape", wrapper.RescrapeSerialWork)
+	router.GET(options.BaseURL+"/api/v1/legado/sources", wrapper.ListLegadoSources)
+	router.POST(options.BaseURL+"/api/v1/legado/sources", wrapper.ImportLegadoSources)
+	router.GET(options.BaseURL+"/api/v1/legado/sources/export", wrapper.ExportLegadoSources)
+	router.DELETE(options.BaseURL+"/api/v1/legado/sources/:sourceId", wrapper.DeleteLegadoSource)
+	router.PATCH(options.BaseURL+"/api/v1/legado/sources/:sourceId", wrapper.PatchLegadoSource)
+	router.POST(options.BaseURL+"/api/v1/legado/sources/:sourceId/test", wrapper.TestLegadoSource)
+	router.GET(options.BaseURL+"/api/v1/legado/sources/:sourceId/login-ui", wrapper.GetLegadoLoginUI)
+	router.POST(options.BaseURL+"/api/v1/legado/sources/:sourceId/login-action", wrapper.RunLegadoLoginAction)
+	router.GET(options.BaseURL+"/api/v1/legado/rule-subs", wrapper.ListLegadoRuleSubs)
+	router.POST(options.BaseURL+"/api/v1/legado/rule-subs", wrapper.UpsertLegadoRuleSub)
+	router.POST(options.BaseURL+"/api/v1/legado/rule-subs/:subId/refresh", wrapper.RefreshLegadoRuleSub)
+	router.DELETE(options.BaseURL+"/api/v1/legado/rule-subs/:subId", wrapper.DeleteLegadoRuleSub)
+	router.GET(options.BaseURL+"/api/v1/legado/replace-rules", wrapper.ListLegadoReplaceRules)
+	router.POST(options.BaseURL+"/api/v1/legado/replace-rules", wrapper.ImportLegadoReplaceRules)
+	router.GET(options.BaseURL+"/api/v1/legado/replace-rules/export", wrapper.ExportLegadoReplaceRules)
+	router.DELETE(options.BaseURL+"/api/v1/legado/replace-rules/:ruleId", wrapper.DeleteLegadoReplaceRule)
+	router.PATCH(options.BaseURL+"/api/v1/legado/replace-rules/:ruleId", wrapper.PatchLegadoReplaceRule)
 }
 
 type BadRequestApplicationProblemPlusJSONResponse Problem
@@ -9021,6 +10790,417 @@ func (response DeleteDevice404ApplicationProblemPlusJSONResponse) VisitDeleteDev
 	return err
 }
 
+type ListDiscoverBooksRequestObject struct {
+	Params ListDiscoverBooksParams
+}
+
+type ListDiscoverBooksResponseObject interface {
+	VisitListDiscoverBooksResponse(w http.ResponseWriter) error
+}
+
+type ListDiscoverBooks200JSONResponse DiscoverBooksResponse
+
+func (response ListDiscoverBooks200JSONResponse) VisitListDiscoverBooksResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDiscoverBooks400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ListDiscoverBooks400ApplicationProblemPlusJSONResponse) VisitListDiscoverBooksResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDiscoverBooks401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListDiscoverBooks401ApplicationProblemPlusJSONResponse) VisitListDiscoverBooksResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDiscoverBooks404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response ListDiscoverBooks404ApplicationProblemPlusJSONResponse) VisitListDiscoverBooksResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCatalogRequestObject struct {
+}
+
+type GetDiscoverCatalogResponseObject interface {
+	VisitGetDiscoverCatalogResponse(w http.ResponseWriter) error
+}
+
+type GetDiscoverCatalog200JSONResponse DiscoverCatalogResponse
+
+func (response GetDiscoverCatalog200JSONResponse) VisitGetDiscoverCatalogResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCatalog401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetDiscoverCatalog401ApplicationProblemPlusJSONResponse) VisitGetDiscoverCatalogResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCoverRequestObject struct {
+	Params GetDiscoverCoverParams
+}
+
+type GetDiscoverCoverResponseObject interface {
+	VisitGetDiscoverCoverResponse(w http.ResponseWriter) error
+}
+
+type GetDiscoverCover200ImageResponse struct {
+	Body          io.Reader
+	ContentType   string
+	ContentLength int64
+}
+
+func (response GetDiscoverCover200ImageResponse) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", response.ContentType)
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type GetDiscoverCover400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response GetDiscoverCover400ApplicationProblemPlusJSONResponse) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCover401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetDiscoverCover401ApplicationProblemPlusJSONResponse) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCover403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetDiscoverCover403ApplicationProblemPlusJSONResponse) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetDiscoverCover404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetDiscoverCover404ApplicationProblemPlusJSONResponse) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportDiscoverBookRequestObject struct {
+	Params ImportDiscoverBookParams
+	Body   *ImportDiscoverBookJSONRequestBody
+}
+
+type ImportDiscoverBookResponseObject interface {
+	VisitImportDiscoverBookResponse(w http.ResponseWriter) error
+}
+
+type ImportDiscoverBook200TexteventStreamResponse struct {
+	Body          io.Reader
+	ContentLength int64
+}
+
+func (response ImportDiscoverBook200TexteventStreamResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		// If w doesn't support flushing, fall back to io.Copy.
+		_, err := io.Copy(w, response.Body)
+		return err
+	}
+	// text/event-stream messages are typically small; use a
+	// modest buffer and flush after each chunk so clients see
+	// events immediately instead of waiting on OS buffering.
+	buf := make([]byte, 4096)
+	for {
+		n, err := response.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+type ImportDiscoverBook201JSONResponse DiscoverImportResponse
+
+func (response ImportDiscoverBook201JSONResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportDiscoverBook400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ImportDiscoverBook400ApplicationProblemPlusJSONResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportDiscoverBook401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ImportDiscoverBook401ApplicationProblemPlusJSONResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportDiscoverBook404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response ImportDiscoverBook404ApplicationProblemPlusJSONResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportDiscoverBook422ApplicationProblemPlusJSONResponse Problem
+
+func (response ImportDiscoverBook422ApplicationProblemPlusJSONResponse) VisitImportDiscoverBookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(422)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DiscoverSearchSSERequestObject struct {
+	Params DiscoverSearchSSEParams
+}
+
+type DiscoverSearchSSEResponseObject interface {
+	VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error
+}
+
+type DiscoverSearchSSE200TexteventStreamResponse struct {
+	Body          io.Reader
+	ContentLength int64
+}
+
+func (response DiscoverSearchSSE200TexteventStreamResponse) VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		// If w doesn't support flushing, fall back to io.Copy.
+		_, err := io.Copy(w, response.Body)
+		return err
+	}
+	// text/event-stream messages are typically small; use a
+	// modest buffer and flush after each chunk so clients see
+	// events immediately instead of waiting on OS buffering.
+	buf := make([]byte, 4096)
+	for {
+		n, err := response.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+type DiscoverSearchSSE400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response DiscoverSearchSSE400ApplicationProblemPlusJSONResponse) VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DiscoverSearchSSE401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DiscoverSearchSSE401ApplicationProblemPlusJSONResponse) VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type ListExploreBooksRequestObject struct {
 	Params ListExploreBooksParams
 }
@@ -9275,6 +11455,1097 @@ type GetExploreKinds404ApplicationProblemPlusJSONResponse struct {
 }
 
 func (response GetExploreKinds404ApplicationProblemPlusJSONResponse) VisitGetExploreKindsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoReplaceRulesRequestObject struct {
+}
+
+type ListLegadoReplaceRulesResponseObject interface {
+	VisitListLegadoReplaceRulesResponse(w http.ResponseWriter) error
+}
+
+type ListLegadoReplaceRules200JSONResponse LegadoReplaceRuleListResponse
+
+func (response ListLegadoReplaceRules200JSONResponse) VisitListLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoReplaceRules401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoReplaceRules401ApplicationProblemPlusJSONResponse) VisitListLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoReplaceRules403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoReplaceRules403ApplicationProblemPlusJSONResponse) VisitListLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoReplaceRulesRequestObject struct {
+	Body *ImportLegadoReplaceRulesJSONRequestBody
+}
+
+type ImportLegadoReplaceRulesResponseObject interface {
+	VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error
+}
+
+type ImportLegadoReplaceRules201JSONResponse LegadoReplaceRuleImportResponse
+
+func (response ImportLegadoReplaceRules201JSONResponse) VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoReplaceRules400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoReplaceRules400ApplicationProblemPlusJSONResponse) VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoReplaceRules401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoReplaceRules401ApplicationProblemPlusJSONResponse) VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoReplaceRules403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoReplaceRules403ApplicationProblemPlusJSONResponse) VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoReplaceRulesRequestObject struct {
+}
+
+type ExportLegadoReplaceRulesResponseObject interface {
+	VisitExportLegadoReplaceRulesResponse(w http.ResponseWriter) error
+}
+
+type ExportLegadoReplaceRules200JSONResponse []LegadoReplaceRule
+
+func (response ExportLegadoReplaceRules200JSONResponse) VisitExportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoReplaceRules401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ExportLegadoReplaceRules401ApplicationProblemPlusJSONResponse) VisitExportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoReplaceRules403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ExportLegadoReplaceRules403ApplicationProblemPlusJSONResponse) VisitExportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoReplaceRuleRequestObject struct {
+	RuleId string `json:"ruleId"`
+}
+
+type DeleteLegadoReplaceRuleResponseObject interface {
+	VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error
+}
+
+type DeleteLegadoReplaceRule204Response struct {
+}
+
+func (response DeleteLegadoReplaceRule204Response) VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DeleteLegadoReplaceRule401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoReplaceRule401ApplicationProblemPlusJSONResponse) VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoReplaceRule403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoReplaceRule403ApplicationProblemPlusJSONResponse) VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoReplaceRuleRequestObject struct {
+	RuleId string `json:"ruleId"`
+	Body   *PatchLegadoReplaceRuleJSONRequestBody
+}
+
+type PatchLegadoReplaceRuleResponseObject interface {
+	VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error
+}
+
+type PatchLegadoReplaceRule200JSONResponse LegadoReplaceRule
+
+func (t PatchLegadoReplaceRule200JSONResponse) MarshalJSON() ([]byte, error) {
+	return LegadoReplaceRule(t).MarshalJSON()
+}
+
+func (t *PatchLegadoReplaceRule200JSONResponse) UnmarshalJSON(b []byte) error {
+	return (*LegadoReplaceRule)(t).UnmarshalJSON(b)
+}
+
+func (response PatchLegadoReplaceRule200JSONResponse) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoReplaceRule400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoReplaceRule400ApplicationProblemPlusJSONResponse) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoReplaceRule401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoReplaceRule401ApplicationProblemPlusJSONResponse) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoReplaceRule403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoReplaceRule403ApplicationProblemPlusJSONResponse) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoRuleSubsRequestObject struct {
+}
+
+type ListLegadoRuleSubsResponseObject interface {
+	VisitListLegadoRuleSubsResponse(w http.ResponseWriter) error
+}
+
+type ListLegadoRuleSubs200JSONResponse LegadoRuleSubListResponse
+
+func (response ListLegadoRuleSubs200JSONResponse) VisitListLegadoRuleSubsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoRuleSubs401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoRuleSubs401ApplicationProblemPlusJSONResponse) VisitListLegadoRuleSubsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoRuleSubs403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoRuleSubs403ApplicationProblemPlusJSONResponse) VisitListLegadoRuleSubsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertLegadoRuleSubRequestObject struct {
+	Body *UpsertLegadoRuleSubJSONRequestBody
+}
+
+type UpsertLegadoRuleSubResponseObject interface {
+	VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error
+}
+
+type UpsertLegadoRuleSub201JSONResponse LegadoRuleSub
+
+func (response UpsertLegadoRuleSub201JSONResponse) VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertLegadoRuleSub400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response UpsertLegadoRuleSub400ApplicationProblemPlusJSONResponse) VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertLegadoRuleSub401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response UpsertLegadoRuleSub401ApplicationProblemPlusJSONResponse) VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertLegadoRuleSub403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response UpsertLegadoRuleSub403ApplicationProblemPlusJSONResponse) VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoRuleSubRequestObject struct {
+	SubId string `json:"subId"`
+}
+
+type DeleteLegadoRuleSubResponseObject interface {
+	VisitDeleteLegadoRuleSubResponse(w http.ResponseWriter) error
+}
+
+type DeleteLegadoRuleSub204Response struct {
+}
+
+func (response DeleteLegadoRuleSub204Response) VisitDeleteLegadoRuleSubResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DeleteLegadoRuleSub401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoRuleSub401ApplicationProblemPlusJSONResponse) VisitDeleteLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoRuleSub403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoRuleSub403ApplicationProblemPlusJSONResponse) VisitDeleteLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RefreshLegadoRuleSubRequestObject struct {
+	SubId string `json:"subId"`
+}
+
+type RefreshLegadoRuleSubResponseObject interface {
+	VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error
+}
+
+type RefreshLegadoRuleSub200JSONResponse LegadoRuleSubRefreshResponse
+
+func (response RefreshLegadoRuleSub200JSONResponse) VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RefreshLegadoRuleSub401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response RefreshLegadoRuleSub401ApplicationProblemPlusJSONResponse) VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RefreshLegadoRuleSub403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response RefreshLegadoRuleSub403ApplicationProblemPlusJSONResponse) VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RefreshLegadoRuleSub404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response RefreshLegadoRuleSub404ApplicationProblemPlusJSONResponse) VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoSourcesRequestObject struct {
+}
+
+type ListLegadoSourcesResponseObject interface {
+	VisitListLegadoSourcesResponse(w http.ResponseWriter) error
+}
+
+type ListLegadoSources200JSONResponse LegadoSourceListResponse
+
+func (response ListLegadoSources200JSONResponse) VisitListLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoSources401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoSources401ApplicationProblemPlusJSONResponse) VisitListLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListLegadoSources403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ListLegadoSources403ApplicationProblemPlusJSONResponse) VisitListLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoSourcesRequestObject struct {
+	Body *ImportLegadoSourcesJSONRequestBody
+}
+
+type ImportLegadoSourcesResponseObject interface {
+	VisitImportLegadoSourcesResponse(w http.ResponseWriter) error
+}
+
+type ImportLegadoSources201JSONResponse LegadoSourceImportResponse
+
+func (response ImportLegadoSources201JSONResponse) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(201)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoSources400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoSources400ApplicationProblemPlusJSONResponse) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoSources401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoSources401ApplicationProblemPlusJSONResponse) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ImportLegadoSources403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ImportLegadoSources403ApplicationProblemPlusJSONResponse) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoSourcesRequestObject struct {
+}
+
+type ExportLegadoSourcesResponseObject interface {
+	VisitExportLegadoSourcesResponse(w http.ResponseWriter) error
+}
+
+type ExportLegadoSources200JSONResponse []LegadoBookSource
+
+func (response ExportLegadoSources200JSONResponse) VisitExportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoSources401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response ExportLegadoSources401ApplicationProblemPlusJSONResponse) VisitExportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ExportLegadoSources403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response ExportLegadoSources403ApplicationProblemPlusJSONResponse) VisitExportLegadoSourcesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoSourceRequestObject struct {
+	SourceId string `json:"sourceId"`
+}
+
+type DeleteLegadoSourceResponseObject interface {
+	VisitDeleteLegadoSourceResponse(w http.ResponseWriter) error
+}
+
+type DeleteLegadoSource204Response struct {
+}
+
+func (response DeleteLegadoSource204Response) VisitDeleteLegadoSourceResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type DeleteLegadoSource401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoSource401ApplicationProblemPlusJSONResponse) VisitDeleteLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteLegadoSource403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response DeleteLegadoSource403ApplicationProblemPlusJSONResponse) VisitDeleteLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoSourceRequestObject struct {
+	SourceId string `json:"sourceId"`
+	Body     *PatchLegadoSourceJSONRequestBody
+}
+
+type PatchLegadoSourceResponseObject interface {
+	VisitPatchLegadoSourceResponse(w http.ResponseWriter) error
+}
+
+type PatchLegadoSource200JSONResponse LegadoBookSource
+
+func (t PatchLegadoSource200JSONResponse) MarshalJSON() ([]byte, error) {
+	return LegadoBookSource(t).MarshalJSON()
+}
+
+func (t *PatchLegadoSource200JSONResponse) UnmarshalJSON(b []byte) error {
+	return (*LegadoBookSource)(t).UnmarshalJSON(b)
+}
+
+func (response PatchLegadoSource200JSONResponse) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoSource400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoSource400ApplicationProblemPlusJSONResponse) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoSource401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoSource401ApplicationProblemPlusJSONResponse) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoSource403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoSource403ApplicationProblemPlusJSONResponse) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PatchLegadoSource404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response PatchLegadoSource404ApplicationProblemPlusJSONResponse) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RunLegadoLoginActionRequestObject struct {
+	SourceId string `json:"sourceId"`
+	Body     *RunLegadoLoginActionJSONRequestBody
+}
+
+type RunLegadoLoginActionResponseObject interface {
+	VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error
+}
+
+type RunLegadoLoginAction200JSONResponse LegadoLoginActionResponse
+
+func (response RunLegadoLoginAction200JSONResponse) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RunLegadoLoginAction400ApplicationProblemPlusJSONResponse struct {
+	BadRequestApplicationProblemPlusJSONResponse
+}
+
+func (response RunLegadoLoginAction400ApplicationProblemPlusJSONResponse) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RunLegadoLoginAction401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response RunLegadoLoginAction401ApplicationProblemPlusJSONResponse) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RunLegadoLoginAction403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response RunLegadoLoginAction403ApplicationProblemPlusJSONResponse) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RunLegadoLoginAction404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response RunLegadoLoginAction404ApplicationProblemPlusJSONResponse) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetLegadoLoginUIRequestObject struct {
+	SourceId string `json:"sourceId"`
+}
+
+type GetLegadoLoginUIResponseObject interface {
+	VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error
+}
+
+type GetLegadoLoginUI200JSONResponse LegadoLoginUIResult
+
+func (response GetLegadoLoginUI200JSONResponse) VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetLegadoLoginUI401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response GetLegadoLoginUI401ApplicationProblemPlusJSONResponse) VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetLegadoLoginUI403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response GetLegadoLoginUI403ApplicationProblemPlusJSONResponse) VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetLegadoLoginUI404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response GetLegadoLoginUI404ApplicationProblemPlusJSONResponse) VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type TestLegadoSourceRequestObject struct {
+	SourceId string `json:"sourceId"`
+	Body     *TestLegadoSourceJSONRequestBody
+}
+
+type TestLegadoSourceResponseObject interface {
+	VisitTestLegadoSourceResponse(w http.ResponseWriter) error
+}
+
+type TestLegadoSource200JSONResponse LegadoSourceTestResponse
+
+func (response TestLegadoSource200JSONResponse) VisitTestLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type TestLegadoSource401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response TestLegadoSource401ApplicationProblemPlusJSONResponse) VisitTestLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type TestLegadoSource403ApplicationProblemPlusJSONResponse struct {
+	ForbiddenApplicationProblemPlusJSONResponse
+}
+
+func (response TestLegadoSource403ApplicationProblemPlusJSONResponse) VisitTestLegadoSourceResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ForbiddenApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type TestLegadoSource404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response TestLegadoSource404ApplicationProblemPlusJSONResponse) VisitTestLegadoSourceResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
@@ -10767,6 +14038,60 @@ func (response GetWork404ApplicationProblemPlusJSONResponse) VisitGetWorkRespons
 	return err
 }
 
+type CheckSerialWorkUpdateRequestObject struct {
+	WorkId string `json:"workId"`
+}
+
+type CheckSerialWorkUpdateResponseObject interface {
+	VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error
+}
+
+type CheckSerialWorkUpdate200JSONResponse SerialCheckUpdateResponse
+
+func (response CheckSerialWorkUpdate200JSONResponse) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CheckSerialWorkUpdate401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response CheckSerialWorkUpdate401ApplicationProblemPlusJSONResponse) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CheckSerialWorkUpdate404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response CheckSerialWorkUpdate404ApplicationProblemPlusJSONResponse) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type SetWorkPrimaryFileRequestObject struct {
 	WorkId WorkId `json:"workId"`
 	Body   *SetWorkPrimaryFileJSONRequestBody
@@ -10866,6 +14191,60 @@ func (response SetWorkPrimaryFile413ApplicationProblemPlusJSONResponse) VisitSet
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RescrapeSerialWorkRequestObject struct {
+	WorkId string `json:"workId"`
+}
+
+type RescrapeSerialWorkResponseObject interface {
+	VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error
+}
+
+type RescrapeSerialWork200JSONResponse DiscoverImportResponse
+
+func (response RescrapeSerialWork200JSONResponse) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RescrapeSerialWork401ApplicationProblemPlusJSONResponse struct {
+	UnauthorizedApplicationProblemPlusJSONResponse
+}
+
+func (response RescrapeSerialWork401ApplicationProblemPlusJSONResponse) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnauthorizedApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type RescrapeSerialWork404ApplicationProblemPlusJSONResponse struct {
+	NotFoundApplicationProblemPlusJSONResponse
+}
+
+func (response RescrapeSerialWork404ApplicationProblemPlusJSONResponse) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundApplicationProblemPlusJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(404)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -11688,6 +15067,21 @@ type StrictServerInterface interface {
 	// DeleteDevice Revoke a device key
 	// (DELETE /api/v1/devices/{deviceId})
 	DeleteDevice(ctx context.Context, request DeleteDeviceRequestObject) (DeleteDeviceResponseObject, error)
+	// ListDiscoverBooks Browse books for a discover source and explore category URL
+	// (GET /api/v1/discover/books)
+	ListDiscoverBooks(ctx context.Context, request ListDiscoverBooksRequestObject) (ListDiscoverBooksResponseObject, error)
+	// GetDiscoverCatalog List built-in BookRoom library and enabled Legado sources with ExploreKind definitions
+	// (GET /api/v1/discover/catalog)
+	GetDiscoverCatalog(ctx context.Context, request GetDiscoverCatalogRequestObject) (GetDiscoverCatalogResponseObject, error)
+	// GetDiscoverCover Same-origin SSRF-guarded cover proxy executing optional coverDecodeJs in legado-worker
+	// (GET /api/v1/discover/cover)
+	GetDiscoverCover(ctx context.Context, request GetDiscoverCoverRequestObject) (GetDiscoverCoverResponseObject, error)
+	// ImportDiscoverBook Fetch and ingest a discover book into BookRoom (EPUB3 serial, one-shot TXT snapshot, or type=3 file download); supports SSE chapter progress when Accept: text/event-stream or ?stream=1
+	// (POST /api/v1/discover/import)
+	ImportDiscoverBook(ctx context.Context, request ImportDiscoverBookRequestObject) (ImportDiscoverBookResponseObject, error)
+	// DiscoverSearchSSE Multi-source concurrent discovery search streamed over Server-Sent Events (SSE)
+	// (GET /api/v1/discover/search)
+	DiscoverSearchSSE(ctx context.Context, request DiscoverSearchSSERequestObject) (DiscoverSearchSSEResponseObject, error)
 	// ListExploreBooks List works using the unified explore query contract
 	// (GET /api/v1/explore/books)
 	ListExploreBooks(ctx context.Context, request ListExploreBooksRequestObject) (ListExploreBooksResponseObject, error)
@@ -11700,6 +15094,57 @@ type StrictServerInterface interface {
 	// GetExploreKinds Get explore kinds for a source
 	// (GET /api/v1/explore/sources/{sourceId}/kinds)
 	GetExploreKinds(ctx context.Context, request GetExploreKindsRequestObject) (GetExploreKindsResponseObject, error)
+	// ListLegadoReplaceRules List all Legado chapter purification replace rules (admin only)
+	// (GET /api/v1/legado/replace-rules)
+	ListLegadoReplaceRules(ctx context.Context, request ListLegadoReplaceRulesRequestObject) (ListLegadoReplaceRulesResponseObject, error)
+	// ImportLegadoReplaceRules Import one or an array of Legado ReplaceRules (admin only)
+	// (POST /api/v1/legado/replace-rules)
+	ImportLegadoReplaceRules(ctx context.Context, request ImportLegadoReplaceRulesRequestObject) (ImportLegadoReplaceRulesResponseObject, error)
+	// ExportLegadoReplaceRules Export all Legado ReplaceRules as JSON array (admin only)
+	// (GET /api/v1/legado/replace-rules/export)
+	ExportLegadoReplaceRules(ctx context.Context, request ExportLegadoReplaceRulesRequestObject) (ExportLegadoReplaceRulesResponseObject, error)
+	// DeleteLegadoReplaceRule Delete a Legado ReplaceRule (admin only)
+	// (DELETE /api/v1/legado/replace-rules/{ruleId})
+	DeleteLegadoReplaceRule(ctx context.Context, request DeleteLegadoReplaceRuleRequestObject) (DeleteLegadoReplaceRuleResponseObject, error)
+	// PatchLegadoReplaceRule Update a Legado ReplaceRule (admin only)
+	// (PATCH /api/v1/legado/replace-rules/{ruleId})
+	PatchLegadoReplaceRule(ctx context.Context, request PatchLegadoReplaceRuleRequestObject) (PatchLegadoReplaceRuleResponseObject, error)
+	// ListLegadoRuleSubs List configured Legado RuleSub subscriptions (admin only)
+	// (GET /api/v1/legado/rule-subs)
+	ListLegadoRuleSubs(ctx context.Context, request ListLegadoRuleSubsRequestObject) (ListLegadoRuleSubsResponseObject, error)
+	// UpsertLegadoRuleSub Create or update a Legado RuleSub subscription (admin only)
+	// (POST /api/v1/legado/rule-subs)
+	UpsertLegadoRuleSub(ctx context.Context, request UpsertLegadoRuleSubRequestObject) (UpsertLegadoRuleSubResponseObject, error)
+	// DeleteLegadoRuleSub Delete a RuleSub subscription (admin only)
+	// (DELETE /api/v1/legado/rule-subs/{subId})
+	DeleteLegadoRuleSub(ctx context.Context, request DeleteLegadoRuleSubRequestObject) (DeleteLegadoRuleSubResponseObject, error)
+	// RefreshLegadoRuleSub Fetch and import sources/rules from a RuleSub URL (admin only)
+	// (POST /api/v1/legado/rule-subs/{subId}/refresh)
+	RefreshLegadoRuleSub(ctx context.Context, request RefreshLegadoRuleSubRequestObject) (RefreshLegadoRuleSubResponseObject, error)
+	// ListLegadoSources List all stored Legado book sources (admin only)
+	// (GET /api/v1/legado/sources)
+	ListLegadoSources(ctx context.Context, request ListLegadoSourcesRequestObject) (ListLegadoSourcesResponseObject, error)
+	// ImportLegadoSources Import one or an array of Legado 3.x / MD3 / Sigma text book sources (admin only; manual imports are never marked trusted)
+	// (POST /api/v1/legado/sources)
+	ImportLegadoSources(ctx context.Context, request ImportLegadoSourcesRequestObject) (ImportLegadoSourcesResponseObject, error)
+	// ExportLegadoSources Export all stored Legado book sources as a standard JSON array (admin only)
+	// (GET /api/v1/legado/sources/export)
+	ExportLegadoSources(ctx context.Context, request ExportLegadoSourcesRequestObject) (ExportLegadoSourcesResponseObject, error)
+	// DeleteLegadoSource Delete a Legado book source (admin only)
+	// (DELETE /api/v1/legado/sources/{sourceId})
+	DeleteLegadoSource(ctx context.Context, request DeleteLegadoSourceRequestObject) (DeleteLegadoSourceResponseObject, error)
+	// PatchLegadoSource Update Legado source flags/order/group/name (admin only)
+	// (PATCH /api/v1/legado/sources/{sourceId})
+	PatchLegadoSource(ctx context.Context, request PatchLegadoSourceRequestObject) (PatchLegadoSourceResponseObject, error)
+	// RunLegadoLoginAction Execute a source loginUi JS action in legado-worker and persist cookies/variables (admin only)
+	// (POST /api/v1/legado/sources/{sourceId}/login-action)
+	RunLegadoLoginAction(ctx context.Context, request RunLegadoLoginActionRequestObject) (RunLegadoLoginActionResponseObject, error)
+	// GetLegadoLoginUI Fetch dynamic loginUi schema and persisted infoMap for a source (admin only)
+	// (GET /api/v1/legado/sources/{sourceId}/login-ui)
+	GetLegadoLoginUI(ctx context.Context, request GetLegadoLoginUIRequestObject) (GetLegadoLoginUIResponseObject, error)
+	// TestLegadoSource Run a live search smoke check against a Legado source (admin only)
+	// (POST /api/v1/legado/sources/{sourceId}/test)
+	TestLegadoSource(ctx context.Context, request TestLegadoSourceRequestObject) (TestLegadoSourceResponseObject, error)
 	// GetMe The authenticated user
 	// (GET /api/v1/me)
 	GetMe(ctx context.Context, request GetMeRequestObject) (GetMeResponseObject, error)
@@ -11766,9 +15211,15 @@ type StrictServerInterface interface {
 	// GetWork One work with all of its files and the current user's state
 	// (GET /api/v1/works/{workId})
 	GetWork(ctx context.Context, request GetWorkRequestObject) (GetWorkResponseObject, error)
+	// CheckSerialWorkUpdate Check an EPUB3 serial work for newly published chapters and append them without shifting existing chapter CFI offsets
+	// (POST /api/v1/works/{workId}/check-update)
+	CheckSerialWorkUpdate(ctx context.Context, request CheckSerialWorkUpdateRequestObject) (CheckSerialWorkUpdateResponseObject, error)
 	// SetWorkPrimaryFile Pin or reset the primary file of a work
 	// (PUT /api/v1/works/{workId}/primary)
 	SetWorkPrimaryFile(ctx context.Context, request SetWorkPrimaryFileRequestObject) (SetWorkPrimaryFileResponseObject, error)
+	// RescrapeSerialWork Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes)
+	// (POST /api/v1/works/{workId}/rescrape)
+	RescrapeSerialWork(ctx context.Context, request RescrapeSerialWorkRequestObject) (RescrapeSerialWorkResponseObject, error)
 	// GotrueLogout Revoke every refresh token of the user
 	// (POST /auth/v1/logout)
 	GotrueLogout(ctx context.Context, request GotrueLogoutRequestObject) (GotrueLogoutResponseObject, error)
@@ -13168,6 +16619,152 @@ func (sh *strictHandler) DeleteDevice(ctx *gin.Context, deviceId string) {
 	}
 }
 
+// ListDiscoverBooks operation middleware
+func (sh *strictHandler) ListDiscoverBooks(ctx *gin.Context, params ListDiscoverBooksParams) {
+	var request ListDiscoverBooksRequestObject
+
+	request.Params = params
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ListDiscoverBooks(ctx, request.(ListDiscoverBooksRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListDiscoverBooks")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ListDiscoverBooksResponseObject); ok {
+		if err := validResponse.VisitListDiscoverBooksResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetDiscoverCatalog operation middleware
+func (sh *strictHandler) GetDiscoverCatalog(ctx *gin.Context) {
+	var request GetDiscoverCatalogRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.GetDiscoverCatalog(ctx, request.(GetDiscoverCatalogRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetDiscoverCatalog")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetDiscoverCatalogResponseObject); ok {
+		if err := validResponse.VisitGetDiscoverCatalogResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetDiscoverCover operation middleware
+func (sh *strictHandler) GetDiscoverCover(ctx *gin.Context, params GetDiscoverCoverParams) {
+	var request GetDiscoverCoverRequestObject
+
+	request.Params = params
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.GetDiscoverCover(ctx, request.(GetDiscoverCoverRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetDiscoverCover")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetDiscoverCoverResponseObject); ok {
+		if err := validResponse.VisitGetDiscoverCoverResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ImportDiscoverBook operation middleware
+func (sh *strictHandler) ImportDiscoverBook(ctx *gin.Context, params ImportDiscoverBookParams) {
+	var request ImportDiscoverBookRequestObject
+
+	request.Params = params
+
+	var body ImportDiscoverBookJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ImportDiscoverBook(ctx, request.(ImportDiscoverBookRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ImportDiscoverBook")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ImportDiscoverBookResponseObject); ok {
+		if err := validResponse.VisitImportDiscoverBookResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DiscoverSearchSSE operation middleware
+func (sh *strictHandler) DiscoverSearchSSE(ctx *gin.Context, params DiscoverSearchSSEParams) {
+	var request DiscoverSearchSSERequestObject
+
+	request.Params = params
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.DiscoverSearchSSE(ctx, request.(DiscoverSearchSSERequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DiscoverSearchSSE")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(DiscoverSearchSSEResponseObject); ok {
+		if err := validResponse.VisitDiscoverSearchSSEResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // ListExploreBooks operation middleware
 func (sh *strictHandler) ListExploreBooks(ctx *gin.Context, params ListExploreBooksParams) {
 	var request ListExploreBooksRequestObject
@@ -13285,6 +16882,561 @@ func (sh *strictHandler) GetExploreKinds(ctx *gin.Context, sourceId ExploreSourc
 		sh.options.HandlerErrorFunc(ctx, err)
 	} else if validResponse, ok := response.(GetExploreKindsResponseObject); ok {
 		if err := validResponse.VisitGetExploreKindsResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListLegadoReplaceRules operation middleware
+func (sh *strictHandler) ListLegadoReplaceRules(ctx *gin.Context) {
+	var request ListLegadoReplaceRulesRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ListLegadoReplaceRules(ctx, request.(ListLegadoReplaceRulesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListLegadoReplaceRules")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ListLegadoReplaceRulesResponseObject); ok {
+		if err := validResponse.VisitListLegadoReplaceRulesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ImportLegadoReplaceRules operation middleware
+func (sh *strictHandler) ImportLegadoReplaceRules(ctx *gin.Context) {
+	var request ImportLegadoReplaceRulesRequestObject
+
+	var body ImportLegadoReplaceRulesJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ImportLegadoReplaceRules(ctx, request.(ImportLegadoReplaceRulesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ImportLegadoReplaceRules")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ImportLegadoReplaceRulesResponseObject); ok {
+		if err := validResponse.VisitImportLegadoReplaceRulesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ExportLegadoReplaceRules operation middleware
+func (sh *strictHandler) ExportLegadoReplaceRules(ctx *gin.Context) {
+	var request ExportLegadoReplaceRulesRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ExportLegadoReplaceRules(ctx, request.(ExportLegadoReplaceRulesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ExportLegadoReplaceRules")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ExportLegadoReplaceRulesResponseObject); ok {
+		if err := validResponse.VisitExportLegadoReplaceRulesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DeleteLegadoReplaceRule operation middleware
+func (sh *strictHandler) DeleteLegadoReplaceRule(ctx *gin.Context, ruleId string) {
+	var request DeleteLegadoReplaceRuleRequestObject
+
+	request.RuleId = ruleId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.DeleteLegadoReplaceRule(ctx, request.(DeleteLegadoReplaceRuleRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DeleteLegadoReplaceRule")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(DeleteLegadoReplaceRuleResponseObject); ok {
+		if err := validResponse.VisitDeleteLegadoReplaceRuleResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// PatchLegadoReplaceRule operation middleware
+func (sh *strictHandler) PatchLegadoReplaceRule(ctx *gin.Context, ruleId string) {
+	var request PatchLegadoReplaceRuleRequestObject
+
+	request.RuleId = ruleId
+
+	var body PatchLegadoReplaceRuleJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.PatchLegadoReplaceRule(ctx, request.(PatchLegadoReplaceRuleRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PatchLegadoReplaceRule")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(PatchLegadoReplaceRuleResponseObject); ok {
+		if err := validResponse.VisitPatchLegadoReplaceRuleResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListLegadoRuleSubs operation middleware
+func (sh *strictHandler) ListLegadoRuleSubs(ctx *gin.Context) {
+	var request ListLegadoRuleSubsRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ListLegadoRuleSubs(ctx, request.(ListLegadoRuleSubsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListLegadoRuleSubs")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ListLegadoRuleSubsResponseObject); ok {
+		if err := validResponse.VisitListLegadoRuleSubsResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// UpsertLegadoRuleSub operation middleware
+func (sh *strictHandler) UpsertLegadoRuleSub(ctx *gin.Context) {
+	var request UpsertLegadoRuleSubRequestObject
+
+	var body UpsertLegadoRuleSubJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.UpsertLegadoRuleSub(ctx, request.(UpsertLegadoRuleSubRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "UpsertLegadoRuleSub")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(UpsertLegadoRuleSubResponseObject); ok {
+		if err := validResponse.VisitUpsertLegadoRuleSubResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DeleteLegadoRuleSub operation middleware
+func (sh *strictHandler) DeleteLegadoRuleSub(ctx *gin.Context, subId string) {
+	var request DeleteLegadoRuleSubRequestObject
+
+	request.SubId = subId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.DeleteLegadoRuleSub(ctx, request.(DeleteLegadoRuleSubRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DeleteLegadoRuleSub")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(DeleteLegadoRuleSubResponseObject); ok {
+		if err := validResponse.VisitDeleteLegadoRuleSubResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// RefreshLegadoRuleSub operation middleware
+func (sh *strictHandler) RefreshLegadoRuleSub(ctx *gin.Context, subId string) {
+	var request RefreshLegadoRuleSubRequestObject
+
+	request.SubId = subId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.RefreshLegadoRuleSub(ctx, request.(RefreshLegadoRuleSubRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "RefreshLegadoRuleSub")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(RefreshLegadoRuleSubResponseObject); ok {
+		if err := validResponse.VisitRefreshLegadoRuleSubResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ListLegadoSources operation middleware
+func (sh *strictHandler) ListLegadoSources(ctx *gin.Context) {
+	var request ListLegadoSourcesRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ListLegadoSources(ctx, request.(ListLegadoSourcesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListLegadoSources")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ListLegadoSourcesResponseObject); ok {
+		if err := validResponse.VisitListLegadoSourcesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ImportLegadoSources operation middleware
+func (sh *strictHandler) ImportLegadoSources(ctx *gin.Context) {
+	var request ImportLegadoSourcesRequestObject
+
+	var body ImportLegadoSourcesJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ImportLegadoSources(ctx, request.(ImportLegadoSourcesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ImportLegadoSources")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ImportLegadoSourcesResponseObject); ok {
+		if err := validResponse.VisitImportLegadoSourcesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// ExportLegadoSources operation middleware
+func (sh *strictHandler) ExportLegadoSources(ctx *gin.Context) {
+	var request ExportLegadoSourcesRequestObject
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.ExportLegadoSources(ctx, request.(ExportLegadoSourcesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ExportLegadoSources")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(ExportLegadoSourcesResponseObject); ok {
+		if err := validResponse.VisitExportLegadoSourcesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// DeleteLegadoSource operation middleware
+func (sh *strictHandler) DeleteLegadoSource(ctx *gin.Context, sourceId string) {
+	var request DeleteLegadoSourceRequestObject
+
+	request.SourceId = sourceId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.DeleteLegadoSource(ctx, request.(DeleteLegadoSourceRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "DeleteLegadoSource")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(DeleteLegadoSourceResponseObject); ok {
+		if err := validResponse.VisitDeleteLegadoSourceResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// PatchLegadoSource operation middleware
+func (sh *strictHandler) PatchLegadoSource(ctx *gin.Context, sourceId string) {
+	var request PatchLegadoSourceRequestObject
+
+	request.SourceId = sourceId
+
+	var body PatchLegadoSourceJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.PatchLegadoSource(ctx, request.(PatchLegadoSourceRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PatchLegadoSource")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(PatchLegadoSourceResponseObject); ok {
+		if err := validResponse.VisitPatchLegadoSourceResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// RunLegadoLoginAction operation middleware
+func (sh *strictHandler) RunLegadoLoginAction(ctx *gin.Context, sourceId string) {
+	var request RunLegadoLoginActionRequestObject
+
+	request.SourceId = sourceId
+
+	var body RunLegadoLoginActionJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		sh.options.RequestErrorHandlerFunc(ctx, err)
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.RunLegadoLoginAction(ctx, request.(RunLegadoLoginActionRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "RunLegadoLoginAction")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(RunLegadoLoginActionResponseObject); ok {
+		if err := validResponse.VisitRunLegadoLoginActionResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetLegadoLoginUI operation middleware
+func (sh *strictHandler) GetLegadoLoginUI(ctx *gin.Context, sourceId string) {
+	var request GetLegadoLoginUIRequestObject
+
+	request.SourceId = sourceId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.GetLegadoLoginUI(ctx, request.(GetLegadoLoginUIRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetLegadoLoginUI")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetLegadoLoginUIResponseObject); ok {
+		if err := validResponse.VisitGetLegadoLoginUIResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// TestLegadoSource operation middleware
+func (sh *strictHandler) TestLegadoSource(ctx *gin.Context, sourceId string) {
+	var request TestLegadoSourceRequestObject
+
+	request.SourceId = sourceId
+
+	var body TestLegadoSourceJSONRequestBody
+	var err error
+	// A request validator built on kin-openapi's openapi3filter with
+	// KeepValidatedValue leaves the value it validated on the body. Bind
+	// that value, matching member names exactly, so the handler receives
+	// what was validated instead of a second, case-insensitive decode.
+	if vb, ok := ctx.Request.Body.(interface{ ValidatedValue() any }); !ok || runtime.BindJSONValue(vb.ValidatedValue(), &body) != nil {
+		err = ctx.ShouldBindJSON(&body)
+	} else if binding.Validator != nil {
+		// ShouldBindJSON runs the struct validator after decoding; keep that.
+		err = binding.Validator.ValidateStruct(&body)
+	}
+	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			sh.options.RequestErrorHandlerFunc(ctx, err)
+			return
+		}
+	} else {
+		request.Body = &body
+	}
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.TestLegadoSource(ctx, request.(TestLegadoSourceRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "TestLegadoSource")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(TestLegadoSourceResponseObject); ok {
+		if err := validResponse.VisitTestLegadoSourceResponse(ctx.Writer); err != nil {
 			sh.options.ResponseErrorHandlerFunc(ctx, err)
 		}
 	} else if response != nil {
@@ -13989,6 +18141,32 @@ func (sh *strictHandler) GetWork(ctx *gin.Context, workId WorkId) {
 	}
 }
 
+// CheckSerialWorkUpdate operation middleware
+func (sh *strictHandler) CheckSerialWorkUpdate(ctx *gin.Context, workId string) {
+	var request CheckSerialWorkUpdateRequestObject
+
+	request.WorkId = workId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.CheckSerialWorkUpdate(ctx, request.(CheckSerialWorkUpdateRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CheckSerialWorkUpdate")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(CheckSerialWorkUpdateResponseObject); ok {
+		if err := validResponse.VisitCheckSerialWorkUpdateResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // SetWorkPrimaryFile operation middleware
 func (sh *strictHandler) SetWorkPrimaryFile(ctx *gin.Context, workId WorkId) {
 	var request SetWorkPrimaryFileRequestObject
@@ -14026,6 +18204,32 @@ func (sh *strictHandler) SetWorkPrimaryFile(ctx *gin.Context, workId WorkId) {
 		sh.options.HandlerErrorFunc(ctx, err)
 	} else if validResponse, ok := response.(SetWorkPrimaryFileResponseObject); ok {
 		if err := validResponse.VisitSetWorkPrimaryFileResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// RescrapeSerialWork operation middleware
+func (sh *strictHandler) RescrapeSerialWork(ctx *gin.Context, workId string) {
+	var request RescrapeSerialWorkRequestObject
+
+	request.WorkId = workId
+
+	handler := func(ctx *gin.Context, request any) (any, error) {
+		return sh.ssi.RescrapeSerialWork(ctx, request.(RescrapeSerialWorkRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "RescrapeSerialWork")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(RescrapeSerialWorkResponseObject); ok {
+		if err := validResponse.VisitRescrapeSerialWorkResponse(ctx.Writer); err != nil {
 			sh.options.ResponseErrorHandlerFunc(ctx, err)
 		}
 	} else if response != nil {
@@ -14544,380 +18748,431 @@ func (sh *strictHandler) GetOpenAPI(ctx *gin.Context) {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"8fj69OOn/38A",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

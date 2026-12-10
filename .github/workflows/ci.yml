@@ -27,10 +27,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Base spec
-        run: git show origin/${{ github.base_ref }}:api/openapi.yaml > /tmp/base.yaml
+        run: git show origin/${{ github.base_ref }}:api/openapi.yaml > .base-openapi.yaml
       # Pinned to the stable v0 release tag rather than @main.
       - uses: oasdiff/oasdiff-action/breaking@v0
         with:
-          base: /tmp/base.yaml
+          base: .base-openapi.yaml
           revision: api/openapi.yaml
           fail-on: ERR

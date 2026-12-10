@@ -83,7 +83,7 @@ func (q *Queries) EnqueueScrapeJob(ctx context.Context, arg EnqueueScrapeJobPara
 }
 
 const getLibraryBook = `-- name: GetLibraryBook :one
-SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256 FROM library_books WHERE hash = ?
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256, superseded_at FROM library_books WHERE hash = ?
 `
 
 func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook, error) {
@@ -102,12 +102,13 @@ func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.FullSha256,
+		&i.SupersededAt,
 	)
 	return i, err
 }
 
 const getLibraryBookWithWork = `-- name: GetLibraryBookWithWork :one
-SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
 FROM library_books l
 JOIN works w ON w.id = l.work_id
 WHERE l.hash = ?
@@ -134,6 +135,7 @@ func (q *Queries) GetLibraryBookWithWork(ctx context.Context, hash string) (GetL
 		&i.LibraryBook.CreatedAt,
 		&i.LibraryBook.UpdatedAt,
 		&i.LibraryBook.FullSha256,
+		&i.LibraryBook.SupersededAt,
 		&i.Work.ID,
 		&i.Work.PrimaryHash,
 		&i.Work.PinnedHash,
@@ -162,7 +164,7 @@ func (q *Queries) GetLibraryBookWithWork(ctx context.Context, hash string) (GetL
 }
 
 const getLibraryBooksByHashes = `-- name: GetLibraryBooksByHashes :many
-SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256 FROM library_books WHERE hash IN (/*SLICE:hashes*/?)
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256, superseded_at FROM library_books WHERE hash IN (/*SLICE:hashes*/?)
 `
 
 func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) ([]LibraryBook, error) {
@@ -197,6 +199,7 @@ func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.FullSha256,
+			&i.SupersededAt,
 		); err != nil {
 			return nil, err
 		}
@@ -212,7 +215,7 @@ func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) 
 }
 
 const getLibraryBooksWithWorkByHashes = `-- name: GetLibraryBooksWithWorkByHashes :many
-SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
 FROM library_books l
 JOIN works w ON w.id = l.work_id
 WHERE l.hash IN (/*SLICE:hashes*/?)
@@ -255,6 +258,7 @@ func (q *Queries) GetLibraryBooksWithWorkByHashes(ctx context.Context, hashes []
 			&i.LibraryBook.CreatedAt,
 			&i.LibraryBook.UpdatedAt,
 			&i.LibraryBook.FullSha256,
+			&i.LibraryBook.SupersededAt,
 			&i.Work.ID,
 			&i.Work.PrimaryHash,
 			&i.Work.PinnedHash,
@@ -704,7 +708,7 @@ func (q *Queries) InsertWork(ctx context.Context, arg InsertWorkParams) error {
 }
 
 const listLibraryBooks = `-- name: ListLibraryBooks :many
-SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256 FROM library_books ORDER BY created_at
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256, superseded_at FROM library_books WHERE superseded_at IS NULL ORDER BY created_at
 `
 
 func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
@@ -729,6 +733,7 @@ func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.FullSha256,
+			&i.SupersededAt,
 		); err != nil {
 			return nil, err
 		}
@@ -744,8 +749,8 @@ func (q *Queries) ListLibraryBooks(ctx context.Context) ([]LibraryBook, error) {
 }
 
 const listLibraryBooksByWork = `-- name: ListLibraryBooksByWork :many
-SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256 FROM library_books
-WHERE work_id = ?
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256, superseded_at FROM library_books
+WHERE work_id = ? AND superseded_at IS NULL
 ORDER BY created_at DESC, hash ASC
 `
 
@@ -771,6 +776,7 @@ func (q *Queries) ListLibraryBooksByWork(ctx context.Context, workID string) ([]
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.FullSha256,
+			&i.SupersededAt,
 		); err != nil {
 			return nil, err
 		}
@@ -786,8 +792,8 @@ func (q *Queries) ListLibraryBooksByWork(ctx context.Context, workID string) ([]
 }
 
 const listLibraryBooksByWorks = `-- name: ListLibraryBooksByWorks :many
-SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256 FROM library_books
-WHERE work_id IN (/*SLICE:work_ids*/?)
+SELECT hash, work_id, format, size, file_name, original_filename, filename_md5, page_count, added_by, created_at, updated_at, full_sha256, superseded_at FROM library_books
+WHERE work_id IN (/*SLICE:work_ids*/?) AND superseded_at IS NULL
 ORDER BY work_id ASC, created_at DESC, hash ASC
 `
 
@@ -823,6 +829,7 @@ func (q *Queries) ListLibraryBooksByWorks(ctx context.Context, workIds []string)
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.FullSha256,
+			&i.SupersededAt,
 		); err != nil {
 			return nil, err
 		}

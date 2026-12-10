@@ -259,6 +259,7 @@ type BookInfo struct {
 	DownloadURLs []string     `json:"downloadUrls,omitempty"`
 	RelatedBooks []SearchBook `json:"relatedBooks,omitempty"`
 	SourceType   int          `json:"sourceType"`
+	Variable     string       `json:"variable,omitempty"`
 }
 
 // Chapter is one TOC chapter entry.

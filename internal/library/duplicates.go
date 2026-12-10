@@ -155,7 +155,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	//    filename volume markers per work so multi-volume sets (e.g. `OnePiece_v01..v100.cbz` with identical
 	//    `<Title>One Piece</Title>` and missing numeric `series_index`) partition into O(1) per-volume buckets.
 	fileScanByWork := make(map[string]*workFileScan, 1024)
-	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books`)
+	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books WHERE superseded_at IS NULL`)
 	if err != nil {
 		return model.DuplicateWorkGroupPage{}, err
 	}

@@ -22,10 +22,10 @@ import (
 )
 
 const (
-	importUserAgent        = "BookRoom (book importer)"
-	defaultImportHeaderTO  = 120 * time.Second
-	defaultImportIdleTO    = 60 * time.Second
-	maxImportRedirects     = 5
+	importUserAgent       = "BookRoom (book importer)"
+	defaultImportHeaderTO = 120 * time.Second
+	defaultImportIdleTO   = 60 * time.Second
+	maxImportRedirects    = 5
 )
 
 var (

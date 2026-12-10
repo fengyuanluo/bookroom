@@ -8,13 +8,11 @@ import (
 	"mime"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
+	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/legado"
 	"bookroom/internal/library"
@@ -24,62 +22,54 @@ import (
 	"bookroom/internal/serial"
 )
 
-func (s *Server) registerDiscoverRoutes(r *gin.Engine) {
-	// All Go API discover/legado endpoints strictly enforce Bearer JWT auth (NEVER cookies -> zero CSRF).
-	g := r.Group("/api/v1", s.requireBearerOnly)
-	{
-		g.GET("/discover/catalog", s.handleDiscoverCatalog)
-		g.GET("/discover/books", s.handleDiscoverBooks)
-		g.GET("/discover/search", s.handleDiscoverSearchSSE)
-		g.GET("/discover/cover", s.handleDiscoverCover)
-		g.POST("/discover/import", s.handleDiscoverImport)
-		g.POST("/works/:workId/check-update", s.handleSerialCheckUpdate)
-		g.POST("/works/:workId/rescrape", s.handleSerialRescrape)
+// discoverWriter adapts a custom http.ResponseWriter callback to every Discover/Legado/Serial
+// StrictServerInterface response interface while remaining 100% OpenAPI-routed and spec-authenticated.
+type discoverWriter func(http.ResponseWriter) error
 
-		g.GET("/legado/sources", s.handleLegadoListSources)
-		g.GET("/legado/sources/export", s.handleLegadoExportSources)
-		g.POST("/legado/sources", s.handleLegadoImportSources)
-		g.PATCH("/legado/sources/:sourceId", s.handleLegadoPatchSource)
-		g.DELETE("/legado/sources/:sourceId", s.handleLegadoDeleteSource)
-		g.POST("/legado/sources/:sourceId/test", s.handleLegadoTestSource)
-		g.GET("/legado/sources/:sourceId/login-ui", s.handleLegadoGetLoginUI)
-		g.POST("/legado/sources/:sourceId/login-action", s.handleLegadoRunLoginAction)
-
-		g.GET("/legado/rule-subs", s.handleLegadoListRuleSubs)
-		g.POST("/legado/rule-subs", s.handleLegadoUpsertRuleSub)
-		g.POST("/legado/rule-subs/:subId/refresh", s.handleLegadoRefreshRuleSub)
-		g.DELETE("/legado/rule-subs/:subId", s.handleLegadoDeleteRuleSub)
-
-		g.GET("/legado/replace-rules", s.handleLegadoListReplaceRules)
-		g.GET("/legado/replace-rules/export", s.handleLegadoExportReplaceRules)
-		g.POST("/legado/replace-rules", s.handleLegadoImportReplaceRules)
-		g.PATCH("/legado/replace-rules/:ruleId", s.handleLegadoPatchReplaceRule)
-		g.DELETE("/legado/replace-rules/:ruleId", s.handleLegadoDeleteReplaceRule)
+func jsonDiscoverResp(status int, payload any, extraHeaders ...[2]string) discoverWriter {
+	return func(w http.ResponseWriter) error {
+		for _, kv := range extraHeaders {
+			w.Header().Set(kv[0], kv[1])
+		}
+		if status == http.StatusNoContent {
+			w.WriteHeader(status)
+			return nil
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		return json.NewEncoder(w).Encode(payload)
 	}
 }
 
-// requireBearerOnly authenticates exclusively via Authorization: Bearer <jwt>.
-// Hard security invariant (§3.1): Go API NEVER accepts Cookie auth to prevent CSRF.
-func (s *Server) requireBearerOnly(c *gin.Context) {
-	hdr := c.GetHeader("Authorization")
-	tok, ok := strings.CutPrefix(hdr, "Bearer ")
-	if !ok {
-		tok, ok = strings.CutPrefix(hdr, "bearer ")
-	}
-	tok = strings.TrimSpace(tok)
-	if !ok || tok == "" {
-		s.renderError(c, apperr.Unauthorized("Not authenticated"))
-		c.Abort()
-		return
-	}
-	u, err := s.Auth.VerifyAccess(c.Request.Context(), tok)
-	if err != nil {
-		s.renderError(c, err)
-		c.Abort()
-		return
-	}
-	c.Set(userKey, u)
-	c.Next()
+func (f discoverWriter) VisitGetDiscoverCatalogResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitListDiscoverBooksResponse(w http.ResponseWriter) error      { return f(w) }
+func (f discoverWriter) VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error      { return f(w) }
+func (f discoverWriter) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error       { return f(w) }
+func (f discoverWriter) VisitImportDiscoverBookResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error  { return f(w) }
+func (f discoverWriter) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitListLegadoSourcesResponse(w http.ResponseWriter) error      { return f(w) }
+func (f discoverWriter) VisitExportLegadoSourcesResponse(w http.ResponseWriter) error    { return f(w) }
+func (f discoverWriter) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error    { return f(w) }
+func (f discoverWriter) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error      { return f(w) }
+func (f discoverWriter) VisitDeleteLegadoSourceResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitTestLegadoSourceResponse(w http.ResponseWriter) error       { return f(w) }
+func (f discoverWriter) VisitGetLegadoLoginUIResponse(w http.ResponseWriter) error       { return f(w) }
+func (f discoverWriter) VisitRunLegadoLoginActionResponse(w http.ResponseWriter) error   { return f(w) }
+func (f discoverWriter) VisitListLegadoRuleSubsResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitUpsertLegadoRuleSubResponse(w http.ResponseWriter) error    { return f(w) }
+func (f discoverWriter) VisitRefreshLegadoRuleSubResponse(w http.ResponseWriter) error   { return f(w) }
+func (f discoverWriter) VisitDeleteLegadoRuleSubResponse(w http.ResponseWriter) error    { return f(w) }
+func (f discoverWriter) VisitListLegadoReplaceRulesResponse(w http.ResponseWriter) error { return f(w) }
+func (f discoverWriter) VisitExportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitImportLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWriter) error { return f(w) }
+func (f discoverWriter) VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error {
+	return f(w)
 }
 
 type discoverSourceDTO struct {
@@ -94,12 +84,40 @@ type discoverSourceDTO struct {
 	HasLoginUI     bool                 `json:"hasLoginUi,omitempty"`
 }
 
-func (s *Server) handleDiscoverCatalog(c *gin.Context) {
-	ctx := c.Request.Context()
-	user := currentUser(c)
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
+
+func mapWorkerErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var prob *legado.UpstreamProblem
+	if errors.As(err, &prob) {
+		status := prob.Status
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		return apperr.New(status, prob.Code, prob.Detail)
+	}
+	if errors.Is(err, legado.ErrUnsupportedBrowser) {
+		return apperr.New(http.StatusUnprocessableEntity, "unsupported_browser_capability", err.Error())
+	}
+	if netutil.IsBlocked(err) {
+		return apperr.New(http.StatusForbidden, "ssrf_blocked", err.Error())
+	}
+	return apperr.New(http.StatusBadGateway, "upstream_error", err.Error())
+}
+
+func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalogRequestObject) (api.GetDiscoverCatalogResponseObject, error) {
+	rctx := rc(ctx)
+	user := currentUser(ctx)
 
 	// 1. Pinned built-in BookRoom Library source (reuses LibrarySourceID = "library").
-	libKinds, _ := s.Lib.ExploreKinds(ctx, user.ID)
+	libKinds, _ := s.Lib.ExploreKinds(rctx, user.ID)
 	convertedLibKinds := make([]legado.ExploreKind, 0, len(libKinds))
 	for _, k := range libKinds {
 		var st *legado.FlexChildStyle
@@ -133,17 +151,16 @@ func (s *Server) handleDiscoverCatalog(c *gin.Context) {
 		Kinds:          convertedLibKinds,
 	}}
 
-	// 2. Enabled Legado sources (including BookRoom-Search subscribed channels).
+	// 2. Enabled Legado sources (safe public metadata only; never leaks source headers/tokens).
 	if s.Legado != nil {
-		list, err := s.Legado.ListSources(ctx, true)
+		list, err := s.Legado.ListSources(rctx, true)
 		if err != nil {
-			s.renderError(c, err)
-			return
+			return nil, err
 		}
 		for _, src := range list {
 			var kinds []legado.ExploreKind
 			if src.EnabledExplore && strings.TrimSpace(src.ExploreURL) != "" && s.Worker != nil {
-				kctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				kctx, cancel := context.WithTimeout(rctx, 5*time.Second)
 				kinds, _ = s.Worker.ExploreKinds(kctx, &src)
 				cancel()
 			}
@@ -160,35 +177,35 @@ func (s *Server) handleDiscoverCatalog(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{"sources": sources})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"sources": sources}), nil
 }
 
-func (s *Server) handleDiscoverBooks(c *gin.Context) {
-	ctx := c.Request.Context()
-	sourceID := strings.TrimSpace(c.Query("source"))
+func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksRequestObject) (api.ListDiscoverBooksResponseObject, error) {
+	rctx := rc(ctx)
+	sourceID := derefStr(r.Params.Source)
 	if sourceID == "" {
-		sourceID = strings.TrimSpace(c.Query("sourceId"))
+		sourceID = derefStr(r.Params.SourceId)
 	}
 	if sourceID == "" {
 		sourceID = library.LibrarySourceID
 	}
-	page, _ := strconv.Atoi(c.Query("page"))
-	if page < 1 {
-		page = 1
+	page := 1
+	if r.Params.Page != nil && *r.Params.Page >= 1 {
+		page = *r.Params.Page
 	}
+	exploreURL := derefStr(r.Params.Url)
 
 	if sourceID == library.LibrarySourceID {
 		lq := library.ListQuery{Limit: 30, Desc: true}
 		if page > 1 {
 			lq.Cursor = library.EncodeCursor((page - 1) * lq.Limit)
 		}
-		if kindID := strings.TrimSpace(c.Query("url")); kindID != "" {
-			_ = library.DecodeExploreKindID(kindID, &lq, false)
+		if exploreURL != "" {
+			_ = library.DecodeExploreKindID(exploreURL, &lq, false)
 		}
-		bp, err := s.Lib.List(ctx, currentUser(c).ID, lq)
+		bp, err := s.Lib.List(rctx, currentUser(ctx).ID, lq)
 		if err != nil {
-			s.renderError(c, err)
-			return
+			return nil, err
 		}
 		items := make([]searchrank.MergedWork, 0, len(bp.Items))
 		for _, b := range bp.Items {
@@ -196,7 +213,7 @@ func (s *Server) handleDiscoverBooks(c *gin.Context) {
 			if b.WorkId != nil {
 				wid = *b.WorkId
 			}
-			isSer := s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(ctx, wid)
+			isSer := s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(rctx, wid)
 			author := strings.Join(b.Authors, ", ")
 			cov := ""
 			if b.HasCover {
@@ -222,28 +239,28 @@ func (s *Server) handleDiscoverBooks(c *gin.Context) {
 				}},
 			})
 		}
-		c.JSON(http.StatusOK, gin.H{"sourceId": sourceID, "page": page, "total": bp.Total, "hasMore": bp.NextCursor != nil, "items": items})
-		return
+		return jsonDiscoverResp(http.StatusOK, map[string]any{
+			"sourceId": sourceID,
+			"page":     page,
+			"total":    bp.Total,
+			"hasMore":  bp.NextCursor != nil,
+			"items":    items,
+		}), nil
 	}
 
 	if s.Legado == nil || s.Worker == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
 	}
-	src, err := s.Legado.GetSource(ctx, sourceID)
+	src, err := s.Legado.GetSource(rctx, sourceID)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	exploreURL := strings.TrimSpace(c.Query("url"))
 	if exploreURL == "" {
-		s.renderError(c, apperr.BadRequest("url query parameter is required"))
-		return
+		return nil, apperr.BadRequest("url query parameter is required")
 	}
-	hits, err := s.Worker.Explore(ctx, src, exploreURL, page)
+	hits, err := s.Worker.Explore(rctx, src, exploreURL, page)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
 	items := make([]searchrank.MergedWork, 0, len(hits))
 	for _, h := range hits {
@@ -266,217 +283,295 @@ func (s *Server) handleDiscoverBooks(c *gin.Context) {
 			}},
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"sourceId": sourceID, "page": page, "hasMore": len(items) > 0, "items": items})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{
+		"sourceId": sourceID,
+		"page":     page,
+		"hasMore":  len(items) > 0,
+		"items":    items,
+	}), nil
 }
 
-func (s *Server) handleDiscoverSearchSSE(c *gin.Context) {
-	ctx := c.Request.Context()
-	q := strings.TrimSpace(c.Query("q"))
+func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSERequestObject) (api.DiscoverSearchSSEResponseObject, error) {
+	rctx := rc(ctx)
+	userID := currentUser(ctx).ID
+	q := strings.TrimSpace(r.Params.Q)
 	if q == "" {
-		s.renderError(c, apperr.BadRequest("q query parameter is required"))
-		return
+		return nil, apperr.BadRequest("q query parameter is required")
 	}
-	precision := c.Query("precision") == "1" || strings.EqualFold(c.Query("precision"), "true")
-	scope := strings.TrimSpace(c.Query("scope"))
+	precision := r.Params.Precision != nil && *r.Params.Precision
+	scope := derefStr(r.Params.Scope)
 
-	c.Header("Content-Type", "text/event-stream; charset=utf-8")
-	c.Header("Cache-Control", "no-cache")
-	c.Header("Connection", "keep-alive")
-	c.Header("X-Accel-Buffering", "no")
-	c.Status(http.StatusOK)
+	return discoverWriter(func(w http.ResponseWriter) error {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
 
-	var writeMu sync.Mutex
-	sendEvent := func(event string, payload any) {
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		_, _ = fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, raw)
-		c.Writer.Flush()
-	}
-
-	var (
-		candMu     sync.Mutex
-		candidates []searchrank.Candidate
-	)
-
-	// 1. Instant local library hits (<20ms).
-	if scope == "" || scope == library.LibrarySourceID {
-		bp, err := s.Lib.List(ctx, currentUser(c).ID, library.ListQuery{Q: q, Limit: 50, Desc: true})
-		if err == nil {
-			for _, b := range bp.Items {
-				wid := ""
-				if b.WorkId != nil {
-					wid = *b.WorkId
-				}
-				cov := ""
-				if b.HasCover {
-					cov = "/api/v1/books/" + b.Hash + "/cover"
-				}
-				candidates = append(candidates, searchrank.Candidate{
-					Name:       b.Title,
-					Author:     strings.Join(b.Authors, ", "),
-					Kind:       strings.Join(b.Tags, ","),
-					CoverURL:   cov,
-					SourceID:   library.LibrarySourceID,
-					SourceName: "BookRoom 书库",
-					InLibrary:  true,
-					BookHash:   b.Hash,
-					WorkID:     wid,
-					Format:     string(b.Format),
-					IsSerial:   s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(ctx, wid),
-				})
-			}
-			sendEvent("results", gin.H{
-				"sourceId": library.LibrarySourceID,
-				"items":    searchrank.MergeAndRank(q, precision, candidates),
-			})
-		}
-	}
-
-	// 2. Concurrent fan-out across enabled Legado sources via legado-worker.
-	var extSources []legado.BookSource
-	if s.Legado != nil && s.Worker != nil && scope != library.LibrarySourceID {
-		all, err := s.Legado.ListSources(ctx, true)
-		if err == nil {
-			for _, src := range all {
-				if scope != "" && src.SourceID != scope && !strings.EqualFold(src.BookSourceGroup, scope) {
-					continue
-				}
-				extSources = append(extSources, src)
-			}
-		}
-	}
-
-	total := len(extSources)
-	searched := 0
-	sendEvent("progress", gin.H{"searched": 0, "total": total})
-
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for _, src := range extSources {
-		wg.Add(1)
-		go func(source legado.BookSource) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
+		flusher, _ := w.(http.Flusher)
+		var writeMu sync.Mutex
+		sendEvent := func(event string, payload any) {
+			raw, err := json.Marshal(payload)
+			if err != nil {
 				return
 			}
-			sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			hits, err := s.Worker.Search(sctx, &source, q, 1)
-			cancel()
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
 
-			candMu.Lock()
-			searched++
-			curSearched := searched
-			if err == nil && len(hits) > 0 {
-				for _, h := range hits {
+		var (
+			candMu     sync.Mutex
+			candidates []searchrank.Candidate
+		)
+
+		// 1. Instant local library hits (<20ms).
+		if scope == "" || scope == library.LibrarySourceID {
+			bp, err := s.Lib.List(rctx, userID, library.ListQuery{Q: q, Limit: 50, Desc: true})
+			if err == nil {
+				for _, b := range bp.Items {
+					wid := ""
+					if b.WorkId != nil {
+						wid = *b.WorkId
+					}
+					cov := ""
+					if b.HasCover {
+						cov = "/api/v1/books/" + b.Hash + "/cover"
+					}
 					candidates = append(candidates, searchrank.Candidate{
-						Name:        h.Name,
-						Author:      h.Author,
-						Kind:        h.Kind,
-						Intro:       h.Intro,
-						CoverURL:    h.CoverURL,
-						WordCount:   h.WordCount,
-						LastChapter: h.LastChapter,
-						SourceID:    source.SourceID,
-						SourceName:  source.BookSourceName,
-						BookURL:     h.BookURL,
+						Name:       b.Title,
+						Author:     strings.Join(b.Authors, ", "),
+						Kind:       strings.Join(b.Tags, ","),
+						CoverURL:   cov,
+						SourceID:   library.LibrarySourceID,
+						SourceName: "BookRoom 书库",
+						InLibrary:  true,
+						BookHash:   b.Hash,
+						WorkID:     wid,
+						Format:     string(b.Format),
+						IsSerial:   s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(rctx, wid),
 					})
 				}
-			}
-			merged := searchrank.MergeAndRank(q, precision, candidates)
-			candMu.Unlock()
-
-			if err != nil {
-				code := "source_error"
-				detail := err.Error()
-				remediation := ""
-				var prob *legado.UpstreamProblem
-				if errors.As(err, &prob) {
-					code = prob.Code
-					detail = prob.Detail
-					remediation = prob.Remediation
-				} else if errors.Is(err, legado.ErrUnsupportedBrowser) {
-					code = "unsupported_browser_capability"
-				}
-				sendEvent("source_error", gin.H{
-					"sourceId":    source.SourceID,
-					"sourceName":  source.BookSourceName,
-					"code":        code,
-					"detail":      detail,
-					"remediation": remediation,
+				sendEvent("results", map[string]any{
+					"sourceId": library.LibrarySourceID,
+					"items":    searchrank.MergeAndRank(q, precision, candidates),
 				})
-			} else if len(hits) > 0 {
-				sendEvent("results", gin.H{"sourceId": source.SourceID, "items": merged})
 			}
-			sendEvent("progress", gin.H{"searched": curSearched, "total": total})
-		}(src)
-	}
-	wg.Wait()
-	sendEvent("done", gin.H{"total": total})
+		}
+
+		// 2. Truly concurrent fan-out across enabled Legado sources via multiplexed legado-worker.
+		var extSources []legado.BookSource
+		if s.Legado != nil && s.Worker != nil && scope != library.LibrarySourceID {
+			all, err := s.Legado.ListSources(rctx, true)
+			if err == nil {
+				for _, src := range all {
+					if scope != "" && src.SourceID != scope && !strings.EqualFold(src.BookSourceGroup, scope) {
+						continue
+					}
+					extSources = append(extSources, src)
+				}
+			}
+		}
+
+		total := len(extSources)
+		searched := 0
+		sendEvent("progress", map[string]any{"searched": 0, "total": total})
+
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 6)
+		for _, src := range extSources {
+			wg.Add(1)
+			go func(source legado.BookSource) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-rctx.Done():
+					return
+				}
+				sctx, cancel := context.WithTimeout(rctx, 20*time.Second)
+				hits, err := s.Worker.Search(sctx, &source, q, 1)
+				cancel()
+
+				candMu.Lock()
+				searched++
+				curSearched := searched
+				if err == nil && len(hits) > 0 {
+					for _, h := range hits {
+						candidates = append(candidates, searchrank.Candidate{
+							Name:        h.Name,
+							Author:      h.Author,
+							Kind:        h.Kind,
+							Intro:       h.Intro,
+							CoverURL:    h.CoverURL,
+							WordCount:   h.WordCount,
+							LastChapter: h.LastChapter,
+							SourceID:    source.SourceID,
+							SourceName:  source.BookSourceName,
+							BookURL:     h.BookURL,
+						})
+					}
+				}
+				merged := searchrank.MergeAndRank(q, precision, candidates)
+				candMu.Unlock()
+
+				if err != nil {
+					code := "source_error"
+					detail := err.Error()
+					remediation := ""
+					var prob *legado.UpstreamProblem
+					if errors.As(err, &prob) {
+						code = prob.Code
+						detail = prob.Detail
+						remediation = prob.Remediation
+					} else if errors.Is(err, legado.ErrUnsupportedBrowser) {
+						code = "unsupported_browser_capability"
+					}
+					sendEvent("source_error", map[string]any{
+						"sourceId":    source.SourceID,
+						"sourceName":  source.BookSourceName,
+						"code":        code,
+						"detail":      detail,
+						"remediation": remediation,
+					})
+				} else if len(hits) > 0 {
+					sendEvent("results", map[string]any{"sourceId": source.SourceID, "items": merged})
+				}
+				sendEvent("progress", map[string]any{"searched": curSearched, "total": total})
+			}(src)
+		}
+		wg.Wait()
+		sendEvent("done", map[string]any{"total": total})
+		return nil
+	}), nil
 }
 
-func (s *Server) handleDiscoverCover(c *gin.Context) {
-	ctx := c.Request.Context()
-	sourceID := strings.TrimSpace(c.Query("source"))
+func (s *Server) GetDiscoverCover(ctx context.Context, r api.GetDiscoverCoverRequestObject) (api.GetDiscoverCoverResponseObject, error) {
+	rctx := rc(ctx)
+	sourceID := derefStr(r.Params.Source)
 	if sourceID == "" {
-		sourceID = strings.TrimSpace(c.Query("sourceId"))
+		sourceID = derefStr(r.Params.SourceId)
 	}
-	rawURL := strings.TrimSpace(c.Query("url"))
+	rawURL := strings.TrimSpace(r.Params.Url)
 	if sourceID == "" || rawURL == "" {
-		s.renderError(c, apperr.BadRequest("source and url query parameters are required"))
-		return
+		return nil, apperr.BadRequest("source and url query parameters are required")
 	}
 	if s.Legado == nil || s.Worker == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
+	}
+	src, err := s.Legado.GetSource(rctx, sourceID)
+	if err != nil || src == nil {
+		return nil, apperr.NotFound("book source not found")
+	}
+	cov, err := s.Worker.FetchCover(rctx, src, rawURL)
+	if err != nil {
+		return nil, mapWorkerErr(err)
+	}
+	return discoverWriter(func(w http.ResponseWriter) error {
+		w.Header().Set("Content-Type", cov.ContentType)
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, err := w.Write(cov.Data)
+		return err
+	}), nil
+}
+
+type importProgressFunc func(stage string, current, total int, message string)
+
+func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBookRequestObject) (api.ImportDiscoverBookResponseObject, error) {
+	rctx := rc(ctx)
+	userID := currentUser(ctx).ID
+	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "discover import not initialized")
+	}
+	if r.Body == nil {
+		return nil, apperr.BadRequest("invalid json body")
+	}
+	wantSSE := (r.Params.Stream != nil && *r.Params.Stream)
+	if gc := ginCtx(ctx); gc != nil && strings.Contains(gc.GetHeader("Accept"), "text/event-stream") {
+		wantSSE = true
+	}
+
+	reqSourceID := strings.TrimSpace(r.Body.SourceId)
+	reqBookURL := strings.TrimSpace(r.Body.BookUrl)
+	reqFormat := "epub"
+	if r.Body.Format != nil && strings.TrimSpace(string(*r.Body.Format)) != "" {
+		reqFormat = string(*r.Body.Format)
+	}
+	reqShelf := derefStr(r.Body.Shelf)
+
+	if wantSSE {
+		return discoverWriter(func(w http.ResponseWriter) error {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Accel-Buffering", "no")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+
+			emit := func(event string, payload any) {
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					return
+				}
+				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+
+			res, err := s.runDiscoverImport(rctx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, func(stage string, current, total int, message string) {
+				emit("progress", map[string]any{
+					"stage":   stage,
+					"current": current,
+					"total":   total,
+					"message": message,
+				})
+			})
+			if err != nil {
+				code := "import_error"
+				detail := err.Error()
+				if ae, ok := apperr.As(err); ok {
+					code = ae.Code
+					detail = ae.Detail
+				}
+				emit("error", map[string]any{"code": code, "detail": detail})
+				return nil
+			}
+			emit("done", res)
+			return nil
+		}), nil
+	}
+
+	res, err := s.runDiscoverImport(rctx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, nil)
+	if err != nil {
+		return nil, err
+	}
+	return jsonDiscoverResp(http.StatusCreated, res), nil
+}
+
+func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookURL, format, shelf string, onProgress importProgressFunc) (map[string]any, error) {
+	notify := func(stage string, current, total int, msg string) {
+		if onProgress != nil {
+			onProgress(stage, current, total, msg)
+		}
 	}
 	src, err := s.Legado.GetSource(ctx, sourceID)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	cov, err := s.Worker.FetchCover(ctx, src, rawURL)
+	notify("book_info", 0, 0, "正在解析书籍详情…")
+	info, err := s.Worker.BookInfo(ctx, src, bookURL)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
-	c.Header("Cross-Origin-Resource-Policy", "same-origin")
-	c.Header("Cache-Control", "private, max-age=3600")
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.Data(http.StatusOK, cov.ContentType, cov.Data)
-}
-
-func (s *Server) handleDiscoverImport(c *gin.Context) {
-	ctx := c.Request.Context()
-	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "discover import not initialized"))
-		return
-	}
-	var body struct {
-		SourceID string `json:"sourceId"`
-		BookURL  string `json:"bookUrl"`
-		Format   string `json:"format"` // "epub" (default) or "txt" (one-shot static snapshot)
-		Shelf    string `json:"shelf"`
-	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		s.renderError(c, apperr.BadRequest("invalid json body"))
-		return
-	}
-	src, err := s.Legado.GetSource(ctx, body.SourceID)
-	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
-	}
-	info, err := s.Worker.BookInfo(ctx, src, body.BookURL)
-	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+	if info.BookURL == "" {
+		info.BookURL = bookURL
 	}
 
 	var covBytes []byte
@@ -496,39 +591,47 @@ func (s *Server) handleDiscoverImport(c *gin.Context) {
 		}
 	}
 
-	// File-type source (bookSourceType = 3) or explicit downloadUrls: stream directly & unwrap ZIP/RAR/7z if archive.
+	// File-type source (bookSourceType = 3) or explicit downloadUrls.
 	if src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0 {
-		s.importFileSourceBook(c, src, info, body.Shelf, tags, covBytes, covMIME)
-		return
+		notify("download", 0, 1, "正在下载文件…")
+		res, err := s.importFileSourceBook(ctx, userID, src, info, shelf, tags, covBytes)
+		if err != nil {
+			return nil, err
+		}
+		notify("packaging", 1, 1, "入库完成")
+		return res, nil
 	}
 
-	// Chapter-type source (bookSourceType = 0): fetch TOC + chapters -> pack EPUB3 serial (or one-shot TXT snapshot).
+	// Chapter-type source (bookSourceType = 0).
 	tocURL := info.TocURL
 	if tocURL == "" {
-		tocURL = body.BookURL
+		tocURL = bookURL
 	}
-	toc, err := s.Worker.Toc(ctx, src, tocURL)
+	notify("toc", 0, 0, "正在拉取目录…")
+	toc, err := s.Worker.Toc(ctx, src, tocURL, &info)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
 	if len(toc) == 0 {
-		s.renderError(c, apperr.New(http.StatusBadGateway, "toc_empty", "book source returned empty chapter list"))
-		return
+		return nil, apperr.New(http.StatusBadGateway, "toc_empty", "book source returned empty chapter list")
 	}
+
 	var fetchedMap map[string]string
-	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContentBatch") {
-		fetchedMap, err = s.Worker.ChapterBatch(ctx, src, body.BookURL, toc)
+	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContents") {
+		notify("chapters", 0, len(toc), "批量拉取正文中…")
+		fetchedMap, err = s.Worker.ChapterBatch(ctx, src, bookURL, toc, &info)
 		if err != nil {
-			s.renderWorkerError(c, err)
-			return
+			return nil, mapWorkerErr(err)
 		}
 	}
+
 	chapters := make([]serial.ChapterInput, 0, len(toc))
+	totalCh := len(toc)
 	for i, ch := range toc {
 		if ch.IsVolume && ch.URL == "" {
 			continue
 		}
+		notify("chapters", i+1, totalCh, ch.Title)
 		var text string
 		if fetchedMap != nil && fetchedMap[ch.URL] != "" {
 			text = fetchedMap[ch.URL]
@@ -538,10 +641,9 @@ func (s *Server) handleDiscoverImport(c *gin.Context) {
 				nextURL = toc[i+1].URL
 			}
 			var cerr error
-			text, cerr = s.Worker.Chapter(ctx, src, ch.URL, nextURL)
+			text, cerr = s.Worker.Chapter(ctx, src, ch.URL, nextURL, &info)
 			if cerr != nil {
-				s.renderWorkerError(c, cerr)
-				return
+				return nil, mapWorkerErr(cerr)
 			}
 		}
 		chapters = append(chapters, serial.ChapterInput{
@@ -552,13 +654,14 @@ func (s *Server) handleDiscoverImport(c *gin.Context) {
 		})
 	}
 
+	notify("packaging", totalCh, totalCh, "正在打包并写入书库…")
 	rules, _ := s.Legado.ListReplaceRules(ctx, true)
 	res, err := s.Serial.IngestBook(ctx, serial.IngestInput{
-		UserID:       currentUser(c).ID,
-		Shelf:        body.Shelf,
+		UserID:       userID,
+		Shelf:        shelf,
 		SourceID:     src.SourceID,
 		SourceScope:  src.BookSourceURL,
-		BookURL:      body.BookURL,
+		BookURL:      bookURL,
 		TocURL:       tocURL,
 		Title:        info.Name,
 		Author:       info.Author,
@@ -566,22 +669,28 @@ func (s *Server) handleDiscoverImport(c *gin.Context) {
 		Tags:         tags,
 		CoverBytes:   covBytes,
 		CoverMIME:    covMIME,
-		Format:       body.Format,
+		Format:       format,
 		Chapters:     chapters,
 		ReplaceRules: rules,
 	})
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusCreated, res)
+	return map[string]any{
+		"workId":       res.WorkID,
+		"hash":         res.Hash,
+		"oldHash":      res.OldHash,
+		"metaHash":     res.MetaHash,
+		"format":       res.Format,
+		"chapterCount": res.ChapterCount,
+		"addedCount":   res.AddedCount,
+		"isSerial":     res.IsSerial,
+	}, nil
 }
 
-func (s *Server) importFileSourceBook(c *gin.Context, src *legado.BookSource, info legado.BookInfo, shelf string, tags []string, covBytes []byte, covMIME string) {
-	ctx := c.Request.Context()
+func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *legado.BookSource, info legado.BookInfo, shelf string, tags []string, covBytes []byte) (map[string]any, error) {
 	if len(info.DownloadURLs) == 0 {
-		s.renderError(c, apperr.New(http.StatusBadGateway, "download_url_missing", "file source did not return downloadUrls"))
-		return
+		return nil, apperr.New(http.StatusBadGateway, "download_url_missing", "file source did not return downloadUrls")
 	}
 	dlURL := info.DownloadURLs[0]
 	hdrs := map[string]string{}
@@ -601,18 +710,15 @@ func (s *Server) importFileSourceBook(c *gin.Context, src *legado.BookSource, in
 		MaxBytes: s.Cfg.MaxUpload,
 	})
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
 	tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
 	resp.Body.Close()
 	if err != nil {
-		s.renderError(c, mapImportSpoolError(err, s.Cfg.MaxUpload))
-		return
+		return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
 	}
 	defer os.Remove(tmp)
 
-	// Sniff archive header (ZIP / RAR / 7z) and unwrap automatically when applicable.
 	var head [128]byte
 	if fh, oerr := os.Open(tmp); oerr == nil {
 		n, _ := fh.Read(head[:])
@@ -624,8 +730,7 @@ func (s *Server) importFileSourceBook(c *gin.Context, src *legado.BookSource, in
 				TranscodeTXTToUTF8: true,
 			})
 			if exErr != nil {
-				s.renderError(c, exErr)
-				return
+				return nil, exErr
 			}
 			tmp = extractedPath
 			defer os.Remove(extractedPath)
@@ -656,56 +761,51 @@ func (s *Server) importFileSourceBook(c *gin.Context, src *legado.BookSource, in
 		covExt = library.SniffImage(covBytes)
 	}
 	book, _, err := s.Lib.IngestSpooledFile(ctx, tmp, filename, library.IngestOptions{
-		AddedBy:      currentUser(c).ID,
+		AddedBy:      userID,
 		Shelf:        shelf,
 		SeedMetadata: seedMeta,
 		SeedCover:    covBytes,
 		SeedCoverExt: covExt,
 	})
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
 	wid := ""
 	if book.WorkId != nil {
 		wid = *book.WorkId
 	}
-	c.JSON(http.StatusCreated, gin.H{
+	return map[string]any{
 		"workId":       wid,
 		"hash":         book.Hash,
 		"format":       string(book.Format),
 		"chapterCount": 0,
 		"isSerial":     false,
-	})
+	}, nil
 }
 
-func (s *Server) handleSerialCheckUpdate(c *gin.Context) {
-	ctx := c.Request.Context()
-	workID := strings.TrimSpace(c.Param("workId"))
+func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWorkUpdateRequestObject) (api.CheckSerialWorkUpdateResponseObject, error) {
+	rctx := rc(ctx)
+	workID := strings.TrimSpace(r.WorkId)
 	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
 	}
-	var sourceID, tocURL string
+	var sourceID, bookURL, tocURL string
 	var existingCount int
-	err := s.Store.R.QueryRowContext(ctx, `SELECT source_id, toc_url, chapter_count FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &tocURL, &existingCount)
+	err := s.Store.R.QueryRowContext(rctx, `SELECT source_id, book_url, toc_url, chapter_count FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &bookURL, &tocURL, &existingCount)
 	if err != nil {
-		s.renderError(c, apperr.NotFound("work is not an EPUB3 serial"))
-		return
+		return nil, apperr.NotFound("work is not an EPUB3 serial")
 	}
-	src, err := s.Legado.GetSource(ctx, sourceID)
+	src, err := s.Legado.GetSource(rctx, sourceID)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("bound book source not found"))
-		return
+		return nil, apperr.NotFound("bound book source not found")
 	}
-	toc, err := s.Worker.Toc(ctx, src, tocURL)
+	bookCtx := &legado.BookInfo{BookURL: bookURL, TocURL: tocURL}
+	toc, err := s.Worker.Toc(rctx, src, tocURL, bookCtx)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
 	if len(toc) <= existingCount {
-		c.JSON(http.StatusOK, gin.H{"workId": workID, "updated": false, "chapterCount": existingCount, "addedCount": 0})
-		return
+		return jsonDiscoverResp(http.StatusOK, map[string]any{"workId": workID, "updated": false, "chapterCount": existingCount, "addedCount": 0}), nil
 	}
 	var newChs []serial.ChapterInput
 	for i := existingCount; i < len(toc); i++ {
@@ -713,10 +813,9 @@ func (s *Server) handleSerialCheckUpdate(c *gin.Context) {
 		if i+1 < len(toc) {
 			nextURL = toc[i+1].URL
 		}
-		text, cerr := s.Worker.Chapter(ctx, src, toc[i].URL, nextURL)
+		text, cerr := s.Worker.Chapter(rctx, src, toc[i].URL, nextURL, bookCtx)
 		if cerr != nil {
-			s.renderWorkerError(c, cerr)
-			return
+			return nil, mapWorkerErr(cerr)
 		}
 		newChs = append(newChs, serial.ChapterInput{
 			Index:   i,
@@ -725,13 +824,12 @@ func (s *Server) handleSerialCheckUpdate(c *gin.Context) {
 			Content: text,
 		})
 	}
-	rules, _ := s.Legado.ListReplaceRules(ctx, true)
-	res, err := s.Serial.AppendChapters(ctx, workID, newChs, rules, src.BookSourceURL)
+	rules, _ := s.Legado.ListReplaceRules(rctx, true)
+	res, err := s.Serial.AppendChapters(rctx, workID, newChs, rules, src.BookSourceURL)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusOK, gin.H{
+	return jsonDiscoverResp(http.StatusOK, map[string]any{
 		"workId":       res.WorkID,
 		"updated":      true,
 		"hash":         res.Hash,
@@ -740,31 +838,28 @@ func (s *Server) handleSerialCheckUpdate(c *gin.Context) {
 		"chapterCount": res.ChapterCount,
 		"addedCount":   res.AddedCount,
 		"isSerial":     true,
-	})
+	}), nil
 }
 
-func (s *Server) handleSerialRescrape(c *gin.Context) {
-	ctx := c.Request.Context()
-	workID := strings.TrimSpace(c.Param("workId"))
+func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWorkRequestObject) (api.RescrapeSerialWorkResponseObject, error) {
+	rctx := rc(ctx)
+	workID := strings.TrimSpace(r.WorkId)
 	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
 	}
-	var sourceID, tocURL string
-	err := s.Store.R.QueryRowContext(ctx, `SELECT source_id, toc_url FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &tocURL)
+	var sourceID, bookURL, tocURL string
+	err := s.Store.R.QueryRowContext(rctx, `SELECT source_id, book_url, toc_url FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &bookURL, &tocURL)
 	if err != nil {
-		s.renderError(c, apperr.NotFound("work is not an EPUB3 serial"))
-		return
+		return nil, apperr.NotFound("work is not an EPUB3 serial")
 	}
-	src, err := s.Legado.GetSource(ctx, sourceID)
+	src, err := s.Legado.GetSource(rctx, sourceID)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("bound book source not found"))
-		return
+		return nil, apperr.NotFound("bound book source not found")
 	}
-	toc, err := s.Worker.Toc(ctx, src, tocURL)
+	bookCtx := &legado.BookInfo{BookURL: bookURL, TocURL: tocURL}
+	toc, err := s.Worker.Toc(rctx, src, tocURL, bookCtx)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
 	allChs := make([]serial.ChapterInput, 0, len(toc))
 	for i, ch := range toc {
@@ -775,53 +870,48 @@ func (s *Server) handleSerialRescrape(c *gin.Context) {
 		if i+1 < len(toc) {
 			nextURL = toc[i+1].URL
 		}
-		text, cerr := s.Worker.Chapter(ctx, src, ch.URL, nextURL)
+		text, cerr := s.Worker.Chapter(rctx, src, ch.URL, nextURL, bookCtx)
 		if cerr != nil {
-			s.renderWorkerError(c, cerr)
-			return
+			return nil, mapWorkerErr(cerr)
 		}
 		allChs = append(allChs, serial.ChapterInput{Index: len(allChs), Title: ch.Title, URL: ch.URL, Content: text})
 	}
-	rules, _ := s.Legado.ListReplaceRules(ctx, true)
-	res, err := s.Serial.RebuildAllChapters(ctx, workID, allChs, rules, src.BookSourceURL)
+	rules, _ := s.Legado.ListReplaceRules(rctx, true)
+	res, err := s.Serial.RebuildAllChapters(rctx, workID, allChs, rules, src.BookSourceURL)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusOK, res)
+	return jsonDiscoverResp(http.StatusOK, res), nil
 }
 
-func (s *Server) handleLegadoListSources(c *gin.Context) {
-	items, err := s.Legado.ListSources(c.Request.Context(), false)
+// ───────────────────────── Admin-Only Legado Management (OpenAPI bearerAuth:[admin]) ─────────────────────────
+
+func (s *Server) ListLegadoSources(ctx context.Context, _ api.ListLegadoSourcesRequestObject) (api.ListLegadoSourcesResponseObject, error) {
+	items, err := s.Legado.ListSources(rc(ctx), false)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"items": items}), nil
 }
 
-func (s *Server) handleLegadoExportSources(c *gin.Context) {
-	items, err := s.Legado.ListSources(c.Request.Context(), false)
+func (s *Server) ExportLegadoSources(ctx context.Context, _ api.ExportLegadoSourcesRequestObject) (api.ExportLegadoSourcesResponseObject, error) {
+	items, err := s.Legado.ListSources(rc(ctx), false)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.Header("Content-Disposition", `attachment; filename="bookroom-legado-sources.json"`)
-	c.JSON(http.StatusOK, items)
+	return jsonDiscoverResp(http.StatusOK, items, [2]string{"Content-Disposition", `attachment; filename="bookroom-legado-sources.json"`}), nil
 }
 
-func (s *Server) handleLegadoImportSources(c *gin.Context) {
-	raw, err := c.GetRawData()
-	if err != nil {
-		s.renderError(c, apperr.BadRequest("failed to read body"))
-		return
+func (s *Server) ImportLegadoSources(ctx context.Context, r api.ImportLegadoSourcesRequestObject) (api.ImportLegadoSourcesResponseObject, error) {
+	if r.Body == nil || len(*r.Body) == 0 {
+		return nil, apperr.BadRequest("invalid Legado BookSource JSON")
 	}
+	raw := []byte(*r.Body)
 	var list []legado.BookSource
 	if err := json.Unmarshal(raw, &list); err != nil {
 		var single legado.BookSource
 		if err2 := json.Unmarshal(raw, &single); err2 != nil {
-			s.renderError(c, apperr.BadRequest("invalid Legado BookSource JSON"))
-			return
+			return nil, apperr.BadRequest("invalid Legado BookSource JSON")
 		}
 		list = []legado.BookSource{single}
 	}
@@ -830,254 +920,260 @@ func (s *Server) handleLegadoImportSources(c *gin.Context) {
 		if !src.IsSupportedTextSource() {
 			continue
 		}
-		out, uerr := s.Legado.UpsertSource(c.Request.Context(), src, false)
+		out, uerr := s.Legado.UpsertSource(rc(ctx), src, false)
 		if uerr != nil {
-			s.renderError(c, apperr.BadRequest(uerr.Error()))
-			return
+			return nil, apperr.BadRequest(uerr.Error())
 		}
 		saved = append(saved, out)
 	}
-	c.JSON(http.StatusCreated, gin.H{"items": saved, "imported": len(saved)})
+	return jsonDiscoverResp(http.StatusCreated, map[string]any{"items": saved, "imported": len(saved)}), nil
 }
 
-func (s *Server) handleLegadoPatchSource(c *gin.Context) {
-	var patch legado.SourcePatch
-	if err := c.ShouldBindJSON(&patch); err != nil {
-		s.renderError(c, apperr.BadRequest("invalid patch body"))
-		return
+func (s *Server) PatchLegadoSource(ctx context.Context, r api.PatchLegadoSourceRequestObject) (api.PatchLegadoSourceResponseObject, error) {
+	if r.Body == nil {
+		return nil, apperr.BadRequest("invalid patch body")
 	}
-	updated, err := s.Legado.PatchSource(c.Request.Context(), c.Param("sourceId"), patch)
+	patch := legado.SourcePatch{
+		Enabled:         r.Body.Enabled,
+		EnabledExplore:  r.Body.EnabledExplore,
+		CustomOrder:     r.Body.CustomOrder,
+		BookSourceGroup: r.Body.BookSourceGroup,
+		BookSourceName:  r.Body.BookSourceName,
+	}
+	updated, err := s.Legado.PatchSource(rc(ctx), r.SourceId, patch)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
 	if updated == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	c.JSON(http.StatusOK, updated)
+	return jsonDiscoverResp(http.StatusOK, updated), nil
 }
 
-func (s *Server) handleLegadoDeleteSource(c *gin.Context) {
-	if err := s.Legado.DeleteSource(c.Request.Context(), c.Param("sourceId")); err != nil {
-		s.renderError(c, err)
-		return
+func (s *Server) DeleteLegadoSource(ctx context.Context, r api.DeleteLegadoSourceRequestObject) (api.DeleteLegadoSourceResponseObject, error) {
+	if err := s.Legado.DeleteSource(rc(ctx), r.SourceId); err != nil {
+		return nil, err
 	}
-	c.Status(http.StatusNoContent)
+	return jsonDiscoverResp(http.StatusNoContent, nil), nil
 }
 
-func (s *Server) handleLegadoTestSource(c *gin.Context) {
-	ctx := c.Request.Context()
+func (s *Server) TestLegadoSource(ctx context.Context, r api.TestLegadoSourceRequestObject) (api.TestLegadoSourceResponseObject, error) {
+	rctx := rc(ctx)
 	if s.Legado == nil || s.Worker == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	src, err := s.Legado.GetSource(ctx, c.Param("sourceId"))
+	src, err := s.Legado.GetSource(rctx, r.SourceId)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	var body struct {
-		Query string `json:"query"`
-	}
-	_ = c.ShouldBindJSON(&body)
-	q := strings.TrimSpace(body.Query)
-	if q == "" {
-		q = "三体"
+	q := "三体"
+	if r.Body != nil && derefStr(r.Body.Query) != "" {
+		q = derefStr(r.Body.Query)
 	}
 	start := time.Now()
-	hits, err := s.Worker.Search(ctx, src, q, 1)
+	hits, err := s.Worker.Search(rctx, src, q, 1)
 	elapsed := time.Since(start).Milliseconds()
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
-	_ = s.Legado.UpdateRespondTime(ctx, src.SourceID, elapsed)
-	c.JSON(http.StatusOK, gin.H{
+	_ = s.Legado.UpdateRespondTime(rctx, src.SourceID, elapsed)
+	return jsonDiscoverResp(http.StatusOK, map[string]any{
 		"ok":        true,
 		"sourceId":  src.SourceID,
 		"latencyMs": elapsed,
 		"hitsCount": len(hits),
 		"sample":    hits[:min(5, len(hits))],
-	})
+	}), nil
 }
 
-func (s *Server) handleLegadoGetLoginUI(c *gin.Context) {
-	ctx := c.Request.Context()
+func (s *Server) GetLegadoLoginUI(ctx context.Context, r api.GetLegadoLoginUIRequestObject) (api.GetLegadoLoginUIResponseObject, error) {
+	rctx := rc(ctx)
 	if s.Legado == nil || s.Worker == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	src, err := s.Legado.GetSource(ctx, c.Param("sourceId"))
+	src, err := s.Legado.GetSource(rctx, r.SourceId)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	res, err := s.Worker.LoginUI(ctx, src)
+	res, err := s.Worker.LoginUI(rctx, src)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
-	c.JSON(http.StatusOK, res)
+	return jsonDiscoverResp(http.StatusOK, res), nil
 }
 
-func (s *Server) handleLegadoRunLoginAction(c *gin.Context) {
-	ctx := c.Request.Context()
+func (s *Server) RunLegadoLoginAction(ctx context.Context, r api.RunLegadoLoginActionRequestObject) (api.RunLegadoLoginActionResponseObject, error) {
+	rctx := rc(ctx)
 	if s.Legado == nil || s.Worker == nil {
-		s.renderError(c, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized"))
-		return
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	src, err := s.Legado.GetSource(ctx, c.Param("sourceId"))
+	src, err := s.Legado.GetSource(rctx, r.SourceId)
 	if err != nil || src == nil {
-		s.renderError(c, apperr.NotFound("book source not found"))
-		return
+		return nil, apperr.NotFound("book source not found")
 	}
-	var body struct {
-		InfoMap map[string]string `json:"infoMap"`
-		Action  string            `json:"action"`
+	if r.Body == nil {
+		return nil, apperr.BadRequest("invalid json body")
 	}
-	if err := c.ShouldBindJSON(&body); err != nil {
-		s.renderError(c, apperr.BadRequest("invalid json body"))
-		return
+	var infoMap map[string]string
+	if r.Body.InfoMap != nil {
+		infoMap = *r.Body.InfoMap
 	}
-	res, err := s.Worker.RunLoginAction(ctx, src, body.InfoMap, body.Action)
+	action := derefStr(r.Body.Action)
+	res, err := s.Worker.RunLoginAction(rctx, src, infoMap, action)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
-	if err := s.Legado.UpdateSourceState(ctx, src.SourceID, res.State); err != nil {
-		s.renderError(c, err)
-		return
+	if err := s.Legado.UpdateSourceState(rctx, src.SourceID, res.State); err != nil {
+		return nil, err
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true, "message": res.Message})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"ok": true, "message": res.Message}), nil
 }
 
-func (s *Server) handleLegadoListRuleSubs(c *gin.Context) {
-	items, err := s.Legado.ListRuleSubs(c.Request.Context())
+func (s *Server) ListLegadoRuleSubs(ctx context.Context, _ api.ListLegadoRuleSubsRequestObject) (api.ListLegadoRuleSubsResponseObject, error) {
+	items, err := s.Legado.ListRuleSubs(rc(ctx))
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"items": items}), nil
 }
 
-func (s *Server) handleLegadoUpsertRuleSub(c *gin.Context) {
-	var sub legado.RuleSub
-	if err := c.ShouldBindJSON(&sub); err != nil {
-		s.renderError(c, apperr.BadRequest("invalid RuleSub JSON"))
-		return
+func (s *Server) UpsertLegadoRuleSub(ctx context.Context, r api.UpsertLegadoRuleSubRequestObject) (api.UpsertLegadoRuleSubResponseObject, error) {
+	if r.Body == nil {
+		return nil, apperr.BadRequest("invalid RuleSub JSON")
 	}
-	saved, err := s.Legado.UpsertRuleSub(c.Request.Context(), sub)
+	b := r.Body
+	sub := legado.RuleSub{
+		ID:        derefStr(b.Id),
+		Name:      derefStr(b.Name),
+		URL:       strings.TrimSpace(b.Url),
+		JS:        derefStr(b.Js),
+		ShowRule:  derefStr(b.ShowRule),
+		SourceURL: derefStr(b.SourceUrl),
+	}
+	if b.Type != nil {
+		sub.Type = *b.Type
+	}
+	if b.CustomOrder != nil {
+		sub.CustomOrder = *b.CustomOrder
+	}
+	if b.AutoUpdate != nil {
+		sub.AutoUpdate = *b.AutoUpdate
+	}
+	if b.Update != nil {
+		sub.Update = *b.Update
+	}
+	if b.UpdateInterval != nil {
+		sub.UpdateInterval = *b.UpdateInterval
+	}
+	if b.SilentUpdate != nil {
+		sub.SilentUpdate = *b.SilentUpdate
+	}
+	if b.IsTrusted != nil {
+		sub.IsTrusted = *b.IsTrusted
+	}
+	saved, err := s.Legado.UpsertRuleSub(rc(ctx), sub)
 	if err != nil {
-		s.renderError(c, apperr.BadRequest(err.Error()))
-		return
+		return nil, apperr.BadRequest(err.Error())
 	}
-	c.JSON(http.StatusCreated, saved)
+	return jsonDiscoverResp(http.StatusCreated, saved), nil
 }
 
-func (s *Server) handleLegadoRefreshRuleSub(c *gin.Context) {
+func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRuleSubRequestObject) (api.RefreshLegadoRuleSubResponseObject, error) {
 	var evalFn func(context.Context, legado.RuleSub, string) (string, error)
 	if s.Worker != nil {
 		evalFn = s.Worker.EvalRuleSubJS
 	}
-	n, err := s.Legado.RefreshRuleSubWithJS(c.Request.Context(), c.Param("subId"), evalFn)
+	n, err := s.Legado.RefreshRuleSubWithJS(rc(ctx), r.SubId, evalFn)
 	if err != nil {
-		s.renderWorkerError(c, err)
-		return
+		return nil, mapWorkerErr(err)
 	}
-	c.JSON(http.StatusOK, gin.H{"subId": c.Param("subId"), "imported": n})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"subId": r.SubId, "imported": n}), nil
 }
 
-func (s *Server) handleLegadoDeleteRuleSub(c *gin.Context) {
-	if err := s.Legado.DeleteRuleSub(c.Request.Context(), c.Param("subId")); err != nil {
-		s.renderError(c, err)
-		return
+func (s *Server) DeleteLegadoRuleSub(ctx context.Context, r api.DeleteLegadoRuleSubRequestObject) (api.DeleteLegadoRuleSubResponseObject, error) {
+	if err := s.Legado.DeleteRuleSub(rc(ctx), r.SubId); err != nil {
+		return nil, err
 	}
-	c.Status(http.StatusNoContent)
+	return jsonDiscoverResp(http.StatusNoContent, nil), nil
 }
 
-func (s *Server) handleLegadoListReplaceRules(c *gin.Context) {
-	items, err := s.Legado.ListReplaceRules(c.Request.Context(), false)
+func (s *Server) ListLegadoReplaceRules(ctx context.Context, _ api.ListLegadoReplaceRulesRequestObject) (api.ListLegadoReplaceRulesResponseObject, error) {
+	items, err := s.Legado.ListReplaceRules(rc(ctx), false)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"items": items}), nil
 }
 
-func (s *Server) handleLegadoExportReplaceRules(c *gin.Context) {
-	items, err := s.Legado.ListReplaceRules(c.Request.Context(), false)
+func (s *Server) ExportLegadoReplaceRules(ctx context.Context, _ api.ExportLegadoReplaceRulesRequestObject) (api.ExportLegadoReplaceRulesResponseObject, error) {
+	items, err := s.Legado.ListReplaceRules(rc(ctx), false)
 	if err != nil {
-		s.renderError(c, err)
-		return
+		return nil, err
 	}
-	c.Header("Content-Disposition", `attachment; filename="bookroom-replace-rules.json"`)
-	c.JSON(http.StatusOK, items)
+	return jsonDiscoverResp(http.StatusOK, items, [2]string{"Content-Disposition", `attachment; filename="bookroom-replace-rules.json"`}), nil
 }
 
-func (s *Server) handleLegadoImportReplaceRules(c *gin.Context) {
-	raw, err := c.GetRawData()
-	if err != nil {
-		s.renderError(c, apperr.BadRequest("failed to read body"))
-		return
+func (s *Server) ImportLegadoReplaceRules(ctx context.Context, r api.ImportLegadoReplaceRulesRequestObject) (api.ImportLegadoReplaceRulesResponseObject, error) {
+	if r.Body == nil || len(*r.Body) == 0 {
+		return nil, apperr.BadRequest("invalid ReplaceRule JSON")
 	}
-	rules, err := legado.ParseReplaceRulesJSON(raw)
+	rules, err := legado.ParseReplaceRulesJSON([]byte(*r.Body))
 	if err != nil {
-		s.renderError(c, apperr.BadRequest("invalid ReplaceRule JSON"))
-		return
+		return nil, apperr.BadRequest("invalid ReplaceRule JSON")
 	}
 	saved := make([]legado.ReplaceRule, 0, len(rules))
 	for _, rl := range rules {
-		out, uerr := s.Legado.UpsertReplaceRule(c.Request.Context(), rl)
+		out, uerr := s.Legado.UpsertReplaceRule(rc(ctx), rl)
 		if uerr != nil {
-			s.renderError(c, apperr.BadRequest(uerr.Error()))
-			return
+			return nil, apperr.BadRequest(uerr.Error())
 		}
 		saved = append(saved, out)
 	}
-	c.JSON(http.StatusCreated, gin.H{"items": saved, "imported": len(saved)})
+	return jsonDiscoverResp(http.StatusCreated, map[string]any{"items": saved, "imported": len(saved)}), nil
 }
 
-func (s *Server) handleLegadoPatchReplaceRule(c *gin.Context) {
-	var rl legado.ReplaceRule
-	if err := c.ShouldBindJSON(&rl); err != nil {
-		s.renderError(c, apperr.BadRequest("invalid ReplaceRule JSON"))
-		return
+func (s *Server) PatchLegadoReplaceRule(ctx context.Context, r api.PatchLegadoReplaceRuleRequestObject) (api.PatchLegadoReplaceRuleResponseObject, error) {
+	if r.Body == nil {
+		return nil, apperr.BadRequest("invalid ReplaceRule JSON")
 	}
-	rl.ID = c.Param("ruleId")
-	saved, err := s.Legado.UpsertReplaceRule(c.Request.Context(), rl)
+	b := r.Body
+	rl := legado.ReplaceRule{
+		ID:           r.RuleId,
+		Name:         derefStr(b.Name),
+		Group:        derefStr(b.Group),
+		Pattern:      derefStr(b.Pattern),
+		Replacement:  derefStr(b.Replacement),
+		Scope:        derefStr(b.Scope),
+		ExcludeScope: derefStr(b.ExcludeScope),
+	}
+	if b.ScopeTitle != nil {
+		rl.ScopeTitle = *b.ScopeTitle
+	}
+	if b.ScopeContent != nil {
+		rl.ScopeContent = *b.ScopeContent
+	}
+	if b.IsEnabled != nil {
+		rl.IsEnabled = *b.IsEnabled
+	}
+	if b.IsRegex != nil {
+		rl.IsRegex = *b.IsRegex
+	}
+	if b.TimeoutMillisecond != nil {
+		rl.TimeoutMs = *b.TimeoutMillisecond
+	}
+	if b.Order != nil {
+		rl.Order = *b.Order
+	}
+	saved, err := s.Legado.UpsertReplaceRule(rc(ctx), rl)
 	if err != nil {
-		s.renderError(c, apperr.BadRequest(err.Error()))
-		return
+		return nil, apperr.BadRequest(err.Error())
 	}
-	c.JSON(http.StatusOK, saved)
+	return jsonDiscoverResp(http.StatusOK, saved), nil
 }
 
-func (s *Server) handleLegadoDeleteReplaceRule(c *gin.Context) {
-	if err := s.Legado.DeleteReplaceRule(c.Request.Context(), c.Param("ruleId")); err != nil {
-		s.renderError(c, err)
-		return
+func (s *Server) DeleteLegadoReplaceRule(ctx context.Context, r api.DeleteLegadoReplaceRuleRequestObject) (api.DeleteLegadoReplaceRuleResponseObject, error) {
+	if err := s.Legado.DeleteReplaceRule(rc(ctx), r.RuleId); err != nil {
+		return nil, err
 	}
-	c.Status(http.StatusNoContent)
-}
-
-func (s *Server) renderWorkerError(c *gin.Context, err error) {
-	var prob *legado.UpstreamProblem
-	if errors.As(err, &prob) {
-		status := prob.Status
-		if status < 400 || status > 599 {
-			status = http.StatusBadGateway
-		}
-		s.renderError(c, apperr.New(status, prob.Code, prob.Detail))
-		return
-	}
-	if errors.Is(err, legado.ErrUnsupportedBrowser) {
-		s.renderError(c, apperr.New(http.StatusUnprocessableEntity, "unsupported_browser_capability", err.Error()))
-		return
-	}
-	if netutil.IsBlocked(err) {
-		s.renderError(c, apperr.New(http.StatusForbidden, "ssrf_blocked", err.Error()))
-		return
-	}
-	s.renderError(c, apperr.New(http.StatusBadGateway, "upstream_error", err.Error()))
+	return jsonDiscoverResp(http.StatusNoContent, nil), nil
 }

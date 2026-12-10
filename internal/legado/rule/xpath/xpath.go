@@ -1,0 +1,200 @@
+package xpath
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/antchfx/htmlquery"
+	antxpath "github.com/antchfx/xpath"
+	"golang.org/x/net/html"
+
+	"bookroom/internal/legado/rule/parser"
+)
+
+var ErrRuleParse = errors.New("rule_parse_failed")
+
+type Adapter struct {
+	doc *html.Node
+}
+
+func New(input string) (*Adapter, error) {
+	doc, err := htmlquery.Parse(strings.NewReader(input))
+	if err != nil {
+		return nil, err
+	}
+	return &Adapter{doc: doc}, nil
+}
+
+func NewFromNode(node *html.Node) *Adapter {
+	return &Adapter{doc: node}
+}
+
+func (a *Adapter) Nodes(rule string) ([]*html.Node, error) {
+	return selectNodes(a.doc, rule)
+}
+
+func (a *Adapter) Strings(rule string) ([]string, error) {
+	chain, err := parser.Split(strings.TrimSpace(rule), "&&", "||", "%%")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+	}
+	var results [][]string
+	for _, step := range chain.Steps {
+		values, err := a.stringStep(step.Raw)
+		if err != nil {
+			return nil, err
+		}
+		if len(values) > 0 {
+			results = append(results, values)
+			if chain.Separator == "||" {
+				break
+			}
+		}
+	}
+	if chain.Separator == "%%" {
+		return interleave(results), nil
+	}
+	var out []string
+	for _, values := range results {
+		out = append(out, values...)
+	}
+	return out, nil
+}
+
+func (a *Adapter) String(rule string) (string, error) {
+	values, err := a.Strings(rule)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(values, "\n"), nil
+}
+
+func (a *Adapter) stringStep(rule string) ([]string, error) {
+	rule = trimXPathPrefix(rule)
+	if rule == "" {
+		return nil, fmt.Errorf("%w: empty xpath", ErrRuleParse)
+	}
+	expr, err := antxpath.Compile(rule)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+	}
+	if a.doc == nil {
+		return nil, nil
+	}
+	val := expr.Evaluate(htmlquery.CreateXPathNavigator(a.doc))
+	switch typed := val.(type) {
+	case *antxpath.NodeIterator:
+		var out []string
+		for typed.MoveNext() {
+			nav, ok := typed.Current().(*htmlquery.NodeNavigator)
+			if !ok || nav == nil {
+				continue
+			}
+			node := nav.Current()
+			if node == nil {
+				continue
+			}
+			if value := extractNodeString(node); value != "" {
+				out = append(out, value)
+			}
+		}
+		return out, nil
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			return nil, nil
+		}
+		return []string{trimmed}, nil
+	case float64:
+		return []string{strconv.FormatFloat(typed, 'f', -1, 64)}, nil
+	case bool:
+		return []string{strconv.FormatBool(typed)}, nil
+	default:
+		if typed == nil {
+			return nil, nil
+		}
+		trimmed := strings.TrimSpace(fmt.Sprint(typed))
+		if trimmed == "" {
+			return nil, nil
+		}
+		return []string{trimmed}, nil
+	}
+}
+
+func extractNodeString(node *html.Node) string {
+	var value string
+	if node.Type == html.ElementNode {
+		value = strings.TrimSpace(htmlquery.OutputHTML(node, false))
+		if node.FirstChild == nil {
+			value = ""
+		}
+	}
+	if value == "" {
+		value = strings.TrimSpace(htmlquery.InnerText(node))
+	}
+	return value
+}
+
+func selectNodes(root *html.Node, rule string) ([]*html.Node, error) {
+	rule = trimXPathPrefix(rule)
+	if rule == "" {
+		return nil, fmt.Errorf("%w: empty xpath", ErrRuleParse)
+	}
+	chain, err := parser.Split(rule, "&&", "||", "%%")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+	}
+	if root == nil {
+		return nil, nil
+	}
+	var out []*html.Node
+	for _, step := range chain.Steps {
+		expr, err := antxpath.Compile(step.Raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+		}
+		val := expr.Evaluate(htmlquery.CreateXPathNavigator(root))
+		iter, ok := val.(*antxpath.NodeIterator)
+		if !ok {
+			return nil, fmt.Errorf("%w: xpath %q did not evaluate to a node-set", ErrRuleParse, step.Raw)
+		}
+		var nodes []*html.Node
+		for iter.MoveNext() {
+			if nav, ok := iter.Current().(*htmlquery.NodeNavigator); ok && nav != nil && nav.Current() != nil {
+				nodes = append(nodes, nav.Current())
+			}
+		}
+		if len(nodes) > 0 {
+			out = append(out, nodes...)
+			if chain.Separator == "||" {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func trimXPathPrefix(rule string) string {
+	rule = strings.TrimSpace(rule)
+	if len(rule) >= 7 && strings.EqualFold(rule[:7], "@xpath:") {
+		return strings.TrimSpace(rule[7:])
+	}
+	return rule
+}
+
+func interleave(results [][]string) []string {
+	if len(results) == 0 {
+		return nil
+	}
+	var out []string
+	for i := range results[0] {
+		for _, values := range results {
+			if i < len(values) {
+				out = append(out, values[i])
+			}
+		}
+	}
+	return out
+}

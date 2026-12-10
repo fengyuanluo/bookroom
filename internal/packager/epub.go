@@ -33,7 +33,7 @@ type EPUBMeta struct {
 
 // EPUBChapter represents one finalized chapter ready for deterministic EPUB packing.
 type EPUBChapter struct {
-	Index      int    // 0-based stable index -> chapter-000001.xhtml
+	Index      int // 0-based stable index -> chapter-000001.xhtml
 	Title      string
 	CleanXHTML []byte // immutable finalized XHTML document bytes
 }

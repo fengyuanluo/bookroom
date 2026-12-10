@@ -120,6 +120,28 @@ func TestArchitectureBoundaries(t *testing.T) {
 				t.Errorf("%s: domain/service package must not import transport dependency %q", rel, impPath)
 			}
 
+			// 5. Strict package DAG: leaf utility packages must never depend on store/services/httpapi.
+			isLeaf := pkgDir == "internal/apperr" ||
+				pkgDir == "internal/netutil" ||
+				pkgDir == "internal/hash" ||
+				pkgDir == "internal/searchrank"
+			if isLeaf && (strings.HasPrefix(impPath, "bookroom/internal/httpapi") ||
+				strings.HasPrefix(impPath, "bookroom/internal/store") ||
+				strings.HasPrefix(impPath, "bookroom/internal/library") ||
+				strings.HasPrefix(impPath, "bookroom/internal/legado") ||
+				strings.HasPrefix(impPath, "bookroom/internal/serial")) {
+				t.Errorf("%s: DAG violation — leaf package %s must not import %q", rel, pkgDir, impPath)
+			}
+
+			// 6. Legado engine / worker packages must stay decoupled from HTTP transport and library/serial services.
+			if (pkgDir == "internal/legado" || strings.HasPrefix(pkgDir, "internal/legado/") || pkgDir == "internal/legadoworker") &&
+				(strings.HasPrefix(impPath, "bookroom/internal/httpapi") ||
+					strings.HasPrefix(impPath, "bookroom/internal/library") ||
+					strings.HasPrefix(impPath, "bookroom/internal/serial") ||
+					strings.HasPrefix(impPath, "bookroom/internal/readest")) {
+				t.Errorf("%s: DAG violation — %s must not import %q", rel, pkgDir, impPath)
+			}
+
 			// 5. Retired bookroom-sdk and internal/proxy must never be re-introduced.
 			if strings.HasPrefix(impPath, "github.com/fengyuanluo/bookroom-sdk") ||
 				strings.HasPrefix(impPath, "bookroom/internal/proxy") {
