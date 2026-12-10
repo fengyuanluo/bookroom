@@ -128,10 +128,10 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	metaHash := ComputeMetaHash(in.Title, in.Author, identifier)
 
 	var (
-		fileBytes  []byte
-		ext        string
-		cachedChs  []cachedChapterRow
-		isSerial   bool
+		fileBytes []byte
+		ext       string
+		cachedChs []cachedChapterRow
+		isSerial  bool
 	)
 
 	if format == "TXT" {
@@ -449,6 +449,10 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 		return IngestResult{}, fmt.Errorf("serial: insert book_versions: %w", err)
 	}
 
+	if _, err = tx.ExecContext(ctx, `UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND superseded_at IS NULL`, now, now, oldHash); err != nil {
+		return IngestResult{}, fmt.Errorf("serial: tombstone old library_book: %w", err)
+	}
+
 	_, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID)
 	if err != nil {
 		return IngestResult{}, fmt.Errorf("serial: update work primary_hash: %w", err)
@@ -639,6 +643,9 @@ INSERT INTO book_versions (id, work_id, old_hash, new_hash, chapter_count, creat
 VALUES (?, ?, ?, ?, ?, ?)`, uuid.NewString(), workID, oldHash, newHash, len(allEPUB), now); err != nil {
 			return IngestResult{}, err
 		}
+		if _, err = tx.ExecContext(ctx, `UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND superseded_at IS NULL`, now, now, oldHash); err != nil {
+			return IngestResult{}, fmt.Errorf("serial: tombstone old library_book: %w", err)
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
 			return IngestResult{}, err
 		}
@@ -677,6 +684,24 @@ ON CONFLICT(user_id, book_hash) DO UPDATE SET location=excluded.location, xpoint
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
 			return IngestResult{}, err
+		}
+		// Migrate book_notes (highlights / annotations) -> new_hash and tombstone old_hash rows.
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO book_notes (
+  user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page,
+  text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at
+)
+SELECT
+  user_id, ?, id, COALESCE(meta_hash, ?), type, cfi, xpointer0, xpointer1, page,
+  text, style, color, note, global, ink, crosspoint, created_at, ?, NULL
+FROM book_notes WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
+  cfi=excluded.cfi, text=excluded.text, note=excluded.note, updated_at=excluded.updated_at, deleted_at=NULL`,
+			newHash, metaHash, now, oldHash); err != nil {
+			return IngestResult{}, fmt.Errorf("serial: migrate book_notes on rebuild: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE book_notes SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
+			return IngestResult{}, fmt.Errorf("serial: tombstone old book_notes on rebuild: %w", err)
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`, len(allEPUB), now, now, workID); err != nil {

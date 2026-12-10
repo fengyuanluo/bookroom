@@ -1802,6 +1802,485 @@ paths:
         '404': {description: No cover.}
         '422': {description: Cover image exceeds thumbnail dimension/pixel safety limits.}
 
+  # ───────────────────────── unified discover & serials (v2) ─────────────────────────
+  /api/v1/discover/catalog:
+    get:
+      tags: [explore]
+      operationId: getDiscoverCatalog
+      summary: List built-in BookRoom library and enabled Legado sources with ExploreKind definitions
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Discovery catalog.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverCatalogResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/discover/books:
+    get:
+      tags: [explore]
+      operationId: listDiscoverBooks
+      summary: Browse books for a discover source and explore category URL
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: source, in: query, schema: {type: string}, description: "Source ID (defaults to library)."}
+        - {name: sourceId, in: query, schema: {type: string}, description: "Alias for source."}
+        - {name: url, in: query, schema: {type: string}, description: "Explore category URL or library explore kind ID."}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}}
+      responses:
+        '200':
+          description: Page of discover books.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverBooksResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/discover/search:
+    get:
+      tags: [explore]
+      operationId: discoverSearchSSE
+      summary: Multi-source concurrent discovery search streamed over Server-Sent Events (SSE)
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: q, in: query, required: true, schema: {type: string, minLength: 1}}
+        - {name: precision, in: query, schema: {type: boolean, default: false}}
+        - {name: scope, in: query, schema: {type: string}, description: Optional sourceId or source group filter.}
+      responses:
+        '200':
+          description: SSE stream emitting `results`, `progress`, `source_error`, and `done` events.
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /api/v1/discover/cover:
+    get:
+      tags: [explore]
+      operationId: getDiscoverCover
+      summary: Same-origin SSRF-guarded cover proxy executing optional coverDecodeJs in legado-worker
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: source, in: query, schema: {type: string}}
+        - {name: sourceId, in: query, schema: {type: string}}
+        - {name: url, in: query, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: "Cover image bytes with Cross-Origin-Resource-Policy: same-origin."
+          content:
+            image/*:
+              schema: {type: string, format: binary}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/discover/import:
+    post:
+      tags: [explore]
+      operationId: importDiscoverBook
+      summary: "Fetch and ingest a discover book into BookRoom (EPUB3 serial, one-shot TXT snapshot, or type=3 file download); supports SSE chapter progress when Accept: text/event-stream or ?stream=1"
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: stream, in: query, schema: {type: boolean, default: false}, description: "Stream SSE progress events (progress, done, error) during import."}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/DiscoverImportRequest'}
+      responses:
+        '200':
+          description: "SSE import progress stream when requested via Accept: text/event-stream or stream=true."
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '201':
+          description: Ingested work result.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverImportResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
+  /api/v1/works/{workId}/check-update:
+    post:
+      tags: [works]
+      operationId: checkSerialWorkUpdate
+      summary: Check an EPUB3 serial work for newly published chapters and append them without shifting existing chapter CFI offsets
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: workId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: Serial update result.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SerialCheckUpdateResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/works/{workId}/rescrape:
+    post:
+      tags: [works]
+      operationId: rescrapeSerialWork
+      summary: Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes)
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: workId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: Rebuilt serial work result.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverImportResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  # ───────────────────────── legado source management (admin only) ─────────────────────────
+  /api/v1/legado/sources:
+    get:
+      tags: [sources]
+      operationId: listLegadoSources
+      summary: List all stored Legado book sources (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Legado book sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [sources]
+      operationId: importLegadoSources
+      summary: Import one or an array of Legado 3.x / MD3 / Sigma text book sources (admin only; manual imports are never marked trusted)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - {$ref: '#/components/schemas/LegadoBookSource'}
+                - type: array
+                  items: {$ref: '#/components/schemas/LegadoBookSource'}
+              x-go-type: json.RawMessage
+              x-go-type-import:
+                path: encoding/json
+      responses:
+        '201':
+          description: Imported sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceImportResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/export:
+    get:
+      tags: [sources]
+      operationId: exportLegadoSources
+      summary: Export all stored Legado book sources as a standard JSON array (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Legado BookSource JSON array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/LegadoBookSource'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/{sourceId}:
+    patch:
+      tags: [sources]
+      operationId: patchLegadoSource
+      summary: Update Legado source flags/order/group/name (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoSourcePatch'}
+      responses:
+        '200':
+          description: Updated source.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoBookSource'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    delete:
+      tags: [sources]
+      operationId: deleteLegadoSource
+      summary: Delete a Legado book source (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '204': {description: Deleted.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/{sourceId}/test:
+    post:
+      tags: [sources]
+      operationId: testLegadoSource
+      summary: Run a live search smoke check against a Legado source (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoSourceTestRequest'}
+      responses:
+        '200':
+          description: Smoke test result.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceTestResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/legado/sources/{sourceId}/login-ui:
+    get:
+      tags: [sources]
+      operationId: getLegadoLoginUI
+      summary: Fetch dynamic loginUi schema and persisted infoMap for a source (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: LoginUI form definition.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoLoginUIResult'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/legado/sources/{sourceId}/login-action:
+    post:
+      tags: [sources]
+      operationId: runLegadoLoginAction
+      summary: Execute a source loginUi JS action in legado-worker and persist cookies/variables (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoLoginActionRequest'}
+      responses:
+        '200':
+          description: Action executed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoLoginActionResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/legado/rule-subs:
+    get:
+      tags: [sources]
+      operationId: listLegadoRuleSubs
+      summary: List configured Legado RuleSub subscriptions (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: RuleSub list.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoRuleSubListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [sources]
+      operationId: upsertLegadoRuleSub
+      summary: Create or update a Legado RuleSub subscription (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoRuleSub'}
+      responses:
+        '201':
+          description: Saved RuleSub.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoRuleSub'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/rule-subs/{subId}/refresh:
+    post:
+      tags: [sources]
+      operationId: refreshLegadoRuleSub
+      summary: Fetch and import sources/rules from a RuleSub URL (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: Refresh summary.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoRuleSubRefreshResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/legado/rule-subs/{subId}:
+    delete:
+      tags: [sources]
+      operationId: deleteLegadoRuleSub
+      summary: Delete a RuleSub subscription (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: subId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '204': {description: Deleted.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules:
+    get:
+      tags: [sources]
+      operationId: listLegadoReplaceRules
+      summary: List all Legado chapter purification replace rules (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: ReplaceRule list.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoReplaceRuleListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [sources]
+      operationId: importLegadoReplaceRules
+      summary: Import one or an array of Legado ReplaceRules (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - {$ref: '#/components/schemas/LegadoReplaceRule'}
+                - type: array
+                  items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+              x-go-type: json.RawMessage
+              x-go-type-import:
+                path: encoding/json
+      responses:
+        '201':
+          description: Imported ReplaceRules.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoReplaceRuleImportResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/export:
+    get:
+      tags: [sources]
+      operationId: exportLegadoReplaceRules
+      summary: Export all Legado ReplaceRules as JSON array (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: ReplaceRule JSON array.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/{ruleId}:
+    patch:
+      tags: [sources]
+      operationId: patchLegadoReplaceRule
+      summary: Update a Legado ReplaceRule (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: ruleId, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoReplaceRule'}
+      responses:
+        '200':
+          description: Updated ReplaceRule.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    delete:
+      tags: [sources]
+      operationId: deleteLegadoReplaceRule
+      summary: Delete a Legado ReplaceRule (admin only)
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: ruleId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '204': {description: Deleted.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
 components:
   securitySchemes:
     bearerAuth:
@@ -3531,3 +4010,305 @@ components:
         device: {type: string}
         device_id: {type: string}
         timestamp: {type: integer, format: int64}
+
+    # ── Discover, Legado & Serials (v2) ──
+    LegadoFlexChildStyle:
+      type: object
+      properties:
+        layout_flexGrow: {type: number}
+        layout_flexShrink: {type: number}
+        layout_alignSelf: {type: string}
+        layout_flexBasisPercent: {type: number}
+        layout_wrapBefore: {type: boolean}
+    LegadoExploreKind:
+      type: object
+      required: [title]
+      properties:
+        title: {type: string}
+        url: {type: string}
+        type: {type: string, enum: [url, text, button, toggle, select]}
+        action: {type: string}
+        chars: {type: array, items: {type: string}}
+        default: {type: string}
+        viewName: {type: string}
+        style: {$ref: '#/components/schemas/LegadoFlexChildStyle'}
+    DiscoverSource:
+      type: object
+      required: [id, name, group, sourceType, enabledExplore]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        sourceType: {type: integer}
+        builtin: {type: boolean}
+        enabledExplore: {type: boolean}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoExploreKind'}
+        exploreScreen: {type: string}
+        hasLoginUi: {type: boolean}
+    DiscoverCatalogResponse:
+      type: object
+      required: [sources]
+      properties:
+        sources:
+          type: array
+          items: {$ref: '#/components/schemas/DiscoverSource'}
+    DiscoverOriginHit:
+      type: object
+      required: [sourceId, sourceName]
+      properties:
+        sourceId: {type: string}
+        sourceName: {type: string}
+        bookUrl: {type: string}
+        kind: {type: string}
+        lastChapter: {type: string}
+        coverUrl: {type: string}
+        inLibrary: {type: boolean}
+        bookHash: {type: string}
+        workId: {type: string}
+    DiscoverWork:
+      type: object
+      required: [key, name, inLibrary, tier, origins]
+      properties:
+        key: {type: string}
+        name: {type: string}
+        author: {type: string}
+        kind: {type: string}
+        intro: {type: string}
+        coverUrl: {type: string}
+        wordCount: {type: string}
+        lastChapter: {type: string}
+        inLibrary: {type: boolean}
+        bookHash: {type: string}
+        workId: {type: string}
+        format: {type: string}
+        isSerial: {type: boolean}
+        tier: {type: integer}
+        origins:
+          type: array
+          items: {$ref: '#/components/schemas/DiscoverOriginHit'}
+    DiscoverBooksResponse:
+      type: object
+      required: [sourceId, page, hasMore, items]
+      properties:
+        sourceId: {type: string}
+        page: {type: integer}
+        total: {type: integer}
+        hasMore: {type: boolean}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/DiscoverWork'}
+    DiscoverImportRequest:
+      type: object
+      required: [sourceId, bookUrl]
+      properties:
+        sourceId: {type: string, minLength: 1}
+        bookUrl: {type: string, minLength: 1}
+        format: {type: string, enum: [epub, txt], default: epub}
+        shelf: {type: string}
+    DiscoverImportResponse:
+      type: object
+      required: [workId, hash, format, chapterCount, isSerial]
+      properties:
+        workId: {type: string}
+        hash: {type: string}
+        oldHash: {type: string}
+        metaHash: {type: string}
+        format: {type: string}
+        chapterCount: {type: integer}
+        addedCount: {type: integer}
+        isSerial: {type: boolean}
+    SerialCheckUpdateResponse:
+      type: object
+      required: [workId, updated, chapterCount, addedCount]
+      properties:
+        workId: {type: string}
+        updated: {type: boolean}
+        hash: {type: string}
+        oldHash: {type: string}
+        metaHash: {type: string}
+        chapterCount: {type: integer}
+        addedCount: {type: integer}
+        isSerial: {type: boolean}
+    LegadoBookSource:
+      type: object
+      additionalProperties: true
+      properties:
+        sourceId: {type: string}
+        bookSourceUrl: {type: string}
+        bookSourceName: {type: string}
+        bookSourceGroup: {type: string}
+        bookSourceType: {type: integer}
+        bookUrlPattern: {type: string}
+        customOrder: {type: integer}
+        enabled: {type: boolean}
+        enabledExplore: {type: boolean}
+        jsLib: {type: string}
+        enabledCookieJar: {type: boolean}
+        concurrentRate: {type: string}
+        header: {type: string}
+        loginUrl: {type: string}
+        loginUi: {type: string}
+        loginCheckJs: {type: string}
+        coverDecodeJs: {type: string}
+        bookSourceComment: {type: string}
+        variableComment: {type: string}
+        lastUpdateTime: {type: integer, format: int64}
+        respondTime: {type: integer, format: int64}
+        weight: {type: integer}
+        exploreUrl: {type: string}
+        exploreScreen: {type: string}
+        searchUrl: {type: string}
+        mainJs: {type: string}
+        isTrusted: {type: boolean}
+        subId: {type: string}
+    LegadoSourceListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoBookSource'}
+    LegadoSourceImportResponse:
+      type: object
+      required: [items, imported]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoBookSource'}
+        imported: {type: integer}
+    LegadoSourcePatch:
+      type: object
+      properties:
+        enabled: {type: boolean}
+        enabledExplore: {type: boolean}
+        customOrder: {type: integer}
+        bookSourceGroup: {type: string}
+        bookSourceName: {type: string}
+    LegadoSourceTestRequest:
+      type: object
+      properties:
+        query: {type: string}
+    LegadoSearchBook:
+      type: object
+      required: [name, bookUrl, sourceId, sourceName, sourceType]
+      properties:
+        name: {type: string}
+        author: {type: string}
+        kind: {type: string}
+        intro: {type: string}
+        coverUrl: {type: string}
+        wordCount: {type: string}
+        lastChapter: {type: string}
+        bookUrl: {type: string}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        sourceType: {type: integer}
+    LegadoSourceTestResponse:
+      type: object
+      required: [ok, sourceId, latencyMs, hitsCount]
+      properties:
+        ok: {type: boolean}
+        sourceId: {type: string}
+        latencyMs: {type: integer, format: int64}
+        hitsCount: {type: integer}
+        sample:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoSearchBook'}
+    LegadoRowUI:
+      type: object
+      required: [type, name]
+      properties:
+        type: {type: string}
+        name: {type: string}
+        action: {type: string}
+        chars: {type: array, items: {type: string}}
+        default: {type: string}
+        viewName: {type: string}
+        style: {$ref: '#/components/schemas/LegadoFlexChildStyle'}
+    LegadoLoginUIResult:
+      type: object
+      required: [rows, infoMap]
+      properties:
+        rows:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoRowUI'}
+        infoMap:
+          type: object
+          additionalProperties: {type: string}
+    LegadoLoginActionRequest:
+      type: object
+      properties:
+        infoMap:
+          type: object
+          additionalProperties: {type: string}
+        action: {type: string}
+    LegadoLoginActionResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok: {type: boolean}
+        message: {type: string}
+    LegadoRuleSub:
+      type: object
+      required: [url]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        url: {type: string}
+        type: {type: integer}
+        customOrder: {type: integer}
+        autoUpdate: {type: boolean}
+        update: {type: integer, format: int64}
+        updateInterval: {type: integer}
+        silentUpdate: {type: boolean}
+        js: {type: string}
+        showRule: {type: string}
+        sourceUrl: {type: string}
+        isTrusted: {type: boolean}
+    LegadoRuleSubListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoRuleSub'}
+    LegadoRuleSubRefreshResponse:
+      type: object
+      required: [subId, imported]
+      properties:
+        subId: {type: string}
+        imported: {type: integer}
+    LegadoReplaceRule:
+      type: object
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        name: {type: string}
+        group: {type: string}
+        pattern: {type: string}
+        replacement: {type: string}
+        scope: {type: string}
+        scopeTitle: {type: boolean}
+        scopeContent: {type: boolean}
+        excludeScope: {type: string}
+        isEnabled: {type: boolean}
+        isRegex: {type: boolean}
+        timeoutMillisecond: {type: integer}
+        order: {type: integer}
+    LegadoReplaceRuleListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+    LegadoReplaceRuleImportResponse:
+      type: object
+      required: [items, imported]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        imported: {type: integer}

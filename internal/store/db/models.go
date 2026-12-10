@@ -70,6 +70,15 @@ type BookNote struct {
 	DeletedAt  *int64
 }
 
+type BookVersion struct {
+	ID           string
+	WorkID       string
+	OldHash      string
+	NewHash      string
+	ChapterCount int64
+	CreatedAt    int64
+}
+
 type Device struct {
 	ID         string
 	UserID     string
@@ -107,6 +116,59 @@ type KosyncProgress struct {
 	Timestamp  int64
 }
 
+type LegadoReplaceRule struct {
+	ID           string
+	Name         string
+	GroupName    string
+	Pattern      string
+	Replacement  string
+	Scope        string
+	ScopeTitle   int64
+	ScopeContent int64
+	ExcludeScope string
+	IsEnabled    int64
+	IsRegex      int64
+	TimeoutMs    int64
+	CustomOrder  int64
+	UpdatedAt    int64
+}
+
+type LegadoRuleSub struct {
+	ID             string
+	Name           string
+	Url            string
+	Type           int64
+	CustomOrder    int64
+	AutoUpdate     int64
+	UpdateTs       int64
+	UpdateInterval int64
+	SilentUpdate   int64
+	Js             string
+	ShowRule       string
+	SourceUrl      string
+	IsTrusted      int64
+	UpdatedAt      int64
+}
+
+type LegadoSource struct {
+	SourceID        string
+	BookSourceUrl   string
+	BookSourceName  string
+	BookSourceGroup string
+	BookSourceType  int64
+	CustomOrder     int64
+	Enabled         int64
+	EnabledExplore  int64
+	IsTrusted       int64
+	SubID           string
+	RawJson         string
+	CookiesJson     string
+	VariablesJson   string
+	RespondTime     int64
+	LastUpdateTime  int64
+	UpdatedAt       int64
+}
+
 type LibraryBook struct {
 	Hash             string
 	WorkID           string
@@ -120,6 +182,7 @@ type LibraryBook struct {
 	CreatedAt        int64
 	UpdatedAt        int64
 	FullSha256       string
+	SupersededAt     *int64
 }
 
 type ProviderState struct {
@@ -176,6 +239,25 @@ type ScrapeJob struct {
 	NextRunAt int64
 	LastError string
 	UpdatedAt int64
+}
+
+type SerialChapter struct {
+	WorkID      string
+	ChapterIdx  int64
+	Title       string
+	ChapterUrl  string
+	CleanXhtml  []byte
+	ContentHash string
+}
+
+type SerialSource struct {
+	WorkID        string
+	SourceID      string
+	BookUrl       string
+	TocUrl        string
+	ChapterCount  int64
+	LastCheckedAt int64
+	LastUpdatedAt int64
 }
 
 type StatBook struct {

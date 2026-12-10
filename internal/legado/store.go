@@ -48,8 +48,13 @@ func (r *Repo) UpsertSource(ctx context.Context, src BookSource, fromSub bool) (
 	if !src.IsSupportedTextSource() {
 		return BookSource{}, fmt.Errorf("legado: unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType)
 	}
-	if !src.IsTrusted && r.IsURLTrusted(src.BookSourceURL) {
-		src.IsTrusted = true
+	// Trust boundary invariant: manual imports (!fromSub) are NEVER trusted even if their URL
+	// happens to target a host in BOOKROOM_TRUSTED_SOURCE_HOSTS. Only admin-managed trusted
+	// RuleSub subscriptions can yield trusted sources, and only when their host also matches.
+	if !fromSub {
+		src.IsTrusted = false
+	} else {
+		src.IsTrusted = src.IsTrusted && r.IsURLTrusted(src.BookSourceURL)
 	}
 	rawJSON, err := json.Marshal(src)
 	if err != nil {
@@ -256,8 +261,11 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	if sub.ID == "" {
 		sub.ID = "sub_" + uuid.NewString()[:8]
 	}
+	// Only allow IsTrusted=true when the RuleSub URL matches BOOKROOM_TRUSTED_SOURCE_HOSTS.
 	if r.IsURLTrusted(sub.URL) {
 		sub.IsTrusted = true
+	} else {
+		sub.IsTrusted = false
 	}
 	now := time.Now().Unix()
 	_, err := r.st.W.ExecContext(ctx, `
@@ -334,7 +342,11 @@ func (r *Repo) RefreshRuleSubWithJS(ctx context.Context, subID string, evalJS fu
 		return 0, errors.New("rule sub not found")
 	}
 	eng := NewEngine(r.trustedHosts)
-	dummy := &BookSource{BookSourceURL: sub.URL, IsTrusted: sub.IsTrusted && r.IsURLTrusted(sub.URL)}
+	subName := strings.TrimSpace(sub.Name)
+	if subName == "" {
+		subName = "rule-sub"
+	}
+	dummy := &BookSource{BookSourceURL: sub.URL, BookSourceName: subName, IsTrusted: sub.IsTrusted && r.IsURLTrusted(sub.URL)}
 	raw, _, err := eng.FetchURL(ctx, dummy, sub.URL, 16<<20)
 	if err != nil {
 		return 0, err

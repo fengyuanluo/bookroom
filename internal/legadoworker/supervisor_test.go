@@ -154,3 +154,78 @@ func TestWorkerTrustedHostSSRFGuardAndCoverDecode(t *testing.T) {
 	require.Equal(t, "image/png", cov.ContentType)
 	require.Equal(t, pngBytes, cov.Data)
 }
+
+// Regression test for B3: concurrent SSE searches MUST execute in parallel (no global mutex),
+// and a single timed-out source MUST cancel only that request without SIGKILLing the worker
+// or interrupting sibling in-flight requests.
+func TestWorkerConcurrentMultiplexAndSingleTimeoutNoKill(t *testing.T) {
+	ctx := context.Background()
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow":
+			select {
+			case <-time.After(3 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"items":[{"name":"slow"}]}`)
+		case "/fast":
+			time.Sleep(150 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"items":[{"name":"fast-ok","bookUrl":"/b1"}]}`)
+		}
+	}))
+	defer slowSrv.Close()
+
+	u, err := url.Parse(slowSrv.URL)
+	require.NoError(t, err)
+	sup := newTestSupervisor(t, []string{u.Host}, 256)
+
+	pidBefore, err := sup.Ping(ctx)
+	require.NoError(t, err)
+
+	mkSrc := func(id, path string) *legado.BookSource {
+		return &legado.BookSource{
+			SourceID:       id,
+			BookSourceURL:  slowSrv.URL,
+			BookSourceName: id,
+			SearchURL:      slowSrv.URL + path,
+			RuleSearch:     &legado.SearchRule{BookList: "$.items[*]", Name: "$.name", BookURL: "$.bookUrl"},
+			IsTrusted:      true,
+		}
+	}
+
+	start := time.Now()
+	slowDone := make(chan error, 1)
+	fastDone := make(chan error, 1)
+
+	// Start a slow request with a short 250ms timeout.
+	go func() {
+		sctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		_, serr := sup.Search(sctx, mkSrc("slow", "/slow"), "q", 1)
+		slowDone <- serr
+	}()
+
+	// Launch a sibling fast request immediately; MUST finish concurrently (<800ms) while slow is still running!
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		hits, ferr := sup.Search(ctx, mkSrc("fast", "/fast"), "q", 1)
+		if ferr == nil && (len(hits) != 1 || hits[0].Name != "fast-ok") {
+			ferr = fmt.Errorf("unexpected hits: %+v", hits)
+		}
+		fastDone <- ferr
+	}()
+
+	require.NoError(t, <-fastDone, "fast sibling request must succeed concurrently")
+	fastElapsed := time.Since(start)
+	require.Less(t, fastElapsed, 1200*time.Millisecond, "concurrent worker must not serialize behind slow source")
+
+	slowErr := <-slowDone
+	require.ErrorIs(t, slowErr, context.DeadlineExceeded)
+
+	// Worker PID MUST remain identical — single request timeout MUST NOT SIGKILL the worker!
+	pidAfter, err := sup.Ping(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pidBefore, pidAfter, "single request timeout must cancel only that request, never kill worker")
+}

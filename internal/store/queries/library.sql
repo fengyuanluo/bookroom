@@ -59,16 +59,16 @@ JOIN works w ON w.id = l.work_id
 WHERE l.hash = ?;
 
 -- name: ListLibraryBooks :many
-SELECT * FROM library_books ORDER BY created_at;
+SELECT * FROM library_books WHERE superseded_at IS NULL ORDER BY created_at;
 
 -- name: ListLibraryBooksByWork :many
 SELECT * FROM library_books
-WHERE work_id = ?
+WHERE work_id = ? AND superseded_at IS NULL
 ORDER BY created_at DESC, hash ASC;
 
 -- name: ListLibraryBooksByWorks :many
 SELECT * FROM library_books
-WHERE work_id IN (sqlc.slice(work_ids))
+WHERE work_id IN (sqlc.slice(work_ids)) AND superseded_at IS NULL
 ORDER BY work_id ASC, created_at DESC, hash ASC;
 
 -- name: GetLibraryBooksByHashes :many

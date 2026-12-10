@@ -94,7 +94,7 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 		lib.add("instr(w.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(w.tags) WHERE value = ?)", string(tagJSON), t)
 	}
 	if lq.Format != "" {
-		lib.add("w.id IN (SELECT lb.work_id FROM library_books lb WHERE lb.format = ?)", lq.Format)
+		lib.add("w.id IN (SELECT lb.work_id FROM library_books lb WHERE lb.format = ? AND lb.superseded_at IS NULL)", lq.Format)
 	}
 	if lq.WorkType != "" {
 		lib.add("w.work_type = ?", lq.WorkType)
@@ -597,7 +597,7 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 		return ExploreFacets{}, err
 	}
 
-	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, COUNT(DISTINCT work_id) FROM library_books GROUP BY format`)
+	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, COUNT(DISTINCT work_id) FROM library_books WHERE superseded_at IS NULL GROUP BY format`)
 	if err != nil {
 		return ExploreFacets{}, err
 	}

@@ -23,6 +23,7 @@ import (
 	"bookroom/internal/config"
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
+	"bookroom/internal/legado"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
 	"bookroom/internal/readest"
@@ -54,6 +55,7 @@ type env struct {
 type envOptions struct {
 	providers     []scrape.Provider
 	importFetcher *httpapi.ImportFetcher
+	trustedHosts  []string
 }
 
 func allowLoopbackImportFetcher() *httpapi.ImportFetcher {
@@ -85,7 +87,8 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 		Cfg: cfg, Store: st, Auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil), Lib: lib,
 		Sync: readest.NewSync(st), Storage: storage, Replicas: readest.NewReplicas(st),
 		Vocabulary: readest.NewVocabulary(st), Kosync: kosync.New(st),
-		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, ImportFetcher: o.importFetcher, Log: log, Version: "test",
+		OPDS: &opds.Catalog{Lib: lib}, Stats: stats.New(st), Scrape: sc, ImportFetcher: o.importFetcher,
+		Legado: legado.NewRepo(st, o.trustedHosts), Log: log, Version: "test",
 	}
 	srv, err := httpapi.New(deps)
 	require.NoError(t, err)

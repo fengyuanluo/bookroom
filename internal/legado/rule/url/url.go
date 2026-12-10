@@ -1,0 +1,381 @@
+package urlrule
+
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+)
+
+type CustomURL struct {
+	URL       string
+	Attribute map[string]any
+}
+
+func ParseCustom(raw string) CustomURL {
+	raw = trimControlSpace(raw)
+	base, attrRaw, ok := splitAttribute(raw)
+	out := CustomURL{URL: trimControlSpace(base), Attribute: map[string]any{}}
+	if !ok {
+		return out
+	}
+	if objectPrefix, ok := firstJSONObject(attrRaw); ok {
+		attrRaw = objectPrefix
+	}
+	out.Attribute = ParseAttributeObject(attrRaw)
+	return out
+}
+
+func ParseHeaderObject(raw string) map[string]any {
+	out := map[string]any{}
+	if headers, ok := parseOrderedObject(raw); ok {
+		return headers
+	}
+	loose := normalizeLooseAttributeJSON(raw)
+	if loose != raw {
+		if headers, ok := parseOrderedObject(loose); ok {
+			return headers
+		}
+	}
+	return out
+}
+
+func parseOrderedObject(raw string) (map[string]any, bool) {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+	out := map[string]any{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false
+		}
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		out[key] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func ParseAttributeObject(raw string) map[string]any {
+	out := map[string]any{}
+	if normalized, ok := normalizeAttributeObject(raw); ok {
+		return normalized
+	}
+	loose := normalizeLooseAttributeJSON(raw)
+	if loose != raw {
+		if normalized, ok := normalizeAttributeObject(loose); ok {
+			return normalized
+		}
+	}
+	return out
+}
+
+func normalizeAttributeObject(raw string) (map[string]any, bool) {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, false
+	}
+	out := map[string]any{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, false
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false
+		}
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		out[strings.ToLower(key)] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func normalizeLooseAttributeJSON(raw string) string {
+	raw = strings.TrimSpace(raw)
+	raw = singleQuotedStringsToDouble(raw)
+	raw = quoteUnquotedObjectKeys(raw)
+	return raw
+}
+
+func singleQuotedStringsToDouble(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for _, r := range raw {
+		if escaped {
+			if inSingle && r == '\'' {
+				b.WriteRune('\'')
+				escaped = false
+				continue
+			}
+			if inSingle && r == '"' {
+				b.WriteRune('\\')
+			}
+			b.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			if inSingle || inDouble {
+				b.WriteRune(r)
+				escaped = true
+				continue
+			}
+			b.WriteRune(r)
+			continue
+		}
+		if inDouble {
+			if r == '"' {
+				inDouble = false
+			}
+			b.WriteRune(r)
+			continue
+		}
+		if inSingle {
+			switch r {
+			case '\'':
+				b.WriteRune('"')
+				inSingle = false
+			case '"':
+				b.WriteString(`\"`)
+			default:
+				b.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '“', '”':
+			b.WriteRune('"')
+			inDouble = true
+		case '\'', '‘', '’':
+			b.WriteRune('"')
+			inSingle = true
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func quoteUnquotedObjectKeys(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	inString := false
+	escaped := false
+	afterBraceOrComma := false
+
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if inString {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			afterBraceOrComma = false
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '{' || ch == ',' {
+			afterBraceOrComma = true
+			b.WriteByte(ch)
+			continue
+		}
+		if afterBraceOrComma && isLooseJSONIdentStart(ch) {
+			j := i + 1
+			for j < len(src) && isLooseJSONIdentPart(src[j]) {
+				j++
+			}
+			k := j
+			for k < len(src) && (src[k] == ' ' || src[k] == '\t' || src[k] == '\n' || src[k] == '\r') {
+				k++
+			}
+			if k < len(src) && src[k] == ':' {
+				b.WriteByte('"')
+				b.WriteString(src[i:j])
+				b.WriteByte('"')
+				i = j - 1
+				afterBraceOrComma = false
+				continue
+			}
+		}
+		afterBraceOrComma = false
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func isLooseJSONIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isLooseJSONIdentPart(ch byte) bool {
+	return isLooseJSONIdentStart(ch) || (ch >= '0' && ch <= '9') || ch == '-'
+}
+
+func (u CustomURL) String() string {
+	if len(u.Attribute) == 0 {
+		return u.URL
+	}
+	raw, err := json.Marshal(u.Attribute)
+	if err != nil {
+		return u.URL
+	}
+	return u.URL + "," + string(raw)
+}
+
+func Absolute(baseURL, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.IndexByte(raw, ',') < 0 {
+		return absolutePlain(baseURL, raw)
+	}
+	parsed := ParseCustom(raw)
+	parsed.URL = absolutePlain(baseURL, parsed.URL)
+	return parsed.String()
+}
+
+func AbsolutePreservingOptions(baseURL, raw string) string {
+	raw = strings.TrimSpace(raw)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != ',' || !strings.HasPrefix(strings.TrimSpace(raw[i+1:]), "{") {
+			continue
+		}
+		absolute := absolutePlain(baseURL, raw[:i])
+		if absolute == "" {
+			return ""
+		}
+		return absolute + raw[i:]
+	}
+	return absolutePlain(baseURL, raw)
+}
+
+func trimControlSpace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
+}
+
+func absolutePlain(baseURL, raw string) string {
+	raw = trimControlSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+		return raw
+	}
+	if strings.HasPrefix(lower, "javascript") {
+		return ""
+	}
+	baseURL = strings.SplitN(baseURL, ",", 2)[0]
+	if i := strings.Index(baseURL, "##"); i >= 0 {
+		baseURL = baseURL[:i]
+	}
+	if i := strings.IndexAny(baseURL, "#＃"); i >= 0 {
+		baseURL = baseURL[:i]
+	}
+	baseURL = trimControlSpace(baseURL)
+	if baseURL == "" {
+		return raw
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return raw
+	}
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	return base.ResolveReference(ref).String()
+}
+
+// SplitURLAndOptions separates a Legado URL rule from a trailing `,{"..."}` option object if present.
+func SplitURLAndOptions(raw string) (string, string, bool) {
+	return splitAttribute(raw)
+}
+
+func splitAttribute(raw string) (string, string, bool) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != ',' {
+			continue
+		}
+		rest := strings.TrimSpace(raw[i+1:])
+		if strings.HasPrefix(rest, "{") {
+			return strings.TrimSpace(raw[:i]), rest, true
+		}
+	}
+	return raw, "", false
+}
+
+func firstJSONObject(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, "{") {
+		return "", false
+	}
+	depth := 0
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i, r := range raw {
+		switch {
+		case escaped:
+			escaped = false
+			continue
+		case r == '\\':
+			escaped = true
+			continue
+		case r == '\'' && !inDouble:
+			inSingle = !inSingle
+			continue
+		case r == '"' && !inSingle:
+			inDouble = !inDouble
+			continue
+		case inSingle || inDouble:
+			continue
+		case r == '{':
+			depth++
+		case r == '}':
+			depth--
+			if depth == 0 {
+				return raw[:i+1], true
+			}
+		}
+	}
+	return "", false
+}

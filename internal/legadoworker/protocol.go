@@ -1,6 +1,8 @@
 // Package legadoworker isolates untrusted Legado Goja JS execution and source HTTP
 // fetching inside a single-binary `bookroom legado-worker` child process protected by
 // GOMEMLIMIT + a 50ms /proc/<pid>/statm RSS SIGKILL watchdog + oom_score_adj=1000.
+// Requests are multiplexed concurrently by request ID with per-request cancellation so a
+// single slow/timed-out book source never blocks or kills sibling requests.
 package legadoworker
 
 import (
@@ -18,8 +20,10 @@ var (
 type rpcRequest struct {
 	ID             string             `json:"id"`
 	Method         string             `json:"method"`
+	CancelID       string             `json:"cancelId,omitempty"`
 	Source         *legado.BookSource `json:"source,omitempty"`
 	State          legado.SourceState `json:"state,omitempty"`
+	Book           *legado.BookInfo   `json:"book,omitempty"`
 	Query          string             `json:"query,omitempty"`
 	URL            string             `json:"url,omitempty"`
 	NextChapterURL string             `json:"nextChapterUrl,omitempty"`

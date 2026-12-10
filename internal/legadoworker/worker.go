@@ -10,12 +10,18 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 
 	"bookroom/internal/legado"
 	"bookroom/internal/netutil"
 )
 
-// RunWorker executes the stdio NDJSON JSON-RPC worker loop invoked by `bookroom legado-worker`.
+const maxWorkerConcurrency = 16
+
+// RunWorker executes the multiplexed stdio NDJSON JSON-RPC worker loop invoked by
+// `bookroom legado-worker`. Incoming requests run concurrently (up to maxWorkerConcurrency)
+// with per-request context cancellation via `method: "cancel"` so one slow source never
+// stalls or kills sibling requests.
 func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) error {
 	if memLimitMiB <= 0 {
 		memLimitMiB = 384
@@ -28,8 +34,29 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 	eng := legado.NewEngine(trustedHosts)
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<10), 32<<20)
-	enc := json.NewEncoder(os.Stdout)
 	pid := os.Getpid()
+
+	var writeMu sync.Mutex
+	enc := json.NewEncoder(os.Stdout)
+	sendResp := func(resp rpcResponse) {
+		writeMu.Lock()
+		_ = enc.Encode(resp)
+		writeMu.Unlock()
+	}
+
+	var cancelMu sync.Mutex
+	inFlight := make(map[string]context.CancelFunc)
+	sem := make(chan struct{}, maxWorkerConcurrency)
+	var wg sync.WaitGroup
+
+	defer func() {
+		cancelMu.Lock()
+		for _, fn := range inFlight {
+			fn()
+		}
+		cancelMu.Unlock()
+		wg.Wait()
+	}()
 
 	for scanner.Scan() {
 		select {
@@ -43,17 +70,52 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 		}
 		var req rpcRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(rpcResponse{Error: "invalid rpc json: " + err.Error(), ErrorCode: "bad_request", WorkerPID: pid})
+			sendResp(rpcResponse{Error: "invalid rpc json: " + err.Error(), ErrorCode: "bad_request", WorkerPID: pid})
 			continue
 		}
-		if req.Source != nil {
-			req.Source.Cookies = req.State.Cookies
-			req.Source.Variables = req.State.Variables
+		if req.Method == "cancel" {
+			targetID := req.CancelID
+			if targetID == "" {
+				targetID = req.ID
+			}
+			cancelMu.Lock()
+			if fn, ok := inFlight[targetID]; ok {
+				fn()
+			}
+			cancelMu.Unlock()
+			continue
 		}
-		resp := handleRPC(ctx, eng, req, pid)
-		if err := enc.Encode(resp); err != nil {
-			return err
-		}
+
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		cancelMu.Lock()
+		inFlight[req.ID] = reqCancel
+		cancelMu.Unlock()
+
+		wg.Add(1)
+		go func(r rpcRequest, rctx context.Context, rcancel context.CancelFunc) {
+			defer wg.Done()
+			defer func() {
+				rcancel()
+				cancelMu.Lock()
+				delete(inFlight, r.ID)
+				cancelMu.Unlock()
+			}()
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-rctx.Done():
+				sendResp(rpcResponse{ID: r.ID, Error: rctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
+				return
+			}
+
+			if r.Source != nil {
+				r.Source.Cookies = r.State.Cookies
+				r.Source.Variables = r.State.Variables
+			}
+			resp := handleRPC(rctx, eng, r, pid)
+			sendResp(resp)
+		}(req, reqCtx, reqCancel)
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -79,11 +141,11 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 	case "book_info":
 		res, err = eng.BookInfo(ctx, req.Source, req.URL)
 	case "toc":
-		res, err = eng.Toc(ctx, req.Source, req.URL)
+		res, err = eng.Toc(ctx, req.Source, req.URL, req.Book)
 	case "chapter":
-		res, err = eng.Chapter(ctx, req.Source, req.URL, req.NextChapterURL)
+		res, err = eng.Chapter(ctx, req.Source, req.URL, req.NextChapterURL, req.Book)
 	case "chapter_batch":
-		res, err = eng.ChapterBatch(ctx, req.Source, req.URL, req.Chapters)
+		res, err = eng.ChapterBatch(ctx, req.Source, req.URL, req.Chapters, req.Book)
 	case "login_ui":
 		res, err = eng.LoginUI(ctx, req.Source)
 	case "login_action":
@@ -114,6 +176,8 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 			resp.ErrorCode = "unsupported_browser_capability"
 		case netutil.IsBlocked(err):
 			resp.ErrorCode = "ssrf_blocked"
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+			resp.ErrorCode = "canceled"
 		default:
 			resp.ErrorCode = "worker_error"
 		}

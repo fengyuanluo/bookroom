@@ -183,6 +183,34 @@ VALUES ('u1', ?, 'note-1', ?, 'annotation', ?, '这是第2章的正文内容', '
 	require.NoError(t, err)
 	require.Equal(t, 1, verCount)
 
+	// Verify old library_books row is tombstoned with superseded_at and excluded from active work file list.
+	var supAt int64
+	err = st.R.QueryRowContext(ctx, `SELECT superseded_at FROM library_books WHERE hash=?`, res1.Hash).Scan(&supAt)
+	require.NoError(t, err)
+	require.Greater(t, supAt, int64(0), "old library_books revision must be tombstoned")
+	var activeCount int
+	err = st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE work_id=? AND superseded_at IS NULL`, res1.WorkID).Scan(&activeCount)
+	require.NoError(t, err)
+	require.Equal(t, 1, activeCount, "only newest serial revision should appear active under work")
+
+	// 5b. Full RebuildAllChapters (rescrape) MUST migrate book_notes as well as books and book_configs,
+	// and tombstone res2.Hash in library_books.
+	allTen := append(append([]serial.ChapterInput(nil), initChapters...), nextChapters...)
+	res3, err := svc.RebuildAllChapters(ctx, res1.WorkID, allTen, rulesV2, "src_uaa")
+	require.NoError(t, err)
+	require.NotEqual(t, res2.Hash, res3.Hash)
+	var rebuiltNote string
+	err = st.R.QueryRowContext(ctx, `SELECT note FROM book_notes WHERE user_id='u1' AND book_hash=? AND id='note-1' AND deleted_at IS NULL`, res3.Hash).Scan(&rebuiltNote)
+	require.NoError(t, err)
+	require.Equal(t, "精彩伏笔", rebuiltNote, "RebuildAllChapters MUST preserve book_notes")
+	var res2Sup int64
+	err = st.R.QueryRowContext(ctx, `SELECT superseded_at FROM library_books WHERE hash=?`, res2.Hash).Scan(&res2Sup)
+	require.NoError(t, err)
+	require.Greater(t, res2Sup, int64(0))
+	err = st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE work_id=? AND superseded_at IS NULL`, res1.WorkID).Scan(&activeCount)
+	require.NoError(t, err)
+	require.Equal(t, 1, activeCount)
+
 	// 6. Verify static TXT ingest is strictly one-shot (isSerial=false, AppendChapters rejected).
 	txtRes, err := svc.IngestBook(ctx, serial.IngestInput{
 		UserID:   "u1",

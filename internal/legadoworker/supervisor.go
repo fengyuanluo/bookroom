@@ -31,15 +31,99 @@ type Options struct {
 	PollInterval time.Duration // RSS watchdog poll cadence (default 50ms)
 }
 
-// Supervisor owns a single respawnable legado-worker child process and enforces the
-// 50ms /proc/<pid>/statm RSS SIGKILL watchdog whenever an RPC is in flight.
+type workerResult struct {
+	resp rpcResponse
+	err  error
+}
+
+type workerProc struct {
+	cmd         *exec.Cmd
+	pid         int
+	stdinMu     sync.Mutex
+	stdin       io.WriteCloser
+	pendingMu   sync.Mutex
+	pending     map[string]chan workerResult
+	killedByRSS atomic.Bool
+	closed      bool
+	stopWatch   chan struct{}
+	done        chan struct{}
+}
+
+func (p *workerProc) writeLine(payload []byte) error {
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if p.stdin == nil {
+		return ErrWorkerCrashed
+	}
+	_, err := p.stdin.Write(payload)
+	return err
+}
+
+func (p *workerProc) register(id string) (chan workerResult, bool) {
+	ch := make(chan workerResult, 1)
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	if p.closed {
+		return nil, false
+	}
+	p.pending[id] = ch
+	return ch, true
+}
+
+func (p *workerProc) unregister(id string) {
+	p.pendingMu.Lock()
+	delete(p.pending, id)
+	p.pendingMu.Unlock()
+}
+
+func (p *workerProc) deliver(resp rpcResponse) {
+	p.pendingMu.Lock()
+	ch, ok := p.pending[resp.ID]
+	if ok {
+		delete(p.pending, resp.ID)
+	}
+	p.pendingMu.Unlock()
+	if ok {
+		ch <- workerResult{resp: resp}
+	}
+}
+
+func (p *workerProc) failAll(err error) {
+	p.pendingMu.Lock()
+	if p.closed {
+		p.pendingMu.Unlock()
+		return
+	}
+	p.closed = true
+	all := p.pending
+	p.pending = nil
+	p.pendingMu.Unlock()
+	for _, ch := range all {
+		ch <- workerResult{err: err}
+	}
+}
+
+func (p *workerProc) kill() {
+	p.stdinMu.Lock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+		p.stdin = nil
+	}
+	p.stdinMu.Unlock()
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Signal(syscall.SIGKILL)
+	}
+}
+
+// Supervisor owns a respawnable, concurrently multiplexed legado-worker child process
+// and enforces a persistent 50ms /proc/<pid>/statm RSS SIGKILL watchdog.
+// Individual request timeouts cancel ONLY that request inside the worker (via cancel RPC)
+// instead of killing the entire worker process.
 type Supervisor struct {
 	opts Options
 
 	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Scanner
+	proc   *workerProc
 	reqSeq atomic.Uint64
 }
 
@@ -60,23 +144,53 @@ func NewSupervisor(opts Options) *Supervisor {
 	return &Supervisor{opts: opts}
 }
 
-// Close terminates the child worker if running.
+// Close terminates the child worker if running and waits for its goroutines to exit.
 func (s *Supervisor) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.killLocked()
+	p := s.proc
+	s.proc = nil
+	s.mu.Unlock()
+	if p != nil {
+		p.kill()
+		<-p.done
+	}
 }
 
-func (s *Supervisor) ensureStartedLocked() error {
-	if s.cmd != nil && s.cmd.Process != nil {
-		return nil
+func (s *Supervisor) activeProc() (*workerProc, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.proc != nil && !s.proc.isClosed() {
+		return s.proc, nil
 	}
+	p, err := s.spawnLocked()
+	if err != nil {
+		return nil, err
+	}
+	s.proc = p
+	return p, nil
+}
+
+func (p *workerProc) isClosed() bool {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	return p.closed
+}
+
+func (s *Supervisor) clearProc(p *workerProc) {
+	s.mu.Lock()
+	if s.proc == p {
+		s.proc = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) spawnLocked() (*workerProc, error) {
 	bin := s.opts.BinaryPath
 	if bin == "" {
 		var err error
 		bin, err = os.Executable()
 		if err != nil {
-			return fmt.Errorf("legadoworker: executable: %w", err)
+			return nil, fmt.Errorf("legadoworker: executable: %w", err)
 		}
 	}
 	cmd := exec.Command(bin, s.opts.Args...)
@@ -88,48 +202,87 @@ func (s *Supervisor) ensureStartedLocked() error {
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return err
+		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return err
+		return nil, err
 	}
-	// Best-effort oom_score_adj=1000 from parent as well.
-	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("1000\n"), 0o644)
+	pid := cmd.Process.Pid
+	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("1000\n"), 0o644)
 
-	sc := bufio.NewScanner(stdoutPipe)
-	sc.Buffer(make([]byte, 64<<10), 32<<20)
-	s.cmd = cmd
-	s.stdin = stdin
-	s.stdout = sc
-	return nil
-}
+	p := &workerProc{
+		cmd:       cmd,
+		pid:       pid,
+		stdin:     stdin,
+		pending:   make(map[string]chan workerResult),
+		stopWatch: make(chan struct{}),
+		done:      make(chan struct{}),
+	}
 
-func (s *Supervisor) killLocked() {
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
-	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Signal(syscall.SIGKILL)
-		_ = s.cmd.Wait()
-	}
-	s.cmd = nil
-	s.stdout = nil
+	// Persistent 50ms /proc/<pid>/statm RSS watchdog for this worker instance.
+	hardRSSBytes := int64(s.opts.HardRSSMiB) << 20
+	go func() {
+		ticker := time.NewTicker(s.opts.PollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stopWatch:
+				return
+			case <-ticker.C:
+				if rss, ok := readProcRSSBytes(pid); ok && rss > hardRSSBytes {
+					p.killedByRSS.Store(true)
+					p.kill()
+					return
+				}
+			}
+		}
+	}()
+
+	// Dedicated reader loop demultiplexing NDJSON responses to waiting callers by ID.
+	go func() {
+		defer close(p.done)
+		defer close(p.stopWatch)
+		sc := bufio.NewScanner(stdoutPipe)
+		sc.Buffer(make([]byte, 64<<10), 32<<20)
+		for sc.Scan() {
+			line := sc.Bytes()
+			if len(line) == 0 {
+				continue
+			}
+			var resp rpcResponse
+			if err := json.Unmarshal(line, &resp); err != nil {
+				p.kill()
+				break
+			}
+			p.deliver(resp)
+		}
+		_ = cmd.Wait()
+		s.clearProc(p)
+		if p.killedByRSS.Load() {
+			p.failAll(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
+		} else {
+			p.failAll(ErrWorkerCrashed)
+		}
+	}()
+
+	return p, nil
 }
 
 func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if err := s.ensureStartedLocked(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	p, err := s.activeProc()
+	if err != nil {
+		return 0, err
+	}
+
 	req.ID = strconv.FormatUint(s.reqSeq.Add(1), 10)
 	payload, err := json.Marshal(req)
 	if err != nil {
@@ -137,80 +290,60 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 	}
 	payload = append(payload, '\n')
 
-	pid := s.cmd.Process.Pid
-	hardRSSBytes := int64(s.opts.HardRSSMiB) << 20
-	var killedByRSS atomic.Bool
-	var killedByCtx atomic.Bool
+	respCh, ok := p.register(req.ID)
+	if !ok {
+		// Worker exited right between activeProc and register; respawn once cleanly.
+		p, err = s.activeProc()
+		if err != nil {
+			return 0, err
+		}
+		respCh, ok = p.register(req.ID)
+		if !ok {
+			return p.pid, ErrWorkerCrashed
+		}
+	}
 
-	doneCh := make(chan struct{})
-	defer close(doneCh)
+	if err := p.writeLine(payload); err != nil {
+		p.unregister(req.ID)
+		p.kill()
+		return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, err)
+	}
 
-	// Start 50ms /proc/<pid>/statm RSS watchdog + context cancellation killer.
-	go func() {
-		ticker := time.NewTicker(s.opts.PollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-doneCh:
-				return
-			case <-ctx.Done():
-				killedByCtx.Store(true)
-				if s.cmd != nil && s.cmd.Process != nil {
-					_ = s.cmd.Process.Signal(syscall.SIGKILL)
-				}
-				return
-			case <-ticker.C:
-				if rss, ok := readProcRSSBytes(pid); ok && rss > hardRSSBytes {
-					killedByRSS.Store(true)
-					if s.cmd != nil && s.cmd.Process != nil {
-						_ = s.cmd.Process.Signal(syscall.SIGKILL)
-					}
-					return
-				}
+	select {
+	case <-ctx.Done():
+		p.unregister(req.ID)
+		// Send targeted cancel RPC so ONLY this request aborts inside the worker;
+		// sibling concurrent requests keep running undisturbed and worker stays alive!
+		cancelLine, _ := json.Marshal(rpcRequest{ID: "cancel-" + req.ID, Method: "cancel", CancelID: req.ID})
+		_ = p.writeLine(append(cancelLine, '\n'))
+		return p.pid, ctx.Err()
+	case res := <-respCh:
+		if res.err != nil {
+			return p.pid, res.err
+		}
+		resp := res.resp
+		if resp.Error != "" {
+			if resp.Problem != nil {
+				return resp.WorkerPID, resp.Problem
+			}
+			switch resp.ErrorCode {
+			case "unsupported_browser_capability":
+				return resp.WorkerPID, fmt.Errorf("%w: %s", legado.ErrUnsupportedBrowser, resp.Error)
+			case "ssrf_blocked":
+				return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
+			case "canceled":
+				return resp.WorkerPID, context.Canceled
+			default:
+				return resp.WorkerPID, errors.New(resp.Error)
 			}
 		}
-	}()
-
-	if _, err := s.stdin.Write(payload); err != nil {
-		s.killLocked()
-		return pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, err)
-	}
-
-	if !s.stdout.Scan() {
-		s.killLocked()
-		if killedByRSS.Load() {
-			return pid, fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB)
+		if out != nil && len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, out); err != nil {
+				return resp.WorkerPID, err
+			}
 		}
-		if killedByCtx.Load() {
-			return pid, ctx.Err()
-		}
-		return pid, ErrWorkerCrashed
+		return resp.WorkerPID, nil
 	}
-	line := s.stdout.Bytes()
-	var resp rpcResponse
-	if err := json.Unmarshal(line, &resp); err != nil {
-		s.killLocked()
-		return pid, fmt.Errorf("%w: bad json: %v", ErrWorkerCrashed, err)
-	}
-	if resp.Error != "" {
-		if resp.Problem != nil {
-			return resp.WorkerPID, resp.Problem
-		}
-		switch resp.ErrorCode {
-		case "unsupported_browser_capability":
-			return resp.WorkerPID, fmt.Errorf("%w: %s", legado.ErrUnsupportedBrowser, resp.Error)
-		case "ssrf_blocked":
-			return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
-		default:
-			return resp.WorkerPID, errors.New(resp.Error)
-		}
-	}
-	if out != nil && len(resp.Result) > 0 {
-		if err := json.Unmarshal(resp.Result, out); err != nil {
-			return resp.WorkerPID, err
-		}
-	}
-	return resp.WorkerPID, nil
 }
 
 // readProcRSSBytes reads resident set size from Linux /proc/<pid>/statm.
@@ -266,21 +399,33 @@ func (s *Supervisor) BookInfo(ctx context.Context, src *legado.BookSource, bookU
 	return out, err
 }
 
-func (s *Supervisor) Toc(ctx context.Context, src *legado.BookSource, tocURL string) ([]legado.Chapter, error) {
+func (s *Supervisor) Toc(ctx context.Context, src *legado.BookSource, tocURL string, bookOpt ...*legado.BookInfo) ([]legado.Chapter, error) {
+	var book *legado.BookInfo
+	if len(bookOpt) > 0 {
+		book = bookOpt[0]
+	}
 	var out []legado.Chapter
-	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, State: sourceState(src), URL: tocURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, State: sourceState(src), URL: tocURL, Book: book}, &out)
 	return out, err
 }
 
-func (s *Supervisor) Chapter(ctx context.Context, src *legado.BookSource, chapterURL, nextChapterURL string) (string, error) {
+func (s *Supervisor) Chapter(ctx context.Context, src *legado.BookSource, chapterURL, nextChapterURL string, bookOpt ...*legado.BookInfo) (string, error) {
+	var book *legado.BookInfo
+	if len(bookOpt) > 0 {
+		book = bookOpt[0]
+	}
 	var out string
-	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, State: sourceState(src), URL: chapterURL, NextChapterURL: nextChapterURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, State: sourceState(src), URL: chapterURL, NextChapterURL: nextChapterURL, Book: book}, &out)
 	return out, err
 }
 
-func (s *Supervisor) ChapterBatch(ctx context.Context, src *legado.BookSource, bookURL string, chapters []legado.Chapter) (map[string]string, error) {
+func (s *Supervisor) ChapterBatch(ctx context.Context, src *legado.BookSource, bookURL string, chapters []legado.Chapter, bookOpt ...*legado.BookInfo) (map[string]string, error) {
+	var book *legado.BookInfo
+	if len(bookOpt) > 0 {
+		book = bookOpt[0]
+	}
 	var out map[string]string
-	_, err := s.call(ctx, rpcRequest{Method: "chapter_batch", Source: src, State: sourceState(src), URL: bookURL, Chapters: chapters}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "chapter_batch", Source: src, State: sourceState(src), URL: bookURL, Chapters: chapters, Book: book}, &out)
 	return out, err
 }
 
