@@ -8,14 +8,17 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/legado"
+	"bookroom/internal/legado/domain"
 	"bookroom/internal/legadoworker"
 	"bookroom/internal/netutil"
+	"bookroom/internal/store"
 )
 
 // TestWorkerHelperProcess re-execs this test binary as a real legado-worker OS subprocess.
@@ -228,4 +231,130 @@ func TestWorkerConcurrentMultiplexAndSingleTimeoutNoKill(t *testing.T) {
 	pidAfter, err := sup.Ping(ctx)
 	require.NoError(t, err)
 	require.Equal(t, pidBefore, pidAfter, "single request timeout must cancel only that request, never kill worker")
+}
+
+// Regression test for Round 3 #9: a panic inside one request goroutine MUST be recovered and
+// returned only to that caller without crashing the worker or interrupting sibling requests.
+func TestWorkerRequestPanicIsolatedWithoutCrashingSiblingRequests(t *testing.T) {
+	ctx := context.Background()
+	sup := newTestSupervisor(t, nil, 256)
+
+	pidBefore, err := sup.Ping(ctx)
+	require.NoError(t, err)
+
+	siblingDone := make(chan error, 1)
+	go func() {
+		out, _, serr := sup.EvalJS(ctx, `String(6 * 7)`)
+		if serr == nil && out != "42" {
+			serr = fmt.Errorf("unexpected sibling result %q", out)
+		}
+		siblingDone <- serr
+	}()
+
+	pidPanic, perr := sup.TriggerTestPanic(ctx)
+	require.Error(t, perr)
+	require.Contains(t, perr.Error(), "panic")
+	require.NotErrorIs(t, perr, legadoworker.ErrWorkerCrashed)
+	require.Equal(t, pidBefore, pidPanic)
+
+	require.NoError(t, <-siblingDone, "sibling request must succeed undisturbed during peer panic")
+
+	pidAfter, err := sup.Ping(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pidBefore, pidAfter, "worker process must stay alive with identical PID after recovered panic")
+}
+
+// Regression test for Round 3 #8 and #10:
+//   - RuleSub fetch + JS runs strictly inside the isolated worker subprocess.
+//   - sourceVariable and bookVariable mutations in the worker propagate back and persist to SQLite.
+func TestWorkerPersistsSourceAndBookVariablesAndFetchesRuleSub(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"wrapped":[{"bookSourceName":"Worker Sub Source","bookSourceUrl":"https://sub-worker.example.com","bookSourceType":0,"enabled":true}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	repo := legado.NewRepo(st, []string{u.Host})
+
+	sup := legadoworker.NewSupervisor(legadoworker.Options{
+		Args:         []string{"-test.run=^TestWorkerHelperProcess$"},
+		ExtraEnv:     []string{"BOOKROOM_TEST_WORKER=1"},
+		TrustedHosts: []string{u.Host},
+		MemLimitMiB:  96,
+		HardRSSMiB:   256,
+		PollInterval: 20 * time.Millisecond,
+		OnStateChange: func(cbCtx context.Context, sourceID string, state legado.SourceState) {
+			_ = repo.UpdateSourceState(cbCtx, sourceID, state)
+		},
+	})
+	t.Cleanup(sup.Close)
+
+	// 1. Verify worker-isolated RuleSub fetch + JS transform.
+	sub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:      "Worker RuleSub",
+		URL:       srv.URL + "/sub.json",
+		Type:      0,
+		JS:        `JSON.stringify(JSON.parse(result).wrapped)`,
+		IsTrusted: true,
+	})
+	require.NoError(t, err)
+	refRes, err := repo.RefreshRuleSub(ctx, sub.ID, sup.FetchRuleSub)
+	require.NoError(t, err)
+	require.Equal(t, 1, refRes.Imported)
+
+	// 2. Verify sourceVariable and bookVariable mutated in worker persist cleanly to SQLite.
+	savedSrc, err := repo.UpsertSource(ctx, legado.BookSource{
+		SourceID:       "src_stateful",
+		BookSourceURL:  "https://stateful.example.com",
+		BookSourceName: "Stateful MainJS",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+		MainJS: `
+			function search(key, page) {
+				source.setVariable("sv-token-42");
+				return [{ name: "状态书", author: "作者", bookUrl: "https://stateful.example.com/b/1" }];
+			}
+			function getBookInfo(book) {
+				return { name: "状态书", author: "作者", bookUrl: book.bookUrl, tocUrl: book.bookUrl + "/toc", variable: "bv-secret-99" };
+			}
+			function getChapters(book) {
+				return [{ title: "c1", url: "https://stateful.example.com/c/1" }];
+			}
+			function getContent(chapter, book, nextUrl) {
+				return "sv=" + source.getVariable() + "|bv=" + (book.variable || "");
+			}
+		`,
+	}, false)
+	require.NoError(t, err)
+
+	hits, err := sup.Search(ctx, &savedSrc, "状态", 1)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+
+	info, err := sup.BookInfo(ctx, &savedSrc, hits[0].BookURL)
+	require.NoError(t, err)
+	require.Equal(t, "bv-secret-99", info.Variable)
+
+	// Reload fresh from SQLite to prove state persisted across calls and restarts.
+	reloaded, err := repo.GetSource(ctx, savedSrc.SourceID)
+	require.NoError(t, err)
+	require.Equal(t, "sv-token-42", reloaded.Variables[domain.VariableNameSourceVariable])
+	require.Equal(t, "bv-secret-99", reloaded.Variables["bookVar:"+hits[0].BookURL])
+
+	// Subsequent Chapter call with reloaded source receives BOTH persisted sourceVariable and bookVariable!
+	chText, err := sup.Chapter(ctx, reloaded, "https://stateful.example.com/c/1", "", &legado.BookInfo{BookURL: hits[0].BookURL})
+	require.NoError(t, err)
+	require.Equal(t, "sv=sv-token-42|bv=bv-secret-99", chText)
 }

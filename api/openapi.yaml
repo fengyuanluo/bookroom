@@ -4084,7 +4084,17 @@ components:
         workId: {type: string}
         format: {type: string}
         isSerial: {type: boolean}
-        tier: {type: integer}
+        tier:
+          type: integer
+          minimum: 0
+          maximum: 4
+          description: >-
+            Unified 4-bucket relevance tier (higher = stronger match):
+            4 = exact title/author/ISBN match,
+            3 = non-derivative title prefix or exact tag/kind match,
+            2 = substring or multi-token match,
+            1 = metadata/other match,
+            0 = unranked / no match.
         origins:
           type: array
           items: {$ref: '#/components/schemas/DiscoverOriginHit'}
@@ -4170,6 +4180,13 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/LegadoBookSource'}
+    LegadoBatchImportError:
+      type: object
+      required: [index, error]
+      properties:
+        index: {type: integer}
+        name: {type: string}
+        error: {type: string}
     LegadoSourceImportResponse:
       type: object
       required: [items, imported]
@@ -4178,6 +4195,10 @@ components:
           type: array
           items: {$ref: '#/components/schemas/LegadoBookSource'}
         imported: {type: integer}
+        failed: {type: integer}
+        errors:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoBatchImportError'}
     LegadoSourcePatch:
       type: object
       properties:
@@ -4280,6 +4301,10 @@ components:
       properties:
         subId: {type: string}
         imported: {type: integer}
+        failed: {type: integer}
+        errors:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoBatchImportError'}
     LegadoReplaceRule:
       type: object
       additionalProperties: true
@@ -4312,3 +4337,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/LegadoReplaceRule'}
         imported: {type: integer}
+        failed: {type: integer}
+        errors:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoBatchImportError'}

@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"runtime/debug"
 	"strconv"
@@ -100,6 +102,16 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 				delete(inFlight, r.ID)
 				cancelMu.Unlock()
 			}()
+			defer func() {
+				if rec := recover(); rec != nil {
+					sendResp(rpcResponse{
+						ID:        r.ID,
+						Error:     fmt.Sprintf("legado worker request panic: %v", rec),
+						ErrorCode: "worker_panic",
+						WorkerPID: pid,
+					})
+				}
+			}()
 
 			select {
 			case sem <- struct{}{}:
@@ -109,11 +121,20 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 				return
 			}
 
+			var beforeCookies, beforeVars map[string]string
 			if r.Source != nil {
-				r.Source.Cookies = r.State.Cookies
-				r.Source.Variables = r.State.Variables
+				r.Source.Cookies = maps.Clone(r.State.Cookies)
+				r.Source.Variables = maps.Clone(r.State.Variables)
+				beforeCookies = maps.Clone(r.State.Cookies)
+				beforeVars = maps.Clone(r.State.Variables)
 			}
 			resp := handleRPC(rctx, eng, r, pid)
+			if r.Source != nil && (!maps.Equal(beforeCookies, r.Source.Cookies) || !maps.Equal(beforeVars, r.Source.Variables)) {
+				resp.State = &legado.SourceState{
+					Cookies:   r.Source.Cookies,
+					Variables: r.Source.Variables,
+				}
+			}
 			sendResp(resp)
 		}(req, reqCtx, reqCancel)
 	}
@@ -150,6 +171,14 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 		res, err = eng.LoginUI(ctx, req.Source)
 	case "login_action":
 		res, err = eng.RunLoginAction(ctx, req.Source, req.InfoMap, req.JSCode)
+	case "fetch_rule_sub":
+		if req.RuleSub == nil {
+			err = errors.New("ruleSub is required")
+		} else {
+			var raw []byte
+			raw, err = eng.FetchRuleSub(ctx, *req.RuleSub)
+			res = string(raw)
+		}
 	case "eval_rule_sub_js":
 		if req.RuleSub == nil {
 			err = errors.New("ruleSub is required")
@@ -160,6 +189,13 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 		res, err = eng.FetchCover(ctx, req.Source, req.URL)
 	case "eval_js":
 		res, err = eng.EvalJS(ctx, req.JSCode)
+	case "_test_panic":
+		if os.Getenv("BOOKROOM_TEST_WORKER") == "1" {
+			panic("simulated worker handler panic")
+		}
+		resp.Error = "unknown method " + req.Method
+		resp.ErrorCode = "bad_request"
+		return resp
 	default:
 		resp.Error = "unknown method " + req.Method
 		resp.ErrorCode = "bad_request"

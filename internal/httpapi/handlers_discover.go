@@ -906,27 +906,24 @@ func (s *Server) ImportLegadoSources(ctx context.Context, r api.ImportLegadoSour
 	if r.Body == nil || len(*r.Body) == 0 {
 		return nil, apperr.BadRequest("invalid Legado BookSource JSON")
 	}
-	raw := []byte(*r.Body)
-	var list []legado.BookSource
-	if err := json.Unmarshal(raw, &list); err != nil {
-		var single legado.BookSource
-		if err2 := json.Unmarshal(raw, &single); err2 != nil {
-			return nil, apperr.BadRequest("invalid Legado BookSource JSON")
-		}
-		list = []legado.BookSource{single}
+	list, itemErrs, err := legado.ParseBookSourcesPartial([]byte(*r.Body))
+	if err != nil {
+		return nil, apperr.BadRequest(truncateErrorDetail(err.Error(), 512))
 	}
 	saved := make([]legado.BookSource, 0, len(list))
-	for _, src := range list {
-		if !src.IsSupportedTextSource() {
-			continue
-		}
+	for i, src := range list {
 		out, uerr := s.Legado.UpsertSource(rc(ctx), src, false)
 		if uerr != nil {
-			return nil, apperr.BadRequest(uerr.Error())
+			itemErrs = append(itemErrs, legado.BatchImportError{Index: i, Name: src.BookSourceName, Error: uerr.Error()})
+			continue
 		}
 		saved = append(saved, out)
 	}
-	return jsonDiscoverResp(http.StatusCreated, map[string]any{"items": saved, "imported": len(saved)}), nil
+	resp := map[string]any{"items": saved, "imported": len(saved), "failed": len(itemErrs)}
+	if len(itemErrs) > 0 {
+		resp["errors"] = itemErrs
+	}
+	return jsonDiscoverResp(http.StatusCreated, resp), nil
 }
 
 func (s *Server) PatchLegadoSource(ctx context.Context, r api.PatchLegadoSourceRequestObject) (api.PatchLegadoSourceResponseObject, error) {
@@ -1070,6 +1067,8 @@ func (s *Server) UpsertLegadoRuleSub(ctx context.Context, r api.UpsertLegadoRule
 	}
 	if b.IsTrusted != nil {
 		sub.IsTrusted = *b.IsTrusted
+	} else {
+		sub.IsTrusted = s.Legado.IsURLTrusted(sub.URL)
 	}
 	saved, err := s.Legado.UpsertRuleSub(rc(ctx), sub)
 	if err != nil {
@@ -1079,15 +1078,18 @@ func (s *Server) UpsertLegadoRuleSub(ctx context.Context, r api.UpsertLegadoRule
 }
 
 func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRuleSubRequestObject) (api.RefreshLegadoRuleSubResponseObject, error) {
-	var evalFn func(context.Context, legado.RuleSub, string) (string, error)
-	if s.Worker != nil {
-		evalFn = s.Worker.EvalRuleSubJS
+	if s.Legado == nil || s.Worker == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	n, err := s.Legado.RefreshRuleSubWithJS(rc(ctx), r.SubId, evalFn)
+	res, err := s.Legado.RefreshRuleSub(rc(ctx), r.SubId, s.Worker.FetchRuleSub)
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
-	return jsonDiscoverResp(http.StatusOK, map[string]any{"subId": r.SubId, "imported": n}), nil
+	payload := map[string]any{"subId": r.SubId, "imported": res.Imported, "failed": res.Failed}
+	if len(res.Errors) > 0 {
+		payload["errors"] = res.Errors
+	}
+	return jsonDiscoverResp(http.StatusOK, payload), nil
 }
 
 func (s *Server) DeleteLegadoRuleSub(ctx context.Context, r api.DeleteLegadoRuleSubRequestObject) (api.DeleteLegadoRuleSubResponseObject, error) {
@@ -1117,19 +1119,24 @@ func (s *Server) ImportLegadoReplaceRules(ctx context.Context, r api.ImportLegad
 	if r.Body == nil || len(*r.Body) == 0 {
 		return nil, apperr.BadRequest("invalid ReplaceRule JSON")
 	}
-	rules, err := legado.ParseReplaceRulesJSON([]byte(*r.Body))
+	rules, itemErrs, err := legado.ParseReplaceRulesPartial([]byte(*r.Body))
 	if err != nil {
-		return nil, apperr.BadRequest("invalid ReplaceRule JSON")
+		return nil, apperr.BadRequest(truncateErrorDetail(err.Error(), 512))
 	}
 	saved := make([]legado.ReplaceRule, 0, len(rules))
-	for _, rl := range rules {
+	for i, rl := range rules {
 		out, uerr := s.Legado.UpsertReplaceRule(rc(ctx), rl)
 		if uerr != nil {
-			return nil, apperr.BadRequest(uerr.Error())
+			itemErrs = append(itemErrs, legado.BatchImportError{Index: i, Name: rl.Name, Error: uerr.Error()})
+			continue
 		}
 		saved = append(saved, out)
 	}
-	return jsonDiscoverResp(http.StatusCreated, map[string]any{"items": saved, "imported": len(saved)}), nil
+	resp := map[string]any{"items": saved, "imported": len(saved), "failed": len(itemErrs)}
+	if len(itemErrs) > 0 {
+		resp["errors"] = itemErrs
+	}
+	return jsonDiscoverResp(http.StatusCreated, resp), nil
 }
 
 func (s *Server) PatchLegadoReplaceRule(ctx context.Context, r api.PatchLegadoReplaceRuleRequestObject) (api.PatchLegadoReplaceRuleResponseObject, error) {

@@ -38,6 +38,7 @@ type rpcRequest struct {
 type rpcResponse struct {
 	ID        string                  `json:"id"`
 	Result    json.RawMessage         `json:"result,omitempty"`
+	State     *legado.SourceState     `json:"state,omitempty"`
 	Error     string                  `json:"error,omitempty"`
 	ErrorCode string                  `json:"errorCode,omitempty"`
 	Problem   *legado.UpstreamProblem `json:"problem,omitempty"`

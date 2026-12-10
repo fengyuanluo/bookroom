@@ -9,6 +9,14 @@ import (
 )
 
 func TestUnifiedClassifyAndScorePreparedParity(t *testing.T) {
+	// Unified single-direction scale: higher = stronger match (Tier == Bucket).
+	require.Equal(t, searchrank.BucketExact, searchrank.TierExact)
+	require.Greater(t, searchrank.TierExact, searchrank.TierTag)
+	require.Greater(t, searchrank.TierTag, searchrank.TierContains)
+	require.Greater(t, searchrank.TierContains, searchrank.TierOther)
+	require.Greater(t, searchrank.TierOther, searchrank.TierNone)
+	require.Equal(t, searchrank.TierTag, searchrank.Classify("三体", "三体全集", "刘慈欣", "", true), "non-derivative prefix match must classify as TierTag (3)")
+
 	// Traditional/Simplified folding and punctuation normalization.
 	require.Equal(t, searchrank.Fold("三體·全集"), searchrank.Fold("三体 全集"))
 	require.Equal(t, searchrank.TierExact, searchrank.Classify("三體", "三体", "刘慈欣", "科幻", true))

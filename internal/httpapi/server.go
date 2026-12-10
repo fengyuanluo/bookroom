@@ -83,6 +83,23 @@ type Server struct {
 
 var _ api.StrictServerInterface = (*Server)(nil)
 
+const maxErrorDetailBytes = 512
+
+func truncateErrorDetail(msg string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxErrorDetailBytes
+	}
+	if len(msg) <= maxBytes {
+		return msg
+	}
+	// Trim cleanly on UTF-8 rune boundaries so truncated error details are always valid JSON strings.
+	cut := maxBytes
+	for cut > 0 && (msg[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return strings.TrimSpace(msg[:cut]) + "… (truncated)"
+}
+
 const userKey = "bookroom.user"
 
 // New loads the embedded spec and indexes its security requirements.
@@ -204,7 +221,7 @@ func (s *Server) Handler() http.Handler {
 				s.renderError(c, apperr.TooLarge("request body too large"))
 				return
 			}
-			s.renderError(c, apperr.BadRequest(err.Error()))
+			s.renderError(c, apperr.BadRequest(truncateErrorDetail(err.Error(), maxErrorDetailBytes)))
 		},
 		HandlerErrorFunc: s.renderError,
 		ResponseErrorHandlerFunc: func(c *gin.Context, err error) {
@@ -218,7 +235,7 @@ func (s *Server) Handler() http.Handler {
 				s.renderError(c, apperr.TooLarge("request body too large"))
 				return
 			}
-			s.renderError(c, apperr.New(status, "bad-request", err.Error()))
+			s.renderError(c, apperr.New(status, "bad-request", truncateErrorDetail(err.Error(), maxErrorDetailBytes)))
 		},
 	})
 	// Register retired v1 410 routes (all discover/legado/serial endpoints are OpenAPI-generated above).
@@ -400,7 +417,7 @@ func (s *Server) validator() gin.HandlerFunc {
 				return
 			}
 			message = strings.TrimPrefix(message, "error in openapi3filter.RequestError: ")
-			s.renderError(c, apperr.New(status, "invalid-request", message))
+			s.renderError(c, apperr.New(status, "invalid-request", truncateErrorDetail(message, maxErrorDetailBytes)))
 			c.Abort()
 		},
 	})

@@ -355,7 +355,15 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 }
 
 func (sr *sourceRuntime) Close() {
-	if sr != nil && sr.ps != nil {
+	if sr == nil {
+		return
+	}
+	if sr.src != nil {
+		st := sr.snapshotState()
+		sr.src.Cookies = st.Cookies
+		sr.src.Variables = st.Variables
+	}
+	if sr.ps != nil {
 		sr.ps.Close()
 	}
 }
@@ -407,6 +415,47 @@ func stripJSWrapper(s string) string {
 		return strings.TrimSpace(t[4:])
 	}
 	return t
+}
+
+// isURLTrusted reports whether rawURL matches Engine's configured trustedHosts allowlist.
+func (e *Engine) isURLTrusted(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	guard := netutil.MustGuard(netutil.Policy{
+		AllowTrustedInternal: true,
+		TrustedHosts:         e.trustedHosts,
+	})
+	return guard.IsTrustedURL(u)
+}
+
+// FetchRuleSub fetches a RuleSub subscription URL and executes optional sub.JS transformation
+// entirely inside the isolated worker engine.
+func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) {
+	subName := strings.TrimSpace(sub.Name)
+	if subName == "" {
+		subName = "rule-sub"
+	}
+	dummy := &BookSource{
+		BookSourceURL:  sub.URL,
+		BookSourceName: subName,
+		IsTrusted:      sub.IsTrusted && e.isURLTrusted(sub.URL),
+	}
+	raw, _, err := e.FetchURL(ctx, dummy, sub.URL, 16<<20)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(sub.JS) != "" {
+		transformed, jerr := e.EvalRuleSubJS(ctx, sub, string(raw))
+		if jerr != nil {
+			return nil, fmt.Errorf("rule sub js: %w", jerr)
+		}
+		if strings.TrimSpace(transformed) != "" {
+			raw = []byte(transformed)
+		}
+	}
+	return raw, nil
 }
 
 // FetchURL performs a single SSRF-guarded fetch using the source's policy and headers.
@@ -599,8 +648,8 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 			info.BookURL = bookURL
 		}
 		info.SourceType = src.BookSourceType
-		if info.Variable != "" && src.Variables != nil {
-			src.Variables["bookVar:"+info.BookURL] = info.Variable
+		if info.Variable != "" {
+			_ = sr.vars.PutVariable(ctx, src.BookSourceURL, "bookVar:"+info.BookURL, info.Variable)
 		}
 		return info, nil
 	}
@@ -686,9 +735,7 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 	}
 	if dbook.Variable != "" {
 		info.Variable = dbook.Variable
-		if src.Variables != nil {
-			src.Variables["bookVar:"+bookURL] = dbook.Variable
-		}
+		_ = sr.vars.PutVariable(ctx, src.BookSourceURL, "bookVar:"+bookURL, dbook.Variable)
 	}
 	return info, nil
 }
@@ -814,6 +861,9 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 			chapters[i].Index = i
 		}
 	}
+	if dbook.Variable != "" && dbook.BookURL != "" {
+		_ = sr.vars.PutVariable(ctx, src.BookSourceURL, "bookVar:"+dbook.BookURL, dbook.Variable)
+	}
 	return chapters, nil
 }
 
@@ -897,6 +947,9 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 	if rr := strings.TrimSpace(r.ReplaceRegex); rr != "" {
 		text = applyInlineReplaceRegex(text, rr)
 	}
+	if dbook.Variable != "" && dbook.BookURL != "" {
+		_ = sr.vars.PutVariable(ctx, src.BookSourceURL, "bookVar:"+dbook.BookURL, dbook.Variable)
+	}
 	return strings.TrimSpace(text), nil
 }
 
@@ -924,20 +977,40 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 		for _, ch := range chapters {
 			chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
 		}
-		raw, berr := sr.callMainJSOptional(script.WithStage(ctx, "content"), "getContents", chArgs, bookArg)
-		if berr == nil && raw != "" {
-			var byURL map[string]string
-			if json.Unmarshal([]byte(raw), &byURL) == nil && len(byURL) > 0 {
-				return byURL, nil
+		for _, fnName := range []string{"getContents", "getContentBatch"} {
+			raw, berr := sr.callMainJSOptional(script.WithStage(ctx, "content"), fnName, chArgs, bookArg)
+			if berr != nil {
+				continue
 			}
-			var arr []string
-			if json.Unmarshal([]byte(raw), &arr) == nil && len(arr) > 0 {
-				out := make(map[string]string, len(arr))
-				for i, text := range arr {
-					if i < len(chapters) {
-						out[chapters[i].URL] = text
+			out := make(map[string]string, len(chapters))
+			if raw != "" {
+				var byURL map[string]string
+				if json.Unmarshal([]byte(raw), &byURL) == nil {
+					for k, v := range byURL {
+						if v != "" {
+							out[k] = v
+						}
+					}
+				} else {
+					var arr []string
+					if json.Unmarshal([]byte(raw), &arr) == nil {
+						for i, text := range arr {
+							if i < len(chapters) && text != "" {
+								out[chapters[i].URL] = text
+							}
+						}
 					}
 				}
+			}
+			// Merge any chapter text populated via java.cacheContent(url, text).
+			for _, ch := range chapters {
+				if out[ch.URL] == "" {
+					if cached, ok := e.cache.Get(src.BookSourceURL, "chapter_cache:"+ch.URL); ok && cached != "" {
+						out[ch.URL] = cached
+					}
+				}
+			}
+			if len(out) > 0 {
 				return out, nil
 			}
 		}
@@ -958,9 +1031,9 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	return out, nil
 }
 
-// LoginUI evaluates dynamic loginUi JS or parses static RowUI JSON along with persisted infoMap values.
+// LoginUI evaluates dynamic loginUi JS (or mainJs loginUi()) or parses static RowUI JSON along with persisted infoMap values.
 func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, error) {
-	if src == nil || strings.TrimSpace(src.LoginUI) == "" {
+	if src == nil || (strings.TrimSpace(src.LoginUI) == "" && strings.TrimSpace(src.MainJS) == "") {
 		return LoginUIResult{Rows: []RowUI{}, InfoMap: map[string]string{}}, nil
 	}
 	sr, err := e.openRuntime(ctx, src)
@@ -970,7 +1043,13 @@ func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, e
 	defer sr.Close()
 
 	raw := strings.TrimSpace(src.LoginUI)
-	if strings.HasPrefix(strings.ToLower(raw), "@js:") || strings.HasPrefix(strings.ToLower(raw), "<js>") {
+	if raw == "" && strings.TrimSpace(src.MainJS) != "" {
+		raw, err = sr.callMainJSOptional(script.WithStage(ctx, "login"), "loginUi")
+		if err != nil {
+			return LoginUIResult{}, err
+		}
+		raw = strings.TrimSpace(raw)
+	} else if strings.HasPrefix(strings.ToLower(raw), "@js:") || strings.HasPrefix(strings.ToLower(raw), "<js>") {
 		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), stripJSWrapper(raw), script.Bindings{
 			"source":  sr.dsrc,
 			"baseUrl": sr.baseURL,
@@ -1024,7 +1103,11 @@ func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap ma
 	}
 	var msg string
 	if code != "" {
-		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), stripJSWrapper(code), script.Bindings{
+		execCode := stripJSWrapper(code)
+		if strings.TrimSpace(src.MainJS) != "" {
+			execCode = src.MainJS + "\n" + execCode
+		}
+		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), execCode, script.Bindings{
 			"source":  sr.dsrc,
 			"baseUrl": sr.baseURL,
 			"result":  infoMap,
