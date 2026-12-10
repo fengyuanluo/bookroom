@@ -76,6 +76,52 @@ func (s *SessionCookieStore) Delete(domainName, name string) {
 	}
 }
 
+// Replace overwrites all session cookies stored for domainName (or removes the domain when empty).
+func (s *SessionCookieStore) Replace(domainName string, cookies []*http.Cookie) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(cookies) == 0 {
+		if elem, ok := s.items[domainName]; ok {
+			s.order.Remove(elem)
+			delete(s.items, domainName)
+		}
+		return
+	}
+	m := make(map[string]string, len(cookies))
+	for _, cookie := range cookies {
+		m[cookie.Name] = cookie.Value
+	}
+	if elem, ok := s.items[domainName]; ok {
+		s.order.MoveToFront(elem)
+		elem.Value.(*sessionDomainEntry).cookies = m
+		return
+	}
+	s.items[domainName] = s.order.PushFront(&sessionDomainEntry{domain: domainName, cookies: m})
+	for len(s.items) > s.max {
+		oldest := s.order.Back()
+		if oldest == nil {
+			break
+		}
+		s.order.Remove(oldest)
+		delete(s.items, oldest.Value.(*sessionDomainEntry).domain)
+	}
+}
+
+// DeleteDomain removes all session cookies stored for domainName.
+func (s *SessionCookieStore) DeleteDomain(domainName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.items[domainName]; ok {
+		s.order.Remove(elem)
+		delete(s.items, domainName)
+	}
+}
+
+// Domains returns a deep copy of all non-empty domain cookie maps currently stored.
+func (s *SessionCookieStore) Domains() map[string]map[string]string {
+	return s.domains()
+}
+
 func (s *SessionCookieStore) List(domainName string) map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

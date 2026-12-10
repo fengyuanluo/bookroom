@@ -22,6 +22,7 @@ import (
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
 	"bookroom/internal/legado"
+	"bookroom/internal/legado/domain"
 	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
@@ -255,4 +256,125 @@ func TestHTTPDiscoverProblemJSONPassthrough(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, tResp.StatusCode, string(tBody))
 	require.Contains(t, string(tBody), "quota_exhausted")
 	require.Contains(t, string(tBody), "zlib daily quota exhausted")
+}
+
+// Regression test for Round 5 Item #7:
+// POST /api/v1/legado/sources/{sourceId}/login-action must persist state changes strictly via
+// Supervisor's OnStateChange delta callback (never overwriting with a full snapshot), so:
+//   - variable and cookie deletions actually persist to SQLite
+//   - untouched bookVar:* rows in legado_book_vars keep their original updated_at LRU timestamps
+func TestRunLegadoLoginActionUsesDeltaPreservesBookVarsLRUAndDeletions(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "bookroom.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	lib, err := library.New(st, dataDir, 64<<20, false)
+	require.NoError(t, err)
+	storage, err := readest.NewStorage(st, lib, dataDir, "storage-secret-0123456789abcdef0123456789")
+	require.NoError(t, err)
+	authSvc := auth.New(st, "jwt-secret-0123456789abcdef0123456789abcdef", time.Hour, 24*time.Hour, nil)
+	t.Cleanup(authSvc.Close)
+	_, err = authSvc.CreateUser(ctx, "admin", "secretpass123", "admin@example.com", true)
+	require.NoError(t, err)
+
+	repo := legado.NewRepo(st, nil)
+	sup := legadoworker.NewSupervisor(legadoworker.Options{
+		Args:         []string{"-test.run=^TestPhase0HelperWorker$"},
+		ExtraEnv:     []string{"BOOKROOM_HTTPAPI_TEST_WORKER=1"},
+		MemLimitMiB:  128,
+		HardRSSMiB:   256,
+		PollInterval: 30 * time.Millisecond,
+		OnStateChange: func(cbCtx context.Context, sourceID string, delta legado.SourceState) {
+			_ = repo.UpdateSourceState(cbCtx, sourceID, delta)
+		},
+	})
+	t.Cleanup(sup.Close)
+
+	srv, err := httpapi.New(httpapi.Deps{
+		Cfg: &config.Config{
+			DataDir:   dataDir,
+			MaxUpload: 64 << 20,
+		},
+		Store: st, Auth: authSvc, Lib: lib,
+		Sync: readest.NewSync(st), Storage: storage,
+		Replicas: readest.NewReplicas(st), Vocabulary: readest.NewVocabulary(st),
+		Kosync: kosync.New(st), OPDS: &opds.Catalog{Lib: lib},
+		Stats: stats.New(st), Legado: repo,
+		Worker: sup, Serial: serial.New(st, dataDir),
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Version: "round5-test",
+	})
+	require.NoError(t, err)
+	apiSrv := httptest.NewServer(srv.Handler())
+	defer apiSrv.Close()
+
+	loginResp, err := http.Post(apiSrv.URL+"/api/v1/auth/login", "application/json",
+		bytes.NewBufferString(`{"username":"admin","password":"secretpass123"}`))
+	require.NoError(t, err)
+	var tokResp struct {
+		AccessToken string `json:"accessToken"`
+	}
+	require.NoError(t, json.NewDecoder(loginResp.Body).Decode(&tokResp))
+	_ = loginResp.Body.Close()
+
+	src, err := repo.UpsertSource(ctx, legado.BookSource{
+		SourceID:       "src_login_delta",
+		BookSourceURL:  "https://login-delta.example.com",
+		BookSourceName: "LoginDelta",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+	}, false)
+	require.NoError(t, err)
+
+	// Seed cookies, sourceVariable, and two ordered bookVar:* rows.
+	require.NoError(t, repo.UpdateSourceState(ctx, src.SourceID, legado.SourceState{
+		Cookies: map[string]string{"login-delta.example.com": "old_ck=1"},
+		Variables: map[string]string{
+			domain.VariableNameSourceVariable: "old_sv",
+			"bookVar:https://example.com/b/1": "v1",
+			"bookVar:https://example.com/b/2": "v2",
+		},
+	}))
+
+	readBookVarTimestamps := func() map[string]int64 {
+		rows, qerr := st.R.QueryContext(ctx, `SELECT book_url, updated_at FROM legado_book_vars WHERE source_id = ?`, src.SourceID)
+		require.NoError(t, qerr)
+		defer rows.Close()
+		out := map[string]int64{}
+		for rows.Next() {
+			var u string
+			var ts int64
+			require.NoError(t, rows.Scan(&u, &ts))
+			out[u] = ts
+		}
+		require.NoError(t, rows.Err())
+		return out
+	}
+	beforeTS := readBookVarTimestamps()
+	require.Len(t, beforeTS, 2)
+	time.Sleep(5 * time.Millisecond)
+
+	// Invoke login-action that deletes sourceVariable and cookie, and sets a new user variable.
+	actPayload := `{"infoMap":{},"action":"source.removeVariable(); cookie.removeCookie(baseUrl); source.put('fresh', 'yes'); 'done'"}`
+	req, _ := http.NewRequest(http.MethodPost, apiSrv.URL+"/api/v1/legado/sources/"+url.PathEscape(src.SourceID)+"/login-action", bytes.NewBufferString(actPayload))
+	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+	require.Contains(t, string(body), `"done"`)
+
+	reloaded, err := repo.GetSource(ctx, src.SourceID)
+	require.NoError(t, err)
+	require.NotContains(t, reloaded.Variables, domain.VariableNameSourceVariable, "login-action variable deletion must persist via delta")
+	require.Equal(t, "yes", reloaded.Variables[domain.VariableNameUserPrefix+"fresh"])
+	require.Empty(t, reloaded.Cookies, "login-action cookie deletion must persist via delta")
+	require.Equal(t, "v1", reloaded.Variables["bookVar:https://example.com/b/1"])
+	require.Equal(t, "v2", reloaded.Variables["bookVar:https://example.com/b/2"])
+
+	afterTS := readBookVarTimestamps()
+	require.Equal(t, beforeTS, afterTS, "untouched legado_book_vars updated_at timestamps must not be disturbed by login-action")
 }

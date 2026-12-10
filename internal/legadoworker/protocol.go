@@ -32,7 +32,6 @@ type rpcRequest struct {
 	Chapters       []legado.Chapter   `json:"chapters,omitempty"`
 	InfoMap        map[string]string  `json:"infoMap,omitempty"`
 	RuleSub        *legado.RuleSub    `json:"ruleSub,omitempty"`
-	RawBody        string             `json:"rawBody,omitempty"`
 }
 
 type rpcResponse struct {

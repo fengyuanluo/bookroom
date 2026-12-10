@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -359,18 +360,37 @@ func TestWorkerPersistsSourceAndBookVariablesAndFetchesRuleSub(t *testing.T) {
 	require.Equal(t, "sv=sv-token-42|bv=bv-secret-99", chText)
 }
 
-// Regression test for Round 4 Item D:
-//   - enabledCookieJar=false NEVER absorbs/persists Set-Cookie headers
+// Regression test for Round 4 Item D + Round 5 Item #6:
+//   - enabledCookieJar=false NEVER absorbs/persists HTTP response Set-Cookie headers
+//   - enabledCookieJar=false STILL persists explicit JS cookie.setCookie/removeCookie calls
+//     and injects stored cookies on outgoing requests with explicit header override precedence
+//     (matching upstream LegadoTeam/legado AnalyzeUrl.kt:752-790 & CookieStore.kt:26-39)
+//   - enabledCookieJar=true absorbs, persists, and injects HTTP response Set-Cookie headers
 //   - Concurrent per-key state updates merge transactionally without clobbering sibling keys
 //   - bookVar:* entries are stored in legado_book_vars and LRU-pruned to legado.MaxBookVarsPerSource
 func TestWorkerCookieJarGateConcurrentKeyMergeAndBoundedBookVars(t *testing.T) {
 	ctx := context.Background()
+	var (
+		ckMu        sync.Mutex
+		seenCookies []string
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ckMu.Lock()
+		seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+		ckMu.Unlock()
 		w.Header().Add("Set-Cookie", "sid=from-server; Path=/")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"items":[{"name":"CookieBook","author":"A","bookUrl":"/b/1"}]}`)
 	}))
 	defer srv.Close()
+	lastSeenCookie := func() string {
+		ckMu.Lock()
+		defer ckMu.Unlock()
+		if len(seenCookies) == 0 {
+			return ""
+		}
+		return seenCookies[len(seenCookies)-1]
+	}
 
 	u, err := url.Parse(srv.URL)
 	require.NoError(t, err)
@@ -392,7 +412,7 @@ func TestWorkerCookieJarGateConcurrentKeyMergeAndBoundedBookVars(t *testing.T) {
 	})
 	t.Cleanup(sup.Close)
 
-	// 1. enabledCookieJar=false MUST NOT absorb or persist Set-Cookie.
+	// 1. enabledCookieJar=false MUST NOT absorb or persist HTTP Set-Cookie headers.
 	noJarSrc, err := repo.UpsertSource(ctx, legado.BookSource{
 		SourceID:         "src_nojar",
 		BookSourceURL:    srv.URL,
@@ -411,9 +431,48 @@ func TestWorkerCookieJarGateConcurrentKeyMergeAndBoundedBookVars(t *testing.T) {
 	require.Len(t, hits, 1)
 	reloadedNoJar, err := repo.GetSource(ctx, noJarSrc.SourceID)
 	require.NoError(t, err)
-	require.Empty(t, reloadedNoJar.Cookies, "enabledCookieJar=false must not persist Set-Cookie headers")
+	require.Empty(t, reloadedNoJar.Cookies, "enabledCookieJar=false must not persist HTTP Set-Cookie headers")
 
-	// 2. enabledCookieJar=true DOES absorb and persist Set-Cookie.
+	// 2. enabledCookieJar=false STILL persists explicit JS cookie.setCookie(...) and injects
+	// stored cookies into outgoing requests (matching upstream Legado AnalyzeUrl.kt:752-774).
+	_, err = sup.RunLoginAction(ctx, reloadedNoJar, nil, `cookie.setCookie(baseUrl, "js_tok=v42; keep=1"); "ok"`)
+	require.NoError(t, err)
+	reloadedAfterJS, err := repo.GetSource(ctx, noJarSrc.SourceID)
+	require.NoError(t, err)
+	require.Contains(t, reloadedAfterJS.Cookies[u.Hostname()], "js_tok=v42", "JS cookie.setCookie must persist even when enabledCookieJar=false")
+	require.Contains(t, reloadedAfterJS.Cookies[u.Hostname()], "keep=1")
+
+	_, err = sup.Search(ctx, reloadedAfterJS, "test", 1)
+	require.NoError(t, err)
+	gotCk := lastSeenCookie()
+	require.Contains(t, gotCk, "js_tok=v42", "stored cookies must be injected even when enabledCookieJar=false")
+	require.Contains(t, gotCk, "keep=1")
+	// Verify server Set-Cookie was STILL not absorbed on that enabledCookieJar=false request.
+	reloadedAfterSearch, err := repo.GetSource(ctx, noJarSrc.SourceID)
+	require.NoError(t, err)
+	require.NotContains(t, reloadedAfterSearch.Cookies[u.Hostname()], "sid=from-server", "enabledCookieJar=false must still ignore HTTP Set-Cookie")
+
+	// Explicit request Cookie header overrides matching keys while preserving other stored cookies.
+	overrideSrc := *reloadedAfterSearch
+	overrideSrc.SearchURL = srv.URL + `/search?q={{key}},{"headers":{"Cookie":"js_tok=override; extra=9"}}`
+	_, err = sup.Search(ctx, &overrideSrc, "test", 1)
+	require.NoError(t, err)
+	mergedCk := lastSeenCookie()
+	require.Contains(t, mergedCk, "js_tok=override")
+	require.Contains(t, mergedCk, "extra=9")
+	require.Contains(t, mergedCk, "keep=1")
+
+	// Explicit JS cookie.removeCookie deletes stored cookie via delta and stops injection.
+	_, err = sup.RunLoginAction(ctx, reloadedAfterSearch, nil, `cookie.removeCookie(baseUrl); "cleared"`)
+	require.NoError(t, err)
+	reloadedCleared, err := repo.GetSource(ctx, noJarSrc.SourceID)
+	require.NoError(t, err)
+	require.Empty(t, reloadedCleared.Cookies, "JS cookie.removeCookie must delete persisted cookie via delta")
+	_, err = sup.Search(ctx, reloadedCleared, "test", 1)
+	require.NoError(t, err)
+	require.Empty(t, lastSeenCookie(), "removed cookie must no longer be injected")
+
+	// 3. enabledCookieJar=true DOES absorb, persist, and inject HTTP Set-Cookie.
 	jarSrc, err := repo.UpsertSource(ctx, legado.BookSource{
 		SourceID:         "src_withjar",
 		BookSourceURL:    srv.URL + "/jar",
@@ -431,6 +490,9 @@ func TestWorkerCookieJarGateConcurrentKeyMergeAndBoundedBookVars(t *testing.T) {
 	reloadedJar, err := repo.GetSource(ctx, jarSrc.SourceID)
 	require.NoError(t, err)
 	require.Contains(t, reloadedJar.Cookies[u.Hostname()], "sid=from-server")
+	_, err = sup.Search(ctx, reloadedJar, "test", 1)
+	require.NoError(t, err)
+	require.Contains(t, lastSeenCookie(), "sid=from-server")
 
 	// 3. Per-key transactional merge preserves concurrent updates from sibling writers.
 	require.NoError(t, repo.UpdateSourceState(ctx, jarSrc.SourceID, legado.SourceState{

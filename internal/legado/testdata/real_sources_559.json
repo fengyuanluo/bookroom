@@ -2353,7 +2353,7 @@
     "ruleExplore": "{\"author\": \".author a@text\", \"bookList\": \".bookbox\", \"bookUrl\": \".bookname a@href\", \"coverUrl\": \"img@src\", \"kind\": \".cat@text##分类：\", \"lastChapter\": \".update a@text\", \"name\": \".bookname a@text\"}",
     "ruleSearch": "{\"author\": \".author a@text\", \"bookList\": \".bookbox\", \"bookUrl\": \".bookname a@href\", \"coverUrl\": \"img@src\", \"kind\": \".cat@text##分类：\", \"lastChapter\": \".update a@text\", \"name\": \".bookname a@text\"}",
     "ruleToc": "{\"chapterList\": \".listmain dd a\", \"chapterName\": \"text\", \"chapterUrl\": \"href\"}",
-    "searchUrl": "/dshifisdhgujdu.html?act=pytohz&ie=utf-8&q={{key}},{\"headers\":{\"Cookie\":\"search_pass=1\"}}",
+    "searchUrl": "/dshifisdhgujdu.html?act=pytohz&ie=utf-8&q={{key}},{\"headers\":{\"Cookie\":\"REDACTED_COOKIE\"}}",
     "customOrder": 0
   },
   {
@@ -10959,7 +10959,7 @@
     "ruleContent": "{\"content\": \"class.content@p@textNodes##喜欢.*请大家收藏.*更新速度最快。\"}",
     "ruleSearch": "{\"author\": \"class.data.0@a@text\", \"bookList\": \"class.list@li\", \"bookUrl\": \"a@href\", \"coverUrl\": \"img@src\", \"kind\": \"class.data.0@span@text\", \"lastChapter\": \"class.data.1@a@text\", \"name\": \"class.bookname@a@text\"}",
     "ruleToc": "{\"chapterList\": \"class.read@li@a\", \"chapterName\": \"text\", \"chapterUrl\": \"href\", \"nextTocUrl\": \"text.下一页@href\"}",
-    "searchUrl": "https://m.27kk.net/search.html,{\n  \"method\": \"POST\",\n  \"body\": \"searchtype=all&searchkey={{key}}\",\n  \"headers\":{\n\"cookie\":\"Hm_lvt_9fbd4deb6f6233d8b76d2cdf00af401d\"\n}\n}",
+    "searchUrl": "https://m.27kk.net/search.html,{\n  \"method\": \"POST\",\n  \"body\": \"searchtype=all&searchkey={{key}}\",\n  \"headers\":{\n\"cookie\":\"REDACTED_COOKIE\"\n}\n}",
     "weight": 0
   },
   {

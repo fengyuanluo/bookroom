@@ -288,22 +288,22 @@ func computeStateDelta(beforeCookies, beforeVars map[string]string, src *legado.
 	var delta legado.SourceState
 	changed := false
 
-	// Only compute & emit cookie deltas when enabledCookieJar=true (matching Legado).
-	if src.EnabledCookieJar {
-		for k, v := range src.Cookies {
-			if prev, ok := beforeCookies[k]; !ok || prev != v {
-				if delta.Cookies == nil {
-					delta.Cookies = map[string]string{}
-				}
-				delta.Cookies[k] = v
-				changed = true
+	// Always emit cookie deltas when src.Cookies changed: HTTP Set-Cookie absorption is gated on
+	// enabledCookieJar in sourceFetcher.Fetch, while explicit JS cookie.setCookie/replaceCookie/
+	// removeCookie calls persist regardless of enabledCookieJar (matching upstream Legado CookieStore).
+	for k, v := range src.Cookies {
+		if prev, ok := beforeCookies[k]; !ok || prev != v {
+			if delta.Cookies == nil {
+				delta.Cookies = map[string]string{}
 			}
+			delta.Cookies[k] = v
+			changed = true
 		}
-		for k := range beforeCookies {
-			if _, ok := src.Cookies[k]; !ok {
-				delta.DeletedCookies = append(delta.DeletedCookies, k)
-				changed = true
-			}
+	}
+	for k := range beforeCookies {
+		if _, ok := src.Cookies[k]; !ok {
+			delta.DeletedCookies = append(delta.DeletedCookies, k)
+			changed = true
 		}
 	}
 
