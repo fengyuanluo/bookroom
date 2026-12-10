@@ -1,0 +1,600 @@
+// Package netutil provides zero-dependency stdlib SSRF IP/host validation,
+// dial-time network control, URL sanitization, origin checks, and safe redirect policies
+// shared across bookroom-sdk, BookRoom, and bookroom-search.
+package netutil
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	// ErrBlocked indicates an SSRF policy blocked a host, URL, IP, or port.
+	ErrBlocked = errors.New("netutil: target address not allowed")
+	// ErrProhibitedIP indicates a resolved or literal IP falls inside a blocked network range.
+	ErrProhibitedIP = fmt.Errorf("%w: prohibited ip", ErrBlocked)
+	// ErrProhibitedPort indicates a port outside AllowedPorts was requested.
+	ErrProhibitedPort = fmt.Errorf("%w: prohibited port", ErrBlocked)
+	// ErrTooManyRedirects indicates a redirect chain exceeded MaxRedirects hops.
+	ErrTooManyRedirects = errors.New("netutil: exceeded maximum redirects")
+	// ErrCredentialedDowngrade indicates an https->http redirect carrying sensitive headers.
+	ErrCredentialedDowngrade = errors.New("netutil: refusing credentialed https to http downgrade")
+)
+
+var (
+	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
+	specialV4Strings = []string{
+		"0.0.0.0/8",
+		"192.0.0.0/24",
+		"192.0.2.0/24",
+		"198.18.0.0/15",
+		"198.51.100.0/24",
+		"203.0.113.0/24",
+		"240.0.0.0/4",
+	}
+	specialV6Strings = []string{
+		"::/128",
+		"64:ff9b::/96",
+		"100::/64",
+		"2001::/32",
+		"2001:db8::/32",
+		"2002::/16",
+		"fec0::/10",
+	}
+	blockedSpecialPrefixes = buildSpecialPrefixes()
+)
+
+func buildSpecialPrefixes() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(specialV4Strings)+len(specialV6Strings))
+	for _, s := range specialV4Strings {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	for _, s := range specialV6Strings {
+		out = append(out, netip.MustParsePrefix(s))
+	}
+	return out
+}
+
+// IsBlocked reports whether err is (or wraps) an SSRF block or redirect downgrade sentinel.
+func IsBlocked(err error) bool {
+	return errors.Is(err, ErrBlocked) ||
+		errors.Is(err, ErrTooManyRedirects) ||
+		errors.Is(err, ErrCredentialedDowngrade)
+}
+
+// Policy configures SSRF hostname/IP checks and dialer behavior.
+type Policy struct {
+	AllowPrivate         bool          // permit RFC 1918 (10/8, 172.16/12, 192.168/16) and ULA (fc00::/7)
+	AllowCGNAT           bool          // permit RFC 6598 (100.64.0.0/10)
+	AllowInternalNames   bool          // permit single-label hosts and .local/.internal/.lan suffixes (never localhost)
+	AllowLoopback        bool          // permit 127.0.0.0/8, ::1, and localhost (tests only)
+	AllowTrustedInternal bool          // permit explicit operator-whitelisted loopback/private entries in TrustedHosts ONLY
+	TrustedHosts         []string      // optional explicit host or host:port exceptions
+	StrictTrustedHosts   bool          // return an error on invalid/unsafe TrustedHosts entries when !AllowLoopback
+	AllowedPorts         []uint16      // optional allowlist; empty permits any valid port 1..65535
+	DialTimeout          time.Duration // defaults to 10s when <= 0
+}
+
+// Guard enforces dial-time IP checks and hostname/URL policies.
+type Guard struct {
+	policy           Policy
+	trustedHosts     map[string]bool
+	trustedHostPorts map[string]bool
+	allowedPorts     map[uint16]bool
+}
+
+// NewGuard constructs a Guard from policy, validating TrustedHosts when StrictTrustedHosts is set.
+func NewGuard(p Policy) (*Guard, error) {
+	if p.DialTimeout <= 0 {
+		p.DialTimeout = 10 * time.Second
+	}
+	g := &Guard{
+		policy:           p,
+		trustedHosts:     make(map[string]bool),
+		trustedHostPorts: make(map[string]bool),
+	}
+	if len(p.AllowedPorts) > 0 {
+		g.allowedPorts = make(map[uint16]bool, len(p.AllowedPorts))
+		for _, port := range p.AllowedPorts {
+			if port != 0 {
+				g.allowedPorts[port] = true
+			}
+		}
+	}
+	for _, raw := range p.TrustedHosts {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !p.AllowLoopback && !p.AllowTrustedInternal {
+			if err := ValidateTrustedHost(raw); err != nil {
+				if p.StrictTrustedHosts {
+					return nil, err
+				}
+				continue
+			}
+		}
+		if host, port, err := net.SplitHostPort(raw); err == nil && port != "" {
+			if h := NormalizeHost(host); h != "" {
+				g.trustedHostPorts[h+":"+port] = true
+			}
+			continue
+		}
+		if h := NormalizeHost(raw); h != "" {
+			g.trustedHosts[h] = true
+		}
+	}
+	return g, nil
+}
+
+// MustGuard builds a Guard, panicking only if StrictTrustedHosts fails.
+func MustGuard(p Policy) *Guard {
+	g, err := NewGuard(p)
+	if err != nil {
+		panic(err)
+	}
+	return g
+}
+
+// ValidateTrustedHost verifies a configured trusted-host entry (`host` or `host:port`) is
+// well-formed and does not name localhost, loopback, link-local, multicast, unspecified, private, or CGNAT IPs.
+func ValidateTrustedHost(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("empty trusted host entry")
+	}
+	host := raw
+	if strings.HasPrefix(raw, "[") {
+		if h, port, err := net.SplitHostPort(raw); err == nil {
+			if !validPortStr(port) {
+				return fmt.Errorf("invalid port in trusted host %q", raw)
+			}
+			host = h
+		} else if strings.HasSuffix(raw, "]") {
+			host = raw[1 : len(raw)-1]
+		} else {
+			return fmt.Errorf("invalid bracketed host %q", raw)
+		}
+	} else if h, port, err := net.SplitHostPort(raw); err == nil {
+		if !validPortStr(port) {
+			return fmt.Errorf("invalid port in trusted host %q", raw)
+		}
+		host = h
+	}
+	h := NormalizeHost(host)
+	if h == "" {
+		return fmt.Errorf("empty host in trusted host %q", raw)
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return fmt.Errorf("trusted host %q must not target localhost", raw)
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() || addr.IsUnspecified() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
+			return fmt.Errorf("trusted host %q must not be a loopback, link-local, or private IP", raw)
+		}
+	}
+	return nil
+}
+
+func validPortStr(p string) bool {
+	if p == "" || len(p) > 5 {
+		return false
+	}
+	n, err := strconv.Atoi(p)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// NormalizeHost lowercases a hostname, trims whitespace and trailing dot, and strips IPv6 brackets.
+func NormalizeHost(h string) string {
+	h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+}
+
+// EffectivePort returns the explicit URL port, or "80"/"443" for http/https.
+func EffectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
+}
+
+// SameOrigin reports whether two URLs share scheme, normalized host, and effective port.
+func SameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		NormalizeHost(a.Hostname()) == NormalizeHost(b.Hostname()) &&
+		EffectivePort(a) == EffectivePort(b)
+}
+
+// ValidHTTPURL verifies u is a non-empty http/https URL without userinfo.
+func ValidHTTPURL(u *url.URL) error {
+	if u == nil || u.Host == "" {
+		return fmt.Errorf("%w: empty host", ErrBlocked)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("%w: unsupported scheme %q", ErrBlocked, u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: userinfo in URL is forbidden", ErrBlocked)
+	}
+	if port := u.Port(); port != "" && !validPortStr(port) {
+		return fmt.Errorf("%w: invalid port %q", ErrProhibitedPort, port)
+	}
+	return nil
+}
+
+// SanitizeURL strips userinfo, query strings, and fragments before returning/logging a URL.
+func SanitizeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "[invalid-url]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.ForceQuery = false
+	return u.String()
+}
+
+// SanitizeErr scrubs query parameters and userinfo inside wrapped *url.Error values.
+func SanitizeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return &url.Error{Op: ue.Op, URL: SanitizeURL(ue.URL), Err: ue.Err}
+	}
+	return err
+}
+
+// IsTrustedURL reports whether u matches a configured TrustedHosts entry
+// (plain host entries restrict to ports 80/443 unless AllowLoopback is set).
+func (g *Guard) IsTrustedURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := NormalizeHost(u.Hostname())
+	port := EffectivePort(u)
+	if port == "" {
+		return false
+	}
+	if g.trustedHostPorts[host+":"+port] {
+		return true
+	}
+	if g.trustedHosts[host] {
+		if g.policy.AllowLoopback {
+			return true
+		}
+		return port == "80" || port == "443"
+	}
+	return false
+}
+
+// IsTrustedAddr reports whether a `host:port` or host address matches TrustedHosts.
+func (g *Guard) IsTrustedAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return g.trustedHosts[NormalizeHost(addr)]
+	}
+	h := NormalizeHost(host)
+	if g.trustedHostPorts[h+":"+port] {
+		return true
+	}
+	if g.trustedHosts[h] {
+		if g.policy.AllowLoopback {
+			return true
+		}
+		return port == "80" || port == "443"
+	}
+	return false
+}
+
+// IsBlockedHostname rejects empty hosts, localhost (unless AllowLoopback), and single-label or
+// internal-suffix hostnames when AllowInternalNames is false. IP literals return false so they are
+// evaluated cleanly against CheckIP / DialControl.
+func (g *Guard) IsBlockedHostname(host string) bool {
+	h := NormalizeHost(host)
+	if h == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return !g.policy.AllowLoopback
+	}
+	if g.policy.AllowInternalNames {
+		return false
+	}
+	return strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") ||
+		!strings.Contains(h, ".")
+}
+
+// CheckPort validates port against AllowedPorts (when configured).
+func (g *Guard) CheckPort(port uint16) error {
+	if port == 0 {
+		return fmt.Errorf("%w: port 0", ErrProhibitedPort)
+	}
+	if len(g.allowedPorts) > 0 && !g.allowedPorts[port] {
+		return fmt.Errorf("%w: port %d", ErrProhibitedPort, port)
+	}
+	return nil
+}
+
+// CheckIP evaluates addr against SSRF policy ranges without external dependencies.
+func (g *Guard) CheckIP(addr netip.Addr) error {
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid ip", ErrProhibitedIP)
+	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return fmt.Errorf("%w: %s", ErrProhibitedIP, addr)
+	}
+	if addr.IsLoopback() {
+		if g.policy.AllowLoopback {
+			return nil
+		}
+		return fmt.Errorf("%w: loopback %s", ErrProhibitedIP, addr)
+	}
+	if cgnatPrefix.Contains(addr) {
+		if g.policy.AllowCGNAT {
+			return nil
+		}
+		return fmt.Errorf("%w: cgnat %s", ErrProhibitedIP, addr)
+	}
+	if addr.IsPrivate() {
+		if g.policy.AllowPrivate {
+			return nil
+		}
+		return fmt.Errorf("%w: private %s", ErrProhibitedIP, addr)
+	}
+	for _, p := range blockedSpecialPrefixes {
+		if p.Contains(addr) {
+			return fmt.Errorf("%w: special-use %s", ErrProhibitedIP, addr)
+		}
+	}
+	return nil
+}
+
+// DialControl implements net.Dialer.Control for dial-time SSRF protection after DNS resolution.
+func (g *Guard) DialControl(_ string, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: invalid endpoint %q", ErrProhibitedIP, address)
+	}
+	if err := g.CheckPort(ap.Port()); err != nil {
+		return err
+	}
+	return g.CheckIP(ap.Addr())
+}
+
+// ValidateURL verifies scheme, userinfo, trusted-host exemptions, hostname policy, and literal IPs on u.
+func (g *Guard) ValidateURL(u *url.URL) error {
+	if err := ValidHTTPURL(u); err != nil {
+		return err
+	}
+	if g.IsTrustedURL(u) {
+		return nil
+	}
+	host := NormalizeHost(u.Hostname())
+	if g.IsBlockedHostname(host) {
+		return fmt.Errorf("%w: hostname %q is blocked", ErrBlocked, host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return g.CheckIP(addr)
+	}
+	return nil
+}
+
+// LookupAndCheckHost resolves host (via custom lookup or net.DefaultResolver) and validates every returned IP.
+func (g *Guard) LookupAndCheckHost(ctx context.Context, host string, lookup func(context.Context, string) ([]netip.Addr, error)) ([]netip.Addr, error) {
+	h := NormalizeHost(host)
+	if h == "" {
+		return nil, fmt.Errorf("%w: empty host", ErrBlocked)
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		if err := g.CheckIP(addr); err != nil {
+			return nil, err
+		}
+		return []netip.Addr{addr}, nil
+	}
+	if g.IsBlockedHostname(h) {
+		return nil, fmt.Errorf("%w: hostname %q is blocked", ErrBlocked, h)
+	}
+	if lookup == nil {
+		lookup = func(c context.Context, name string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(c, "ip", name)
+		}
+	}
+	ips, err := lookup(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%w: no resolved addresses for %q", ErrBlocked, h)
+	}
+	for _, ip := range ips {
+		if err := g.CheckIP(ip); err != nil {
+			return nil, err
+		}
+	}
+	return ips, nil
+}
+
+// Dialer returns a *net.Dialer wired with DialControl and policy DialTimeout.
+func (g *Guard) Dialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout: g.policy.DialTimeout,
+		Control: g.DialControl,
+	}
+}
+
+// DialContext enforces strict SSRF checks on every connection except hosts explicitly
+// whitelisted in TrustedHosts when AllowTrustedInternal is enabled.
+func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && g.policy.AllowTrustedInternal {
+		norm := NormalizeHost(host)
+		if g.trustedHosts[norm] || g.trustedHostPorts[norm+":"+port] {
+			d := &net.Dialer{Timeout: g.policy.DialTimeout}
+			return d.DialContext(ctx, network, addr)
+		}
+	}
+	return g.Dialer().DialContext(ctx, network, addr)
+}
+
+// NewHTTPClient returns an *http.Client using this Guard for both dial-time SSRF control
+// and safe redirect validation.
+func (g *Guard) NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:         g.DialContext,
+			MaxIdleConns:        32,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: RedirectPolicy{
+			MaxRedirects:               10,
+			BlockCredentialedDowngrade: true,
+			ValidateURL:                g.ValidateURL,
+		}.CheckFunc(),
+	}
+}
+
+// TrustedDialer returns a *net.Dialer for TrustedHosts (permitting loopback only when AllowLoopback is set).
+func (g *Guard) TrustedDialer() *net.Dialer {
+	d := &net.Dialer{Timeout: g.policy.DialTimeout}
+	if !g.policy.AllowLoopback {
+		d.Control = g.DialControl
+	}
+	return d
+}
+
+// StripHeaders removes standard sensitive headers plus any extra caller-specified headers from h.
+func StripHeaders(h http.Header, extra ...string) {
+	if h == nil {
+		return
+	}
+	h.Del("Authorization")
+	h.Del("Proxy-Authorization")
+	h.Del("Cookie")
+	h.Del("Referer")
+	for _, k := range extra {
+		if k != "" {
+			h.Del(k)
+		}
+	}
+}
+
+// HasSensitiveHeaders reports whether h carries any non-empty sensitive or custom header.
+func HasSensitiveHeaders(h http.Header, extra ...string) bool {
+	check := func(key string) bool {
+		for _, v := range h.Values(key) {
+			if v != "" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, k := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if check(k) {
+			return true
+		}
+	}
+	for _, k := range extra {
+		if k != "" && check(k) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedirectPolicy configures safe http.Client redirect handling.
+type RedirectPolicy struct {
+	MaxRedirects               int
+	DisableRedirects           bool
+	BlockCredentialedDowngrade bool
+	BlockCrossOriginBody       bool
+	StripHeadersOnCrossOrigin  []string
+	ValidateURL                func(*url.URL) error
+}
+
+// CheckFunc builds an http.Client.CheckRedirect enforcing the policy.
+func (p RedirectPolicy) CheckFunc() func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if p.DisableRedirects {
+			return http.ErrUseLastResponse
+		}
+		if p.MaxRedirects > 0 && len(via) > p.MaxRedirects {
+			return ErrTooManyRedirects
+		}
+		if err := ValidHTTPURL(req.URL); err != nil {
+			return err
+		}
+		if p.ValidateURL != nil {
+			if err := p.ValidateURL(req.URL); err != nil {
+				return err
+			}
+		}
+		if len(via) == 0 {
+			return nil
+		}
+		prev := via[len(via)-1]
+		first := via[0]
+		if p.BlockCredentialedDowngrade &&
+			strings.EqualFold(prev.URL.Scheme, "https") &&
+			strings.EqualFold(req.URL.Scheme, "http") {
+			if HasSensitiveHeaders(prev.Header, p.StripHeadersOnCrossOrigin...) ||
+				HasSensitiveHeaders(req.Header, p.StripHeadersOnCrossOrigin...) {
+				return ErrCredentialedDowngrade
+			}
+		}
+		if !SameOrigin(first.URL, req.URL) || !SameOrigin(prev.URL, req.URL) {
+			if p.BlockCrossOriginBody && hasRedirectBody(req) {
+				return fmt.Errorf("%w: refusing cross-origin redirect with request body", ErrBlocked)
+			}
+			StripHeaders(req.Header, p.StripHeadersOnCrossOrigin...)
+		}
+		return nil
+	}
+}
+
+func hasRedirectBody(req *http.Request) bool {
+	if req.ContentLength > 0 {
+		return true
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		return true
+	}
+	return req.GetBody != nil && req.Body != http.NoBody
+}

@@ -43,6 +43,9 @@ type Config struct {
 	ProxyAllowPrivate       bool          `env:"PROXY_ALLOW_PRIVATE"`
 	ProxyAllowInternalNames bool          `env:"PROXY_ALLOW_INTERNAL_NAMES"`
 	ProxyTrustedHosts       []string      `env:"PROXY_TRUSTED_HOSTS" envSeparator:","`
+	TrustedSourceHosts      []string      `env:"TRUSTED_SOURCE_HOSTS" envSeparator:","`
+	LegadoMemLimitMiB       int           `env:"LEGADO_MEM_LIMIT_MIB" envDefault:"384"`
+	LegadoHardRSSMiB        int           `env:"LEGADO_HARD_RSS_MIB" envDefault:"512"`
 	ImportHeaderTimeout     time.Duration `env:"IMPORT_HEADER_TIMEOUT" envDefault:"120s"`
 
 	RecommendedSearchSourcesRaw string        `env:"RECOMMENDED_SEARCH_SOURCES"`

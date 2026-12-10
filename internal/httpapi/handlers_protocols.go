@@ -7,10 +7,22 @@ import (
 	"strings"
 
 	"bookroom/internal/api"
+	"bookroom/internal/apperr"
 	"bookroom/internal/kosync"
 	"bookroom/internal/opds"
-	"bookroom/internal/proxy"
 )
+
+// queryParamIndex finds "key=" at the start of rawQuery or immediately after '&'.
+func queryParamIndex(rawQuery, key string) int {
+	prefix := key + "="
+	if strings.HasPrefix(rawQuery, prefix) {
+		return 0
+	}
+	if i := strings.Index(rawQuery, "&"+prefix); i >= 0 {
+		return i + 1
+	}
+	return -1
+}
 
 // ── KOSync ──
 
@@ -144,184 +156,65 @@ func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (a
 	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 
-// ── proxies ──
+// ── Retired third-party proxies (moved to standalone Web Next.js container; return 410 Gone) ──
 
-// queryParamIndex finds "key=" at the start of rawQuery or immediately after '&'.
-func queryParamIndex(rawQuery, key string) int {
-	prefix := key + "="
-	if strings.HasPrefix(rawQuery, prefix) {
-		return 0
-	}
-	if i := strings.Index(rawQuery, "&"+prefix); i >= 0 {
-		return i + 1
-	}
-	return -1
+func retiredProxyErr(endpoint string) error {
+	return apperr.New(http.StatusGone, "endpoint_retired",
+		"proxy endpoint "+endpoint+" has been retired from BookRoom API; please upgrade BookRoom Client")
 }
 
-// opdsProxyRequest reads the query like Readest does: `url` runs up to the last &stream=, &auth= or
-// &headers=, so catalog URLs with their own unencoded query survive.
-func opdsProxyRequest(rawQuery string, p api.ProxyOpdsParams, upstreamAuth string) proxy.OPDSRequest {
-	req := proxy.OPDSRequest{URL: string(p.Url)}
-	if i := queryParamIndex(rawQuery, "url"); i >= 0 {
-		end := len(rawQuery)
-		for _, marker := range []string{"&stream=", "&auth=", "&headers=", "&access_token="} {
-			if j := strings.LastIndex(rawQuery, marker); j > i && j < end {
-				end = j
-			}
-		}
-		rawURL := rawQuery[i+4 : end]
-		low := strings.ToLower(rawURL)
-		if strings.HasPrefix(low, "http%3a") || strings.HasPrefix(low, "https%3a") {
-			if dec, err := url.QueryUnescape(rawURL); err == nil {
-				req.URL = dec
-			}
-		} else if rawURL != "" {
-			req.URL = rawURL
-		}
-	}
-	if p.Auth != nil {
-		req.Auth = string(*p.Auth)
-	}
-	if upstreamAuth != "" {
-		req.Auth = upstreamAuth
-	}
-	if p.Stream != nil {
-		req.Stream = string(*p.Stream)
-	}
-	if p.Headers != nil {
-		req.Headers = string(*p.Headers)
-	}
-	return req
+func (s *Server) ProxyOpds(context.Context, api.ProxyOpdsRequestObject) (api.ProxyOpdsResponseObject, error) {
+	return nil, retiredProxyErr("/api/opds/proxy")
 }
 
-func (s *Server) ProxyOpds(ctx context.Context, r api.ProxyOpdsRequestObject) (api.ProxyOpdsResponseObject, error) {
-	c := ginCtx(ctx)
-	req := opdsProxyRequest(c.Request.URL.RawQuery, r.Params, c.GetHeader("X-Upstream-Authorization"))
-	req.MaxBytes = s.Cfg.MaxUpload
-	resp, err := s.Proxy.OPDS(rc(ctx), req)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyOpdsHead(context.Context, api.ProxyOpdsHeadRequestObject) (api.ProxyOpdsHeadResponseObject, error) {
+	return nil, retiredProxyErr("/api/opds/proxy")
 }
 
-func (s *Server) ProxyOpdsHead(ctx context.Context, r api.ProxyOpdsHeadRequestObject) (api.ProxyOpdsHeadResponseObject, error) {
-	c := ginCtx(ctx)
-	p := api.ProxyOpdsParams{Url: r.Params.Url, Auth: r.Params.Auth, Headers: r.Params.Headers}
-	if r.Params.Stream != nil {
-		p.Stream = new(api.ProxyOpdsParamsStream(*r.Params.Stream))
-	}
-	req := opdsProxyRequest(c.Request.URL.RawQuery, p, c.GetHeader("X-Upstream-Authorization"))
-	req.Head = true
-	req.MaxBytes = s.Cfg.MaxUpload
-	resp, err := s.Proxy.OPDS(rc(ctx), req)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyKosync(context.Context, api.ProxyKosyncRequestObject) (api.ProxyKosyncResponseObject, error) {
+	return nil, retiredProxyErr("/api/kosync")
 }
 
-func (s *Server) ProxyKosync(ctx context.Context, r api.ProxyKosyncRequestObject) (api.ProxyKosyncResponseObject, error) {
-	b := r.Body
-	resp, err := s.Proxy.Kosync(rc(ctx), b.ServerUrl, b.Endpoint, string(b.Method), b.Headers, b.Body)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyBookorbit(context.Context, api.ProxyBookorbitRequestObject) (api.ProxyBookorbitResponseObject, error) {
+	return nil, retiredProxyErr("/api/bookorbit")
 }
 
-func (s *Server) ProxyBookorbit(ctx context.Context, r api.ProxyBookorbitRequestObject) (api.ProxyBookorbitResponseObject, error) {
-	b := r.Body
-	resp, err := s.Proxy.BookOrbit(rc(ctx), b.ServerUrl, b.Endpoint, string(b.Method), b.Headers, b.Body)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyGrimmory(context.Context, api.ProxyGrimmoryRequestObject) (api.ProxyGrimmoryResponseObject, error) {
+	return nil, retiredProxyErr("/api/grimmory")
 }
 
-func (s *Server) ProxyGrimmory(ctx context.Context, r api.ProxyGrimmoryRequestObject) (api.ProxyGrimmoryResponseObject, error) {
-	b := r.Body
-	resp, err := s.Proxy.Grimmory(rc(ctx), b.ServerUrl, b.Path, string(b.Method), b.Headers, b.Body)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyHardcover(context.Context, api.ProxyHardcoverRequestObject) (api.ProxyHardcoverResponseObject, error) {
+	return nil, retiredProxyErr("/api/hardcover/graphql")
 }
 
-func (s *Server) ProxyHardcover(ctx context.Context, r api.ProxyHardcoverRequestObject) (api.ProxyHardcoverResponseObject, error) {
-	if caller := proxy.CallerTokenFromContext(rc(ctx)); caller != "" {
-		raw := strings.TrimSpace(r.Params.XUpstreamAuthorization)
-		if len(raw) > 7 && strings.EqualFold(raw[:7], "Bearer ") {
-			raw = strings.TrimSpace(raw[7:])
-		}
-		if raw == caller {
-			return nil, proxy.Fail(http.StatusBadRequest, "X-Upstream-Authorization must not match BookRoom access token")
-		}
-	}
-	var body map[string]any
-	if r.Body != nil {
-		body = *r.Body
-	}
-	resp, err := s.Proxy.Hardcover(rc(ctx), r.Params.XUpstreamAuthorization, body)
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyNotion1Post(context.Context, api.ProxyNotion1PostRequestObject) (api.ProxyNotion1PostResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) notion(ctx context.Context, path []string, token string, body *map[string]any) (passthrough, error) {
-	var b map[string]any
-	if body != nil {
-		b = *body
-	}
-	c := ginCtx(ctx)
-	resp, err := s.Proxy.Notion(rc(ctx), c.Request.Method, path, token, c.Request.URL.Query(), b)
-	if err != nil {
-		return passthrough{}, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxyNotion2Get(context.Context, api.ProxyNotion2GetRequestObject) (api.ProxyNotion2GetResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion1Post(ctx context.Context, r api.ProxyNotion1PostRequestObject) (api.ProxyNotion1PostResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection}, r.Params.XNotionToken, (*map[string]any)(r.Body))
+func (s *Server) ProxyNotion2Patch(context.Context, api.ProxyNotion2PatchRequestObject) (api.ProxyNotion2PatchResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion2Get(ctx context.Context, r api.ProxyNotion2GetRequestObject) (api.ProxyNotion2GetResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id}, r.Params.XNotionToken, nil)
+func (s *Server) ProxyNotion2Delete(context.Context, api.ProxyNotion2DeleteRequestObject) (api.ProxyNotion2DeleteResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion2Patch(ctx context.Context, r api.ProxyNotion2PatchRequestObject) (api.ProxyNotion2PatchResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id}, r.Params.XNotionToken, (*map[string]any)(r.Body))
+func (s *Server) ProxyNotion3Get(context.Context, api.ProxyNotion3GetRequestObject) (api.ProxyNotion3GetResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion2Delete(ctx context.Context, r api.ProxyNotion2DeleteRequestObject) (api.ProxyNotion2DeleteResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id}, r.Params.XNotionToken, nil)
+func (s *Server) ProxyNotion3Post(context.Context, api.ProxyNotion3PostRequestObject) (api.ProxyNotion3PostResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion3Get(ctx context.Context, r api.ProxyNotion3GetRequestObject) (api.ProxyNotion3GetResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id, r.Action}, r.Params.XNotionToken, nil)
+func (s *Server) ProxyNotion3Patch(context.Context, api.ProxyNotion3PatchRequestObject) (api.ProxyNotion3PatchResponseObject, error) {
+	return nil, retiredProxyErr("/api/notion")
 }
 
-func (s *Server) ProxyNotion3Post(ctx context.Context, r api.ProxyNotion3PostRequestObject) (api.ProxyNotion3PostResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id, r.Action}, r.Params.XNotionToken, (*map[string]any)(r.Body))
-}
-
-func (s *Server) ProxyNotion3Patch(ctx context.Context, r api.ProxyNotion3PatchRequestObject) (api.ProxyNotion3PatchResponseObject, error) {
-	return s.notion(ctx, []string{r.Collection, r.Id, r.Action}, r.Params.XNotionToken, (*map[string]any)(r.Body))
-}
-
-func (s *Server) ProxySearchSource(ctx context.Context, r api.ProxySearchSourceRequestObject) (api.ProxySearchSourceResponseObject, error) {
-	b := r.Body
-	resp, err := s.Proxy.SearchSource(rc(ctx), proxy.SearchSourceRequest{
-		ServerURL: b.ServerUrl,
-		Path:      b.Path,
-		Method:    string(b.Method),
-		Headers:   b.Headers,
-		Body:      b.Body,
-		MaxBytes:  s.Cfg.MaxUpload,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return passthrough{resp}, nil
+func (s *Server) ProxySearchSource(context.Context, api.ProxySearchSourceRequestObject) (api.ProxySearchSourceResponseObject, error) {
+	return nil, retiredProxyErr("/api/search-source/proxy")
 }

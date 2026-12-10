@@ -1,0 +1,36 @@
+// Package legadoworker isolates untrusted Legado Goja JS execution and source HTTP
+// fetching inside a single-binary `bookroom legado-worker` child process protected by
+// GOMEMLIMIT + a 50ms /proc/<pid>/statm RSS SIGKILL watchdog + oom_score_adj=1000.
+package legadoworker
+
+import (
+	"encoding/json"
+	"errors"
+
+	"bookroom/internal/legado"
+)
+
+var (
+	ErrWorkerKilledOOM = errors.New("legado-worker killed by RSS watchdog / OOM guard")
+	ErrWorkerCrashed   = errors.New("legado-worker exited unexpectedly")
+)
+
+type rpcRequest struct {
+	ID             string             `json:"id"`
+	Method         string             `json:"method"`
+	Source         *legado.BookSource `json:"source,omitempty"`
+	Query          string             `json:"query,omitempty"`
+	URL            string             `json:"url,omitempty"`
+	NextChapterURL string             `json:"nextChapterUrl,omitempty"`
+	Page           int                `json:"page,omitempty"`
+	JSCode         string             `json:"jsCode,omitempty"`
+}
+
+type rpcResponse struct {
+	ID         string                  `json:"id"`
+	Result     json.RawMessage         `json:"result,omitempty"`
+	Error      string                  `json:"error,omitempty"`
+	ErrorCode  string                  `json:"errorCode,omitempty"`
+	Problem    *legado.UpstreamProblem `json:"problem,omitempty"`
+	WorkerPID  int                     `json:"workerPid,omitempty"`
+}

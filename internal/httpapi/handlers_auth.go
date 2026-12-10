@@ -58,6 +58,42 @@ func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) erro
 	return nil
 }
 
+const accessCookieName = "bookroom_access"
+
+func (s *Server) setAccessCookie(ctx context.Context, token string, maxAgeSec int) {
+	c := ginCtx(ctx)
+	if c == nil {
+		return
+	}
+	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessCookieName,
+		Value:    token,
+		Path:     "/api",
+		MaxAge:   maxAgeSec,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Server) clearAccessCookie(ctx context.Context) {
+	c := ginCtx(ctx)
+	if c == nil {
+		return
+	}
+	secure := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     accessCookieName,
+		Value:    "",
+		Path:     "/api",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.LoginResponseObject, error) {
 	if err := s.checkLoginRateLimit(ctx, r.Body.Username); err != nil {
 		return nil, err
@@ -66,6 +102,7 @@ func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.Login
 	if err != nil {
 		return nil, err
 	}
+	s.setAccessCookie(ctx, t.Access, int(t.ExpiresIn))
 	return api.Login200JSONResponse(toTokenPair(t)), nil
 }
 
@@ -77,6 +114,7 @@ func (s *Server) RefreshToken(ctx context.Context, r api.RefreshTokenRequestObje
 	if err != nil {
 		return nil, err
 	}
+	s.setAccessCookie(ctx, t.Access, int(t.ExpiresIn))
 	return api.RefreshToken200JSONResponse(toTokenPair(t)), nil
 }
 
@@ -92,6 +130,7 @@ func (s *Server) Logout(ctx context.Context, r api.LogoutRequestObject) (api.Log
 	if err := s.Auth.LogoutSession(rc(ctx), r.Body.RefreshToken, accessToken); err != nil {
 		return nil, err
 	}
+	s.clearAccessCookie(ctx)
 	return api.Logout204Response{}, nil
 }
 

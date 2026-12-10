@@ -1,0 +1,252 @@
+// Package legado implements BookRoom-Server's text book-source engine compatible with
+// LegadoTeam/legado, HapeLee/legado-with-MD3, and Luoyacheng/legado-E (bookSourceType 0 & 3 + mainJs).
+package legado
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+)
+
+const (
+	SourceTypeText = 0
+	SourceTypeFile = 3
+)
+
+// ErrUnsupportedBrowser is returned (HTTP 422) when a source demands WebView / headless browser execution.
+var ErrUnsupportedBrowser = errors.New("unsupported_browser_capability")
+
+// UpstreamProblem carries a structured RFC 9457 error propagated from a trusted BookRoom-Search source.
+type UpstreamProblem struct {
+	Status      int    `json:"status"`
+	Code        string `json:"code"`
+	Detail      string `json:"detail"`
+	Remediation string `json:"remediation,omitempty"`
+	Channel     string `json:"channel,omitempty"`
+}
+
+func (e *UpstreamProblem) Error() string {
+	if e.Detail != "" {
+		return e.Code + ": " + e.Detail
+	}
+	return e.Code
+}
+
+// FlexChildStyle matches upstream Legado FlexChildStyle.kt.
+type FlexChildStyle struct {
+	LayoutFlexGrow         float64 `json:"layout_flexGrow,omitempty"`
+	LayoutFlexShrink       float64 `json:"layout_flexShrink,omitempty"`
+	LayoutAlignSelf        string  `json:"layout_alignSelf,omitempty"`
+	LayoutFlexBasisPercent float64 `json:"layout_flexBasisPercent,omitempty"`
+	LayoutWrapBefore       bool    `json:"layout_wrapBefore,omitempty"`
+}
+
+// ExploreKind strictly matches upstream Legado ExploreKind.kt (5 standard types: url/text/button/toggle/select).
+type ExploreKind struct {
+	Title    string          `json:"title"`
+	URL      string          `json:"url,omitempty"`
+	Type     string          `json:"type,omitempty"`
+	Action   string          `json:"action,omitempty"`
+	Chars    []string        `json:"chars,omitempty"`
+	Default  string          `json:"default,omitempty"`
+	ViewName string          `json:"viewName,omitempty"`
+	Style    *FlexChildStyle `json:"style,omitempty"`
+}
+
+type SearchRule struct {
+	BookList    string `json:"bookList,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Author      string `json:"author,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Intro       string `json:"intro,omitempty"`
+	CoverURL    string `json:"coverUrl,omitempty"`
+	WordCount   string `json:"wordCount,omitempty"`
+	LastChapter string `json:"lastChapter,omitempty"`
+	BookURL     string `json:"bookUrl,omitempty"`
+}
+
+type BookInfoRule struct {
+	Init         string `json:"init,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Author       string `json:"author,omitempty"`
+	Intro        string `json:"intro,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	LastChapter  string `json:"lastChapter,omitempty"`
+	UpdateTime   string `json:"updateTime,omitempty"`
+	CoverURL     string `json:"coverUrl,omitempty"`
+	TocURL       string `json:"tocUrl,omitempty"`
+	WordCount    string `json:"wordCount,omitempty"`
+	CanReName    string `json:"canReName,omitempty"`
+	DownloadURLs string `json:"downloadUrls,omitempty"`
+	RelatedBooks string `json:"relatedBooks,omitempty"`
+}
+
+type TocRule struct {
+	ChapterList string `json:"chapterList,omitempty"`
+	ChapterName string `json:"chapterName,omitempty"`
+	ChapterURL  string `json:"chapterUrl,omitempty"`
+	IsVolume    string `json:"isVolume,omitempty"`
+	NextTocURL  string `json:"nextTocUrl,omitempty"`
+}
+
+type ContentRule struct {
+	Content        string `json:"content,omitempty"`
+	NextContentURL string `json:"nextContentUrl,omitempty"`
+	ReplaceRegex   string `json:"replaceRegex,omitempty"`
+}
+
+// BookSource represents a full Legado 3.x / MD3 / Sigma text book source.
+type BookSource struct {
+	SourceID          string          `json:"sourceId,omitempty"`
+	BookSourceURL     string          `json:"bookSourceUrl"`
+	BookSourceName    string          `json:"bookSourceName"`
+	BookSourceGroup   string          `json:"bookSourceGroup,omitempty"`
+	BookSourceType    int             `json:"bookSourceType"`
+	BookURLPattern    string          `json:"bookUrlPattern,omitempty"`
+	CustomOrder       int             `json:"customOrder"`
+	Enabled           bool            `json:"enabled"`
+	EnabledExplore    bool            `json:"enabledExplore"`
+	JSLib             string          `json:"jsLib,omitempty"`
+	EnabledCookieJar  bool            `json:"enabledCookieJar"`
+	ConcurrentRate    string          `json:"concurrentRate,omitempty"`
+	Header            string          `json:"header,omitempty"`
+	LoginURL          string          `json:"loginUrl,omitempty"`
+	LoginUI           string          `json:"loginUi,omitempty"`
+	LoginCheckJS      string          `json:"loginCheckJs,omitempty"`
+	CoverDecodeJS     string          `json:"coverDecodeJs,omitempty"`
+	BookSourceComment string          `json:"bookSourceComment,omitempty"`
+	VariableComment   string          `json:"variableComment,omitempty"`
+	LastUpdateTime    int64           `json:"lastUpdateTime"`
+	RespondTime       int64           `json:"respondTime"`
+	Weight            int             `json:"weight"`
+	ExploreURL        string          `json:"exploreUrl,omitempty"`
+	ExploreScreen     string          `json:"exploreScreen,omitempty"`
+	RuleExplore       *SearchRule     `json:"ruleExplore,omitempty"`
+	SearchURL         string          `json:"searchUrl,omitempty"`
+	RuleSearch        *SearchRule     `json:"ruleSearch,omitempty"`
+	RuleBookInfo      *BookInfoRule   `json:"ruleBookInfo,omitempty"`
+	RuleToc           *TocRule        `json:"ruleToc,omitempty"`
+	RuleContent       *ContentRule    `json:"ruleContent,omitempty"`
+	MainJS            string          `json:"mainJs,omitempty"`
+	HomepageModules   json.RawMessage `json:"homepageModules,omitempty"`
+	EventListener     bool            `json:"eventListener,omitempty"`
+	CustomButton      bool            `json:"customButton,omitempty"`
+	IsTrusted         bool            `json:"isTrusted,omitempty"`
+	SubID             string          `json:"subId,omitempty"`
+}
+
+// SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
+func SourceIDFromURL(rawURL string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(rawURL)))
+	return "src_" + hex.EncodeToString(sum[:8])
+}
+
+// Normalize fills deterministic SourceID and defaults.
+func (s *BookSource) Normalize() error {
+	s.BookSourceURL = strings.TrimSpace(s.BookSourceURL)
+	s.BookSourceName = strings.TrimSpace(s.BookSourceName)
+	if s.BookSourceURL == "" || s.BookSourceName == "" {
+		return errors.New("bookSourceUrl and bookSourceName are required")
+	}
+	if s.SourceID == "" {
+		s.SourceID = SourceIDFromURL(s.BookSourceURL)
+	}
+	if s.RespondTime <= 0 {
+		s.RespondTime = 180000
+	}
+	return nil
+}
+
+// IsSupportedTextSource reports whether s is a chapter (0) or file (3) text source.
+func (s *BookSource) IsSupportedTextSource() bool {
+	return s.BookSourceType == SourceTypeText || s.BookSourceType == SourceTypeFile
+}
+
+// RuleSub mirrors upstream LegadoTeam/legado RuleSub.kt.
+type RuleSub struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	URL            string `json:"url"`
+	Type           int    `json:"type"` // 0=bookSource, 1=rssSource, 3=replaceRule
+	CustomOrder    int    `json:"customOrder"`
+	AutoUpdate     bool   `json:"autoUpdate"`
+	Update         int64  `json:"update"`
+	UpdateInterval int    `json:"updateInterval"`
+	SilentUpdate   bool   `json:"silentUpdate"`
+	JS             string `json:"js,omitempty"`
+	ShowRule       string `json:"showRule,omitempty"`
+	SourceURL      string `json:"sourceUrl,omitempty"`
+	IsTrusted      bool   `json:"isTrusted,omitempty"`
+}
+
+// ReplaceRule mirrors standard Legado ReplaceRule JSON for import/export & chapter purification.
+type ReplaceRule struct {
+	ID           string `json:"id,omitempty"`
+	Name         string `json:"name"`
+	Group        string `json:"group,omitempty"`
+	Pattern      string `json:"pattern"`
+	Replacement  string `json:"replacement"`
+	Scope        string `json:"scope,omitempty"`
+	ScopeTitle   bool   `json:"scopeTitle"`
+	ScopeContent bool   `json:"scopeContent"`
+	ExcludeScope string `json:"excludeScope,omitempty"`
+	IsEnabled    bool   `json:"isEnabled"`
+	IsRegex      bool   `json:"isRegex"`
+	TimeoutMs    int    `json:"timeoutMillisecond,omitempty"`
+	Order        int    `json:"order,omitempty"`
+}
+
+// SearchBook is one search/explore item produced by the Legado engine.
+type SearchBook struct {
+	Name        string `json:"name"`
+	Author      string `json:"author,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Intro       string `json:"intro,omitempty"`
+	CoverURL    string `json:"coverUrl,omitempty"`
+	WordCount   string `json:"wordCount,omitempty"`
+	LastChapter string `json:"lastChapter,omitempty"`
+	BookURL     string `json:"bookUrl"`
+	SourceID    string `json:"sourceId"`
+	SourceName  string `json:"sourceName"`
+	SourceType  int    `json:"sourceType"`
+}
+
+// BookInfo holds parsed detail fields for one book.
+type BookInfo struct {
+	Name         string   `json:"name"`
+	Author       string   `json:"author,omitempty"`
+	Kind         string   `json:"kind,omitempty"`
+	Intro        string   `json:"intro,omitempty"`
+	CoverURL     string   `json:"coverUrl,omitempty"`
+	WordCount    string   `json:"wordCount,omitempty"`
+	LastChapter  string   `json:"lastChapter,omitempty"`
+	BookURL      string   `json:"bookUrl"`
+	TocURL       string   `json:"tocUrl,omitempty"`
+	DownloadURLs []string `json:"downloadUrls,omitempty"`
+	SourceType   int      `json:"sourceType"`
+}
+
+// Chapter is one TOC chapter entry.
+type Chapter struct {
+	Index    int    `json:"index"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	IsVolume bool   `json:"isVolume,omitempty"`
+}
+
+// CoverResult holds fetched cover bytes and MIME type.
+type CoverResult struct {
+	Data        []byte `json:"data"`
+	ContentType string `json:"contentType"`
+}
+
+// IsUnsupportedBrowserHTTPStatus maps ErrUnsupportedBrowser to HTTP 422.
+func IsUnsupportedBrowserHTTPStatus(err error) int {
+	if errors.Is(err, ErrUnsupportedBrowser) {
+		return http.StatusUnprocessableEntity
+	}
+	return 0
+}

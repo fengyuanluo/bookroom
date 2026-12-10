@@ -31,12 +31,15 @@ import (
 	"bookroom/internal/config"
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
+	"bookroom/internal/legado"
+	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
 	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
 	_ "bookroom/internal/scrape/all"
+	"bookroom/internal/serial"
 	"bookroom/internal/stats"
 	"bookroom/internal/store"
 )
@@ -63,6 +66,11 @@ func run(args []string) error {
 	case "help", "-h", "--help":
 		fmt.Println(usage)
 		return nil
+	case "legado-worker":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		hosts, memMiB := legadoworker.ParseWorkerEnv()
+		return legadoworker.RunWorker(ctx, hosts, memMiB)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -182,11 +190,21 @@ func (a *app) serve(ctx context.Context) error {
 	if a.cfg.ImportHeaderTimeout > 0 {
 		px.ImportHeaderTimeout = a.cfg.ImportHeaderTimeout
 	}
+	legadoRepo := legado.NewRepo(a.store, a.cfg.TrustedSourceHosts)
+	workerSup := legadoworker.NewSupervisor(legadoworker.Options{
+		TrustedHosts: a.cfg.TrustedSourceHosts,
+		MemLimitMiB:  a.cfg.LegadoMemLimitMiB,
+		HardRSSMiB:   a.cfg.LegadoHardRSSMiB,
+	})
+	defer workerSup.Close()
+	serialSvc := serial.New(a.store, a.cfg.DataDir)
+
 	srv, err := httpapi.New(httpapi.Deps{
 		Cfg: a.cfg, Store: a.store, Auth: a.auth, Lib: a.lib, Sync: readest.NewSync(a.store), Storage: a.storage,
 		Replicas: readest.NewReplicas(a.store), Vocabulary: readest.NewVocabulary(a.store),
 		Kosync: kosync.New(a.store), OPDS: &opds.Catalog{Lib: a.lib},
 		Stats: stats.New(a.store), Scrape: a.scrape, Proxy: px,
+		Legado: legadoRepo, Worker: workerSup, Serial: serialSvc,
 		Log: a.log, Version: version,
 	})
 	if err != nil {

@@ -39,11 +39,14 @@ import (
 	"bookroom/internal/auth"
 	"bookroom/internal/config"
 	"bookroom/internal/kosync"
+	"bookroom/internal/legado"
+	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/opds"
 	"bookroom/internal/proxy"
 	"bookroom/internal/readest"
 	"bookroom/internal/scrape"
+	"bookroom/internal/serial"
 	"bookroom/internal/stats"
 	"bookroom/internal/store"
 )
@@ -63,6 +66,9 @@ type Deps struct {
 	Stats      *stats.Service
 	Scrape     *scrape.Service
 	Proxy      *proxy.Proxy
+	Legado     *legado.Repo
+	Worker     *legadoworker.Supervisor
+	Serial     *serial.Service
 	Log        *slog.Logger
 	Version    string
 }
@@ -206,9 +212,9 @@ func (s *Server) Handler() http.Handler {
 			s.renderError(c, apperr.New(status, "bad-request", err.Error()))
 		},
 	})
-	if s.Cfg.WebDir != "" {
-		s.serveWeb(r)
-	}
+	// Phase 0: register pure-API discover, Legado source/RuleSub/ReplaceRule, cover proxy, and serial endpoints.
+	s.registerDiscoverRoutes(r)
+	// Pure API server: BOOKROOM_WEB_DIR static hosting removed (Web runs in standalone Next.js container).
 	return r
 }
 
@@ -387,7 +393,11 @@ func (s *Server) validator() gin.HandlerFunc {
 			return
 		}
 		cp := canonicalPath(c)
-		if !strings.HasPrefix(cp, "/api/v1/") || isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
+		if !strings.HasPrefix(cp, "/api/v1/") ||
+			strings.HasPrefix(cp, "/api/v1/discover/") ||
+			strings.HasPrefix(cp, "/api/v1/legado/") ||
+			cp == "/api/v1/works/:workId/check-update" ||
+			isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
 			return
 		}

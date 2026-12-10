@@ -1,0 +1,366 @@
+// Package packager produces reproducible, typography-polished EPUB 3.2 files
+// (with stable spine paths and non-UUID dc:identifier for Readest meta_hash/CFI stability)
+// as well as one-shot static TXT snapshots and safe ZIP/RAR extraction.
+package packager
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
+	"html"
+	"io"
+	"strings"
+	"time"
+)
+
+// FixedEpoch guarantees reproducible ZIP timestamps across serial rebuilds.
+var FixedEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// EPUBMeta carries bibliographic metadata embedded in OPF and front-matter.
+type EPUBMeta struct {
+	Identifier  string // stable non-UUID identifier, e.g. "urn:bookroom:serial:wk_..."
+	Title       string
+	Author      string
+	Description string
+	Language    string
+	Tags        []string
+	CoverBytes  []byte
+	CoverMIME   string // e.g. "image/jpeg" or "image/png"
+}
+
+// EPUBChapter represents one finalized chapter ready for deterministic EPUB packing.
+type EPUBChapter struct {
+	Index      int    // 0-based stable index -> chapter-000001.xhtml
+	Title      string
+	CleanXHTML []byte // immutable finalized XHTML document bytes
+}
+
+const epubCSS = `body {
+  font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
+  line-height: 1.75;
+  margin: 0;
+  padding: 0 4%;
+  text-align: justify;
+  word-break: break-word;
+}
+h1.chapter-title {
+  font-size: 1.35em;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 1.6em 0 1.2em 0;
+  padding-bottom: 0.4em;
+  border-bottom: 1px solid currentColor;
+  opacity: 0.92;
+  text-align: left;
+}
+p {
+  text-indent: 2em;
+  margin: 0 0 0.65em 0;
+}
+.title-page {
+  margin-top: 12%;
+  text-align: left;
+}
+.title-page h1 {
+  font-size: 1.8em;
+  margin: 0 0 0.4em 0;
+  line-height: 1.3;
+}
+.title-page .author {
+  font-size: 1.05em;
+  opacity: 0.78;
+  margin: 0 0 1.2em 0;
+  text-indent: 0;
+}
+.title-page .tags {
+  font-size: 0.9em;
+  opacity: 0.7;
+  margin: 0 0 1.4em 0;
+  text-indent: 0;
+}
+.title-page .synopsis p {
+  font-size: 0.95em;
+  line-height: 1.7;
+}
+img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 0.8em auto;
+}
+`
+
+// ChapterFilename returns the deterministic spine path for a 0-based chapter index.
+func ChapterFilename(idx int) string {
+	return fmt.Sprintf("chapters/chapter-%06d.xhtml", idx+1)
+}
+
+// BuildChapterXHTML cleans plain/lightly-marked chapter text into a deterministic EPUB 3.2 XHTML5 document
+// and returns (xhtmlBytes, sha256Hex). Existing chapters stored in serial_chapters are reused verbatim
+// so Readest/Foliate EPUB CFI highlights never drift on incremental serial updates.
+func BuildChapterXHTML(title, rawText string) ([]byte, string) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "未命名章节"
+	}
+	paras := normalizeParagraphs(rawText)
+
+	var b strings.Builder
+	b.Grow(len(rawText) + 512)
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
+	b.WriteString(`<!DOCTYPE html>` + "\n")
+	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">` + "\n")
+	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(title) + `</title><link rel="stylesheet" type="text/css" href="../styles/book.css"/></head>` + "\n")
+	b.WriteString(`<body><section epub:type="chapter">` + "\n")
+	b.WriteString(`<h1 class="chapter-title">` + html.EscapeString(title) + `</h1>` + "\n")
+	for _, p := range paras {
+		b.WriteString(`<p>` + html.EscapeString(p) + `</p>` + "\n")
+	}
+	b.WriteString(`</section></body></html>` + "\n")
+
+	out := []byte(b.String())
+	sum := sha256.Sum256(out)
+	return out, hex.EncodeToString(sum[:])
+}
+
+func normalizeParagraphs(raw string) []string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	lines := strings.Split(raw, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		// Trim ASCII spaces, tabs, and full-width Chinese spaces (U+3000) since CSS text-indent handles indentation cleanly.
+		clean := strings.Trim(line, " \t\u3000\u00a0")
+		if clean == "" {
+			continue
+		}
+		out = append(out, clean)
+	}
+	return out
+}
+
+// WriteReproducibleEPUB writes a standards-compliant EPUB 3.2 archive (with EPUB 2 toc.ncx fallback)
+// using fixed ZIP timestamps and deterministic ordering.
+func WriteReproducibleEPUB(w io.Writer, meta EPUBMeta, chapters []EPUBChapter) error {
+	if strings.TrimSpace(meta.Title) == "" {
+		meta.Title = "未命名作品"
+	}
+	if strings.TrimSpace(meta.Language) == "" {
+		meta.Language = "zh-CN"
+	}
+	if strings.TrimSpace(meta.Identifier) == "" {
+		sum := sha256.Sum256([]byte(meta.Title + "|" + meta.Author))
+		meta.Identifier = "urn:bookroom:book:" + hex.EncodeToString(sum[:12])
+	}
+
+	zw := zip.NewWriter(w)
+
+	// 1. mimetype MUST be the first entry and stored uncompressed (EPUB OCF spec).
+	mh := &zip.FileHeader{Name: "mimetype", Method: zip.Store, Modified: FixedEpoch}
+	mw, err := zw.CreateHeader(mh)
+	if err != nil {
+		return err
+	}
+	if _, err := mw.Write([]byte("application/epub+zip")); err != nil {
+		return err
+	}
+
+	writeEntry := func(name string, data []byte) error {
+		fh := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: FixedEpoch}
+		ew, err := zw.CreateHeader(fh)
+		if err != nil {
+			return err
+		}
+		_, err = ew.Write(data)
+		return err
+	}
+
+	// 2. META-INF/container.xml
+	const containerXML = `<?xml version="1.0" encoding="utf-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+`
+	if err := writeEntry("META-INF/container.xml", []byte(containerXML)); err != nil {
+		return err
+	}
+
+	// 3. CSS stylesheet
+	if err := writeEntry("OEBPS/styles/book.css", []byte(epubCSS)); err != nil {
+		return err
+	}
+
+	// 4. Optional cover image & adaptive SVG cover page
+	hasCover := len(meta.CoverBytes) > 0
+	coverExt, coverMIME := normalizeCoverMIME(meta.CoverMIME)
+	coverImgHref := "images/cover." + coverExt
+	if hasCover {
+		if err := writeEntry("OEBPS/"+coverImgHref, meta.CoverBytes); err != nil {
+			return err
+		}
+		coverXHTML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="%s">
+<head><meta charset="utf-8"/><title>封面</title><style>html,body{margin:0;padding:0;height:100%%;text-align:center;}svg{width:100%%;height:100%%;}</style></head>
+<body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 600 900" preserveAspectRatio="xMidYMid meet"><image width="600" height="900" xlink:href="%s"/></svg></body>
+</html>
+`, html.EscapeString(meta.Language), coverImgHref)
+		if err := writeEntry("OEBPS/cover.xhtml", []byte(coverXHTML)); err != nil {
+			return err
+		}
+	}
+
+	// 5. Title & synopsis front-matter page
+	if err := writeEntry("OEBPS/title.xhtml", buildTitlePageXHTML(meta)); err != nil {
+		return err
+	}
+
+	// 6. Chapter XHTML files (verbatim bytes from CleanXHTML)
+	for _, ch := range chapters {
+		data := ch.CleanXHTML
+		if len(data) == 0 {
+			data, _ = BuildChapterXHTML(ch.Title, "")
+		}
+		if err := writeEntry("OEBPS/"+ChapterFilename(ch.Index), data); err != nil {
+			return err
+		}
+	}
+
+	// 7. EPUB 3 nav.xhtml & EPUB 2 toc.ncx
+	if err := writeEntry("OEBPS/nav.xhtml", buildNavXHTML(meta, chapters)); err != nil {
+		return err
+	}
+	if err := writeEntry("OEBPS/toc.ncx", buildTocNCX(meta, chapters)); err != nil {
+		return err
+	}
+
+	// 8. OEBPS/content.opf
+	if err := writeEntry("OEBPS/content.opf", buildContentOPF(meta, chapters, hasCover, coverImgHref, coverMIME)); err != nil {
+		return err
+	}
+
+	return zw.Close()
+}
+
+func normalizeCoverMIME(mime string) (string, string) {
+	m := strings.ToLower(strings.TrimSpace(mime))
+	switch {
+	case strings.Contains(m, "png"):
+		return "png", "image/png"
+	case strings.Contains(m, "webp"):
+		return "webp", "image/webp"
+	default:
+		return "jpg", "image/jpeg"
+	}
+}
+
+func buildTitlePageXHTML(meta EPUBMeta) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n<!DOCTYPE html>\n")
+	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="` + html.EscapeString(meta.Language) + `">` + "\n")
+	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(meta.Title) + `</title><link rel="stylesheet" type="text/css" href="styles/book.css"/></head>` + "\n")
+	b.WriteString(`<body><div class="title-page">` + "\n")
+	b.WriteString(`<h1>` + html.EscapeString(meta.Title) + `</h1>` + "\n")
+	if meta.Author != "" {
+		b.WriteString(`<p class="author">` + html.EscapeString(meta.Author) + `</p>` + "\n")
+	}
+	if len(meta.Tags) > 0 {
+		b.WriteString(`<p class="tags">` + html.EscapeString(strings.Join(meta.Tags, " · ")) + `</p>` + "\n")
+	}
+	if desc := normalizeParagraphs(meta.Description); len(desc) > 0 {
+		b.WriteString(`<div class="synopsis">` + "\n")
+		for _, p := range desc {
+			b.WriteString(`<p>` + html.EscapeString(p) + `</p>` + "\n")
+		}
+		b.WriteString(`</div>` + "\n")
+	}
+	b.WriteString(`</div></body></html>` + "\n")
+	return []byte(b.String())
+}
+
+func buildNavXHTML(meta EPUBMeta, chapters []EPUBChapter) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n<!DOCTYPE html>\n")
+	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="` + html.EscapeString(meta.Language) + `">` + "\n")
+	b.WriteString(`<head><meta charset="utf-8"/><title>目录</title></head><body>` + "\n")
+	b.WriteString(`<nav epub:type="toc" id="toc"><h1>目录</h1><ol>` + "\n")
+	b.WriteString(`<li><a href="title.xhtml">` + html.EscapeString(meta.Title) + `</a></li>` + "\n")
+	for _, ch := range chapters {
+		b.WriteString(`<li><a href="` + ChapterFilename(ch.Index) + `">` + html.EscapeString(ch.Title) + `</a></li>` + "\n")
+	}
+	b.WriteString(`</ol></nav></body></html>` + "\n")
+	return []byte(b.String())
+}
+
+func buildTocNCX(meta EPUBMeta, chapters []EPUBChapter) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
+	b.WriteString(`<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">` + "\n")
+	b.WriteString(`<head><meta name="dtb:uid" content="` + xmlEscape(meta.Identifier) + `"/><meta name="dtb:depth" content="1"/></head>` + "\n")
+	b.WriteString(`<docTitle><text>` + xmlEscape(meta.Title) + `</text></docTitle><navMap>` + "\n")
+	b.WriteString(`<navPoint id="nav-title" playOrder="1"><navLabel><text>` + xmlEscape(meta.Title) + `</text></navLabel><content src="title.xhtml"/></navPoint>` + "\n")
+	for i, ch := range chapters {
+		b.WriteString(fmt.Sprintf(`<navPoint id="nav-ch-%d" playOrder="%d"><navLabel><text>%s</text></navLabel><content src="%s"/></navPoint>`+"\n",
+			i+1, i+2, xmlEscape(ch.Title), ChapterFilename(ch.Index)))
+	}
+	b.WriteString(`</navMap></ncx>` + "\n")
+	return []byte(b.String())
+}
+
+func buildContentOPF(meta EPUBMeta, chapters []EPUBChapter, hasCover bool, coverHref, coverMIME string) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
+	b.WriteString(`<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">` + "\n")
+	b.WriteString(`<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` + "\n")
+	b.WriteString(`  <dc:identifier id="bookid">` + xmlEscape(meta.Identifier) + `</dc:identifier>` + "\n")
+	b.WriteString(`  <dc:title>` + xmlEscape(meta.Title) + `</dc:title>` + "\n")
+	if meta.Author != "" {
+		b.WriteString(`  <dc:creator>` + xmlEscape(meta.Author) + `</dc:creator>` + "\n")
+	}
+	b.WriteString(`  <dc:language>` + xmlEscape(meta.Language) + `</dc:language>` + "\n")
+	if meta.Description != "" {
+		b.WriteString(`  <dc:description>` + xmlEscape(meta.Description) + `</dc:description>` + "\n")
+	}
+	for _, tag := range meta.Tags {
+		if t := strings.TrimSpace(tag); t != "" {
+			b.WriteString(`  <dc:subject>` + xmlEscape(t) + `</dc:subject>` + "\n")
+		}
+	}
+	b.WriteString(`  <meta property="dcterms:modified">` + FixedEpoch.Format("2006-01-02T15:04:05Z") + `</meta>` + "\n")
+	if hasCover {
+		b.WriteString(`  <meta name="cover" content="cover-image"/>` + "\n")
+	}
+	b.WriteString("</metadata>\n<manifest>\n")
+	b.WriteString(`  <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>` + "\n")
+	b.WriteString(`  <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>` + "\n")
+	b.WriteString(`  <item id="css" href="styles/book.css" media-type="text/css"/>` + "\n")
+	if hasCover {
+		b.WriteString(fmt.Sprintf(`  <item id="cover-image" href="%s" media-type="%s" properties="cover-image"/>`+"\n", coverHref, coverMIME))
+		b.WriteString(`  <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>` + "\n")
+	}
+	b.WriteString(`  <item id="title" href="title.xhtml" media-type="application/xhtml+xml"/>` + "\n")
+	for _, ch := range chapters {
+		b.WriteString(fmt.Sprintf(`  <item id="ch-%06d" href="%s" media-type="application/xhtml+xml"/>`+"\n", ch.Index+1, ChapterFilename(ch.Index)))
+	}
+	b.WriteString("</manifest>\n<spine toc=\"ncx\">\n")
+	if hasCover {
+		b.WriteString(`  <itemref idref="cover"/>` + "\n")
+	}
+	b.WriteString(`  <itemref idref="title"/>` + "\n")
+	for _, ch := range chapters {
+		b.WriteString(fmt.Sprintf(`  <itemref idref="ch-%06d"/>`+"\n", ch.Index+1))
+	}
+	b.WriteString(`</spine></package>` + "\n")
+	return []byte(b.String())
+}
+
+func xmlEscape(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
