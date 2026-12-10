@@ -19,18 +19,23 @@ type rpcRequest struct {
 	ID             string             `json:"id"`
 	Method         string             `json:"method"`
 	Source         *legado.BookSource `json:"source,omitempty"`
+	State          legado.SourceState `json:"state,omitempty"`
 	Query          string             `json:"query,omitempty"`
 	URL            string             `json:"url,omitempty"`
 	NextChapterURL string             `json:"nextChapterUrl,omitempty"`
 	Page           int                `json:"page,omitempty"`
 	JSCode         string             `json:"jsCode,omitempty"`
+	Chapters       []legado.Chapter   `json:"chapters,omitempty"`
+	InfoMap        map[string]string  `json:"infoMap,omitempty"`
+	RuleSub        *legado.RuleSub    `json:"ruleSub,omitempty"`
+	RawBody        string             `json:"rawBody,omitempty"`
 }
 
 type rpcResponse struct {
-	ID         string                  `json:"id"`
-	Result     json.RawMessage         `json:"result,omitempty"`
-	Error      string                  `json:"error,omitempty"`
-	ErrorCode  string                  `json:"errorCode,omitempty"`
-	Problem    *legado.UpstreamProblem `json:"problem,omitempty"`
-	WorkerPID  int                     `json:"workerPid,omitempty"`
+	ID        string                  `json:"id"`
+	Result    json.RawMessage         `json:"result,omitempty"`
+	Error     string                  `json:"error,omitempty"`
+	ErrorCode string                  `json:"errorCode,omitempty"`
+	Problem   *legado.UpstreamProblem `json:"problem,omitempty"`
+	WorkerPID int                     `json:"workerPid,omitempty"`
 }

@@ -103,7 +103,7 @@ func (s *Supervisor) ensureStartedLocked() error {
 	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", cmd.Process.Pid), []byte("1000\n"), 0o644)
 
 	sc := bufio.NewScanner(stdoutPipe)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	sc.Buffer(make([]byte, 64<<10), 32<<20)
 	s.cmd = cmd
 	s.stdin = stdin
 	s.stdout = sc
@@ -235,45 +235,76 @@ func (s *Supervisor) Ping(ctx context.Context) (int, error) {
 	return s.call(ctx, rpcRequest{Method: "ping"}, &res)
 }
 
+func sourceState(src *legado.BookSource) legado.SourceState {
+	if src == nil {
+		return legado.SourceState{}
+	}
+	return legado.SourceState{Cookies: src.Cookies, Variables: src.Variables}
+}
+
 func (s *Supervisor) ExploreKinds(ctx context.Context, src *legado.BookSource) ([]legado.ExploreKind, error) {
 	var out []legado.ExploreKind
-	_, err := s.call(ctx, rpcRequest{Method: "explore_kinds", Source: src}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "explore_kinds", Source: src, State: sourceState(src)}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Search(ctx context.Context, src *legado.BookSource, query string, page int) ([]legado.SearchBook, error) {
 	var out []legado.SearchBook
-	_, err := s.call(ctx, rpcRequest{Method: "search", Source: src, Query: query, Page: page}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "search", Source: src, State: sourceState(src), Query: query, Page: page}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Explore(ctx context.Context, src *legado.BookSource, exploreURL string, page int) ([]legado.SearchBook, error) {
 	var out []legado.SearchBook
-	_, err := s.call(ctx, rpcRequest{Method: "explore", Source: src, URL: exploreURL, Page: page}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "explore", Source: src, State: sourceState(src), URL: exploreURL, Page: page}, &out)
 	return out, err
 }
 
 func (s *Supervisor) BookInfo(ctx context.Context, src *legado.BookSource, bookURL string) (legado.BookInfo, error) {
 	var out legado.BookInfo
-	_, err := s.call(ctx, rpcRequest{Method: "book_info", Source: src, URL: bookURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "book_info", Source: src, State: sourceState(src), URL: bookURL}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Toc(ctx context.Context, src *legado.BookSource, tocURL string) ([]legado.Chapter, error) {
 	var out []legado.Chapter
-	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, URL: tocURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, State: sourceState(src), URL: tocURL}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Chapter(ctx context.Context, src *legado.BookSource, chapterURL, nextChapterURL string) (string, error) {
 	var out string
-	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, URL: chapterURL, NextChapterURL: nextChapterURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, State: sourceState(src), URL: chapterURL, NextChapterURL: nextChapterURL}, &out)
+	return out, err
+}
+
+func (s *Supervisor) ChapterBatch(ctx context.Context, src *legado.BookSource, bookURL string, chapters []legado.Chapter) (map[string]string, error) {
+	var out map[string]string
+	_, err := s.call(ctx, rpcRequest{Method: "chapter_batch", Source: src, State: sourceState(src), URL: bookURL, Chapters: chapters}, &out)
+	return out, err
+}
+
+func (s *Supervisor) LoginUI(ctx context.Context, src *legado.BookSource) (legado.LoginUIResult, error) {
+	var out legado.LoginUIResult
+	_, err := s.call(ctx, rpcRequest{Method: "login_ui", Source: src, State: sourceState(src)}, &out)
+	return out, err
+}
+
+func (s *Supervisor) RunLoginAction(ctx context.Context, src *legado.BookSource, infoMap map[string]string, actionJS string) (legado.LoginActionResult, error) {
+	var out legado.LoginActionResult
+	_, err := s.call(ctx, rpcRequest{Method: "login_action", Source: src, State: sourceState(src), InfoMap: infoMap, JSCode: actionJS}, &out)
+	return out, err
+}
+
+func (s *Supervisor) EvalRuleSubJS(ctx context.Context, sub legado.RuleSub, rawBody string) (string, error) {
+	var out string
+	_, err := s.call(ctx, rpcRequest{Method: "eval_rule_sub_js", RuleSub: &sub, RawBody: rawBody}, &out)
 	return out, err
 }
 
 func (s *Supervisor) FetchCover(ctx context.Context, src *legado.BookSource, coverURL string) (legado.CoverResult, error) {
 	var out legado.CoverResult
-	_, err := s.call(ctx, rpcRequest{Method: "fetch_cover", Source: src, URL: coverURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "fetch_cover", Source: src, State: sourceState(src), URL: coverURL}, &out)
 	return out, err
 }
 

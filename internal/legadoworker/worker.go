@@ -27,7 +27,7 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 
 	eng := legado.NewEngine(trustedHosts)
 	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64<<10), 16<<20)
+	scanner.Buffer(make([]byte, 64<<10), 32<<20)
 	enc := json.NewEncoder(os.Stdout)
 	pid := os.Getpid()
 
@@ -45,6 +45,10 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
 			_ = enc.Encode(rpcResponse{Error: "invalid rpc json: " + err.Error(), ErrorCode: "bad_request", WorkerPID: pid})
 			continue
+		}
+		if req.Source != nil {
+			req.Source.Cookies = req.State.Cookies
+			req.Source.Variables = req.State.Variables
 		}
 		resp := handleRPC(ctx, eng, req, pid)
 		if err := enc.Encode(resp); err != nil {
@@ -78,6 +82,18 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 		res, err = eng.Toc(ctx, req.Source, req.URL)
 	case "chapter":
 		res, err = eng.Chapter(ctx, req.Source, req.URL, req.NextChapterURL)
+	case "chapter_batch":
+		res, err = eng.ChapterBatch(ctx, req.Source, req.URL, req.Chapters)
+	case "login_ui":
+		res, err = eng.LoginUI(ctx, req.Source)
+	case "login_action":
+		res, err = eng.RunLoginAction(ctx, req.Source, req.InfoMap, req.JSCode)
+	case "eval_rule_sub_js":
+		if req.RuleSub == nil {
+			err = errors.New("ruleSub is required")
+		} else {
+			res, err = eng.EvalRuleSubJS(ctx, *req.RuleSub, req.RawBody)
+		}
 	case "fetch_cover":
 		res, err = eng.FetchCover(ctx, req.Source, req.URL)
 	case "eval_js":

@@ -2,7 +2,9 @@ package legado
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,14 +16,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/PaesslerAG/jsonpath"
-	"github.com/PuerkitoBio/goquery"
 	"github.com/dop251/goja"
 
 	"bookroom/internal/netutil"
 )
 
-var browserFeatureRe = regexp.MustCompile(`(?i)(<webjs>|@webjs:|"webview"\s*:\s*(?:true|1)|'webview'\s*:\s*(?:true|1)|\bwebview\s*:\s*(?:true|1)|\bjava\.(?:webView|webViewGetSource|webViewGetOverrideUrl|startBrowser|startBrowserAwait|getVerificationCode)\s*\()`)
+var (
+	browserFeatureRe = regexp.MustCompile(`(?i)(<webjs>|@webjs:|"webview"\s*:\s*(?:true|1)|'webview'\s*:\s*(?:true|1)|\bwebview\s*:\s*(?:true|1)|\bjava\.(?:webView|webViewGetSource|webViewGetOverrideUrl|startBrowser|startBrowserAwait|getVerificationCode)\s*\()`)
+	templateExprRe   = regexp.MustCompile(`\{\{([^}]+)\}\}`)
+)
 
 // Engine executes Legado 3.x / MD3 / Sigma text book-source operations inside legado-worker.
 type Engine struct {
@@ -70,14 +73,22 @@ func detectBrowserFeature(texts ...string) error {
 	return nil
 }
 
-// FetchURL executes an SSRF-guarded HTTP GET/POST for src and returns body bytes + Content-Type.
-func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) ([]byte, string, error) {
+type fetchResult struct {
+	Body        []byte
+	ContentType string
+	StatusCode  int
+	FinalURL    string
+	Headers     http.Header
+}
+
+func (e *Engine) fetchDetail(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) (fetchResult, error) {
 	if err := detectBrowserFeature(rawURL); err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 	method := http.MethodGet
 	var bodyReader io.Reader
 	extraHeaders := map[string]string{}
+	explicitCharset := ""
 
 	cleanURL := strings.TrimSpace(rawURL)
 	if idx := strings.Index(cleanURL, ",{"); idx > 0 {
@@ -87,11 +98,12 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 			Method  string            `json:"method"`
 			Body    string            `json:"body"`
 			Headers map[string]string `json:"headers"`
+			Charset string            `json:"charset"`
 			WebView any               `json:"webView"`
 		}
 		if json.Unmarshal([]byte(optStr), &opt) == nil {
 			if opt.WebView == true || fmt.Sprint(opt.WebView) == "true" || fmt.Sprint(opt.WebView) == "1" {
-				return nil, "", fmt.Errorf("%w: webView=true", ErrUnsupportedBrowser)
+				return fetchResult{}, fmt.Errorf("%w: webView=true", ErrUnsupportedBrowser)
 			}
 			if m := strings.ToUpper(strings.TrimSpace(opt.Method)); m != "" {
 				method = m
@@ -99,6 +111,7 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 			if opt.Body != "" {
 				bodyReader = strings.NewReader(opt.Body)
 			}
+			explicitCharset = opt.Charset
 			for k, v := range opt.Headers {
 				extraHeaders[k] = v
 			}
@@ -109,16 +122,16 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 	}
 	u, err := url.Parse(cleanURL)
 	if err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 	guard := e.guardFor(src)
 	if err := guard.ValidateURL(u); err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) BookRoom/2.0")
 	if src != nil && strings.TrimSpace(src.Header) != "" {
@@ -129,6 +142,12 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 			}
 		}
 	}
+	// Inject persisted cookies for this host when cookie jar is enabled or present.
+	if src != nil && len(src.Cookies) > 0 && req.Header.Get("Cookie") == "" {
+		if ck := lookupCookieForHost(src.Cookies, u.Hostname()); ck != "" {
+			req.Header.Set("Cookie", ck)
+		}
+	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}
@@ -136,15 +155,33 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 	cl := guard.NewHTTPClient(e.httpTimeout)
 	resp, err := cl.Do(req)
 	if err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 	defer resp.Body.Close()
+
+	// Capture response Set-Cookie into src.Cookies when enabledCookieJar is set.
+	if src != nil && src.EnabledCookieJar {
+		if setCookies := resp.Cookies(); len(setCookies) > 0 {
+			if src.Cookies == nil {
+				src.Cookies = map[string]string{}
+			}
+			var pairs []string
+			if existing := src.Cookies[u.Hostname()]; existing != "" {
+				pairs = append(pairs, existing)
+			}
+			for _, sc := range setCookies {
+				pairs = append(pairs, sc.Name+"="+sc.Value)
+			}
+			src.Cookies[u.Hostname()] = strings.Join(pairs, "; ")
+		}
+	}
+
 	if maxBytes <= 0 {
 		maxBytes = 10 << 20
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
-		return nil, "", err
+		return fetchResult{}, err
 	}
 	ct := resp.Header.Get("Content-Type")
 	if resp.StatusCode >= 400 {
@@ -154,12 +191,42 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 				if prob.Status == 0 {
 					prob.Status = resp.StatusCode
 				}
-				return nil, ct, &prob
+				return fetchResult{}, &prob
 			}
 		}
-		return nil, ct, fmt.Errorf("upstream HTTP %d from %s", resp.StatusCode, netutil.SanitizeURL(u.String()))
+		return fetchResult{}, fmt.Errorf("upstream HTTP %d from %s", resp.StatusCode, netutil.SanitizeURL(u.String()))
 	}
-	return raw, ct, nil
+	if !strings.HasPrefix(strings.ToLower(ct), "image/") && !strings.HasPrefix(strings.ToLower(ct), "application/octet-stream") {
+		raw = decodeBodyCharset(raw, ct, explicitCharset)
+	}
+	return fetchResult{
+		Body:        raw,
+		ContentType: ct,
+		StatusCode:  resp.StatusCode,
+		FinalURL:    resp.Request.URL.String(),
+		Headers:     resp.Header.Clone(),
+	}, nil
+}
+
+// FetchURL executes an SSRF-guarded HTTP GET/POST for src and returns body bytes + Content-Type.
+func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) ([]byte, string, error) {
+	fr, err := e.fetchDetail(ctx, src, rawURL, maxBytes)
+	if err != nil {
+		return nil, "", err
+	}
+	return fr.Body, fr.ContentType, nil
+}
+
+func lookupCookieForHost(cookies map[string]string, host string) string {
+	if v := cookies[host]; v != "" {
+		return v
+	}
+	for k, v := range cookies {
+		if strings.HasSuffix(host, "."+k) && v != "" {
+			return v
+		}
+	}
+	return cookies["*"]
 }
 
 // ExploreKinds parses a source's exploreUrl (JSON array, "Title::URL" lines, or @js:/<js>).
@@ -169,14 +236,14 @@ func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKi
 	}
 	raw := strings.TrimSpace(src.ExploreURL)
 	if strings.HasPrefix(strings.ToLower(raw), "@js:") {
-		res, err := e.evalSourceJS(ctx, src, raw[4:], nil)
+		res, err := e.evalSourceJS(ctx, src, raw[4:], nil, nil)
 		if err != nil {
 			return nil, err
 		}
 		raw = strings.TrimSpace(res)
 	} else if strings.HasPrefix(strings.ToLower(raw), "<js>") {
 		if end := strings.LastIndex(strings.ToLower(raw), "</js>"); end > 4 {
-			res, err := e.evalSourceJS(ctx, src, raw[4:end], nil)
+			res, err := e.evalSourceJS(ctx, src, raw[4:end], nil, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -230,12 +297,12 @@ func (e *Engine) Search(ctx context.Context, src *BookSource, key string, page i
 	if err := detectBrowserFeature(src.SearchURL); err != nil {
 		return nil, err
 	}
-	reqURL := expandTemplateURL(src.SearchURL, key, page)
+	reqURL := e.expandURL(ctx, src, src.SearchURL, key, page)
 	raw, _, err := e.FetchURL(ctx, src, reqURL, 8<<20)
 	if err != nil {
 		return nil, err
 	}
-	return parseBookList(raw, reqURL, src, src.RuleSearch)
+	return e.parseBookList(ctx, raw, reqURL, src, src.RuleSearch)
 }
 
 // Explore fetches one explore category page (supporting mainJs and ruleExplore).
@@ -249,7 +316,7 @@ func (e *Engine) Explore(ctx context.Context, src *BookSource, exploreURL string
 	if strings.TrimSpace(src.MainJS) != "" {
 		return e.mainJsList(ctx, src, "explore", map[string]any{"url": exploreURL, "page": page})
 	}
-	reqURL := expandTemplateURL(exploreURL, "", page)
+	reqURL := e.expandURL(ctx, src, exploreURL, "", page)
 	raw, _, err := e.FetchURL(ctx, src, reqURL, 8<<20)
 	if err != nil {
 		return nil, err
@@ -258,10 +325,10 @@ func (e *Engine) Explore(ctx context.Context, src *BookSource, exploreURL string
 	if rule == nil || strings.TrimSpace(rule.BookList) == "" {
 		rule = src.RuleSearch
 	}
-	return parseBookList(raw, reqURL, src, rule)
+	return e.parseBookList(ctx, raw, reqURL, src, rule)
 }
 
-// BookInfo fetches and parses book detail metadata (including tocUrl or downloadUrls).
+// BookInfo fetches and parses book detail metadata (including tocUrl, downloadUrls, and relatedBooks).
 func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) (BookInfo, error) {
 	if src == nil {
 		return BookInfo{}, errors.New("nil book source")
@@ -277,6 +344,15 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 		}
 		info.BookURL = bookURL
 		info.SourceType = src.BookSourceType
+		if info.TocURL != "" {
+			info.TocURL = resolveAbsURL(bookURL, info.TocURL)
+		}
+		if info.CoverURL != "" {
+			info.CoverURL = resolveAbsURL(bookURL, info.CoverURL)
+		}
+		for i, du := range info.DownloadURLs {
+			info.DownloadURLs[i] = resolveAbsURL(bookURL, du)
+		}
 		return info, nil
 	}
 	raw, _, err := e.FetchURL(ctx, src, bookURL, 8<<20)
@@ -288,21 +364,32 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 	if r == nil {
 		return info, nil
 	}
-	info.Name = evalField(raw, r.Name)
-	info.Author = evalField(raw, r.Author)
-	info.Kind = evalField(raw, r.Kind)
-	info.Intro = evalField(raw, r.Intro)
-	info.WordCount = evalField(raw, r.WordCount)
-	info.LastChapter = evalField(raw, r.LastChapter)
-	if cov := evalField(raw, r.CoverURL); cov != "" {
+	vars := map[string]string{}
+	if strings.TrimSpace(r.Init) != "" {
+		if initItems := e.evalRuleList(ctx, src, raw, r.Init, vars); len(initItems) > 0 {
+			raw = initItems[0]
+		}
+	}
+	info.Name = e.evalRuleField(ctx, src, raw, r.Name, vars)
+	info.Author = e.evalRuleField(ctx, src, raw, r.Author, vars)
+	info.Kind = e.evalRuleField(ctx, src, raw, r.Kind, vars)
+	info.Intro = e.evalRuleField(ctx, src, raw, r.Intro, vars)
+	info.WordCount = e.evalRuleField(ctx, src, raw, r.WordCount, vars)
+	info.LastChapter = e.evalRuleField(ctx, src, raw, r.LastChapter, vars)
+	if cov := e.evalRuleField(ctx, src, raw, r.CoverURL, vars); cov != "" {
 		info.CoverURL = resolveAbsURL(bookURL, cov)
 	}
-	if src.BookSourceType == SourceTypeFile {
-		for _, u := range evalFieldList(raw, r.DownloadURLs) {
-			info.DownloadURLs = append(info.DownloadURLs, resolveAbsURL(bookURL, u))
+	if src.BookSourceType == SourceTypeFile || strings.TrimSpace(r.DownloadURLs) != "" {
+		for _, u := range e.evalRuleFieldList(ctx, src, raw, r.DownloadURLs, vars) {
+			for _, line := range strings.Split(u, "\n") {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					info.DownloadURLs = append(info.DownloadURLs, resolveAbsURL(bookURL, trimmed))
+				}
+			}
 		}
-	} else {
-		toc := evalField(raw, r.TocURL)
+	}
+	if src.BookSourceType != SourceTypeFile {
+		toc := e.evalRuleField(ctx, src, raw, r.TocURL, vars)
 		if toc == "" {
 			toc = bookURL
 		} else {
@@ -313,7 +400,7 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 	return info, nil
 }
 
-// Toc fetches chapter entries for a chapter-type source (bookSourceType = 0).
+// Toc fetches chapter entries for a chapter-type source (bookSourceType = 0), including nextTocUrl paging.
 func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string) ([]Chapter, error) {
 	if src == nil {
 		return nil, errors.New("nil book source")
@@ -343,31 +430,51 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string) ([]Cha
 		}
 		return out, nil
 	}
-	raw, _, err := e.FetchURL(ctx, src, tocURL, 8<<20)
-	if err != nil {
-		return nil, err
-	}
 	if src.RuleToc == nil || strings.TrimSpace(src.RuleToc.ChapterList) == "" {
 		return nil, errors.New("ruleToc.chapterList is empty")
 	}
-	items := evalList(raw, src.RuleToc.ChapterList)
-	out := make([]Chapter, 0, len(items))
-	for i, item := range items {
-		title := strings.TrimSpace(evalField(item, src.RuleToc.ChapterName))
-		chURL := strings.TrimSpace(evalField(item, src.RuleToc.ChapterURL))
-		if title == "" {
-			continue
+	visited := map[string]bool{}
+	curURL := tocURL
+	var out []Chapter
+	const maxTocPages = 30
+	for page := 0; curURL != "" && page < maxTocPages; page++ {
+		if visited[curURL] {
+			break
 		}
-		if chURL != "" {
-			chURL = resolveAbsURL(tocURL, chURL)
+		visited[curURL] = true
+		raw, _, err := e.FetchURL(ctx, src, curURL, 8<<20)
+		if err != nil {
+			if len(out) > 0 {
+				break
+			}
+			return nil, err
 		}
-		isVol := strings.EqualFold(strings.TrimSpace(evalField(item, src.RuleToc.IsVolume)), "true")
-		out = append(out, Chapter{Index: i, Title: title, URL: chURL, IsVolume: isVol})
+		vars := map[string]string{}
+		items := e.evalRuleList(ctx, src, raw, src.RuleToc.ChapterList, vars)
+		for _, item := range items {
+			title := strings.TrimSpace(e.evalRuleField(ctx, src, item, src.RuleToc.ChapterName, vars))
+			chURL := strings.TrimSpace(e.evalRuleField(ctx, src, item, src.RuleToc.ChapterURL, vars))
+			if title == "" {
+				continue
+			}
+			if chURL != "" {
+				chURL = resolveAbsURL(curURL, chURL)
+			}
+			isVol := strings.EqualFold(strings.TrimSpace(e.evalRuleField(ctx, src, item, src.RuleToc.IsVolume, vars)), "true")
+			out = append(out, Chapter{Index: len(out), Title: title, URL: chURL, IsVolume: isVol})
+		}
+		nextURL := ""
+		if strings.TrimSpace(src.RuleToc.NextTocURL) != "" {
+			if nu := strings.TrimSpace(e.evalRuleField(ctx, src, raw, src.RuleToc.NextTocURL, vars)); nu != "" {
+				nextURL = resolveAbsURL(curURL, nu)
+			}
+		}
+		curURL = nextURL
 	}
 	return out, nil
 }
 
-// Chapter fetches and parses one chapter's text content.
+// Chapter fetches and parses one chapter's text content, following nextContentUrl and applying ruleContent.replaceRegex.
 func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextChapterURL string) (string, error) {
 	if src == nil {
 		return "", errors.New("nil book source")
@@ -379,14 +486,196 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 			"nextChapterUrl": nextChapterURL,
 		})
 	}
-	raw, _, err := e.FetchURL(ctx, src, chapterURL, 8<<20)
-	if err != nil {
-		return "", err
+	visited := map[string]bool{}
+	curURL := chapterURL
+	var chunks []string
+	const maxContentPages = 15
+	for page := 0; curURL != "" && page < maxContentPages; page++ {
+		if visited[curURL] || (nextChapterURL != "" && curURL == nextChapterURL) {
+			break
+		}
+		visited[curURL] = true
+		raw, _, err := e.FetchURL(ctx, src, curURL, 8<<20)
+		if err != nil {
+			if len(chunks) > 0 {
+				break
+			}
+			return "", err
+		}
+		var text string
+		vars := map[string]string{}
+		if src.RuleContent == nil || strings.TrimSpace(src.RuleContent.Content) == "" {
+			text = strings.TrimSpace(string(raw))
+		} else {
+			text = strings.TrimSpace(e.evalRuleField(ctx, src, raw, src.RuleContent.Content, vars))
+		}
+		if text != "" {
+			chunks = append(chunks, text)
+		}
+		nextURL := ""
+		if src.RuleContent != nil && strings.TrimSpace(src.RuleContent.NextContentURL) != "" {
+			if nu := strings.TrimSpace(e.evalRuleField(ctx, src, raw, src.RuleContent.NextContentURL, vars)); nu != "" {
+				nextURL = resolveAbsURL(curURL, nu)
+			}
+		}
+		curURL = nextURL
 	}
-	if src.RuleContent == nil || strings.TrimSpace(src.RuleContent.Content) == "" {
-		return strings.TrimSpace(string(raw)), nil
+	out := strings.Join(chunks, "\n\n")
+	if src.RuleContent != nil && strings.TrimSpace(src.RuleContent.ReplaceRegex) != "" {
+		_, pat, repl, firstOnly := splitRegexSuffix("x" + src.RuleContent.ReplaceRegex)
+		if pat == "" {
+			pat = src.RuleContent.ReplaceRegex
+		}
+		out = applyInlineRegex(out, pat, repl, firstOnly)
 	}
-	return strings.TrimSpace(evalField(raw, src.RuleContent.Content)), nil
+	return strings.TrimSpace(out), nil
+}
+
+// ChapterBatch fetches multiple chapters using mainJs getContentBatch(chapters, book) + java.cacheContent
+// when defined, falling back cleanly to per-chapter Chapter() calls.
+func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL string, chapters []Chapter) (map[string]string, error) {
+	if src == nil {
+		return nil, errors.New("nil book source")
+	}
+	out := make(map[string]string, len(chapters))
+	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContentBatch") {
+		cached := map[string]string{}
+		chObjs := make([]map[string]any, 0, len(chapters))
+		for _, ch := range chapters {
+			chObjs = append(chObjs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
+		}
+		script := src.MainJS + "\n;(typeof getContentBatch === 'function' ? JSON.stringify(getContentBatch(chapters, book) || {}) : '');"
+		resStr, err := e.evalSourceJSWithCache(ctx, src, script, map[string]any{
+			"chapters": chObjs,
+			"book":     map[string]any{"bookUrl": bookURL},
+		}, nil, cached)
+		if err == nil {
+			for k, v := range cached {
+				if v != "" {
+					out[k] = v
+				}
+			}
+			if strings.HasPrefix(strings.TrimSpace(resStr), "{") {
+				var retMap map[string]string
+				if json.Unmarshal([]byte(resStr), &retMap) == nil {
+					for k, v := range retMap {
+						if v != "" {
+							out[k] = v
+						}
+					}
+				}
+			}
+		}
+	}
+	for i, ch := range chapters {
+		if ch.URL == "" || out[ch.URL] != "" {
+			continue
+		}
+		nextURL := ""
+		if i+1 < len(chapters) {
+			nextURL = chapters[i+1].URL
+		}
+		txt, err := e.Chapter(ctx, src, ch.URL, nextURL)
+		if err != nil {
+			return nil, err
+		}
+		out[ch.URL] = txt
+	}
+	return out, nil
+}
+
+// LoginUI parses src.LoginUI (JSON array or @js:/<js>) or calls mainJs loginUi() to return dynamic RowUI[].
+func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, error) {
+	if src == nil {
+		return LoginUIResult{}, errors.New("nil book source")
+	}
+	infoMap := copyMap(src.Variables)
+	raw := strings.TrimSpace(src.LoginUI)
+	if raw == "" && strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "loginUi") {
+		res, err := e.evalSourceJS(ctx, src, src.MainJS+"\n;(typeof loginUi === 'function' ? JSON.stringify(loginUi()) : '[]');", nil, nil)
+		if err != nil {
+			return LoginUIResult{}, err
+		}
+		raw = strings.TrimSpace(res)
+	}
+	if raw == "" {
+		return LoginUIResult{Rows: []RowUI{}, InfoMap: infoMap}, nil
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "@js:") {
+		res, err := e.evalSourceJS(ctx, src, raw[4:], nil, nil)
+		if err != nil {
+			return LoginUIResult{}, err
+		}
+		raw = strings.TrimSpace(res)
+	} else if strings.HasPrefix(strings.ToLower(raw), "<js>") {
+		if end := strings.LastIndex(strings.ToLower(raw), "</js>"); end > 4 {
+			res, err := e.evalSourceJS(ctx, src, raw[4:end], nil, nil)
+			if err != nil {
+				return LoginUIResult{}, err
+			}
+			raw = strings.TrimSpace(res)
+		}
+	}
+	var rows []RowUI
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		return LoginUIResult{}, fmt.Errorf("invalid loginUi JSON: %w", err)
+	}
+	return LoginUIResult{Rows: rows, InfoMap: infoMap}, nil
+}
+
+// RunLoginAction merges infoMap into src.Variables and runs actionJS (or loginUrl/loginCheckJs)
+// in the sandboxed VM, returning updated Cookies & Variables for persistence.
+func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap map[string]string, actionJS string) (LoginActionResult, error) {
+	if src == nil {
+		return LoginActionResult{}, errors.New("nil book source")
+	}
+	if src.Variables == nil {
+		src.Variables = map[string]string{}
+	}
+	for k, v := range infoMap {
+		src.Variables[k] = v
+	}
+	code := strings.TrimSpace(actionJS)
+	if code == "" {
+		code = strings.TrimSpace(src.LoginCheckJS)
+	}
+	if code == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(src.LoginURL)), "@js:") {
+		code = strings.TrimSpace(src.LoginURL)[4:]
+	}
+	msg := ""
+	if code != "" {
+		if strings.HasPrefix(strings.ToLower(code), "@js:") {
+			code = code[4:]
+		}
+		if strings.TrimSpace(src.MainJS) != "" {
+			code = src.MainJS + "\n;" + code
+		}
+		res, err := e.evalSourceJS(ctx, src, code, map[string]any{"result": infoMap}, nil)
+		if err != nil {
+			return LoginActionResult{}, err
+		}
+		msg = strings.TrimSpace(res)
+	}
+	return LoginActionResult{
+		Message: msg,
+		State: SourceState{
+			Cookies:   copyMap(src.Cookies),
+			Variables: copyMap(src.Variables),
+		},
+	}, nil
+}
+
+// EvalRuleSubJS evaluates a RuleSub's optional pre/post-processing JS script on fetched bytes.
+func (e *Engine) EvalRuleSubJS(ctx context.Context, sub RuleSub, rawBody string) (string, error) {
+	if strings.TrimSpace(sub.JS) == "" {
+		return rawBody, nil
+	}
+	dummy := &BookSource{BookSourceURL: sub.URL, IsTrusted: sub.IsTrusted}
+	code := strings.TrimSpace(sub.JS)
+	if strings.HasPrefix(strings.ToLower(code), "@js:") {
+		code = code[4:]
+	}
+	return e.evalSourceJS(ctx, dummy, code, map[string]any{"result": rawBody, "baseUrl": sub.URL}, nil)
 }
 
 // FetchCover downloads a cover image via SSRF guard and executes src.CoverDecodeJS when present.
@@ -399,7 +688,7 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 		decodedB64, err := e.evalSourceJS(ctx, src, src.CoverDecodeJS, map[string]any{
 			"result": base64.StdEncoding.EncodeToString(data),
 			"src":    coverURL,
-		})
+		}, nil)
 		if err != nil {
 			return CoverResult{}, fmt.Errorf("coverDecodeJs: %w", err)
 		}
@@ -418,10 +707,14 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 
 // EvalJS runs arbitrary JS inside the sandboxed Goja VM (used by rules and OOM/watchdog tests).
 func (e *Engine) EvalJS(ctx context.Context, code string) (string, error) {
-	return e.evalSourceJS(ctx, nil, code, nil)
+	return e.evalSourceJS(ctx, nil, code, nil, nil)
 }
 
-func (e *Engine) evalSourceJS(ctx context.Context, src *BookSource, code string, vars map[string]any) (string, error) {
+func (e *Engine) evalSourceJS(ctx context.Context, src *BookSource, code string, args map[string]any, ruleVars map[string]string) (string, error) {
+	return e.evalSourceJSWithCache(ctx, src, code, args, ruleVars, nil)
+}
+
+func (e *Engine) evalSourceJSWithCache(ctx context.Context, src *BookSource, code string, args map[string]any, ruleVars map[string]string, contentCache map[string]string) (string, error) {
 	if err := detectBrowserFeature(code); err != nil {
 		return "", err
 	}
@@ -436,11 +729,30 @@ func (e *Engine) evalSourceJS(ctx context.Context, src *BookSource, code string,
 	}
 	timer := time.AfterFunc(timeout, func() { vm.Interrupt("script timeout") })
 	defer timer.Stop()
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-ctx.Done()
-		vm.Interrupt("context canceled")
+		select {
+		case <-ctx.Done():
+			vm.Interrupt("context canceled")
+		case <-done:
+		}
 	}()
 
+	if ruleVars == nil {
+		ruleVars = map[string]string{}
+	}
+	if contentCache == nil {
+		contentCache = map[string]string{}
+	}
+	if src != nil && src.Variables == nil {
+		src.Variables = map[string]string{}
+	}
+	if src != nil && src.Cookies == nil {
+		src.Cookies = map[string]string{}
+	}
+
+	var toastMsg string
 	javaObj := map[string]any{
 		"ajax": func(rawURL string) string {
 			b, _, err := e.FetchURL(ctx, src, rawURL, 4<<20)
@@ -449,15 +761,147 @@ func (e *Engine) evalSourceJS(ctx context.Context, src *BookSource, code string,
 			}
 			return string(b)
 		},
-		"base64Encode": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
-		"base64Decode": func(s string) string {
-			b, _ := base64.StdEncoding.DecodeString(s)
-			return string(b)
+		"connect": func(rawURL string) map[string]any {
+			fr, err := e.fetchDetail(ctx, src, rawURL, 4<<20)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			return map[string]any{
+				"body":   func() string { return string(fr.Body) },
+				"code":   func() int { return fr.StatusCode },
+				"url":    func() string { return fr.FinalURL },
+				"header": func(k string) string { return fr.Headers.Get(k) },
+			}
+		},
+		"get": func(rawURL string, hdrs map[string]any) map[string]any {
+			if len(hdrs) > 0 {
+				hmap := map[string]string{}
+				for k, v := range hdrs {
+					hmap[k] = fmt.Sprint(v)
+				}
+				hb, _ := json.Marshal(map[string]any{"headers": hmap})
+				rawURL = rawURL + "," + string(hb)
+			}
+			fr, err := e.fetchDetail(ctx, src, rawURL, 4<<20)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			return map[string]any{"body": func() string { return string(fr.Body) }, "code": func() int { return fr.StatusCode }}
+		},
+		"post": func(rawURL, body string, hdrs map[string]any) map[string]any {
+			hmap := map[string]string{}
+			for k, v := range hdrs {
+				hmap[k] = fmt.Sprint(v)
+			}
+			opt, _ := json.Marshal(map[string]any{"method": "POST", "body": body, "headers": hmap})
+			fr, err := e.fetchDetail(ctx, src, rawURL+","+string(opt), 4<<20)
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			return map[string]any{"body": func() string { return string(fr.Body) }, "code": func() int { return fr.StatusCode }}
+		},
+		"put":              func(k, v string) string { ruleVars[k] = v; return v },
+		"getVar":           func(k string) string { return ruleVars[k] },
+		"base64Encode":     func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
+		"base64Decode":     func(s string) string { b, _ := base64.StdEncoding.DecodeString(s); return string(b) },
+		"hexDecodeToString": func(s string) string { b, _ := hex.DecodeString(s); return string(b) },
+		"md5Encode":        func(s string) string { h := md5.Sum([]byte(s)); return hex.EncodeToString(h[:]) },
+		"md5Encode16":      func(s string) string { h := md5.Sum([]byte(s)); return hex.EncodeToString(h[:])[8:24] },
+		"encodeURI":        func(s string) string { return url.QueryEscape(s) },
+		"cacheContent":     func(u, content string) { contentCache[u] = content },
+		"getCachedContent": func(u string) string { return contentCache[u] },
+		"toast":            func(s string) { toastMsg = s },
+		"log":              func(s any) {},
+	}
+	sourceObj := map[string]any{
+		"getKey": func() string {
+			if src != nil {
+				return src.BookSourceURL
+			}
+			return ""
+		},
+		"getVariable": func() string {
+			if src != nil {
+				return src.Variables["_sourceVariable"]
+			}
+			return ""
+		},
+		"setVariable": func(v string) {
+			if src != nil {
+				src.Variables["_sourceVariable"] = v
+			}
+		},
+		"getLoginInfoMap": func() map[string]string {
+			if src != nil {
+				return copyMap(src.Variables)
+			}
+			return map[string]string{}
+		},
+		"putLoginInfo": func(raw string) {
+			if src == nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(raw), &m) == nil {
+				for k, v := range m {
+					src.Variables[k] = fmt.Sprint(v)
+				}
+			}
+		},
+		"getLoginHeader": func() string {
+			if src != nil {
+				return src.Variables["_loginHeader"]
+			}
+			return ""
+		},
+		"putLoginHeader": func(v string) {
+			if src != nil {
+				src.Variables["_loginHeader"] = v
+			}
+		},
+	}
+	cookieObj := map[string]any{
+		"getCookie": func(rawURL string) string {
+			if src == nil {
+				return ""
+			}
+			if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+				return lookupCookieForHost(src.Cookies, u.Hostname())
+			}
+			return src.Cookies[rawURL]
+		},
+		"setCookie": func(rawURL, ck string) {
+			if src == nil {
+				return
+			}
+			host := rawURL
+			if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+				host = u.Hostname()
+			}
+			src.Cookies[host] = ck
+		},
+		"removeCookie": func(rawURL string) {
+			if src == nil {
+				return
+			}
+			host := rawURL
+			if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+				host = u.Hostname()
+			}
+			delete(src.Cookies, host)
 		},
 	}
 	_ = vm.Set("java", javaObj)
-	for k, v := range vars {
+	_ = vm.Set("source", sourceObj)
+	_ = vm.Set("cookie", cookieObj)
+	for k, v := range args {
 		_ = vm.Set(k, v)
+	}
+	// Inject book.getVariable / book.putVariable helper if book isn't overridden or wrap map.
+	if bArg, ok := args["book"].(map[string]any); ok {
+		bArg["getVariable"] = func(k string) string { return ruleVars["book:"+k] }
+		bArg["putVariable"] = func(k, v string) { ruleVars["book:"+k] = v }
+		_ = vm.Set("book", bArg)
 	}
 	if src != nil && strings.TrimSpace(src.JSLib) != "" {
 		if _, err := vm.RunString(src.JSLib); err != nil {
@@ -469,7 +913,7 @@ func (e *Engine) evalSourceJS(ctx context.Context, src *BookSource, code string,
 		return "", err
 	}
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
-		return "", nil
+		return toastMsg, nil
 	}
 	return val.String(), nil
 }
@@ -494,7 +938,7 @@ func (e *Engine) callMainJS(ctx context.Context, src *BookSource, fnName string,
 		return "", fmt.Errorf("unknown mainJs function %q", fnName)
 	}
 	script := src.MainJS + "\n;(" + callExpr + ");"
-	return e.evalSourceJS(ctx, src, script, args)
+	return e.evalSourceJS(ctx, src, script, args, nil)
 }
 
 func (e *Engine) mainJsList(ctx context.Context, src *BookSource, fnName string, args map[string]any) ([]SearchBook, error) {
@@ -520,33 +964,35 @@ func (e *Engine) mainJsList(ctx context.Context, src *BookSource, fnName string,
 	return items, nil
 }
 
-func parseBookList(raw []byte, baseURL string, src *BookSource, r *SearchRule) ([]SearchBook, error) {
+func (e *Engine) parseBookList(ctx context.Context, raw []byte, baseURL string, src *BookSource, r *SearchRule) ([]SearchBook, error) {
 	if r == nil || strings.TrimSpace(r.BookList) == "" {
 		return nil, nil
 	}
-	items := evalList(raw, r.BookList)
+	vars := map[string]string{}
+	items := e.evalRuleList(ctx, src, raw, r.BookList, vars)
 	out := make([]SearchBook, 0, len(items))
 	for _, it := range items {
-		name := strings.TrimSpace(evalField(it, r.Name))
+		itemVars := copyMap(vars)
+		name := strings.TrimSpace(e.evalRuleField(ctx, src, it, r.Name, itemVars))
 		if name == "" {
 			continue
 		}
-		bURL := strings.TrimSpace(evalField(it, r.BookURL))
+		bURL := strings.TrimSpace(e.evalRuleField(ctx, src, it, r.BookURL, itemVars))
 		if bURL != "" {
 			bURL = resolveAbsURL(baseURL, bURL)
 		}
-		cov := strings.TrimSpace(evalField(it, r.CoverURL))
+		cov := strings.TrimSpace(e.evalRuleField(ctx, src, it, r.CoverURL, itemVars))
 		if cov != "" {
 			cov = resolveAbsURL(baseURL, cov)
 		}
 		out = append(out, SearchBook{
 			Name:        name,
-			Author:      strings.TrimSpace(evalField(it, r.Author)),
-			Kind:        strings.TrimSpace(evalField(it, r.Kind)),
-			Intro:       strings.TrimSpace(evalField(it, r.Intro)),
+			Author:      strings.TrimSpace(e.evalRuleField(ctx, src, it, r.Author, itemVars)),
+			Kind:        strings.TrimSpace(e.evalRuleField(ctx, src, it, r.Kind, itemVars)),
+			Intro:       strings.TrimSpace(e.evalRuleField(ctx, src, it, r.Intro, itemVars)),
 			CoverURL:    cov,
-			WordCount:   strings.TrimSpace(evalField(it, r.WordCount)),
-			LastChapter: strings.TrimSpace(evalField(it, r.LastChapter)),
+			WordCount:   strings.TrimSpace(e.evalRuleField(ctx, src, it, r.WordCount, itemVars)),
+			LastChapter: strings.TrimSpace(e.evalRuleField(ctx, src, it, r.LastChapter, itemVars)),
 			BookURL:     bURL,
 			SourceID:    src.SourceID,
 			SourceName:  src.BookSourceName,
@@ -556,123 +1002,27 @@ func parseBookList(raw []byte, baseURL string, src *BookSource, r *SearchRule) (
 	return out, nil
 }
 
-func evalList(raw []byte, rule string) [][]byte {
-	rule = strings.TrimSpace(rule)
-	if rule == "" {
-		return nil
+func (e *Engine) expandURL(ctx context.Context, src *BookSource, tmpl, key string, page int) string {
+	trimmed := strings.TrimSpace(tmpl)
+	if strings.HasPrefix(strings.ToLower(trimmed), "@js:") {
+		if res, err := e.evalSourceJS(ctx, src, trimmed[4:], map[string]any{"key": key, "page": page}, nil); err == nil {
+			return strings.TrimSpace(res)
+		}
 	}
-	if strings.HasPrefix(rule, "$.") || strings.HasPrefix(rule, "$[") || strings.HasPrefix(rule, "@json:") {
-		expr := strings.TrimPrefix(rule, "@json:")
-		var doc any
-		if json.Unmarshal(raw, &doc) != nil {
-			return nil
-		}
-		v, err := jsonpath.Get(expr, doc)
-		if err != nil {
-			return nil
-		}
-		arr, ok := v.([]any)
-		if !ok {
-			b, err := json.Marshal(v)
-			if err != nil {
-				return nil
-			}
-			return [][]byte{b}
-		}
-		out := make([][]byte, 0, len(arr))
-		for _, elem := range arr {
-			if b, err := json.Marshal(elem); err == nil {
-				out = append(out, b)
-			}
-		}
-		return out
-	}
-	// CSS selector via goquery
-	sel := strings.TrimPrefix(rule, "@css:")
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(raw)))
-	if err != nil {
-		return nil
-	}
-	var out [][]byte
-	doc.Find(sel).Each(func(_ int, s *goquery.Selection) {
-		if h, herr := goquery.OuterHtml(s); herr == nil {
-			out = append(out, []byte(h))
-		}
-	})
-	return out
-}
-
-func evalField(raw []byte, rule string) string {
-	list := evalFieldList(raw, rule)
-	if len(list) == 0 {
-		return ""
-	}
-	return list[0]
-}
-
-func evalFieldList(raw []byte, rule string) []string {
-	rule = strings.TrimSpace(rule)
-	if rule == "" {
-		return nil
-	}
-	if strings.HasPrefix(rule, "$.") || strings.HasPrefix(rule, "$[") || strings.HasPrefix(rule, "@json:") {
-		expr := strings.TrimPrefix(rule, "@json:")
-		var doc any
-		if json.Unmarshal(raw, &doc) != nil {
-			return nil
-		}
-		v, err := jsonpath.Get(expr, doc)
-		if err != nil || v == nil {
-			return nil
-		}
-		switch t := v.(type) {
-		case []any:
-			out := make([]string, 0, len(t))
-			for _, elem := range t {
-				if s := strings.TrimSpace(fmt.Sprint(elem)); s != "" && s != "<nil>" {
-					out = append(out, s)
-				}
-			}
-			return out
+	out := templateExprRe.ReplaceAllStringFunc(trimmed, func(m string) string {
+		expr := strings.TrimSpace(m[2 : len(m)-2])
+		switch expr {
+		case "key":
+			return url.QueryEscape(key)
+		case "page":
+			return strconv.Itoa(page)
 		default:
-			s := strings.TrimSpace(fmt.Sprint(t))
-			if s == "" || s == "<nil>" {
-				return nil
+			if res, err := e.evalSourceJS(ctx, src, expr, map[string]any{"key": key, "page": page}, nil); err == nil {
+				return res
 			}
-			return []string{s}
-		}
-	}
-	// Simple CSS / @attr extractor (e.g. "@css:a@href" or "h1@text")
-	expr := strings.TrimPrefix(rule, "@css:")
-	sel, attr, hasAttr := strings.Cut(expr, "@")
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(string(raw)))
-	if err != nil {
-		return nil
-	}
-	var out []string
-	target := doc.Selection
-	if strings.TrimSpace(sel) != "" {
-		target = doc.Find(strings.TrimSpace(sel))
-	}
-	target.Each(func(_ int, s *goquery.Selection) {
-		var val string
-		if !hasAttr || attr == "text" || attr == "textNodes" {
-			val = strings.TrimSpace(s.Text())
-		} else if attr == "html" {
-			val, _ = s.Html()
-		} else {
-			val = strings.TrimSpace(s.AttrOr(attr, ""))
-		}
-		if val != "" {
-			out = append(out, val)
+			return m
 		}
 	})
-	return out
-}
-
-func expandTemplateURL(tmpl, key string, page int) string {
-	out := strings.ReplaceAll(tmpl, "{{key}}", url.QueryEscape(key))
-	out = strings.ReplaceAll(out, "{{page}}", strconv.Itoa(page))
 	return out
 }
 
@@ -690,4 +1040,12 @@ func resolveAbsURL(baseStr, refStr string) string {
 		return refStr
 	}
 	return bu.ResolveReference(ru).String()
+}
+
+func copyMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

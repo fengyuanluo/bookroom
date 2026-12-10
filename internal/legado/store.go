@@ -103,9 +103,69 @@ ON CONFLICT(book_source_url) DO UPDATE SET
 	return src, nil
 }
 
+// SourcePatch represents partial updates to a stored Legado source.
+type SourcePatch struct {
+	Enabled         *bool   `json:"enabled,omitempty"`
+	EnabledExplore  *bool   `json:"enabledExplore,omitempty"`
+	CustomOrder     *int    `json:"customOrder,omitempty"`
+	BookSourceGroup *string `json:"bookSourceGroup,omitempty"`
+	BookSourceName  *string `json:"bookSourceName,omitempty"`
+}
+
+// PatchSource applies partial fields to an existing source while preserving cookies/variables.
+func (r *Repo) PatchSource(ctx context.Context, sourceID string, p SourcePatch) (*BookSource, error) {
+	src, err := r.GetSource(ctx, sourceID)
+	if err != nil || src == nil {
+		return nil, err
+	}
+	if p.Enabled != nil {
+		src.Enabled = *p.Enabled
+	}
+	if p.EnabledExplore != nil {
+		src.EnabledExplore = *p.EnabledExplore
+	}
+	if p.CustomOrder != nil {
+		src.CustomOrder = *p.CustomOrder
+	}
+	if p.BookSourceGroup != nil {
+		src.BookSourceGroup = strings.TrimSpace(*p.BookSourceGroup)
+	}
+	if p.BookSourceName != nil && strings.TrimSpace(*p.BookSourceName) != "" {
+		src.BookSourceName = strings.TrimSpace(*p.BookSourceName)
+	}
+	saved, err := r.UpsertSource(ctx, *src, false)
+	if err != nil {
+		return nil, err
+	}
+	saved.Cookies = src.Cookies
+	saved.Variables = src.Variables
+	return &saved, nil
+}
+
+// UpdateRespondTime records observed response latency in milliseconds for a source.
+func (r *Repo) UpdateRespondTime(ctx context.Context, sourceID string, ms int64) error {
+	_, err := r.st.W.ExecContext(ctx, `UPDATE legado_sources SET respond_time = ?, updated_at = ? WHERE source_id = ?`, ms, time.Now().Unix(), sourceID)
+	return err
+}
+
+// UpdateSourceState persists updated runtime cookies and variables for a source.
+func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, state SourceState) error {
+	ckJSON, _ := json.Marshal(state.Cookies)
+	if len(state.Cookies) == 0 {
+		ckJSON = []byte("{}")
+	}
+	varJSON, _ := json.Marshal(state.Variables)
+	if len(state.Variables) == 0 {
+		varJSON = []byte("{}")
+	}
+	_, err := r.st.W.ExecContext(ctx, `UPDATE legado_sources SET cookies_json = ?, variables_json = ?, updated_at = ? WHERE source_id = ?`,
+		string(ckJSON), string(varJSON), time.Now().Unix(), sourceID)
+	return err
+}
+
 // ListSources lists stored Legado book sources ordered by custom_order, name.
 func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource, error) {
-	q := `SELECT source_id, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, raw_json FROM legado_sources`
+	q := `SELECT source_id, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, respond_time, raw_json, cookies_json, variables_json FROM legado_sources`
 	if enabledOnly {
 		q += ` WHERE enabled = 1`
 	}
@@ -117,9 +177,10 @@ func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource,
 	defer rows.Close()
 	var out []BookSource
 	for rows.Next() {
-		var id, subID, group, raw string
+		var id, subID, group, raw, ckRaw, varRaw string
 		var enabled, explore, trusted, order int
-		if err := rows.Scan(&id, &enabled, &explore, &trusted, &subID, &order, &group, &raw); err != nil {
+		var respondTime int64
+		if err := rows.Scan(&id, &enabled, &explore, &trusted, &subID, &order, &group, &respondTime, &raw, &ckRaw, &varRaw); err != nil {
 			return nil, err
 		}
 		var src BookSource
@@ -132,21 +193,25 @@ func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource,
 		src.IsTrusted = trusted == 1
 		src.SubID = subID
 		src.CustomOrder = order
+		src.RespondTime = respondTime
 		if group != "" {
 			src.BookSourceGroup = group
 		}
+		_ = json.Unmarshal([]byte(ckRaw), &src.Cookies)
+		_ = json.Unmarshal([]byte(varRaw), &src.Variables)
 		out = append(out, src)
 	}
 	return out, rows.Err()
 }
 
-// GetSource retrieves one Legado BookSource by sourceId.
+// GetSource retrieves one Legado BookSource by sourceId (including persisted cookies and variables).
 func (r *Repo) GetSource(ctx context.Context, sourceID string) (*BookSource, error) {
-	var id, subID, group, raw string
+	var id, subID, group, raw, ckRaw, varRaw string
 	var enabled, explore, trusted, order int
+	var respondTime int64
 	err := r.st.R.QueryRowContext(ctx, `
-SELECT source_id, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, raw_json
-FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&id, &enabled, &explore, &trusted, &subID, &order, &group, &raw)
+SELECT source_id, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, respond_time, raw_json, cookies_json, variables_json
+FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&id, &enabled, &explore, &trusted, &subID, &order, &group, &respondTime, &raw, &ckRaw, &varRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -163,9 +228,12 @@ FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&id, &enabled, &explore
 	src.IsTrusted = trusted == 1
 	src.SubID = subID
 	src.CustomOrder = order
+	src.RespondTime = respondTime
 	if group != "" {
 		src.BookSourceGroup = group
 	}
+	_ = json.Unmarshal([]byte(ckRaw), &src.Cookies)
+	_ = json.Unmarshal([]byte(varRaw), &src.Variables)
 	return &src, nil
 }
 
@@ -237,9 +305,20 @@ FROM legado_rule_subs ORDER BY custom_order ASC, name ASC`)
 	return out, rows.Err()
 }
 
-// RefreshRuleSub fetches a RuleSub URL (honoring BOOKROOM_TRUSTED_SOURCE_HOSTS for trusted subs)
-// and imports standard Legado BookSource[] (type=0) or ReplaceRule[] (type=3).
+// DeleteRuleSub deletes a RuleSub subscription by id.
+func (r *Repo) DeleteRuleSub(ctx context.Context, id string) error {
+	_, err := r.st.W.ExecContext(ctx, `DELETE FROM legado_rule_subs WHERE id = ?`, id)
+	return err
+}
+
+// RefreshRuleSub fetches a RuleSub URL (honoring BOOKROOM_TRUSTED_SOURCE_HOSTS) without custom worker JS.
 func (r *Repo) RefreshRuleSub(ctx context.Context, subID string) (int, error) {
+	return r.RefreshRuleSubWithJS(ctx, subID, nil)
+}
+
+// RefreshRuleSubWithJS fetches a RuleSub URL, runs optional sub.JS via evalJS (or engine fallback),
+// and imports standard Legado BookSource[] (type=0), ReplaceRule[] (type=3), or skips RSS (type=1).
+func (r *Repo) RefreshRuleSubWithJS(ctx context.Context, subID string, evalJS func(context.Context, RuleSub, string) (string, error)) (int, error) {
 	subs, err := r.ListRuleSubs(ctx)
 	if err != nil {
 		return 0, err
@@ -260,8 +339,27 @@ func (r *Repo) RefreshRuleSub(ctx context.Context, subID string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if strings.TrimSpace(sub.JS) != "" {
+		var transformed string
+		if evalJS != nil {
+			transformed, err = evalJS(ctx, *sub, string(raw))
+		} else {
+			transformed, err = eng.EvalRuleSubJS(ctx, *sub, string(raw))
+		}
+		if err != nil {
+			return 0, fmt.Errorf("rule sub js: %w", err)
+		}
+		if strings.TrimSpace(transformed) != "" {
+			raw = []byte(transformed)
+		}
+	}
 	imported := 0
 	switch sub.Type {
+	case 1: // RSS/subscribe sources — validated as JSON and safely skipped (text books only).
+		var anyJSON any
+		if err := json.Unmarshal(raw, &anyJSON); err != nil {
+			return 0, err
+		}
 	case 3: // ReplaceRules
 		rules, err := ParseReplaceRulesJSON(raw)
 		if err != nil {

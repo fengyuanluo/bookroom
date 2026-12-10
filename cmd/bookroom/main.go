@@ -212,6 +212,11 @@ func (a *app) serve(ctx context.Context) error {
 		defer wg.Done()
 		a.housekeeping(bgCtx)
 	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.ruleSubScheduler(bgCtx, legadoRepo, workerSup)
+	}()
 	defer func() {
 		bgCancel()
 		wg.Wait()
@@ -260,6 +265,44 @@ func (a *app) housekeeping(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+	}
+}
+
+// ruleSubScheduler periodically refreshes RuleSub subscriptions with autoUpdate=true honoring updateInterval (minutes).
+func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *legadoworker.Supervisor) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			subs, err := repo.ListRuleSubs(ctx)
+			if err != nil {
+				continue
+			}
+			now := time.Now().Unix()
+			for _, sub := range subs {
+				if !sub.AutoUpdate {
+					continue
+				}
+				intervalSec := int64(sub.UpdateInterval) * 60
+				if intervalSec <= 0 {
+					intervalSec = 24 * 3600
+				}
+				if now-sub.Update < intervalSec {
+					continue
+				}
+				rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				n, rerr := repo.RefreshRuleSubWithJS(rctx, sub.ID, worker.EvalRuleSubJS)
+				cancel()
+				if rerr != nil {
+					a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "err", rerr)
+				} else if !sub.SilentUpdate {
+					a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", n)
+				}
+			}
 		}
 	}
 }

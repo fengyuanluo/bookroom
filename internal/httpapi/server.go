@@ -415,6 +415,7 @@ func (s *Server) validator() gin.HandlerFunc {
 			strings.HasPrefix(cp, "/api/v1/legado/") ||
 			strings.HasPrefix(cp, "/api/v1/search-sources/") ||
 			cp == "/api/v1/works/:workId/check-update" ||
+			cp == "/api/v1/works/:workId/rescrape" ||
 			isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
 			return

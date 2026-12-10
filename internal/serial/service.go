@@ -548,6 +548,150 @@ ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
 	}, nil
 }
 
+// RebuildAllChapters performs an explicit full re-fetch/re-purify rebuild of an EPUB3 serial
+// (replacing all cached serial_chapters with freshly purified XHTML under current ReplaceRules).
+// Callers should warn users that existing EPUB CFI highlights may shift when old chapters change.
+func (s *Service) RebuildAllChapters(ctx context.Context, workID string, allChapters []ChapterInput, replaceRules []legado.ReplaceRule, sourceScope string) (IngestResult, error) {
+	if len(allChapters) == 0 {
+		return IngestResult{}, errors.New("serial: at least one chapter is required for rebuild")
+	}
+	var oldHash, title, authorsJSON, desc, tagsJSON string
+	if err := s.st.R.QueryRowContext(ctx, `
+SELECT w.primary_hash, w.title, w.authors, w.description, w.tags
+FROM works w
+JOIN serial_sources ss ON ss.work_id = w.id
+WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON); err != nil {
+		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
+	}
+	var authors, tags []string
+	_ = json.Unmarshal([]byte(authorsJSON), &authors)
+	_ = json.Unmarshal([]byte(tagsJSON), &tags)
+	author := strings.Join(authors, ", ")
+
+	allEPUB := make([]packager.EPUBChapter, 0, len(allChapters))
+	rows := make([]cachedChapterRow, 0, len(allChapters))
+	for i, ch := range allChapters {
+		cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
+		cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
+		xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+		allEPUB = append(allEPUB, packager.EPUBChapter{Index: i, Title: cleanTitle, CleanXHTML: xhtml})
+		rows = append(rows, cachedChapterRow{idx: i, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
+	}
+
+	identifier := StableIdentifier(workID)
+	metaHash := ComputeMetaHash(title, author, identifier)
+	var buf bytes.Buffer
+	if err := packager.WriteReproducibleEPUB(&buf, packager.EPUBMeta{
+		Identifier:  identifier,
+		Title:       title,
+		Author:      author,
+		Description: desc,
+		Language:    "zh-CN",
+		Tags:        tags,
+	}, allEPUB); err != nil {
+		return IngestResult{}, err
+	}
+	fileBytes := buf.Bytes()
+
+	newHash, fullSHA, dstPath, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
+	if err != nil {
+		return IngestResult{}, err
+	}
+	now := time.Now().Unix()
+	origName := sanitizeFileName(title) + ".epub"
+	fnMD5Sum := md5.Sum([]byte(origName))
+	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
+
+	tx, err := s.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		_ = removeFileAndEmptyDir(dstPath)
+		return IngestResult{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+			_ = removeFileAndEmptyDir(dstPath)
+		}
+	}()
+
+	if _, err = tx.ExecContext(ctx, `DELETE FROM serial_chapters WHERE work_id = ?`, workID); err != nil {
+		return IngestResult{}, err
+	}
+	for _, ch := range rows {
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO serial_chapters (work_id, chapter_idx, title, chapter_url, clean_xhtml, content_hash)
+VALUES (?, ?, ?, ?, ?, ?)`, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash); err != nil {
+			return IngestResult{}, err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `
+INSERT INTO library_books (
+  hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256, created_at, updated_at
+) VALUES (?, ?, 'EPUB', ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(hash) DO UPDATE SET size=excluded.size, full_sha256=excluded.full_sha256, updated_at=excluded.updated_at`,
+		newHash, workID, int64(len(fileBytes)), newHash+".epub", origName, fnMD5, fullSHA, now, now); err != nil {
+		return IngestResult{}, err
+	}
+	if newHash != oldHash {
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO book_versions (id, work_id, old_hash, new_hash, chapter_count, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`, uuid.NewString(), workID, oldHash, newHash, len(allEPUB), now); err != nil {
+			return IngestResult{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
+			return IngestResult{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO books (
+  user_id, book_hash, meta_hash, format, title, source_title, original_filename, author,
+  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
+  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
+  created_at, updated_at, deleted_at, uploaded_at, synced_at
+)
+SELECT
+  user_id, ?, COALESCE(meta_hash, ?), 'EPUB', title, source_title, original_filename, author,
+  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
+  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
+  created_at, ?, NULL, uploaded_at, ?
+FROM books WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash) DO UPDATE SET updated_at=excluded.updated_at, deleted_at=NULL, synced_at=excluded.synced_at`,
+			newHash, metaHash, now, now, oldHash); err != nil {
+			return IngestResult{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, now, oldHash); err != nil {
+			return IngestResult{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `
+INSERT INTO book_configs (
+  user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position,
+  search_config, view_settings, tts_packs, created_at, updated_at, deleted_at
+)
+SELECT
+  user_id, ?, COALESCE(meta_hash, ?), location, xpointer, progress, rsvp_position,
+  search_config, view_settings, tts_packs, created_at, ?, NULL
+FROM book_configs WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash) DO UPDATE SET location=excluded.location, xpointer=excluded.xpointer, progress=excluded.progress, updated_at=excluded.updated_at, deleted_at=NULL`,
+			newHash, metaHash, now, oldHash); err != nil {
+			return IngestResult{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
+			return IngestResult{}, err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`, len(allEPUB), now, now, workID); err != nil {
+		return IngestResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return IngestResult{}, err
+	}
+	committed = true
+	return IngestResult{
+		WorkID: workID, Hash: newHash, OldHash: oldHash, MetaHash: metaHash,
+		Format: "EPUB", ChapterCount: len(allEPUB), AddedCount: len(allEPUB), IsSerial: true, FilePath: dstPath,
+	}, nil
+}
+
 // IsSerialWork reports whether workID has an active EPUB3 serial_sources binding.
 func (s *Service) IsSerialWork(ctx context.Context, workID string) bool {
 	var one int

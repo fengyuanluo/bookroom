@@ -56,6 +56,35 @@ type ExploreKind struct {
 	Style    *FlexChildStyle `json:"style,omitempty"`
 }
 
+// RowUI mirrors upstream Legado RowUi.kt for dynamic loginUi forms.
+type RowUI struct {
+	Type     string          `json:"type"` // text | password | button | toggle | select
+	Name     string          `json:"name"`
+	Action   string          `json:"action,omitempty"`
+	Chars    []string        `json:"chars,omitempty"`
+	Default  string          `json:"default,omitempty"`
+	ViewName string          `json:"viewName,omitempty"`
+	Style    *FlexChildStyle `json:"style,omitempty"`
+}
+
+// SourceState carries per-source runtime cookies and variables persisted in SQLite.
+type SourceState struct {
+	Cookies   map[string]string `json:"cookies,omitempty"`
+	Variables map[string]string `json:"variables,omitempty"`
+}
+
+// LoginUIResult holds parsed RowUI elements and current saved infoMap values.
+type LoginUIResult struct {
+	Rows    []RowUI           `json:"rows"`
+	InfoMap map[string]string `json:"infoMap"`
+}
+
+// LoginActionResult holds the output and updated state after executing a loginUi action.
+type LoginActionResult struct {
+	Message string      `json:"message,omitempty"`
+	State   SourceState `json:"state"`
+}
+
 type SearchRule struct {
 	BookList    string `json:"bookList,omitempty"`
 	Name        string `json:"name,omitempty"`
@@ -100,42 +129,44 @@ type ContentRule struct {
 
 // BookSource represents a full Legado 3.x / MD3 / Sigma text book source.
 type BookSource struct {
-	SourceID          string          `json:"sourceId,omitempty"`
-	BookSourceURL     string          `json:"bookSourceUrl"`
-	BookSourceName    string          `json:"bookSourceName"`
-	BookSourceGroup   string          `json:"bookSourceGroup,omitempty"`
-	BookSourceType    int             `json:"bookSourceType"`
-	BookURLPattern    string          `json:"bookUrlPattern,omitempty"`
-	CustomOrder       int             `json:"customOrder"`
-	Enabled           bool            `json:"enabled"`
-	EnabledExplore    bool            `json:"enabledExplore"`
-	JSLib             string          `json:"jsLib,omitempty"`
-	EnabledCookieJar  bool            `json:"enabledCookieJar"`
-	ConcurrentRate    string          `json:"concurrentRate,omitempty"`
-	Header            string          `json:"header,omitempty"`
-	LoginURL          string          `json:"loginUrl,omitempty"`
-	LoginUI           string          `json:"loginUi,omitempty"`
-	LoginCheckJS      string          `json:"loginCheckJs,omitempty"`
-	CoverDecodeJS     string          `json:"coverDecodeJs,omitempty"`
-	BookSourceComment string          `json:"bookSourceComment,omitempty"`
-	VariableComment   string          `json:"variableComment,omitempty"`
-	LastUpdateTime    int64           `json:"lastUpdateTime"`
-	RespondTime       int64           `json:"respondTime"`
-	Weight            int             `json:"weight"`
-	ExploreURL        string          `json:"exploreUrl,omitempty"`
-	ExploreScreen     string          `json:"exploreScreen,omitempty"`
-	RuleExplore       *SearchRule     `json:"ruleExplore,omitempty"`
-	SearchURL         string          `json:"searchUrl,omitempty"`
-	RuleSearch        *SearchRule     `json:"ruleSearch,omitempty"`
-	RuleBookInfo      *BookInfoRule   `json:"ruleBookInfo,omitempty"`
-	RuleToc           *TocRule        `json:"ruleToc,omitempty"`
-	RuleContent       *ContentRule    `json:"ruleContent,omitempty"`
-	MainJS            string          `json:"mainJs,omitempty"`
-	HomepageModules   json.RawMessage `json:"homepageModules,omitempty"`
-	EventListener     bool            `json:"eventListener,omitempty"`
-	CustomButton      bool            `json:"customButton,omitempty"`
-	IsTrusted         bool            `json:"isTrusted,omitempty"`
-	SubID             string          `json:"subId,omitempty"`
+	SourceID          string            `json:"sourceId,omitempty"`
+	BookSourceURL     string            `json:"bookSourceUrl"`
+	BookSourceName    string            `json:"bookSourceName"`
+	BookSourceGroup   string            `json:"bookSourceGroup,omitempty"`
+	BookSourceType    int               `json:"bookSourceType"`
+	BookURLPattern    string            `json:"bookUrlPattern,omitempty"`
+	CustomOrder       int               `json:"customOrder"`
+	Enabled           bool              `json:"enabled"`
+	EnabledExplore    bool              `json:"enabledExplore"`
+	JSLib             string            `json:"jsLib,omitempty"`
+	EnabledCookieJar  bool              `json:"enabledCookieJar"`
+	ConcurrentRate    string            `json:"concurrentRate,omitempty"`
+	Header            string            `json:"header,omitempty"`
+	LoginURL          string            `json:"loginUrl,omitempty"`
+	LoginUI           string            `json:"loginUi,omitempty"`
+	LoginCheckJS      string            `json:"loginCheckJs,omitempty"`
+	CoverDecodeJS     string            `json:"coverDecodeJs,omitempty"`
+	BookSourceComment string            `json:"bookSourceComment,omitempty"`
+	VariableComment   string            `json:"variableComment,omitempty"`
+	LastUpdateTime    int64             `json:"lastUpdateTime"`
+	RespondTime       int64             `json:"respondTime"`
+	Weight            int               `json:"weight"`
+	ExploreURL        string            `json:"exploreUrl,omitempty"`
+	ExploreScreen     string            `json:"exploreScreen,omitempty"`
+	RuleExplore       *SearchRule       `json:"ruleExplore,omitempty"`
+	SearchURL         string            `json:"searchUrl,omitempty"`
+	RuleSearch        *SearchRule       `json:"ruleSearch,omitempty"`
+	RuleBookInfo      *BookInfoRule     `json:"ruleBookInfo,omitempty"`
+	RuleToc           *TocRule          `json:"ruleToc,omitempty"`
+	RuleContent       *ContentRule      `json:"ruleContent,omitempty"`
+	MainJS            string            `json:"mainJs,omitempty"`
+	HomepageModules   json.RawMessage   `json:"homepageModules,omitempty"`
+	EventListener     bool              `json:"eventListener,omitempty"`
+	CustomButton      bool              `json:"customButton,omitempty"`
+	IsTrusted         bool              `json:"isTrusted,omitempty"`
+	SubID             string            `json:"subId,omitempty"`
+	Cookies           map[string]string `json:"-"`
+	Variables         map[string]string `json:"-"`
 }
 
 // SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
@@ -216,17 +247,18 @@ type SearchBook struct {
 
 // BookInfo holds parsed detail fields for one book.
 type BookInfo struct {
-	Name         string   `json:"name"`
-	Author       string   `json:"author,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
-	Intro        string   `json:"intro,omitempty"`
-	CoverURL     string   `json:"coverUrl,omitempty"`
-	WordCount    string   `json:"wordCount,omitempty"`
-	LastChapter  string   `json:"lastChapter,omitempty"`
-	BookURL      string   `json:"bookUrl"`
-	TocURL       string   `json:"tocUrl,omitempty"`
-	DownloadURLs []string `json:"downloadUrls,omitempty"`
-	SourceType   int      `json:"sourceType"`
+	Name         string       `json:"name"`
+	Author       string       `json:"author,omitempty"`
+	Kind         string       `json:"kind,omitempty"`
+	Intro        string       `json:"intro,omitempty"`
+	CoverURL     string       `json:"coverUrl,omitempty"`
+	WordCount    string       `json:"wordCount,omitempty"`
+	LastChapter  string       `json:"lastChapter,omitempty"`
+	BookURL      string       `json:"bookUrl"`
+	TocURL       string       `json:"tocUrl,omitempty"`
+	DownloadURLs []string     `json:"downloadUrls,omitempty"`
+	RelatedBooks []SearchBook `json:"relatedBooks,omitempty"`
+	SourceType   int          `json:"sourceType"`
 }
 
 // Chapter is one TOC chapter entry.

@@ -41,6 +41,7 @@ type Candidate struct {
 	InLibrary   bool
 	BookHash    string
 	WorkID      string
+	Format      string
 	IsSerial    bool
 }
 
@@ -57,6 +58,7 @@ type MergedWork struct {
 	InLibrary   bool        `json:"inLibrary"`
 	BookHash    string      `json:"bookHash,omitempty"`
 	WorkID      string      `json:"workId,omitempty"`
+	Format      string      `json:"format,omitempty"`
 	IsSerial    bool        `json:"isSerial,omitempty"`
 	Tier        Tier        `json:"tier"`
 	Origins     []OriginHit `json:"origins"`
@@ -215,6 +217,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 				InLibrary:   c.InLibrary,
 				BookHash:    c.BookHash,
 				WorkID:      c.WorkID,
+				Format:      c.Format,
 				IsSerial:    c.IsSerial,
 				Tier:        tier,
 				Origins:     []OriginHit{origin},
@@ -233,6 +236,9 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 			}
 			if c.WorkID != "" {
 				existing.WorkID = c.WorkID
+			}
+			if c.Format != "" {
+				existing.Format = c.Format
 			}
 			if c.IsSerial {
 				existing.IsSerial = true
