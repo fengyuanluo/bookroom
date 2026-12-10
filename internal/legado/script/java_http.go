@@ -13,9 +13,9 @@ import (
 	"github.com/dop251/goja"
 
 	"bookroom/internal/legado/domain"
-	urlrule "bookroom/internal/legado/rule/url"
 	"bookroom/internal/legado/platform/apperr"
 	"bookroom/internal/legado/platform/ssrfnet"
+	urlrule "bookroom/internal/legado/rule/url"
 )
 
 func (r *Runtime) fetchScriptCall(runCtx evalContext, vm *goja.Runtime, method string, call goja.FunctionCall, disableRedirects bool) (*domain.FetchResponse, error) {

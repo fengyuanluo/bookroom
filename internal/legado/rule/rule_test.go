@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"bookroom/internal/legado/domain"
+	"bookroom/internal/legado/platform/apperr"
 	"bookroom/internal/legado/rule"
 	urlrule "bookroom/internal/legado/rule/url"
-	"bookroom/internal/legado/platform/apperr"
 )
 
 type stubScript struct {

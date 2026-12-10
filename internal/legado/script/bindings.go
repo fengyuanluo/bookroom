@@ -10,8 +10,8 @@ import (
 
 	"github.com/dop251/goja"
 
-	urlrule "bookroom/internal/legado/rule/url"
 	"bookroom/internal/legado/platform/zhconv"
+	urlrule "bookroom/internal/legado/rule/url"
 )
 
 var precompiledPrograms = struct {

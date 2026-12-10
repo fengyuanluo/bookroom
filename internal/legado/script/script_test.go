@@ -14,8 +14,8 @@ import (
 
 	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/fetcher"
-	"bookroom/internal/legado/script"
 	"bookroom/internal/legado/platform/apperr"
+	"bookroom/internal/legado/script"
 )
 
 func TestScriptSigmaMD3Upgrades(t *testing.T) {
