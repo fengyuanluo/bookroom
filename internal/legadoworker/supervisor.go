@@ -263,10 +263,18 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 			}
 			p.deliver(resp)
 		}
+		scErr := sc.Err()
+		if scErr != nil {
+			// Explicitly kill worker on scanner frame error (e.g. bufio.ErrTooLong >32MiB)
+			// so cmd.Wait never hangs and all in-flight callers fail immediately.
+			p.kill()
+		}
 		_ = cmd.Wait()
 		s.clearProc(p)
 		if p.killedByRSS.Load() {
 			p.failAll(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
+		} else if scErr != nil {
+			p.failAll(fmt.Errorf("%w: stdout frame error: %v", ErrWorkerCrashed, scErr))
 		} else {
 			p.failAll(ErrWorkerCrashed)
 		}
@@ -324,8 +332,7 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 		}
 		resp := res.resp
 		if resp.State != nil && req.Source != nil {
-			req.Source.Cookies = resp.State.Cookies
-			req.Source.Variables = resp.State.Variables
+			applyStateDelta(req.Source, *resp.State)
 			if s.opts.OnStateChange != nil && req.Source.SourceID != "" {
 				s.opts.OnStateChange(ctx, req.Source.SourceID, *resp.State)
 			}
@@ -458,15 +465,49 @@ func (s *Supervisor) FetchRuleSub(ctx context.Context, sub legado.RuleSub) ([]by
 	return []byte(out), nil
 }
 
-func (s *Supervisor) EvalRuleSubJS(ctx context.Context, sub legado.RuleSub, rawBody string) (string, error) {
-	var out string
-	_, err := s.call(ctx, rpcRequest{Method: "eval_rule_sub_js", RuleSub: &sub, RawBody: rawBody}, &out)
-	return out, err
-}
-
 // TriggerTestPanic invokes the test-only worker panic hook (active only when BOOKROOM_TEST_WORKER=1).
 func (s *Supervisor) TriggerTestPanic(ctx context.Context) (int, error) {
 	return s.call(ctx, rpcRequest{Method: "_test_panic"}, nil)
+}
+
+// TriggerTestOversizeResponse tests the worker's internal frame size guard (active only when BOOKROOM_TEST_WORKER=1).
+func (s *Supervisor) TriggerTestOversizeResponse(ctx context.Context) (int, error) {
+	var out string
+	return s.call(ctx, rpcRequest{Method: "_test_oversize_resp"}, &out)
+}
+
+// TriggerTestOversizeRawFrame tests supervisor kill+recovery on >32MiB raw stdout lines (active only when BOOKROOM_TEST_WORKER=1).
+func (s *Supervisor) TriggerTestOversizeRawFrame(ctx context.Context) (int, error) {
+	var out string
+	return s.call(ctx, rpcRequest{Method: "_test_oversize_raw"}, &out)
+}
+
+func applyStateDelta(src *legado.BookSource, delta legado.SourceState) {
+	if src == nil {
+		return
+	}
+	if len(delta.Cookies) > 0 || len(delta.DeletedCookies) > 0 {
+		if src.Cookies == nil {
+			src.Cookies = map[string]string{}
+		}
+		for _, k := range delta.DeletedCookies {
+			delete(src.Cookies, k)
+		}
+		for k, v := range delta.Cookies {
+			src.Cookies[k] = v
+		}
+	}
+	if len(delta.Variables) > 0 || len(delta.DeletedVariables) > 0 {
+		if src.Variables == nil {
+			src.Variables = map[string]string{}
+		}
+		for _, k := range delta.DeletedVariables {
+			delete(src.Variables, k)
+		}
+		for k, v := range delta.Variables {
+			src.Variables[k] = v
+		}
+	}
 }
 
 func (s *Supervisor) FetchCover(ctx context.Context, src *legado.BookSource, coverURL string) (legado.CoverResult, error) {

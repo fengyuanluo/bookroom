@@ -358,3 +358,139 @@ func TestWorkerPersistsSourceAndBookVariablesAndFetchesRuleSub(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "sv=sv-token-42|bv=bv-secret-99", chText)
 }
+
+// Regression test for Round 4 Item D:
+//   - enabledCookieJar=false NEVER absorbs/persists Set-Cookie headers
+//   - Concurrent per-key state updates merge transactionally without clobbering sibling keys
+//   - bookVar:* entries are stored in legado_book_vars and LRU-pruned to legado.MaxBookVarsPerSource
+func TestWorkerCookieJarGateConcurrentKeyMergeAndBoundedBookVars(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Set-Cookie", "sid=from-server; Path=/")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"items":[{"name":"CookieBook","author":"A","bookUrl":"/b/1"}]}`)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state-d.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	repo := legado.NewRepo(st, []string{u.Host})
+
+	sup := legadoworker.NewSupervisor(legadoworker.Options{
+		Args:         []string{"-test.run=^TestWorkerHelperProcess$"},
+		ExtraEnv:     []string{"BOOKROOM_TEST_WORKER=1"},
+		TrustedHosts: []string{u.Host},
+		MemLimitMiB:  96,
+		HardRSSMiB:   256,
+		PollInterval: 20 * time.Millisecond,
+		OnStateChange: func(cbCtx context.Context, sourceID string, delta legado.SourceState) {
+			_ = repo.UpdateSourceState(cbCtx, sourceID, delta)
+		},
+	})
+	t.Cleanup(sup.Close)
+
+	// 1. enabledCookieJar=false MUST NOT absorb or persist Set-Cookie.
+	noJarSrc, err := repo.UpsertSource(ctx, legado.BookSource{
+		SourceID:         "src_nojar",
+		BookSourceURL:    srv.URL,
+		BookSourceName:   "NoCookieJar",
+		BookSourceType:   legado.SourceTypeText,
+		Enabled:          true,
+		EnabledCookieJar: false,
+		IsTrusted:        true,
+		SearchURL:        srv.URL + "/search?q={{key}}",
+		RuleSearch:       &legado.SearchRule{BookList: "$.items[*]", Name: "$.name", Author: "$.author", BookURL: "$.bookUrl"},
+	}, true)
+	require.NoError(t, err)
+
+	hits, err := sup.Search(ctx, &noJarSrc, "test", 1)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	reloadedNoJar, err := repo.GetSource(ctx, noJarSrc.SourceID)
+	require.NoError(t, err)
+	require.Empty(t, reloadedNoJar.Cookies, "enabledCookieJar=false must not persist Set-Cookie headers")
+
+	// 2. enabledCookieJar=true DOES absorb and persist Set-Cookie.
+	jarSrc, err := repo.UpsertSource(ctx, legado.BookSource{
+		SourceID:         "src_withjar",
+		BookSourceURL:    srv.URL + "/jar",
+		BookSourceName:   "WithCookieJar",
+		BookSourceType:   legado.SourceTypeText,
+		Enabled:          true,
+		EnabledCookieJar: true,
+		IsTrusted:        true,
+		SearchURL:        srv.URL + "/search?q={{key}}",
+		RuleSearch:       &legado.SearchRule{BookList: "$.items[*]", Name: "$.name", Author: "$.author", BookURL: "$.bookUrl"},
+	}, true)
+	require.NoError(t, err)
+	_, err = sup.Search(ctx, &jarSrc, "test", 1)
+	require.NoError(t, err)
+	reloadedJar, err := repo.GetSource(ctx, jarSrc.SourceID)
+	require.NoError(t, err)
+	require.Contains(t, reloadedJar.Cookies[u.Hostname()], "sid=from-server")
+
+	// 3. Per-key transactional merge preserves concurrent updates from sibling writers.
+	require.NoError(t, repo.UpdateSourceState(ctx, jarSrc.SourceID, legado.SourceState{
+		Variables: map[string]string{"k_a": "v1"},
+	}))
+	require.NoError(t, repo.UpdateSourceState(ctx, jarSrc.SourceID, legado.SourceState{
+		Variables: map[string]string{"k_b": "v2"},
+	}))
+	merged, err := repo.GetSource(ctx, jarSrc.SourceID)
+	require.NoError(t, err)
+	require.Equal(t, "v1", merged.Variables["k_a"])
+	require.Equal(t, "v2", merged.Variables["k_b"])
+	require.Contains(t, merged.Cookies[u.Hostname()], "sid=from-server", "variable delta must not clobber cookies")
+
+	// 4. Per-book variables stored in legado_book_vars are LRU-capped at legado.MaxBookVarsPerSource.
+	totalBooks := legado.MaxBookVarsPerSource + 20
+	for i := 0; i < totalBooks; i++ {
+		require.NoError(t, repo.UpdateSourceState(ctx, jarSrc.SourceID, legado.SourceState{
+			Variables: map[string]string{fmt.Sprintf("bookVar:https://example.com/b/%03d", i): fmt.Sprintf("val-%d", i)},
+		}))
+	}
+	bounded, err := repo.GetSource(ctx, jarSrc.SourceID)
+	require.NoError(t, err)
+	bvCount := 0
+	for k := range bounded.Variables {
+		if len(k) > 8 && k[:8] == "bookVar:" {
+			bvCount++
+		}
+	}
+	require.Equal(t, legado.MaxBookVarsPerSource, bvCount, "bookVar:* must be capped at MaxBookVarsPerSource")
+	require.NotContains(t, bounded.Variables, "bookVar:https://example.com/b/000", "oldest bookVar must be evicted")
+	require.Contains(t, bounded.Variables, fmt.Sprintf("bookVar:https://example.com/b/%03d", totalBooks-1), "newest bookVar must be retained")
+}
+
+// Regression test for Round 4 Item H:
+//   - Worker rejects responses exceeding internal frame limit without crashing.
+//   - If stdout ever emits a >32 MiB frame (bufio.ErrTooLong), supervisor kills worker
+//     immediately (no cmd.Wait hang), fails in-flight request, and respawns cleanly.
+func TestWorkerOversizedResponseGuardedAndRawFrameOverLimitKillsAndRespawns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sup := newTestSupervisor(t, nil, 512)
+
+	pid1, err := sup.Ping(ctx)
+	require.NoError(t, err)
+
+	// 1. Worker internal frame limit returns structured error without crashing worker.
+	pidResp, err := sup.TriggerTestOversizeResponse(ctx)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds")
+	require.Equal(t, pid1, pidResp, "worker must stay alive when rejecting oversized response internally")
+
+	// 2. Raw stdout line >32 MiB triggers scanner bufio.ErrTooLong -> supervisor MUST kill
+	// worker immediately instead of hanging in cmd.Wait, fail request with ErrWorkerCrashed,
+	// and respawn a fresh worker on the next call.
+	_, err = sup.TriggerTestOversizeRawFrame(ctx)
+	require.Error(t, err)
+	require.ErrorIs(t, err, legadoworker.ErrWorkerCrashed)
+
+	pid2, err := sup.Ping(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, pid1, pid2, "supervisor must respawn fresh worker after oversized frame kill")
+}

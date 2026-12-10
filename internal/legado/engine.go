@@ -197,7 +197,7 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 		req.UseCookieJar = f.dsrc.EnabledCookieJar
 	}
 	// Inject persisted per-host cookies when cookie jar enabled or explicit cookie map present.
-	if f.memCookies != nil {
+	if f.memCookies != nil && f.src != nil && f.src.EnabledCookieJar {
 		if ck := f.memCookies.GetCookie(req.URL); ck != "" {
 			if _, has := req.Headers["Cookie"]; !has {
 				req.Headers["Cookie"] = ck
@@ -214,8 +214,8 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 	if err != nil {
 		return nil, mapFetchError(err)
 	}
-	// Absorb response Set-Cookie headers into session store.
-	if f.memCookies != nil && resp.Headers != nil {
+	// Absorb response Set-Cookie headers ONLY when enabledCookieJar=true (matching upstream Legado).
+	if f.memCookies != nil && f.src != nil && f.src.EnabledCookieJar && resp.Headers != nil {
 		for _, sc := range resp.Headers.Values("Set-Cookie") {
 			if part, _, _ := strings.Cut(sc, ";"); strings.Contains(part, "=") {
 				f.memCookies.ReplaceCookie(resp.URL, strings.TrimSpace(part))
@@ -282,13 +282,15 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	vars := newMapVarRepo(src.Variables)
 	sessCookies := fetcher.NewSessionCookieStore()
 	memCookies := script.NewMemoryCookieStore(sessCookies)
-	for host, rawCookie := range src.Cookies {
-		if strings.TrimSpace(rawCookie) != "" {
-			u := host
-			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-				u = "https://" + host
+	if src.EnabledCookieJar {
+		for host, rawCookie := range src.Cookies {
+			if strings.TrimSpace(rawCookie) != "" {
+				u := host
+				if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+					u = "https://" + host
+				}
+				memCookies.SetCookie(u, rawCookie)
 			}
-			memCookies.SetCookie(u, rawCookie)
 		}
 	}
 
@@ -370,7 +372,7 @@ func (sr *sourceRuntime) Close() {
 
 func (sr *sourceRuntime) snapshotState() SourceState {
 	cookies := copyMap(sr.src.Cookies)
-	if sr.memCookies != nil {
+	if sr.src != nil && sr.src.EnabledCookieJar && sr.memCookies != nil {
 		if u, err := url.Parse(sr.baseURL); err == nil && u.Hostname() != "" {
 			if ck := sr.memCookies.GetCookie(sr.baseURL); ck != "" {
 				cookies[u.Hostname()] = ck

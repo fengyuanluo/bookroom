@@ -116,6 +116,13 @@ type KosyncProgress struct {
 	Timestamp  int64
 }
 
+type LegadoBookVar struct {
+	SourceID  string
+	BookUrl   string
+	Value     string
+	UpdatedAt int64
+}
+
 type LegadoReplaceRule struct {
 	ID           string
 	Name         string

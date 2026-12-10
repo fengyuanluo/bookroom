@@ -911,10 +911,10 @@ func (s *Server) ImportLegadoSources(ctx context.Context, r api.ImportLegadoSour
 		return nil, apperr.BadRequest(truncateErrorDetail(err.Error(), 512))
 	}
 	saved := make([]legado.BookSource, 0, len(list))
-	for i, src := range list {
+	for _, src := range list {
 		out, uerr := s.Legado.UpsertSource(rc(ctx), src, false)
 		if uerr != nil {
-			itemErrs = append(itemErrs, legado.BatchImportError{Index: i, Name: src.BookSourceName, Error: uerr.Error()})
+			itemErrs = append(itemErrs, legado.BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: uerr.Error()})
 			continue
 		}
 		saved = append(saved, out)
@@ -1124,10 +1124,10 @@ func (s *Server) ImportLegadoReplaceRules(ctx context.Context, r api.ImportLegad
 		return nil, apperr.BadRequest(truncateErrorDetail(err.Error(), 512))
 	}
 	saved := make([]legado.ReplaceRule, 0, len(rules))
-	for i, rl := range rules {
+	for _, rl := range rules {
 		out, uerr := s.Legado.UpsertReplaceRule(rc(ctx), rl)
 		if uerr != nil {
-			itemErrs = append(itemErrs, legado.BatchImportError{Index: i, Name: rl.Name, Error: uerr.Error()})
+			itemErrs = append(itemErrs, legado.BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: uerr.Error()})
 			continue
 		}
 		saved = append(saved, out)

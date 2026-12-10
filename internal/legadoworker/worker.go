@@ -18,7 +18,10 @@ import (
 	"bookroom/internal/netutil"
 )
 
-const maxWorkerConcurrency = 16
+const (
+	maxWorkerConcurrency = 16
+	maxRPCFrameBytes     = 24 << 20 // strictly below supervisor's 32 MiB scanner buffer
+)
 
 // RunWorker executes the multiplexed stdio NDJSON JSON-RPC worker loop invoked by
 // `bookroom legado-worker`. Incoming requests run concurrently (up to maxWorkerConcurrency)
@@ -39,10 +42,26 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 	pid := os.Getpid()
 
 	var writeMu sync.Mutex
-	enc := json.NewEncoder(os.Stdout)
 	sendResp := func(resp rpcResponse) {
+		data, err := json.Marshal(resp)
+		if err != nil {
+			data, _ = json.Marshal(rpcResponse{
+				ID:        resp.ID,
+				Error:     "worker marshal error: " + err.Error(),
+				ErrorCode: "worker_error",
+				WorkerPID: pid,
+			})
+		} else if len(data) > maxRPCFrameBytes {
+			data, _ = json.Marshal(rpcResponse{
+				ID:        resp.ID,
+				Error:     fmt.Sprintf("worker response size %d exceeds %d byte frame limit", len(data), maxRPCFrameBytes),
+				ErrorCode: "response_too_large",
+				WorkerPID: pid,
+			})
+		}
+		data = append(data, '\n')
 		writeMu.Lock()
-		_ = enc.Encode(resp)
+		_, _ = os.Stdout.Write(data)
 		writeMu.Unlock()
 	}
 
@@ -129,10 +148,9 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 				beforeVars = maps.Clone(r.State.Variables)
 			}
 			resp := handleRPC(rctx, eng, r, pid)
-			if r.Source != nil && (!maps.Equal(beforeCookies, r.Source.Cookies) || !maps.Equal(beforeVars, r.Source.Variables)) {
-				resp.State = &legado.SourceState{
-					Cookies:   r.Source.Cookies,
-					Variables: r.Source.Variables,
+			if r.Source != nil {
+				if delta := computeStateDelta(beforeCookies, beforeVars, r.Source); delta != nil {
+					resp.State = delta
 				}
 			}
 			sendResp(resp)
@@ -179,12 +197,6 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 			raw, err = eng.FetchRuleSub(ctx, *req.RuleSub)
 			res = string(raw)
 		}
-	case "eval_rule_sub_js":
-		if req.RuleSub == nil {
-			err = errors.New("ruleSub is required")
-		} else {
-			res, err = eng.EvalRuleSubJS(ctx, *req.RuleSub, req.RawBody)
-		}
 	case "fetch_cover":
 		res, err = eng.FetchCover(ctx, req.Source, req.URL)
 	case "eval_js":
@@ -192,6 +204,28 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 	case "_test_panic":
 		if os.Getenv("BOOKROOM_TEST_WORKER") == "1" {
 			panic("simulated worker handler panic")
+		}
+		resp.Error = "unknown method " + req.Method
+		resp.ErrorCode = "bad_request"
+		return resp
+	case "_test_oversize_resp":
+		if os.Getenv("BOOKROOM_TEST_WORKER") == "1" {
+			res = strings.Repeat("X", maxRPCFrameBytes+1024)
+		} else {
+			resp.Error = "unknown method " + req.Method
+			resp.ErrorCode = "bad_request"
+			return resp
+		}
+	case "_test_oversize_raw":
+		if os.Getenv("BOOKROOM_TEST_WORKER") == "1" {
+			// Intentionally bypass sendResp size guard to prove supervisor kills & respawns
+			// instead of hanging when a corrupted/oversized stdout frame exceeds 32 MiB.
+			chunk := []byte(strings.Repeat("Z", 1<<20))
+			for i := 0; i < 33; i++ {
+				_, _ = os.Stdout.Write(chunk)
+			}
+			_, _ = os.Stdout.Write([]byte("\n"))
+			select {}
 		}
 		resp.Error = "unknown method " + req.Method
 		resp.ErrorCode = "bad_request"
@@ -245,4 +279,52 @@ func ParseWorkerEnv() (trustedHosts []string, memLimitMiB int) {
 		}
 	}
 	return trustedHosts, memLimitMiB
+}
+
+func computeStateDelta(beforeCookies, beforeVars map[string]string, src *legado.BookSource) *legado.SourceState {
+	if src == nil {
+		return nil
+	}
+	var delta legado.SourceState
+	changed := false
+
+	// Only compute & emit cookie deltas when enabledCookieJar=true (matching Legado).
+	if src.EnabledCookieJar {
+		for k, v := range src.Cookies {
+			if prev, ok := beforeCookies[k]; !ok || prev != v {
+				if delta.Cookies == nil {
+					delta.Cookies = map[string]string{}
+				}
+				delta.Cookies[k] = v
+				changed = true
+			}
+		}
+		for k := range beforeCookies {
+			if _, ok := src.Cookies[k]; !ok {
+				delta.DeletedCookies = append(delta.DeletedCookies, k)
+				changed = true
+			}
+		}
+	}
+
+	for k, v := range src.Variables {
+		if prev, ok := beforeVars[k]; !ok || prev != v {
+			if delta.Variables == nil {
+				delta.Variables = map[string]string{}
+			}
+			delta.Variables[k] = v
+			changed = true
+		}
+	}
+	for k := range beforeVars {
+		if _, ok := src.Variables[k]; !ok {
+			delta.DeletedVariables = append(delta.DeletedVariables, k)
+			changed = true
+		}
+	}
+
+	if !changed {
+		return nil
+	}
+	return &delta
 }

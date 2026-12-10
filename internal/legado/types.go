@@ -67,10 +67,16 @@ type RowUI struct {
 	Style    *FlexChildStyle `json:"style,omitempty"`
 }
 
+// MaxBookVarsPerSource caps persisted per-book variables stored per source (LRU evicted).
+const MaxBookVarsPerSource = 64
+
 // SourceState carries per-source runtime cookies and variables persisted in SQLite.
+// When returned from worker RPCs, maps contain per-key deltas merged transactionally.
 type SourceState struct {
-	Cookies   map[string]string `json:"cookies,omitempty"`
-	Variables map[string]string `json:"variables,omitempty"`
+	Cookies          map[string]string `json:"cookies,omitempty"`
+	DeletedCookies   []string          `json:"deletedCookies,omitempty"`
+	Variables        map[string]string `json:"variables,omitempty"`
+	DeletedVariables []string          `json:"deletedVariables,omitempty"`
 }
 
 // LoginUIResult holds parsed RowUI elements and current saved infoMap values.
@@ -228,6 +234,7 @@ type BookSource struct {
 	SubID             string            `json:"subId,omitempty"`
 	Cookies           map[string]string `json:"-"`
 	Variables         map[string]string `json:"-"`
+	OrigIndex         int               `json:"-"`
 }
 
 // SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
@@ -289,6 +296,7 @@ type ReplaceRule struct {
 	IsRegex      bool   `json:"isRegex"`
 	TimeoutMs    int    `json:"timeoutMillisecond,omitempty"`
 	Order        int    `json:"order,omitempty"`
+	OrigIndex    int    `json:"-"`
 }
 
 // SearchBook is one search/explore item produced by the Legado engine.
