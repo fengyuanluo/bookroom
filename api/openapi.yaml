@@ -2681,7 +2681,11 @@ components:
           items: {$ref: '#/components/schemas/BookAlternate'}
         score: {type: number, format: double}
         uniqueSources: {type: integer}
-        matchTier: {type: integer}
+        matchTier:
+          type: integer
+          minimum: 0
+          maximum: 4
+          description: 'Unified 4-bucket relevance tier (higher = stronger match): 4 = exact title/author/ISBN match, 3 = non-derivative title prefix or exact tag/kind match, 2 = substring or multi-token match, 1 = metadata/other match, 0 = unranked / no match.'
     BookAlternate:
       type: object
       description: Alternate version or upstream source candidate for a work.

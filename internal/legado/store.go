@@ -153,19 +153,127 @@ func (r *Repo) UpdateRespondTime(ctx context.Context, sourceID string, ms int64)
 	return err
 }
 
-// UpdateSourceState persists updated runtime cookies and variables for a source.
-func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, state SourceState) error {
-	ckJSON, _ := json.Marshal(state.Cookies)
-	if len(state.Cookies) == 0 {
+const bookVarKeyPrefix = "bookVar:"
+
+// UpdateSourceState merges per-key runtime cookies and variables transactionally into SQLite,
+// storing per-book variables (`bookVar:*`) in the bounded `legado_book_vars` table (LRU capped
+// at MaxBookVarsPerSource) so concurrent source requests never overwrite each other's updates
+// and `variables_json` never grows unbounded.
+func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, delta SourceState) error {
+	if sourceID == "" {
+		return nil
+	}
+	if len(delta.Cookies) == 0 && len(delta.DeletedCookies) == 0 && len(delta.Variables) == 0 && len(delta.DeletedVariables) == 0 {
+		return nil
+	}
+	tx, err := r.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ckRaw, varRaw string
+	err = tx.QueryRowContext(ctx, `SELECT cookies_json, variables_json FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&ckRaw, &varRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	cookies := map[string]string{}
+	_ = json.Unmarshal([]byte(ckRaw), &cookies)
+	for _, k := range delta.DeletedCookies {
+		delete(cookies, k)
+	}
+	for k, v := range delta.Cookies {
+		if k != "" {
+			cookies[k] = v
+		}
+	}
+
+	vars := map[string]string{}
+	_ = json.Unmarshal([]byte(varRaw), &vars)
+	nowNano := time.Now().UnixNano()
+	bookVarsTouched := false
+
+	// Migrate any legacy bookVar:* keys out of variables_json into legado_book_vars.
+	for k, v := range vars {
+		if strings.HasPrefix(k, bookVarKeyPrefix) {
+			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
+			delete(vars, k)
+			if bookURL != "" {
+				if _, e := tx.ExecContext(ctx, `
+INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+					sourceID, bookURL, v, nowNano); e != nil {
+					return e
+				}
+				bookVarsTouched = true
+			}
+		}
+	}
+
+	for _, k := range delta.DeletedVariables {
+		if strings.HasPrefix(k, bookVarKeyPrefix) {
+			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
+			if _, e := tx.ExecContext(ctx, `DELETE FROM legado_book_vars WHERE source_id = ? AND book_url = ?`, sourceID, bookURL); e != nil {
+				return e
+			}
+			continue
+		}
+		delete(vars, k)
+	}
+	for k, v := range delta.Variables {
+		if k == "" {
+			continue
+		}
+		if strings.HasPrefix(k, bookVarKeyPrefix) {
+			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
+			if bookURL != "" {
+				if _, e := tx.ExecContext(ctx, `
+INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+					sourceID, bookURL, v, nowNano); e != nil {
+					return e
+				}
+				nowNano++
+				bookVarsTouched = true
+			}
+			continue
+		}
+		vars[k] = v
+	}
+
+	if bookVarsTouched {
+		if _, e := tx.ExecContext(ctx, `
+DELETE FROM legado_book_vars
+WHERE source_id = ?
+  AND book_url NOT IN (
+    SELECT book_url FROM legado_book_vars
+    WHERE source_id = ?
+    ORDER BY updated_at DESC
+    LIMIT ?
+  )`, sourceID, sourceID, MaxBookVarsPerSource); e != nil {
+			return e
+		}
+	}
+
+	ckJSON, _ := json.Marshal(cookies)
+	if len(cookies) == 0 {
 		ckJSON = []byte("{}")
 	}
-	varJSON, _ := json.Marshal(state.Variables)
-	if len(state.Variables) == 0 {
+	varJSON, _ := json.Marshal(vars)
+	if len(vars) == 0 {
 		varJSON = []byte("{}")
 	}
-	_, err := r.st.W.ExecContext(ctx, `UPDATE legado_sources SET cookies_json = ?, variables_json = ?, updated_at = ? WHERE source_id = ?`,
-		string(ckJSON), string(varJSON), time.Now().Unix(), sourceID)
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET cookies_json = ?, variables_json = ?, updated_at = ? WHERE source_id = ?`,
+		string(ckJSON), string(varJSON), time.Now().Unix(), sourceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListSources lists stored Legado book sources ordered by custom_order, name.
@@ -239,11 +347,24 @@ FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&id, &enabled, &explore
 	}
 	_ = json.Unmarshal([]byte(ckRaw), &src.Cookies)
 	_ = json.Unmarshal([]byte(varRaw), &src.Variables)
+	if bvRows, berr := r.st.R.QueryContext(ctx, `SELECT book_url, value FROM legado_book_vars WHERE source_id = ? ORDER BY updated_at DESC LIMIT ?`, id, MaxBookVarsPerSource); berr == nil {
+		defer bvRows.Close()
+		for bvRows.Next() {
+			var bURL, bVal string
+			if bvRows.Scan(&bURL, &bVal) == nil && bURL != "" {
+				if src.Variables == nil {
+					src.Variables = map[string]string{}
+				}
+				src.Variables[bookVarKeyPrefix+bURL] = bVal
+			}
+		}
+	}
 	return &src, nil
 }
 
-// DeleteSource deletes a Legado BookSource by sourceId.
+// DeleteSource deletes a Legado BookSource by sourceId (and any persisted per-book variables).
 func (r *Repo) DeleteSource(ctx context.Context, sourceID string) error {
+	_, _ = r.st.W.ExecContext(ctx, `DELETE FROM legado_book_vars WHERE source_id = ?`, sourceID)
 	_, err := r.st.W.ExecContext(ctx, `DELETE FROM legado_sources WHERE source_id = ?`, sourceID)
 	return err
 }
@@ -299,6 +420,7 @@ func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, erro
 			})
 			continue
 		}
+		src.OrigIndex = i
 		valid = append(valid, src)
 	}
 	return valid, itemErrs, nil
@@ -333,6 +455,7 @@ func ParseReplaceRulesPartial(raw []byte) ([]ReplaceRule, []BatchImportError, er
 				itemErrs = append(itemErrs, BatchImportError{Index: i, Name: rl.Name, Error: "replace rule pattern is required"})
 				continue
 			}
+			rl.OrigIndex = i
 			valid = append(valid, rl)
 		}
 	}
@@ -447,9 +570,9 @@ func (r *Repo) RefreshRuleSub(ctx context.Context, subID string, fetchSub func(c
 			return RuleSubRefreshResult{}, err
 		}
 		out.Errors = append(out.Errors, itemErrs...)
-		for i, rl := range rules {
+		for _, rl := range rules {
 			if _, uerr := r.UpsertReplaceRule(ctx, rl); uerr != nil {
-				out.Errors = append(out.Errors, BatchImportError{Index: i, Name: rl.Name, Error: uerr.Error()})
+				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: uerr.Error()})
 			} else {
 				out.Imported++
 			}
@@ -461,11 +584,11 @@ func (r *Repo) RefreshRuleSub(ctx context.Context, subID string, fetchSub func(c
 			return RuleSubRefreshResult{}, err
 		}
 		out.Errors = append(out.Errors, itemErrs...)
-		for i, src := range list {
+		for _, src := range list {
 			src.SubID = sub.ID
 			src.IsTrusted = effectiveSub.IsTrusted && r.IsURLTrusted(src.BookSourceURL)
 			if _, uerr := r.UpsertSource(ctx, src, true); uerr != nil {
-				out.Errors = append(out.Errors, BatchImportError{Index: i, Name: src.BookSourceName, Error: uerr.Error()})
+				out.Errors = append(out.Errors, BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: uerr.Error()})
 			} else {
 				out.Imported++
 			}

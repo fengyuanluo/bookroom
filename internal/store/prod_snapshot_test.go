@@ -87,7 +87,7 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	assert.Equal(t, 14, gooseVer, "goose must cleanly advance production snapshot to 14")
+	assert.Equal(t, 15, gooseVer, "goose must cleanly advance production snapshot to 15")
 
 	for name, q := range queries {
 		postCount, postDigest := tableDigest(t, st.R, q)
@@ -105,6 +105,7 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 	// Verify all 6 new Phase 2 tables exist.
 	for _, tbl := range []string{
 		"legado_sources",
+		"legado_book_vars",
 		"legado_rule_subs",
 		"legado_replace_rules",
 		"serial_sources",
@@ -119,7 +120,7 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 }
 
 // TestFreshMigrationsTo00014SchemaAndIndexes always runs in CI (no env required) to verify
-// all migrations 00001..00014 apply cleanly and expose the new superseded_at + legado tables.
+// all migrations 00001..00015 apply cleanly and expose the new superseded_at + legado tables.
 func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "fresh.db"))
@@ -128,9 +129,13 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	require.Equal(t, 14, gooseVer)
+	require.Equal(t, 15, gooseVer)
 
 	var colName string
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('library_books') WHERE name = 'superseded_at'`).Scan(&colName))
 	require.Equal(t, "superseded_at", colName)
+
+	var bvCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_book_vars`).Scan(&bvCount))
+	require.Equal(t, 0, bvCount)
 }

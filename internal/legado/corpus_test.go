@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -339,10 +340,12 @@ func TestThreeForkLegadoTenScenarioConformance(t *testing.T) {
 			}
 		case "/gbk/ch/1":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, `<div id="content"><p>韩立走进山谷。</p><p>广告请访问xxx.com</p></div><a class="next-page" href="/gbk/ch/1_2">下一页</a>`)
+			// Upstream Legado AnalyzeByJSoup.kt textNodes collects direct TextNode children only
+			// (ignoring text nested inside child elements like ad <div>s).
+			fmt.Fprint(w, `<div id="content">韩立走进山谷。<br/>广告请访问xxx.com<div class="ad-child">不应提取的子元素</div></div><a class="next-page" href="/gbk/ch/1_2">下一页</a>`)
 		case "/gbk/ch/1_2":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			fmt.Fprint(w, `<div id="content"><p>第二页续文。</p></div>`)
+			fmt.Fprint(w, `<div id="content">第二页续文。</div>`)
 		case "/xpath/search":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprint(w, `<section><article class="row"><a class="name" href="/xpath/b/9">诡秘之主</a><em class="writer">爱潜水的乌贼</em></article></section>`)
@@ -368,7 +371,8 @@ func TestThreeForkLegadoTenScenarioConformance(t *testing.T) {
 			fmt.Fprint(w, `{"code":"quota_exhausted","detail":"zlib daily quota exhausted","remediation":"add another credential"}`)
 		case "/cover/xor":
 			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(pngHeader)
+			// Return base64-encoded PNG bytes so skipping coverDecodeJs MUST fail PNG verification.
+			_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(pngHeader)))
 		case "/sub/wrapped.json":
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"wrapped":[{"bookSourceName":"订阅书源A","bookSourceUrl":"https://sub-a.example.com","bookSourceType":0,"enabled":true}]}`)
@@ -452,6 +456,7 @@ func TestThreeForkLegadoTenScenarioConformance(t *testing.T) {
 		assert.Contains(t, txt, "韩立走进山谷")
 		assert.Contains(t, txt, "第二页续文")
 		assert.NotContains(t, txt, "广告请访问")
+		assert.NotContains(t, txt, "不应提取的子元素", "textNodes must follow upstream Legado direct-text-node semantics")
 	})
 
 	runCase("2_xpath_html_source", func(t *testing.T) {
@@ -612,12 +617,22 @@ function doLogin() {
 			SourceID:      "src_cov",
 			BookSourceURL: srv.URL,
 			IsTrusted:     true,
-			CoverDecodeJS: `result`,
+			// Server returned base64(pngHeader); result passed to coverDecodeJs is base64(rawBody).
+			// Decoding once yields base64(pngHeader), which FetchCover decodes to pngHeader.
+			// Skipping coverDecodeJs would leave ASCII base64 bytes and fail the PNG header check!
+			CoverDecodeJS: `java.base64Decode(result)`,
 		}
 		cov, err := eng.FetchCover(ctx, src, srv.URL+"/cover/xor")
 		require.NoError(t, err)
 		assert.Equal(t, "image/png", cov.ContentType)
-		assert.Equal(t, base64.StdEncoding.EncodeToString(pngHeader), base64.StdEncoding.EncodeToString(cov.Data))
+		assert.Equal(t, pngHeader, cov.Data)
+
+		// Negative control: without coverDecodeJs, raw bytes are NOT PNG.
+		noDecodeSrc := *src
+		noDecodeSrc.CoverDecodeJS = ""
+		rawCov, err := eng.FetchCover(ctx, &noDecodeSrc, srv.URL+"/cover/xor")
+		require.NoError(t, err)
+		assert.NotEqual(t, pngHeader, rawCov.Data)
 	})
 
 	runCase("7_webview_rejected_422", func(t *testing.T) {
@@ -656,15 +671,23 @@ function doLogin() {
 	})
 
 	runCase("9_replace_rules_re2_regexp2_redos", func(t *testing.T) {
+		// Pattern uses lookahead (?=b) which Go's RE2 strictly rejects, forcing regexp2 fallback
+		// where catastrophic backtracking on 35 'a's + 'c' MUST be cut short by the 50ms timeout!
+		const redosPattern = `(a+)+(?=b)`
+		_, re2Err := regexp.Compile("(?m)" + redosPattern)
+		require.Error(t, re2Err, "ReDoS test pattern must not compile under RE2 so regexp2 timeout path is exercised")
+
 		rules := []legado.ReplaceRule{
 			{Name: "RE2", Pattern: `【广告.*?】`, Replacement: "", IsEnabled: true, IsRegex: true, ScopeContent: true},
 			{Name: "Lookahead", Pattern: `(?<=正文)垃圾`, Replacement: "", IsEnabled: true, IsRegex: true, ScopeContent: true},
-			{Name: "ReDoS", Pattern: `(a+)+$`, Replacement: "x", IsEnabled: true, IsRegex: true, ScopeContent: true, TimeoutMs: 50},
+			{Name: "ReDoS", Pattern: redosPattern, Replacement: "x", IsEnabled: true, IsRegex: true, ScopeContent: true, TimeoutMs: 50},
 		}
+		evilTail := strings.Repeat("a", 35) + "c"
 		start := time.Now()
-		cleaned := legado.ApplyReplaceRules("【广告测试】正文垃圾内容"+strings.Repeat("a", 30)+"!", rules, false, "example.com")
-		assert.Less(t, time.Since(start), 2*time.Second, "ReDoS pattern must time out cleanly")
-		assert.True(t, strings.HasPrefix(cleaned, "正文内容"))
+		cleaned := legado.ApplyReplaceRules("【广告测试】正文垃圾内容"+evilTail, rules, false, "example.com")
+		elapsed := time.Since(start)
+		assert.Less(t, elapsed, 2*time.Second, "regexp2 ReDoS pattern must time out cleanly")
+		assert.Equal(t, "正文内容"+evilTail, cleaned, "timed-out rule must preserve original text while preceding rules apply")
 	})
 
 	runCase("10_rule_sub_full_lifecycle", func(t *testing.T) {
@@ -738,6 +761,16 @@ function doLogin() {
 func TestReal559LegadoSourcesCorpusParseAndNormalize(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("testdata", "real_sources_559.json"))
 	require.NoError(t, err)
+
+	// Guard against accidentally committing live credentials (Basic/Bearer/Cookie values) in testdata.
+	rawText := string(raw)
+	authLeakRe := regexp.MustCompile(`(?i)(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}`)
+	require.Empty(t, authLeakRe.FindAllString(rawText, 5), "real_sources_559.json must not contain unredacted Basic/Bearer credentials")
+	cookieLeakRe := regexp.MustCompile(`(?i)["']?cookie["']?\s*:\s*["']([^"']+)["']`)
+	for _, m := range cookieLeakRe.FindAllStringSubmatch(rawText, -1) {
+		val := strings.TrimSpace(m[1])
+		require.True(t, val == "REDACTED_COOKIE" || strings.Contains(val, "{{"), "real_sources_559.json contains unredacted cookie header: %q", m[0])
+	}
 
 	sources, itemErrs, err := legado.ParseBookSourcesPartial(raw)
 	require.NoError(t, err)
