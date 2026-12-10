@@ -248,7 +248,100 @@ func (r *Repo) DeleteSource(ctx context.Context, sourceID string) error {
 	return err
 }
 
+// BatchImportError reports one invalid item encountered during partial batch import.
+type BatchImportError struct {
+	Index int    `json:"index"`
+	Name  string `json:"name,omitempty"`
+	Error string `json:"error"`
+}
+
+// RuleSubRefreshResult summarizes a worker-fetched RuleSub refresh.
+type RuleSubRefreshResult struct {
+	Imported int                `json:"imported"`
+	Failed   int                `json:"failed,omitempty"`
+	Errors   []BatchImportError `json:"errors,omitempty"`
+}
+
+// ParseBookSourcesPartial parses a single BookSource object or JSON array element-by-element
+// so one malformed entry does not fail the entire batch.
+func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, nil, errors.New("empty Legado BookSource JSON")
+	}
+	var elems []json.RawMessage
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &elems); err != nil {
+			return nil, nil, fmt.Errorf("invalid Legado BookSource JSON array: %w", err)
+		}
+	} else if strings.HasPrefix(trimmed, "{") {
+		elems = []json.RawMessage{json.RawMessage(trimmed)}
+	} else {
+		return nil, nil, errors.New("expected Legado BookSource JSON object or array")
+	}
+	valid := make([]BookSource, 0, len(elems))
+	var itemErrs []BatchImportError
+	for i, elem := range elems {
+		var src BookSource
+		if err := json.Unmarshal(elem, &src); err != nil {
+			itemErrs = append(itemErrs, BatchImportError{Index: i, Error: err.Error()})
+			continue
+		}
+		if err := src.Normalize(); err != nil {
+			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: src.BookSourceName, Error: err.Error()})
+			continue
+		}
+		if !src.IsSupportedTextSource() {
+			itemErrs = append(itemErrs, BatchImportError{
+				Index: i,
+				Name:  src.BookSourceName,
+				Error: fmt.Sprintf("unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
+			})
+			continue
+		}
+		valid = append(valid, src)
+	}
+	return valid, itemErrs, nil
+}
+
+// ParseReplaceRulesPartial parses a ReplaceRule JSON object or array element-by-element.
+func ParseReplaceRulesPartial(raw []byte) ([]ReplaceRule, []BatchImportError, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, nil, errors.New("empty ReplaceRule JSON")
+	}
+	var elems []json.RawMessage
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &elems); err != nil {
+			return nil, nil, fmt.Errorf("invalid ReplaceRule JSON array: %w", err)
+		}
+	} else if strings.HasPrefix(trimmed, "{") {
+		elems = []json.RawMessage{json.RawMessage(trimmed)}
+	} else {
+		return nil, nil, errors.New("expected ReplaceRule JSON object or array")
+	}
+	valid := make([]ReplaceRule, 0, len(elems))
+	var itemErrs []BatchImportError
+	for i, elem := range elems {
+		rules, err := ParseReplaceRulesJSON(elem)
+		if err != nil {
+			itemErrs = append(itemErrs, BatchImportError{Index: i, Error: err.Error()})
+			continue
+		}
+		for _, rl := range rules {
+			if strings.TrimSpace(rl.Pattern) == "" {
+				itemErrs = append(itemErrs, BatchImportError{Index: i, Name: rl.Name, Error: "replace rule pattern is required"})
+				continue
+			}
+			valid = append(valid, rl)
+		}
+	}
+	return valid, itemErrs, nil
+}
+
 // UpsertRuleSub saves a RuleSub subscription.
+// Respects explicit sub.IsTrusted=false; IsTrusted=true is granted ONLY when both requested
+// by the admin and matched by BOOKROOM_TRUSTED_SOURCE_HOSTS.
 func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) {
 	sub.URL = strings.TrimSpace(sub.URL)
 	sub.Name = strings.TrimSpace(sub.Name)
@@ -261,12 +354,7 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	if sub.ID == "" {
 		sub.ID = "sub_" + uuid.NewString()[:8]
 	}
-	// Only allow IsTrusted=true when the RuleSub URL matches BOOKROOM_TRUSTED_SOURCE_HOSTS.
-	if r.IsURLTrusted(sub.URL) {
-		sub.IsTrusted = true
-	} else {
-		sub.IsTrusted = false
-	}
+	sub.IsTrusted = sub.IsTrusted && r.IsURLTrusted(sub.URL)
 	now := time.Now().Unix()
 	_, err := r.st.W.ExecContext(ctx, `
 INSERT INTO legado_rule_subs (
@@ -319,17 +407,16 @@ func (r *Repo) DeleteRuleSub(ctx context.Context, id string) error {
 	return err
 }
 
-// RefreshRuleSub fetches a RuleSub URL (honoring BOOKROOM_TRUSTED_SOURCE_HOSTS) without custom worker JS.
-func (r *Repo) RefreshRuleSub(ctx context.Context, subID string) (int, error) {
-	return r.RefreshRuleSubWithJS(ctx, subID, nil)
-}
-
-// RefreshRuleSubWithJS fetches a RuleSub URL, runs optional sub.JS via evalJS (or engine fallback),
-// and imports standard Legado BookSource[] (type=0), ReplaceRule[] (type=3), or skips RSS (type=1).
-func (r *Repo) RefreshRuleSubWithJS(ctx context.Context, subID string, evalJS func(context.Context, RuleSub, string) (string, error)) (int, error) {
+// RefreshRuleSub fetches and optionally JS-transforms a RuleSub strictly through fetchSub
+// (executed inside the isolated legado-worker subprocess — never in the main server process)
+// and imports BookSources (type=0) or ReplaceRules (type=3) element-by-element.
+func (r *Repo) RefreshRuleSub(ctx context.Context, subID string, fetchSub func(context.Context, RuleSub) ([]byte, error)) (RuleSubRefreshResult, error) {
+	if fetchSub == nil {
+		return RuleSubRefreshResult{}, errors.New("legado: worker fetcher is required for RuleSub refresh")
+	}
 	subs, err := r.ListRuleSubs(ctx)
 	if err != nil {
-		return 0, err
+		return RuleSubRefreshResult{}, err
 	}
 	var sub *RuleSub
 	for i := range subs {
@@ -339,71 +426,54 @@ func (r *Repo) RefreshRuleSubWithJS(ctx context.Context, subID string, evalJS fu
 		}
 	}
 	if sub == nil {
-		return 0, errors.New("rule sub not found")
+		return RuleSubRefreshResult{}, errors.New("rule sub not found")
 	}
-	eng := NewEngine(r.trustedHosts)
-	subName := strings.TrimSpace(sub.Name)
-	if subName == "" {
-		subName = "rule-sub"
-	}
-	dummy := &BookSource{BookSourceURL: sub.URL, BookSourceName: subName, IsTrusted: sub.IsTrusted && r.IsURLTrusted(sub.URL)}
-	raw, _, err := eng.FetchURL(ctx, dummy, sub.URL, 16<<20)
+	effectiveSub := *sub
+	effectiveSub.IsTrusted = sub.IsTrusted && r.IsURLTrusted(sub.URL)
+	raw, err := fetchSub(ctx, effectiveSub)
 	if err != nil {
-		return 0, err
+		return RuleSubRefreshResult{}, err
 	}
-	if strings.TrimSpace(sub.JS) != "" {
-		var transformed string
-		if evalJS != nil {
-			transformed, err = evalJS(ctx, *sub, string(raw))
-		} else {
-			transformed, err = eng.EvalRuleSubJS(ctx, *sub, string(raw))
-		}
-		if err != nil {
-			return 0, fmt.Errorf("rule sub js: %w", err)
-		}
-		if strings.TrimSpace(transformed) != "" {
-			raw = []byte(transformed)
-		}
-	}
-	imported := 0
+	var out RuleSubRefreshResult
 	switch sub.Type {
 	case 1: // RSS/subscribe sources — validated as JSON and safely skipped (text books only).
 		var anyJSON any
 		if err := json.Unmarshal(raw, &anyJSON); err != nil {
-			return 0, err
+			return RuleSubRefreshResult{}, err
 		}
-	case 3: // ReplaceRules
-		rules, err := ParseReplaceRulesJSON(raw)
+	case 3: // ReplaceRules (partial element-by-element import)
+		rules, itemErrs, err := ParseReplaceRulesPartial(raw)
 		if err != nil {
-			return 0, err
+			return RuleSubRefreshResult{}, err
 		}
-		for _, rl := range rules {
-			if _, err := r.UpsertReplaceRule(ctx, rl); err == nil {
-				imported++
+		out.Errors = append(out.Errors, itemErrs...)
+		for i, rl := range rules {
+			if _, uerr := r.UpsertReplaceRule(ctx, rl); uerr != nil {
+				out.Errors = append(out.Errors, BatchImportError{Index: i, Name: rl.Name, Error: uerr.Error()})
+			} else {
+				out.Imported++
 			}
 		}
-	default: // 0: BookSources
-		var list []BookSource
-		if err := json.Unmarshal(raw, &list); err != nil {
-			var single BookSource
-			if err2 := json.Unmarshal(raw, &single); err2 != nil {
-				return 0, err
-			}
-			list = []BookSource{single}
+		out.Failed = len(out.Errors)
+	default: // 0: BookSources (partial element-by-element import)
+		list, itemErrs, err := ParseBookSourcesPartial(raw)
+		if err != nil {
+			return RuleSubRefreshResult{}, err
 		}
-		for _, src := range list {
-			if !src.IsSupportedTextSource() {
-				continue
-			}
+		out.Errors = append(out.Errors, itemErrs...)
+		for i, src := range list {
 			src.SubID = sub.ID
-			src.IsTrusted = sub.IsTrusted && r.IsURLTrusted(src.BookSourceURL)
-			if _, err := r.UpsertSource(ctx, src, true); err == nil {
-				imported++
+			src.IsTrusted = effectiveSub.IsTrusted && r.IsURLTrusted(src.BookSourceURL)
+			if _, uerr := r.UpsertSource(ctx, src, true); uerr != nil {
+				out.Errors = append(out.Errors, BatchImportError{Index: i, Name: src.BookSourceName, Error: uerr.Error()})
+			} else {
+				out.Imported++
 			}
 		}
+		out.Failed = len(out.Errors)
 	}
 	_, _ = r.st.W.ExecContext(ctx, `UPDATE legado_rule_subs SET update_ts = ?, updated_at = ? WHERE id = ?`, time.Now().Unix(), time.Now().Unix(), sub.ID)
-	return imported, nil
+	return out, nil
 }
 
 // UpsertReplaceRule saves a Legado ReplaceRule.

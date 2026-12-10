@@ -380,6 +380,30 @@ func extractFromSelection(selection *goquery.Selection, extractor string) []stri
 					}
 				}
 			}
+			// Fallback to descendant text nodes (excluding script/style/noscript) when paragraphs
+			// are wrapped in nested elements like <div id="content"><p>...</p></div>.
+			if len(nodes) == 0 {
+				var walk func(*html.Node)
+				walk = func(n *html.Node) {
+					if n.Type == html.ElementNode {
+						switch strings.ToLower(n.Data) {
+						case "script", "style", "noscript":
+							return
+						}
+					}
+					if n.Type == html.TextNode {
+						if text := strings.TrimSpace(n.Data); text != "" {
+							nodes = append(nodes, text)
+						}
+					}
+					for c := n.FirstChild; c != nil; c = c.NextSibling {
+						walk(c)
+					}
+				}
+				for _, node := range item.Nodes {
+					walk(node)
+				}
+			}
 			value = strings.Join(nodes, "\n")
 		case "ownText":
 			value = strings.TrimSpace(ownText(item))

@@ -7,6 +7,7 @@ import (
 	"html"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dop251/goja"
 
@@ -337,6 +338,17 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 			timeoutMS := optionalInt64(call, 1)
 			skipRate := len(call.Arguments) > 2 && call.Argument(2).ToBoolean()
 			return r.fetchBatchURLs(runCtx, vm, urls, timeoutMS, skipRate)
+		},
+		"cacheContent": func(call goja.FunctionCall) goja.Value {
+			if len(call.Arguments) < 2 || r.cache == nil {
+				return goja.Undefined()
+			}
+			key := strings.TrimSpace(call.Argument(0).String())
+			val := call.Argument(1).String()
+			if key != "" {
+				r.cache.PutTTL(runCtx.sourceKey, "chapter_cache:"+key, val, 10*time.Minute)
+			}
+			return goja.Undefined()
 		},
 		"setContent": func(call goja.FunctionCall) goja.Value {
 			if len(call.Arguments) == 0 || goja.IsUndefined(call.Argument(0)) || goja.IsNull(call.Argument(0)) {

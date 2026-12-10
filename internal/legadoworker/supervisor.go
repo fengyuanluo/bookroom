@@ -22,13 +22,14 @@ import (
 
 // Options configures the parent Supervisor managing the legado-worker child process.
 type Options struct {
-	BinaryPath   string   // defaults to os.Executable()
-	Args         []string // defaults to ["legado-worker"]
-	ExtraEnv     []string
-	TrustedHosts []string
-	MemLimitMiB  int           // soft GOMEMLIMIT inside worker (default 384)
-	HardRSSMiB   int           // hard parent RSS watchdog kill ceiling (default 512)
-	PollInterval time.Duration // RSS watchdog poll cadence (default 50ms)
+	BinaryPath    string   // defaults to os.Executable()
+	Args          []string // defaults to ["legado-worker"]
+	ExtraEnv      []string
+	TrustedHosts  []string
+	MemLimitMiB   int           // soft GOMEMLIMIT inside worker (default 384)
+	HardRSSMiB    int           // hard parent RSS watchdog kill ceiling (default 512)
+	PollInterval  time.Duration // RSS watchdog poll cadence (default 50ms)
+	OnStateChange func(ctx context.Context, sourceID string, state legado.SourceState)
 }
 
 type workerResult struct {
@@ -322,6 +323,13 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 			return p.pid, res.err
 		}
 		resp := res.resp
+		if resp.State != nil && req.Source != nil {
+			req.Source.Cookies = resp.State.Cookies
+			req.Source.Variables = resp.State.Variables
+			if s.opts.OnStateChange != nil && req.Source.SourceID != "" {
+				s.opts.OnStateChange(ctx, req.Source.SourceID, *resp.State)
+			}
+		}
 		if resp.Error != "" {
 			if resp.Problem != nil {
 				return resp.WorkerPID, resp.Problem
@@ -441,10 +449,24 @@ func (s *Supervisor) RunLoginAction(ctx context.Context, src *legado.BookSource,
 	return out, err
 }
 
+func (s *Supervisor) FetchRuleSub(ctx context.Context, sub legado.RuleSub) ([]byte, error) {
+	var out string
+	_, err := s.call(ctx, rpcRequest{Method: "fetch_rule_sub", RuleSub: &sub}, &out)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(out), nil
+}
+
 func (s *Supervisor) EvalRuleSubJS(ctx context.Context, sub legado.RuleSub, rawBody string) (string, error) {
 	var out string
 	_, err := s.call(ctx, rpcRequest{Method: "eval_rule_sub_js", RuleSub: &sub, RawBody: rawBody}, &out)
 	return out, err
+}
+
+// TriggerTestPanic invokes the test-only worker panic hook (active only when BOOKROOM_TEST_WORKER=1).
+func (s *Supervisor) TriggerTestPanic(ctx context.Context) (int, error) {
+	return s.call(ctx, rpcRequest{Method: "_test_panic"}, nil)
 }
 
 func (s *Supervisor) FetchCover(ctx context.Context, src *legado.BookSource, coverURL string) (legado.CoverResult, error) {

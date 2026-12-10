@@ -183,6 +183,11 @@ func (a *app) serve(ctx context.Context) error {
 		TrustedHosts: a.cfg.TrustedSourceHosts,
 		MemLimitMiB:  a.cfg.LegadoMemLimitMiB,
 		HardRSSMiB:   a.cfg.LegadoHardRSSMiB,
+		OnStateChange: func(ctx context.Context, sourceID string, state legado.SourceState) {
+			if err := legadoRepo.UpdateSourceState(ctx, sourceID, state); err != nil {
+				a.log.Warn("persist legado source state failed", "sourceId", sourceID, "err", err)
+			}
+		},
 	})
 	defer workerSup.Close()
 	serialSvc := serial.New(a.store, a.cfg.DataDir)
@@ -295,12 +300,12 @@ func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *l
 					continue
 				}
 				rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-				n, rerr := repo.RefreshRuleSubWithJS(rctx, sub.ID, worker.EvalRuleSubJS)
+				res, rerr := repo.RefreshRuleSub(rctx, sub.ID, worker.FetchRuleSub)
 				cancel()
 				if rerr != nil {
 					a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "err", rerr)
 				} else if !sub.SilentUpdate {
-					a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", n)
+					a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", res.Imported, "failed", res.Failed)
 				}
 			}
 		}

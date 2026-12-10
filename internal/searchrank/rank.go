@@ -15,15 +15,30 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-// Tier follows Legado SearchModel.kt 4-tier bucket ordering (smaller = higher priority).
-type Tier int
+// Bucket ranks search relevance uniformly across both BookRoom's local library
+// and SSE multi-source discovery search (higher = stronger match):
+//   - 4 (BucketExact):    exact title, non-junk author, or ISBN match
+//   - 3 (BucketTag):      non-derivative title prefix match or exact tag/kind match
+//   - 2 (BucketContains): title/author/tag substring or multi-token match (derivatives demoted)
+//   - 1 (BucketOther):    metadata/description match or unmatched upstream hit when precision=false
+//   - 0 (BucketNone):     no match (filtered when precision=true)
+type Bucket int
+
+// Tier is an alias for Bucket so discovery and library search share one direction and semantic.
+type Tier = Bucket
 
 const (
-	TierNone     Tier = 0
-	TierExact    Tier = 1 // name == key || author == key
-	TierTag      Tier = 2 // kind/tags contains key
-	TierContains Tier = 3 // name or author contains key
-	TierOther    Tier = 4 // matched upstream but not precision-matched
+	BucketNone     Bucket = 0
+	BucketOther    Bucket = 1
+	BucketContains Bucket = 2
+	BucketTag      Bucket = 3 // non-derivative title prefix match or exact tag/kind match
+	BucketExact    Bucket = 4 // exact title, non-junk author, or ISBN match
+
+	TierNone     Tier = BucketNone
+	TierOther    Tier = BucketOther
+	TierContains Tier = BucketContains
+	TierTag      Tier = BucketTag
+	TierExact    Tier = BucketExact
 )
 
 // Candidate describes one book hit from any source (local "library" or external Legado source).
@@ -130,30 +145,9 @@ func WorkKey(name, author string) string {
 	return n + "|" + a
 }
 
-// BucketToTier maps the unified 4-bucket relevance classification into Legado SearchModel.kt Tier ordering.
-func BucketToTier(b Bucket, precision bool) Tier {
-	switch b {
-	case BucketExact:
-		return TierExact
-	case BucketTag:
-		return TierTag
-	case BucketContains:
-		return TierContains
-	case BucketOther:
-		if precision {
-			return TierNone
-		}
-		return TierOther
-	default:
-		if precision {
-			return TierNone
-		}
-		return TierOther
-	}
-}
-
-// Classify assigns a Legado SearchModel.kt 4-tier match bucket by delegating directly to the
-// unified ScorePrepared classifier shared by both BookRoom's local library and SSE discovery search.
+// Classify assigns a unified 4-bucket relevance Tier (higher = stronger match:
+// 4=Exact, 3=PrefixOrTag, 2=Contains, 1=Other, 0=None) by delegating directly to
+// ScorePrepared shared by both BookRoom's local library and SSE discovery search.
 func Classify(query, name, author, kind string, precision bool) Tier {
 	pq := PrepareQuery(query)
 	if pq.Folded == "" && !pq.HasISBN {
@@ -176,33 +170,19 @@ func Classify(query, name, author, kind string, precision bool) Tier {
 		Authors: authors,
 		Tags:    tags,
 	})
-	return BucketToTier(res.Bucket, precision)
+	if res.Bucket == BucketNone {
+		if precision {
+			return TierNone
+		}
+		return TierOther
+	}
+	return res.Bucket
 }
 
-// MatchScore returns a deterministic descending numeric score derived from Tier (for sorting API compat).
-func MatchScore(tier Tier, originCount int, inLibrary bool) float64 {
-	base := 0.0
-	switch tier {
-	case TierExact:
-		base = 1000
-	case TierTag:
-		base = 700
-	case TierContains:
-		base = 400
-	case TierOther:
-		base = 100
-	default:
-		return 0
-	}
-	if inLibrary {
-		base += 50
-	}
-	return base + float64(originCount)*10
-}
-
-// MergeAndRank deduplicates candidates by WorkKey and ranks them using Legado's 4-bucket algorithm:
-// TierExact > TierTag > TierContains > TierOther (dropped when precision=true); within each bucket,
-// local library hits come first, followed by higher origin counts.
+// MergeAndRank deduplicates candidates by WorkKey and ranks them using the unified 4-bucket
+// hierarchy (higher Tier first: TierExact(4) > TierTag(3) > TierContains(2) > TierOther(1),
+// dropping TierNone(0) when precision=true); within each tier, local library hits come first,
+// followed by higher origin counts.
 func MergeAndRank(query string, precision bool, candidates []Candidate) []MergedWork {
 	byKey := make(map[string]*MergedWork, len(candidates))
 	order := make([]string, 0, len(candidates))
@@ -250,7 +230,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 			order = append(order, key)
 			continue
 		}
-		if tier < existing.Tier {
+		if tier > existing.Tier {
 			existing.Tier = tier
 		}
 		if c.InLibrary {
@@ -295,7 +275,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 	}
 	slices.SortStableFunc(out, func(a, b MergedWork) int {
 		if a.Tier != b.Tier {
-			if a.Tier < b.Tier {
+			if a.Tier > b.Tier {
 				return -1
 			}
 			return 1
@@ -316,17 +296,6 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 	})
 	return out
 }
-
-// Bucket ranks library search relevance (higher = stronger match; 0 = no match).
-type Bucket int
-
-const (
-	BucketNone     Bucket = 0
-	BucketOther    Bucket = 1
-	BucketContains Bucket = 2
-	BucketTag      Bucket = 3
-	BucketExact    Bucket = 4
-)
 
 // ScoreCandidate carries normalized metadata fields for library relevance scoring.
 type ScoreCandidate struct {
