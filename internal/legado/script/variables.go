@@ -276,11 +276,15 @@ func (s *MemoryCookieStore) SetCookie(rawURL, cookie string) {
 		return
 	}
 	if s.shared != nil {
-		s.shared.Save(dom, cookiesFromString(cookie))
+		s.shared.Replace(dom, cookiesFromString(cookie))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cookies[dom] = cookie
+	if strings.TrimSpace(cookie) == "" {
+		delete(s.cookies, dom)
+	} else {
+		s.cookies[dom] = cookie
+	}
 }
 
 func (s *MemoryCookieStore) ReplaceCookie(rawURL, cookie string) {
@@ -311,16 +315,12 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 	if !s.isAllowedDomain(dom) {
 		return ""
 	}
+	if s.shared != nil {
+		return MapToCookie(s.shared.List(dom))
+	}
 	s.mu.Lock()
 	val := s.cookies[dom]
 	s.mu.Unlock()
-	if s.shared != nil {
-		merged := CookieToMap(val)
-		for k, item := range s.shared.List(dom) {
-			merged[k] = item
-		}
-		return MapToCookie(merged)
-	}
 	return val
 }
 
@@ -329,22 +329,22 @@ func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
 	if !s.isAllowedDomain(dom) {
 		return ""
 	}
-	s.mu.Lock()
-	val := CookieToMap(s.cookies[dom])[key]
-	s.mu.Unlock()
-	if val != "" {
-		return val
-	}
 	if s.shared != nil {
 		return s.shared.List(dom)[key]
 	}
-	return ""
+	s.mu.Lock()
+	val := CookieToMap(s.cookies[dom])[key]
+	s.mu.Unlock()
+	return val
 }
 
 func (s *MemoryCookieStore) RemoveCookie(rawURL string) {
 	dom := cookieDomain(rawURL)
 	if !s.isAllowedDomain(dom) {
 		return
+	}
+	if s.shared != nil {
+		s.shared.DeleteDomain(dom)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -393,6 +393,11 @@ func MapToCookie(values map[string]string) string {
 		parts = append(parts, strings.TrimSpace(k)+"="+strings.TrimSpace(values[k]))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// CookieDomain normalizes a URL into the eTLD+1 domain key used by MemoryCookieStore.
+func CookieDomain(rawURL string) string {
+	return cookieDomain(rawURL)
 }
 
 func cookieDomain(rawURL string) string {

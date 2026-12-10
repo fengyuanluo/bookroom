@@ -763,19 +763,42 @@ func TestReal559LegadoSourcesCorpusParseAndNormalize(t *testing.T) {
 	require.NoError(t, err)
 
 	// Guard against accidentally committing live credentials (Basic/Bearer/Cookie values) in testdata.
+	// Scan BOTH raw JSON (including JSON-escaped \"Cookie\":\"...\" quotes) AND decoded source fields
+	// so neither unescaped nor escaped credential values can slip past the guard.
 	rawText := string(raw)
 	authLeakRe := regexp.MustCompile(`(?i)(?:Basic|Bearer)\s+[A-Za-z0-9+/=._-]{12,}`)
-	require.Empty(t, authLeakRe.FindAllString(rawText, 5), "real_sources_559.json must not contain unredacted Basic/Bearer credentials")
-	cookieLeakRe := regexp.MustCompile(`(?i)["']?cookie["']?\s*:\s*["']([^"']+)["']`)
-	for _, m := range cookieLeakRe.FindAllStringSubmatch(rawText, -1) {
-		val := strings.TrimSpace(m[1])
-		require.True(t, val == "REDACTED_COOKIE" || strings.Contains(val, "{{"), "real_sources_559.json contains unredacted cookie header: %q", m[0])
+	rawCookieLeakRe := regexp.MustCompile(`(?i)(?:\\?["'])?cookie(?:\\?["'])?\s*:\s*\\?["']([^"'\\]+)\\?["']`)
+	decodedCookieLeakRe := regexp.MustCompile(`(?i)["']?cookie["']?\s*:\s*["']([^"']+)["']`)
+
+	assertNoLeakedCreds := func(label, text string, cookieRe *regexp.Regexp) {
+		require.Empty(t, authLeakRe.FindAllString(text, 5), "%s must not contain unredacted Basic/Bearer credentials", label)
+		for _, m := range cookieRe.FindAllStringSubmatch(text, -1) {
+			val := strings.TrimSpace(m[1])
+			require.True(t, val == "REDACTED_COOKIE" || strings.Contains(val, "{{"), "%s contains unredacted cookie header: %q", label, m[0])
+		}
 	}
+	assertNoLeakedCreds("real_sources_559.json (raw)", rawText, rawCookieLeakRe)
 
 	sources, itemErrs, err := legado.ParseBookSourcesPartial(raw)
 	require.NoError(t, err)
 	require.Empty(t, itemErrs, "all 559 real-world sources must parse cleanly")
 	require.Len(t, sources, 559)
+
+	for i, src := range sources {
+		for fieldName, fieldVal := range map[string]string{
+			"header":            src.Header,
+			"searchUrl":         src.SearchURL,
+			"exploreUrl":        src.ExploreURL,
+			"loginUrl":          src.LoginURL,
+			"bookSourceComment": src.BookSourceComment,
+			"mainJs":            src.MainJS,
+			"jsLib":             src.JSLib,
+		} {
+			if fieldVal != "" {
+				assertNoLeakedCreds(fmt.Sprintf("source[%d] (%s).%s", i, src.BookSourceName, fieldName), fieldVal, decodedCookieLeakRe)
+			}
+		}
+	}
 
 	textCount, fileCount, withExplore, withSearch, withToc, withContent := 0, 0, 0, 0, 0, 0
 	for i, src := range sources {
@@ -809,6 +832,41 @@ func TestReal559LegadoSourcesCorpusParseAndNormalize(t *testing.T) {
 		textCount, fileCount, withSearch, withExplore, withToc, withContent)
 	require.Equal(t, 552, textCount)
 	require.Equal(t, 7, fileCount)
+}
+
+// Regression test for Round 5 #5:
+// Upstream Legado AnalyzeByJSoup.kt textNodes collects ONLY direct TextNode children.
+// When an element contains ONLY nested child elements (zero direct text nodes), textNodes
+// MUST return empty string rather than falling back to recursive descendant text extraction.
+func TestTextNodesNestedOnlyReturnsEmpty(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/nested-only":
+			_, _ = fmt.Fprint(w, `<div id="content"><p>x</p><span>y</span></div>`)
+		case "/mixed":
+			_, _ = fmt.Fprint(w, `<div id="content">direct-line<p>nested-ad</p></div>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	eng := newLoopbackTestEngine()
+	src := &legado.BookSource{
+		SourceID:      "src_textnodes_nested",
+		BookSourceURL: srv.URL,
+		RuleContent:   &legado.ContentRule{Content: "id.content@textNodes"},
+	}
+
+	nestedTxt, err := eng.Chapter(ctx, src, srv.URL+"/nested-only", "")
+	require.NoError(t, err)
+	assert.Equal(t, "", nestedTxt, "textNodes on <div id=\"content\"><p>x</p></div> with zero direct text nodes must return empty string")
+
+	mixedTxt, err := eng.Chapter(ctx, src, srv.URL+"/mixed", "")
+	require.NoError(t, err)
+	assert.Equal(t, "direct-line", mixedTxt, "textNodes must return only direct text nodes, excluding nested elements")
 }
 
 // TestReal559LegadoSourcesLiveSmoke runs optional real-network search/bookInfo/toc/content telemetry

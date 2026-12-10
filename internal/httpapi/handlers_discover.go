@@ -1020,9 +1020,8 @@ func (s *Server) RunLegadoLoginAction(ctx context.Context, r api.RunLegadoLoginA
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
-	if err := s.Legado.UpdateSourceState(rctx, src.SourceID, res.State); err != nil {
-		return nil, err
-	}
+	// State changes (cookies/variables additions and deletions) are already persisted transactionally
+	// via Supervisor's OnStateChange delta callback; avoid overwriting with a full snapshot.
 	return jsonDiscoverResp(http.StatusOK, map[string]any{"ok": true, "message": res.Message}), nil
 }
 

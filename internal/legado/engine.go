@@ -196,11 +196,27 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 		}
 		req.UseCookieJar = f.dsrc.EnabledCookieJar
 	}
-	// Inject persisted per-host cookies when cookie jar enabled or explicit cookie map present.
-	if f.memCookies != nil && f.src != nil && f.src.EnabledCookieJar {
+	// Always inject persisted per-domain cookies into outgoing requests regardless of enabledCookieJar,
+	// merging so explicit request Cookie headers take precedence (matching upstream Legado AnalyzeUrl.kt:752-768).
+	if f.memCookies != nil {
 		if ck := f.memCookies.GetCookie(req.URL); ck != "" {
-			if _, has := req.Headers["Cookie"]; !has {
-				req.Headers["Cookie"] = ck
+			cookieKey := "Cookie"
+			existing := ""
+			for k, v := range req.Headers {
+				if strings.EqualFold(k, "Cookie") {
+					cookieKey = k
+					existing = v
+					break
+				}
+			}
+			if strings.TrimSpace(existing) == "" {
+				req.Headers[cookieKey] = ck
+			} else {
+				merged := script.CookieToMap(ck)
+				for k, v := range script.CookieToMap(existing) {
+					merged[k] = v
+				}
+				req.Headers[cookieKey] = script.MapToCookie(merged)
 			}
 		}
 	}
@@ -253,16 +269,18 @@ func mapFetchError(err error) error {
 
 // sourceRuntime bundles the migrated domain/fetcher/script session for a single engine operation.
 type sourceRuntime struct {
-	src         *BookSource
-	dsrc        *domain.BookSource
-	baseURL     string
-	vars        *mapVarRepo
-	sessCookies *fetcher.SessionCookieStore
-	memCookies  *script.MemoryCookieStore
-	infoMap     *script.InfoMap
-	fetcher     *sourceFetcher
-	rt          *script.Runtime
-	ps          *script.PageSession
+	src                  *BookSource
+	dsrc                 *domain.BookSource
+	baseURL              string
+	vars                 *mapVarRepo
+	sessCookies          *fetcher.SessionCookieStore
+	memCookies           *script.MemoryCookieStore
+	initialDomainCookies map[string]string
+	seededDomainKeys     map[string]string
+	infoMap              *script.InfoMap
+	fetcher              *sourceFetcher
+	rt                   *script.Runtime
+	ps                   *script.PageSession
 }
 
 func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRuntime, error) {
@@ -282,16 +300,27 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	vars := newMapVarRepo(src.Variables)
 	sessCookies := fetcher.NewSessionCookieStore()
 	memCookies := script.NewMemoryCookieStore(sessCookies)
-	if src.EnabledCookieJar {
-		for host, rawCookie := range src.Cookies {
-			if strings.TrimSpace(rawCookie) != "" {
-				u := host
-				if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-					u = "https://" + host
+	// Always seed persisted cookies into CookieStore regardless of enabledCookieJar (matching
+	// upstream Legado AnalyzeUrl.kt:752-774 & CookieStore.kt:26-39); enabledCookieJar only gates
+	// automatic saving of HTTP response Set-Cookie headers.
+	seededKeys := map[string]string{}
+	for host, rawCookie := range src.Cookies {
+		if strings.TrimSpace(rawCookie) != "" {
+			u := host
+			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				u = "https://" + host
+			}
+			memCookies.SetCookie(u, rawCookie)
+			if dom := script.CookieDomain(u); dom != "" {
+				if _, exists := seededKeys[dom]; !exists {
+					seededKeys[dom] = host
 				}
-				memCookies.SetCookie(u, rawCookie)
 			}
 		}
+	}
+	initialDomCookies := map[string]string{}
+	for dom, cmap := range sessCookies.Domains() {
+		initialDomCookies[dom] = script.MapToCookie(cmap)
 	}
 
 	extraHdrs := map[string]string{}
@@ -343,16 +372,18 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	}
 
 	return &sourceRuntime{
-		src:         src,
-		dsrc:        dsrc,
-		baseURL:     baseURL,
-		vars:        vars,
-		sessCookies: sessCookies,
-		memCookies:  memCookies,
-		infoMap:     infoMap,
-		fetcher:     sf,
-		rt:          rt,
-		ps:          ps,
+		src:                  src,
+		dsrc:                 dsrc,
+		baseURL:              baseURL,
+		vars:                 vars,
+		sessCookies:          sessCookies,
+		memCookies:           memCookies,
+		initialDomainCookies: initialDomCookies,
+		seededDomainKeys:     seededKeys,
+		infoMap:              infoMap,
+		fetcher:              sf,
+		rt:                   rt,
+		ps:                   ps,
 	}, nil
 }
 
@@ -372,11 +403,44 @@ func (sr *sourceRuntime) Close() {
 
 func (sr *sourceRuntime) snapshotState() SourceState {
 	cookies := copyMap(sr.src.Cookies)
-	if sr.src != nil && sr.src.EnabledCookieJar && sr.memCookies != nil {
+	if sr.sessCookies != nil {
+		currentDomains := sr.sessCookies.Domains()
+		baseHost := ""
+		baseDom := ""
 		if u, err := url.Parse(sr.baseURL); err == nil && u.Hostname() != "" {
-			if ck := sr.memCookies.GetCookie(sr.baseURL); ck != "" {
-				cookies[u.Hostname()] = ck
+			baseHost = u.Hostname()
+			baseDom = script.CookieDomain(sr.baseURL)
+		}
+		// Remove keys for any seeded domain cleared via cookie.removeCookie / setCookie("").
+		for dom := range sr.initialDomainCookies {
+			if _, ok := currentDomains[dom]; !ok {
+				for host := range cookies {
+					u := host
+					if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+						u = "https://" + host
+					}
+					if script.CookieDomain(u) == dom {
+						delete(cookies, host)
+					}
+				}
 			}
+		}
+		// Persist any domain whose cookies were added or modified (via Set-Cookie when
+		// enabledCookieJar=true or explicit JS cookie.setCookie/replaceCookie).
+		for dom, cmap := range currentDomains {
+			val := script.MapToCookie(cmap)
+			if val == "" || val == sr.initialDomainCookies[dom] {
+				continue
+			}
+			key := sr.seededDomainKeys[dom]
+			if key == "" {
+				if baseHost != "" && dom == baseDom {
+					key = baseHost
+				} else {
+					key = dom
+				}
+			}
+			cookies[key] = val
 		}
 	}
 	return SourceState{
