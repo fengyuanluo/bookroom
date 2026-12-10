@@ -1,7 +1,7 @@
 # 客户端硬分叉 Readest，删掉套餐概念而不是绕过门控
 
-Status: implemented
-Check: `BookRoom-Reader` `pnpm lint` + `pnpm build-web` (`BOOKROOM_WEB_DIR` served via `internal/httpapi`)
+Status: amended by [ADR 0021](0021-slim-v2-architecture.md)
+Check: `BookRoom-Reader` `pnpm check:api && pnpm exec tsc --noEmit && BUILD_STANDALONE=true pnpm build-web && NEXT_PUBLIC_APP_PLATFORM=tauri pnpm build-tauri` (Web runs as standalone Next.js container; `BOOKROOM_WEB_DIR` removed from Go server)
 
 客户端以 Readest v0.12.20 为基础硬分叉，直接删除官方商业和云服务代码。`hirofumo/readest-unlocked` 的做法是构建时打补丁，把 `utils/access.ts` 的 `isCustomizationAllowed` 强制改成放行，死代码仍留在包里；我们直接删掉套餐和配额（`UserPlan`、`types/quota.ts`、`utils/access.ts` 里的门控），原来被门控的功能（TTS 按章下载、自定义翻译器、网盘同步等）因为门控代码不存在而全部可用。
 

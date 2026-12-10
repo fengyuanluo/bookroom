@@ -1,7 +1,7 @@
 # 0017. 统一子源发现、在线书库展示与透传协议
 
-Status: implemented
-Check: `go test ./internal/library/... ./internal/httpapi/...` (`GET /api/v1/sources` returns only `id: "library"`, `GET /api/v1/explore/*` local library mode)
+Status: superseded by [ADR 0021](0021-slim-v2-architecture.md)
+Check: retired (replaced by standard Legado 3.x `ExploreKind` + `GET /api/v1/discover/catalog` / `/books`; `bookroom-sdk` archived)
 
 在 ADR 0015 与 ADR 0016 的多源搜索契约之上，统一主 BookRoom 书库与外部聚合搜索源（如 `bookroom-search` 及其接管的 Legado 书源与在线目录）的子源发现、分类展示、交互筛选和分页浏览协议。按方案 A+ 数据面严格解耦原则（`ARCH-013/014`），`BookRoom` 主书库在 `/api/v1/sources` 与 `/api/v1/explore/catalog` 中**只暴露本地单一 `id: "library"` 子源**（`mode: "library"`），永不在服务端代理或聚合外部 BRS 渠道；客户端直接或经 `/api/search-source/proxy` 访问外部搜索端的独立 `/api/v1/sources` 与 `/api/v1/explore/*`。
 

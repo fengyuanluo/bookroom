@@ -1,7 +1,7 @@
 # 客户端连接多个互相隔离的远程
 
-Status: implemented
-Check: `BookRoom-Reader` `bookroom-kosync-guard.test.ts` + `importPipeline.ts` (`remote === 'bookroom'` ownership invariant on imported external books)
+Status: superseded by [ADR 0021](0021-slim-v2-architecture.md)
+Check: retired (`services/remote.ts` deleted; single BookRoom remote model restored)
 
 客户端可以连接多个远程：BookRoom、网盘（WebDAV、GDrive、S3 等）、OPDS 书库（可搭配 KOSync）、Grimmory、BookOrbit 以及本机。一本书只属于一个远程，它的书单、进度、批注都只同步回所属远程；客户端只消费，不提供跨远程转移。从外部搜索源或 OPDS 发现导入 BookRoom 主书库的书一旦入库成功，归属权立即转为 `remote = 'bookroom'`（由 BookRoom 远程托管并同步书单/进度/批注，禁止保留 `opds` 或外部搜索源标识导致双通道进度乒乓，见 `ARCH-007`）。首屏显示当前远程的书单，当前远程在设置中切换。客户端配置只同步到 BookRoom（ADR 0001）。
 

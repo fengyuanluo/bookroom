@@ -1,7 +1,7 @@
 # 多源搜索与外部源入库协议（方案 A+ 数据面解耦）
 
-Status: implemented
-Check: `go test ./internal/proxy/... ./internal/httpapi/...` (`POST /api/v1/books/import`, `POST /api/search-source/proxy`, `GET /api/v1/search-sources/recommendations`, `POST /api/v1/search-sources/{sourceId}/token`)
+Status: superseded by [ADR 0021](0021-slim-v2-architecture.md)
+Check: retired (`internal/proxy` and `/api/v1/search-sources/*` removed and return `410 Gone`; replaced by server-side `/api/v1/discover/*` + Legado engine)
 
 > **架构收敛说明（方案 A+，`ARCH-013/014`）**：最初的“方案 B”已演进定型为**方案 A+（数据面严格解耦 + 控制面推荐挂载）**，详见 [ADR 0020](0020-ecosystem-sdk-contract-and-modular-channels.md)。`BookRoom`（SRV）只负责本地馆藏、同步、刮削与安全透传代理/代拉入库，**绝不在服务端聚合或混排外部搜索源结果**；所有多源并发搜索与跨源排序均在客户端及独立外部搜索端（`bookroom-search` 或社区 `bookroom-sdk/provider` 服务）完成。同时主库可通过 `/api/v1/search-sources/recommendations` 与 `/{sourceId}/token` 下发推荐外部搜索源并代签专用搜索凭证。
 

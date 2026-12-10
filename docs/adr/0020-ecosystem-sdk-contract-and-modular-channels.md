@@ -1,7 +1,7 @@
 # 0020. 跨仓 SDK 契约单一真相源、三模与代签搜索鉴权及 BRS 渠道插件化
 
-Status: implemented
-Check: `make check-contract && make check-generated` (`bookroom-sdk/cmd/sync-openapi -check`, `BookRoom-Reader` `generate-bookroom-contract.mjs --check`, `go test ./internal/config/... ./internal/httpapi/...`)
+Status: superseded by [ADR 0021](0021-slim-v2-architecture.md)
+Check: retired (`bookroom-sdk` archived; `internal/arch_test.go` forbids `bookroom-sdk`; `bookroom-search` modular channels governed by `channels/arch_test.go`)
 
 在 [ADR 0004](0004-openapi-first-codegen.md)、[ADR 0015](0015-multi-source-search.md) 与 [ADR 0019](0019-modular-metadata-providers.md) 的基础上，消除 `bookroom-sdk`、`BookRoom`（SRV）、`bookroom-search`（BRS）与 `BookRoom-Reader`（CLI）四仓之间因手写副本导致的契约漂移（如 `detailUrl`/`detailPath`、27 个同名 Schema 分叉）、跨服务 JWT 串用漏洞、搜索聚合与排序逻辑多头实现，以及 BRS 内置渠道硬编码耦合问题。
 
