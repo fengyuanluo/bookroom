@@ -248,3 +248,39 @@ func TestMigratedFullLegadoEngineBindingsAndRules(t *testing.T) {
 	_, err = eng.Search(ctx, wvSrc, "test", 1)
 	require.ErrorIs(t, err, legado.ErrUnsupportedBrowser)
 }
+
+func TestLegadoBookSourceStringifiedRuleJSONUnmarshal(t *testing.T) {
+	// Real Legado Android 3.x / MD3 / legado-E exports frequently encode rule* fields as JSON strings.
+	raw := `[
+		{
+			"bookSourceName": "Stringified Real Export",
+			"bookSourceUrl": "https://www.wodescw.com",
+			"bookSourceType": 0,
+			"enabled": true,
+			"ruleSearch": "{\"bookList\":\".txt-list li!0\",\"name\":\"a.0@text\",\"bookUrl\":\"a.0@href\"}",
+			"ruleExplore": "",
+			"ruleBookInfo": "{\"author\":\"@get:{a}\",\"tocUrl\":\"a.toc@href\"}",
+			"ruleToc": "{\"chapterList\":\".section-list.1@li a\",\"chapterName\":\"text\",\"chapterUrl\":\"href\"}",
+			"ruleContent": "{\"content\":\".content@html\",\"nextContentUrl\":\"text.下一页@href\"}"
+		},
+		{
+			"bookSourceName": "Object Form Export",
+			"bookSourceUrl": "https://example.org",
+			"bookSourceType": 3,
+			"enabled": true,
+			"ruleSearch": {"bookList": "$.items[*]", "name": "$.name", "bookUrl": "$.bookUrl"},
+			"ruleBookInfo": {"downloadUrls": "$.downloadUrls[*]"}
+		}
+	]`
+	var list []legado.BookSource
+	require.NoError(t, json.Unmarshal([]byte(raw), &list))
+	require.Len(t, list, 2)
+	require.NotNil(t, list[0].RuleSearch)
+	require.Equal(t, ".txt-list li!0", list[0].RuleSearch.BookList)
+	require.NotNil(t, list[0].RuleToc)
+	require.Equal(t, ".section-list.1@li a", list[0].RuleToc.ChapterList)
+	require.NotNil(t, list[0].RuleContent)
+	require.Equal(t, ".content@html", list[0].RuleContent.Content)
+	require.NotNil(t, list[1].RuleBookInfo)
+	require.Equal(t, "$.downloadUrls[*]", list[1].RuleBookInfo.DownloadURLs)
+}
