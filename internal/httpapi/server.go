@@ -79,6 +79,7 @@ type Server struct {
 	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
 	importGroup    singleflight.Group
 	authLimiter    *authRateLimiter
+	kindsCache     exploreKindsCache
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)

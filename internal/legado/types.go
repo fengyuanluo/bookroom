@@ -279,6 +279,7 @@ type RuleSub struct {
 	ShowRule       string `json:"showRule,omitempty"`
 	SourceURL      string `json:"sourceUrl,omitempty"`
 	IsTrusted      bool   `json:"isTrusted,omitempty"`
+	DefaultEnabled *bool  `json:"defaultEnabled,omitempty"`
 }
 
 // ReplaceRule mirrors standard Legado ReplaceRule JSON for import/export & chapter purification.

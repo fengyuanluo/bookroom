@@ -232,17 +232,21 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, f.maxBodyBytes+1))
+	bodyLimit := f.maxBodyBytes
+	if req.MaxBodyBytes > 0 {
+		bodyLimit = req.MaxBodyBytes
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(rawBody)) > f.maxBodyBytes {
+	if int64(len(rawBody)) > bodyLimit {
 		return nil, errors.New("response body too large")
 	}
 
 	respBody := rawBody
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") || hasGzipMagic(rawBody) {
-		decoded, err := decodeGzipBounded(rawBody, f.maxBodyBytes)
+		decoded, err := decodeGzipBounded(rawBody, bodyLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -250,7 +254,7 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 	}
 
 	if !req.EncodeBodyAsHex {
-		if decoded, err := decodeTextResponseBody(respBody, resp.Header.Get("Content-Type"), f.maxBodyBytes); err != nil {
+		if decoded, err := decodeTextResponseBody(respBody, resp.Header.Get("Content-Type"), bodyLimit); err != nil {
 			if strings.Contains(err.Error(), "response body too large") {
 				return nil, err
 			}

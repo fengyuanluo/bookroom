@@ -2,7 +2,10 @@ package legadoworker
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -457,12 +460,29 @@ func (s *Supervisor) RunLoginAction(ctx context.Context, src *legado.BookSource,
 }
 
 func (s *Supervisor) FetchRuleSub(ctx context.Context, sub legado.RuleSub) ([]byte, error) {
-	var out string
+	var out ruleSubRPCResult
 	_, err := s.call(ctx, rpcRequest{Method: "fetch_rule_sub", RuleSub: &sub}, &out)
 	if err != nil {
 		return nil, err
 	}
-	return []byte(out), nil
+	compressed, err := base64.StdEncoding.DecodeString(out.GzipBase64)
+	if err != nil {
+		return nil, fmt.Errorf("decode ruleSub rpc payload: %w", err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, fmt.Errorf("gunzip ruleSub rpc payload: %w", err)
+	}
+	defer gz.Close()
+	const maxDecodedBytes = 64 << 20
+	raw, err := io.ReadAll(io.LimitReader(gz, maxDecodedBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxDecodedBytes {
+		return nil, errors.New("decoded ruleSub payload exceeds 64 MiB limit")
+	}
+	return raw, nil
 }
 
 // TriggerTestPanic invokes the test-only worker panic hook (active only when BOOKROOM_TEST_WORKER=1).

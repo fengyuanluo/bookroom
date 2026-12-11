@@ -155,6 +155,7 @@ type LegadoRuleSub struct {
 	SourceUrl      string
 	IsTrusted      int64
 	UpdatedAt      int64
+	DefaultEnabled int64
 }
 
 type LegadoSource struct {

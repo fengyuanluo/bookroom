@@ -1,14 +1,17 @@
 package legadoworker_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -555,4 +558,118 @@ func TestWorkerOversizedResponseGuardedAndRawFrameOverLimitKillsAndRespawns(t *t
 	pid2, err := sup.Ping(ctx)
 	require.NoError(t, err)
 	require.NotEqual(t, pid1, pid2, "supervisor must respawn fresh worker after oversized frame kill")
+}
+
+// Verifies that >20 MiB RuleSub JSON feeds (such as aoaostar's 20.01 MiB b778fe6b.json)
+// fetch cleanly through HTTPFetcher + gzipped RPC transport and batch-upsert inside a
+// single transaction while respecting defaultEnabled=false without clobbering existing enabled states.
+func TestWorkerLarge21MiBRuleSubAndDefaultEnabled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Build a >21 MiB Legado JSON array (~1200 entries with 18KB comment padding each) plus BOM.
+	const entryCount = 1200
+	pad := strings.Repeat("RulePad", 2500) // ~17.5 KiB per source -> ~21.2 MiB total
+	entries := make([]legado.BookSource, 0, entryCount)
+	for i := 0; i < entryCount; i++ {
+		entries = append(entries, legado.BookSource{
+			BookSourceName:    fmt.Sprintf("Large Source %04d", i),
+			BookSourceURL:     fmt.Sprintf("https://large-%04d.example.com", i),
+			BookSourceType:    legado.SourceTypeText,
+			Enabled:           true,
+			BookSourceComment: pad,
+		})
+	}
+	payload, err := json.Marshal(entries)
+	require.NoError(t, err)
+	require.Greater(t, len(payload), 20<<20, "test payload must exceed 20 MiB")
+	payloadWithBOM := append([]byte{0xEF, 0xBB, 0xBF}, payload...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/huge-sub.json":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = w.Write(payloadWithBOM)
+		case "/huge-chapter":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(bytes.Repeat([]byte("A"), 11<<20))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "large-sub.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	repo := legado.NewRepo(st, []string{u.Host})
+
+	// Seed one existing source as enabled=true BEFORE importing the sub with defaultEnabled=false.
+	_, err = repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceName: "Large Source 0000",
+		BookSourceURL:  "https://large-0000.example.com",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+	}, false)
+	require.NoError(t, err)
+
+	sup := legadoworker.NewSupervisor(legadoworker.Options{
+		Args:         []string{"-test.run=^TestWorkerHelperProcess$"},
+		ExtraEnv:     []string{"BOOKROOM_TEST_WORKER=1"},
+		TrustedHosts: []string{u.Host},
+		MemLimitMiB:  256,
+		HardRSSMiB:   512,
+		PollInterval: 30 * time.Millisecond,
+	})
+	t.Cleanup(sup.Close)
+
+	defFalse := false
+	sub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Huge Feed",
+		URL:            srv.URL + "/huge-sub.json",
+		Type:           0,
+		IsTrusted:      true,
+		DefaultEnabled: &defFalse,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, sub.DefaultEnabled)
+	require.False(t, *sub.DefaultEnabled)
+
+	refRes, err := repo.RefreshRuleSub(ctx, sub.ID, sup.FetchRuleSub)
+	require.NoError(t, err)
+	require.Equal(t, entryCount, refRes.Imported)
+	require.Equal(t, 0, refRes.Failed)
+
+	// Re-upserting same URL without specifying ID preserves existing sub ID.
+	sub2, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Huge Feed Renamed",
+		URL:            srv.URL + "/huge-sub.json",
+		DefaultEnabled: &defFalse,
+	})
+	require.NoError(t, err)
+	require.Equal(t, sub.ID, sub2.ID)
+
+	all, err := repo.ListSources(ctx, false)
+	require.NoError(t, err)
+	require.Len(t, all, entryCount)
+
+	enabledSources, err := repo.ListSources(ctx, true)
+	require.NoError(t, err)
+	require.Len(t, enabledSources, 1, "only pre-existing enabled source must remain enabled when defaultEnabled=false")
+	require.Equal(t, "https://large-0000.example.com", enabledSources[0].BookSourceURL)
+
+	// Regular chapter/page scraping must STILL reject >10 MiB responses.
+	_, err = sup.Chapter(ctx, &legado.BookSource{
+		BookSourceName: "ChapterCap",
+		BookSourceURL:  srv.URL,
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+		IsTrusted:      true,
+		RuleContent:    &legado.ContentRule{Content: "$.text"},
+	}, srv.URL+"/huge-chapter", "")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "too large")
 }

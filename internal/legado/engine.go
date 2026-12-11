@@ -24,11 +24,13 @@ import (
 )
 
 const (
-	defaultHTTPTimeout = 20 * time.Second
-	defaultJSTimeout   = 10 * time.Second
-	maxHTTPBodyBytes   = 10 << 20
-	maxTocPages        = 50
-	maxContentPages    = 20
+	defaultHTTPTimeout  = 20 * time.Second
+	ruleSubHTTPTimeout  = 45 * time.Second
+	defaultJSTimeout    = 10 * time.Second
+	maxHTTPBodyBytes    = 10 << 20
+	maxRuleSubBodyBytes = 64 << 20
+	maxTocPages         = 50
+	maxContentPages     = 20
 )
 
 var (
@@ -508,7 +510,7 @@ func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) 
 		BookSourceName: subName,
 		IsTrusted:      sub.IsTrusted && e.isURLTrusted(sub.URL),
 	}
-	raw, _, err := e.FetchURL(ctx, dummy, sub.URL, 16<<20)
+	raw, _, err := e.fetchURLWithPolicy(ctx, dummy, sub.URL, maxRuleSubBodyBytes, ruleSubHTTPTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -526,6 +528,10 @@ func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) 
 
 // FetchURL performs a single SSRF-guarded fetch using the source's policy and headers.
 func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) ([]byte, string, error) {
+	return e.fetchURLWithPolicy(ctx, src, rawURL, maxBytes, 0)
+}
+
+func (e *Engine) fetchURLWithPolicy(ctx context.Context, src *BookSource, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, string, error) {
 	sr, err := e.openRuntime(ctx, src)
 	if err != nil {
 		return nil, "", err
@@ -535,9 +541,17 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 		SourceKey:      src.BookSourceURL,
 		ConcurrentRate: src.ConcurrentRate,
 		UseCookieJar:   src.EnabledCookieJar,
+		MaxBodyBytes:   maxBytes,
+		Timeout:        timeout,
 	}, sr.ps.Eval)
 	if err != nil {
 		return nil, "", mapScriptError(err)
+	}
+	if maxBytes > 0 && req.MaxBodyBytes <= 0 {
+		req.MaxBodyBytes = maxBytes
+	}
+	if timeout > 0 && req.Timeout <= 0 {
+		req.Timeout = timeout
 	}
 	resp, err := urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
 	if err != nil {
@@ -550,10 +564,33 @@ func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, m
 	return body, resp.Headers.Get("Content-Type"), nil
 }
 
+// IsDynamicExploreURL reports whether exploreURL requires JS evaluation (`@js:` / `<js>`).
+func IsDynamicExploreURL(exploreURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(exploreURL))
+	return strings.HasPrefix(lower, "@js:") || strings.HasPrefix(lower, "<js>")
+}
+
+// ParseStaticExploreKinds parses non-JS exploreUrl strings in pure Go without spawning JS execution.
+// When exploreUrl requires JS evaluation it returns (nil, false).
+func ParseStaticExploreKinds(exploreURL string) ([]ExploreKind, bool) {
+	raw := strings.TrimSpace(exploreURL)
+	if raw == "" {
+		return nil, true
+	}
+	if IsDynamicExploreURL(raw) {
+		return nil, false
+	}
+	return parseExploreKindsText(raw), true
+}
+
 // ExploreKinds parses exploreUrl into standard upstream Legado ExploreKind items (5 types + FlexChildStyle).
 func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKind, error) {
 	if src == nil || strings.TrimSpace(src.ExploreURL) == "" {
 		return nil, nil
+	}
+	raw := strings.TrimSpace(src.ExploreURL)
+	if !IsDynamicExploreURL(raw) {
+		return parseExploreKindsText(raw), nil
 	}
 	sr, err := e.openRuntime(ctx, src)
 	if err != nil {
@@ -561,18 +598,22 @@ func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKi
 	}
 	defer sr.Close()
 
-	raw := strings.TrimSpace(src.ExploreURL)
-	if strings.HasPrefix(strings.ToLower(raw), "@js:") || strings.HasPrefix(strings.ToLower(raw), "<js>") {
-		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "explore"), stripJSWrapper(raw), script.Bindings{
-			"source":  sr.dsrc,
-			"baseUrl": sr.baseURL,
-		})
-		if err != nil {
-			return nil, mapScriptError(err)
-		}
-		raw = strings.TrimSpace(scriptValToString(val))
+	val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "explore"), stripJSWrapper(raw), script.Bindings{
+		"source":  sr.dsrc,
+		"baseUrl": sr.baseURL,
+	})
+	if err != nil {
+		return nil, mapScriptError(err)
 	}
+	raw = strings.TrimSpace(scriptValToString(val))
+	return parseExploreKindsText(raw), nil
+}
 
+func parseExploreKindsText(raw string) []ExploreKind {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
 	if strings.HasPrefix(raw, "[") {
 		var kinds []ExploreKind
 		if err := json.Unmarshal([]byte(raw), &kinds); err == nil {
@@ -581,7 +622,7 @@ func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKi
 					kinds[i].Type = "url"
 				}
 			}
-			return kinds, nil
+			return kinds
 		}
 	}
 
@@ -598,7 +639,7 @@ func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKi
 			kinds = append(kinds, ExploreKind{Title: line, Type: "text"})
 		}
 	}
-	return kinds, nil
+	return kinds
 }
 
 // Search executes a Legado book search using either mainJs or searchUrl + ruleSearch.
