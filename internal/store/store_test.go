@@ -456,7 +456,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(18), ver)
+	assert.Equal(t, int64(19), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
@@ -554,7 +554,24 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
+	assert.Equal(t, int64(19), ver)
+
+	// DownTo(18) cleanly restores idx_legado_sources_order and drops 00019 column/indexes, then Up restores 19.
+	_, err = prov2.DownTo(ctx, 18)
+	require.NoError(t, err)
+	ver, err = prov2.GetDBVersion(ctx)
+	require.NoError(t, err)
 	assert.Equal(t, int64(18), ver)
+
+	var oldOrderIdx int
+	require.NoError(t, rawDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name = 'idx_legado_sources_order'`).Scan(&oldOrderIdx))
+	assert.Equal(t, 1, oldOrderIdx)
+
+	_, err = prov2.Up(ctx)
+	require.NoError(t, err)
+	ver, err = prov2.GetDBVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(19), ver)
 }
 
 func TestStoreQueryReadCacheAndClose(t *testing.T) {
