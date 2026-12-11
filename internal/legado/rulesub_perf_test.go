@@ -3,6 +3,7 @@ package legado_test
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -709,4 +710,88 @@ func TestRuleSubDeleteDetachesSourcesAndReclaimsDeletedOwner(t *testing.T) {
 	require.NotNil(t, adopted)
 	assert.Equal(t, subGhost.ID, adopted.SubID)
 	assert.Equal(t, "Ghost Adopted", adopted.BookSourceName)
+}
+
+func TestRuleSubMigration00018ClearsETagAndPopulatesConflicts(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pre00018.db")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// If 00018 failed to clear saved ETag, the server would return 304 and skip conflict recording!
+		if r.Header.Get("If-None-Match") == `"subb-etag"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"subb-etag"`)
+		_, _ = w.Write([]byte(`[
+			{"bookSourceName":"Shared B","bookSourceUrl":"https://shared-pre18.example.com","bookSourceType":0,"enabled":true}
+		]`))
+	}))
+	defer srv.Close()
+
+	// 1. Create DB migrated only through v17 and seed existing subs with saved ETag/SHA + shared URL.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
+	require.NoError(t, err)
+	prov, err := store.NewMigrationProvider(rawDB)
+	require.NoError(t, err)
+	_, err = prov.UpTo(ctx, 17)
+	require.NoError(t, err)
+	ver, err := prov.GetDBVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(17), ver)
+
+	now := time.Now().Unix()
+	_, err = rawDB.ExecContext(ctx, `
+INSERT INTO legado_rule_subs (id, name, url, type, custom_order, auto_update, update_ts, update_interval, silent_update, js, show_rule, source_url, is_trusted, default_enabled, etag, body_sha256, updated_at)
+VALUES
+  ('sub_a', 'Sub A', ?, 0, 0, 0, ?, 24, 1, '', '', '', 0, 0, '"suba-etag"', 'sha_suba', ?),
+  ('sub_b', 'Sub B', ?, 0, 0, 0, ?, 24, 1, '', '', '', 0, 0, '"subb-etag"', 'sha_subb', ?)`,
+		srv.URL+"/suba.json", now, now, srv.URL+"/subb.json", now, now)
+	require.NoError(t, err)
+
+	sharedURL := "https://shared-pre18.example.com"
+	sharedID := legado.SourceIDFromURL(sharedURL)
+	_, err = rawDB.ExecContext(ctx, `
+INSERT INTO legado_sources (source_id, book_source_url, book_source_name, book_source_type, enabled, enabled_explore, is_trusted, sub_id, raw_json, respond_time, last_update_time, updated_at)
+VALUES (?, ?, 'Shared Pre18 A', 0, 0, 1, 0, 'sub_a', '{"bookSourceName":"Shared Pre18 A","bookSourceUrl":"https://shared-pre18.example.com","bookSourceType":0}', 180000, 0, ?)`,
+		sharedID, sharedURL, now)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	// 2. Reopen via store.Open -> applies migration 00018 (backfills origin_sub_id & clears etag/body_sha256).
+	st, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer st.Close()
+
+	var etagAfter, shaAfter, originAfter string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT etag, body_sha256 FROM legado_rule_subs WHERE id = 'sub_b'`).Scan(&etagAfter, &shaAfter))
+	assert.Equal(t, "", etagAfter, "migration 00018 must clear saved etag")
+	assert.Equal(t, "", shaAfter, "migration 00018 must clear saved body_sha256")
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT origin_sub_id FROM legado_sources WHERE source_id = ?`, sharedID).Scan(&originAfter))
+	assert.Equal(t, "sub_a", originAfter)
+
+	// 3. Refresh sub_b: must NOT skip with 304, must detect conflict and populate legado_rule_sub_conflicts!
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	repo := legado.NewRepo(st, []string{u.Host})
+	eng := legado.NewEngine([]string{u.Host})
+	eng.SetAllowLoopbackForTest(true)
+
+	resB, err := repo.RefreshRuleSubConditional(ctx, "sub_b", eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.False(t, resB.NotModified, "post-00018 refresh must NOT skip via 304")
+	assert.Equal(t, 1, resB.Conflicts)
+
+	var conflictCnt int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_rule_sub_conflicts WHERE book_source_url = ? AND sub_id = 'sub_b'`, sharedURL).Scan(&conflictCnt))
+	assert.Equal(t, 1, conflictCnt, "post-00018 refresh must backfill conflict table")
+
+	// Deleting sub_a with cleanupSources=true now protects the backfilled shared URL!
+	deletedA, err := repo.DeleteRuleSubWithOptions(ctx, "sub_a", true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), deletedA)
+	preserved, err := repo.GetSource(ctx, sharedID)
+	require.NoError(t, err)
+	require.NotNil(t, preserved)
 }
