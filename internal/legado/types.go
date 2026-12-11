@@ -297,6 +297,11 @@ func (s *BookSource) IsSupportedTextSource() bool {
 	return s.BookSourceType == SourceTypeText || s.BookSourceType == SourceTypeFile
 }
 
+// HasLoginUI reports whether the source defines loginUi rules or a loginUi hook inside mainJs.
+func (s BookSource) HasLoginUI() bool {
+	return strings.TrimSpace(s.LoginUI) != "" || strings.Contains(s.MainJS, "loginUi")
+}
+
 // RuleSub mirrors upstream LegadoTeam/legado RuleSub.kt.
 type RuleSub struct {
 	ID             string `json:"id"`

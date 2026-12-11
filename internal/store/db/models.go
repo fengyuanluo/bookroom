@@ -186,6 +186,7 @@ type LegadoSource struct {
 	LastUpdateTime  int64
 	UpdatedAt       int64
 	OriginSubID     string
+	HasLoginUi      int64
 }
 
 type LibraryBook struct {

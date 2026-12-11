@@ -87,7 +87,7 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	assert.Equal(t, 18, gooseVer, "goose must cleanly advance production snapshot to 18")
+	assert.Equal(t, 19, gooseVer, "goose must cleanly advance production snapshot to 19")
 
 	for name, q := range queries {
 		postCount, postDigest := tableDigest(t, st.R, q)
@@ -129,11 +129,28 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	require.Equal(t, 18, gooseVer)
+	require.Equal(t, 19, gooseVer)
 
 	var originSubCol string
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('legado_sources') WHERE name = 'origin_sub_id'`).Scan(&originSubCol))
 	require.Equal(t, "origin_sub_id", originSubCol)
+
+	var hasLoginCol string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('legado_sources') WHERE name = 'has_login_ui'`).Scan(&hasLoginCol))
+	require.Equal(t, "has_login_ui", hasLoginCol)
+
+	for _, expectedIdx := range []string{
+		"idx_legado_sources_summary_order",
+		"idx_legado_sources_sub_enabled",
+		"idx_legado_sources_origin_sub",
+	} {
+		var idxName string
+		require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name = ?`, expectedIdx).Scan(&idxName), "missing index %s", expectedIdx)
+		require.Equal(t, expectedIdx, idxName)
+	}
+	var redundantCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name = 'idx_legado_sources_order'`).Scan(&redundantCount))
+	require.Equal(t, 0, redundantCount, "redundant idx_legado_sources_order should be dropped in 00019")
 
 	var conflictCnt int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_rule_sub_conflicts`).Scan(&conflictCnt))

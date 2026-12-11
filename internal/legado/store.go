@@ -124,32 +124,34 @@ func (r *Repo) upsertSourceWith(ctx context.Context, exec sqlExecer, src BookSou
 	enabledInt := boolToInt(src.Enabled)
 	exploreInt := boolToInt(src.EnabledExplore)
 	trustedInt := boolToInt(src.IsTrusted)
+	hasLoginInt := boolToInt(src.HasLoginUI())
 
 	if fromSub {
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
   book_source_type=excluded.book_source_type,
   is_trusted=excluded.is_trusted,
   sub_id=excluded.sub_id,
+  has_login_ui=excluded.has_login_ui,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
 WHERE legado_sources.sub_id IN ('', excluded.sub_id)
   OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	} else {
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=excluded.book_source_group,
@@ -158,11 +160,12 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   enabled=excluded.enabled,
   enabled_explore=excluded.enabled_explore,
   is_trusted=excluded.is_trusted,
+  has_login_ui=excluded.has_login_ui,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	}
 	if err != nil {
 		return BookSource{}, err
@@ -379,8 +382,7 @@ func (r *Repo) ListCatalogSources(ctx context.Context, enabledOnly bool) ([]Cata
 	  COALESCE(CAST(json_extract(raw_json, '$.exploreScreen') AS TEXT), ''),
 	  COALESCE(CAST(json_extract(raw_json, '$.jsLib') AS TEXT), ''),
 	  COALESCE(CAST(json_extract(raw_json, '$.header') AS TEXT), ''),
-	  COALESCE(CAST(json_extract(raw_json, '$.loginUi') AS TEXT), ''),
-	  COALESCE(CAST(json_extract(raw_json, '$.mainJs') AS TEXT), '')
+	  has_login_ui
 	FROM legado_sources`
 	if enabledOnly {
 		q += ` WHERE enabled = 1`
@@ -394,8 +396,7 @@ func (r *Repo) ListCatalogSources(ctx context.Context, enabledOnly bool) ([]Cata
 	var out []CatalogSourceMeta
 	for rows.Next() {
 		var m CatalogSourceMeta
-		var explore, trusted int
-		var loginUI, mainJS string
+		var explore, trusted, hasLogin int
 		if err := rows.Scan(
 			&m.SourceID,
 			&m.BookSourceName,
@@ -407,14 +408,13 @@ func (r *Repo) ListCatalogSources(ctx context.Context, enabledOnly bool) ([]Cata
 			&m.ExploreScreen,
 			&m.JSLib,
 			&m.Header,
-			&loginUI,
-			&mainJS,
+			&hasLogin,
 		); err != nil {
 			return nil, err
 		}
 		m.EnabledExplore = explore == 1
 		m.IsTrusted = trusted == 1
-		m.HasLoginUI = strings.TrimSpace(loginUI) != "" || strings.Contains(mainJS, "loginUi")
+		m.HasLoginUI = hasLogin == 1
 		out = append(out, m)
 	}
 	return out, rows.Err()
@@ -470,22 +470,11 @@ func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSu
 	pageArgs = append(pageArgs, args...)
 	pageArgs = append(pageArgs, limit, offset)
 	rows, err := r.st.R.QueryContext(ctx, `
-WITH page AS (
-  SELECT source_id
-  FROM legado_sources`+whereSQL+`
-  ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
-  LIMIT ? OFFSET ?
-)
-SELECT s.source_id, s.book_source_url, s.book_source_name, s.book_source_group, s.book_source_type,
-       s.custom_order, s.enabled, s.enabled_explore, s.is_trusted, s.sub_id, s.respond_time,
-       CASE
-         WHEN TRIM(COALESCE(CAST(json_extract(s.raw_json, '$.loginUi') AS TEXT), '')) != ''
-           OR INSTR(COALESCE(CAST(json_extract(s.raw_json, '$.mainJs') AS TEXT), ''), 'loginUi') > 0
-         THEN 1 ELSE 0
-       END AS has_login_ui
-FROM page p
-JOIN legado_sources s ON s.source_id = p.source_id
-ORDER BY s.enabled DESC, s.custom_order ASC, s.book_source_name ASC`, pageArgs...)
+SELECT source_id, book_source_url, book_source_name, book_source_group, book_source_type,
+       custom_order, enabled, enabled_explore, is_trusted, sub_id, respond_time, has_login_ui
+FROM legado_sources`+whereSQL+`
+ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
+LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return SourceSummaryPage{}, err
 	}
@@ -1034,24 +1023,26 @@ WHERE id = ?`,
 }
 
 type preparedSubSourceRow struct {
-	src        BookSource
-	rawJSON    string
-	enabledInt int
-	exploreInt int
-	trustedInt int
+	src         BookSource
+	rawJSON     string
+	enabledInt  int
+	exploreInt  int
+	trustedInt  int
+	hasLoginInt int
 }
 
 const upsertSubSourceSQL = `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
   book_source_type=excluded.book_source_type,
   is_trusted=excluded.is_trusted,
   sub_id=excluded.sub_id,
+  has_login_ui=excluded.has_login_ui,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
@@ -1066,6 +1057,7 @@ WHERE
     OR legado_sources.book_source_type IS NOT excluded.book_source_type
     OR legado_sources.is_trusted IS NOT excluded.is_trusted
     OR legado_sources.sub_id IS NOT excluded.sub_id
+    OR legado_sources.has_login_ui IS NOT excluded.has_login_ui
     OR legado_sources.raw_json IS NOT excluded.raw_json
     OR legado_sources.last_update_time IS NOT excluded.last_update_time
   )`
@@ -1316,11 +1308,12 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 			}
 			keptURLs[c.src.BookSourceURL] = struct{}{}
 			prepared = append(prepared, preparedSubSourceRow{
-				src:        c.src,
-				rawJSON:    string(rawBytes),
-				enabledInt: boolToInt(c.src.Enabled),
-				exploreInt: boolToInt(c.src.EnabledExplore),
-				trustedInt: boolToInt(c.src.IsTrusted),
+				src:         c.src,
+				rawJSON:     string(rawBytes),
+				enabledInt:  boolToInt(c.src.Enabled),
+				exploreInt:  boolToInt(c.src.EnabledExplore),
+				trustedInt:  boolToInt(c.src.IsTrusted),
+				hasLoginInt: boolToInt(c.src.HasLoginUI()),
 			})
 		}
 
@@ -1392,7 +1385,7 @@ func (r *Repo) applyRuleSubSourceChunk(
 				item.src.SourceID, item.src.BookSourceURL, item.src.BookSourceName,
 				item.src.BookSourceGroup, item.src.BookSourceType,
 				item.src.CustomOrder, item.enabledInt, item.exploreInt, item.trustedInt,
-				item.src.SubID, item.src.SubID, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
+				item.src.SubID, item.src.SubID, item.hasLoginInt, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
 			if uerr != nil {
 				out.Errors = append(out.Errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
 				continue

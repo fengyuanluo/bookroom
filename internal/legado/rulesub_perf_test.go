@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -794,4 +795,201 @@ VALUES (?, ?, 'Shared Pre18 A', 0, 0, 1, 0, 'sub_a', '{"bookSourceName":"Shared 
 	preserved, err := repo.GetSource(ctx, sharedID)
 	require.NoError(t, err)
 	require.NotNil(t, preserved)
+}
+
+func TestSourcesSummaryIndexesAndExplainQueryPlan(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "summary-idx.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	repo := legado.NewRepo(st, nil)
+
+	for i := 0; i < 120; i++ {
+		_, err := repo.UpsertSource(ctx, legado.BookSource{
+			BookSourceURL:  fmt.Sprintf("https://idx-%03d.example.com", i),
+			BookSourceName: fmt.Sprintf("IdxSource-%03d", i),
+			BookSourceType: legado.SourceTypeText,
+			Enabled:        i < 10,
+			CustomOrder:    i % 7,
+			SubID:          fmt.Sprintf("sub_%d", i%3),
+		}, true)
+		require.NoError(t, err)
+	}
+	_, err = st.W.ExecContext(ctx, `ANALYZE`)
+	require.NoError(t, err)
+
+	explainDetails := func(q string, args ...any) []string {
+		rows, qerr := st.R.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		require.NoError(t, qerr)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			require.NoError(t, rows.Scan(&id, &parent, &notused, &detail))
+			out = append(out, detail)
+		}
+		require.NoError(t, rows.Err())
+		return out
+	}
+
+	// Default summary sort must use idx_legado_sources_summary_order with zero TEMP B-TREE.
+	mainPlan := strings.Join(explainDetails(`
+SELECT source_id, book_source_url, book_source_name, book_source_group, book_source_type,
+       custom_order, enabled, enabled_explore, is_trusted, sub_id, respond_time, has_login_ui
+FROM legado_sources
+ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
+LIMIT 80 OFFSET 0`), " | ")
+	assert.Contains(t, mainPlan, "idx_legado_sources_summary_order")
+	assert.NotContains(t, mainPlan, "TEMP B-TREE")
+
+	// enabled=1 summary sort must also use idx_legado_sources_summary_order with zero TEMP B-TREE.
+	enabledPlan := strings.Join(explainDetails(`
+SELECT source_id, book_source_url, book_source_name, book_source_group, book_source_type,
+       custom_order, enabled, enabled_explore, is_trusted, sub_id, respond_time, has_login_ui
+FROM legado_sources
+WHERE enabled = 1
+ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
+LIMIT 80 OFFSET 0`), " | ")
+	assert.Contains(t, enabledPlan, "idx_legado_sources_summary_order")
+	assert.NotContains(t, enabledPlan, "TEMP B-TREE")
+
+	// sub_id filter must seek idx_legado_sources_sub_enabled (no full table scan).
+	subPlan := strings.Join(explainDetails(`
+SELECT source_id, book_source_url, book_source_name, book_source_group, book_source_type,
+       custom_order, enabled, enabled_explore, is_trusted, sub_id, respond_time, has_login_ui
+FROM legado_sources
+WHERE sub_id = ?
+ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
+LIMIT 80 OFFSET 0`, "sub_1"), " | ")
+	assert.Contains(t, subPlan, "idx_legado_sources_sub_enabled")
+	assert.NotContains(t, subPlan, "SCAN legado_sources")
+
+	// Cleanup query by origin_sub_id/sub_id/enabled must use idx_legado_sources_origin_sub.
+	cleanupPlan := strings.Join(explainDetails(`
+SELECT source_id, book_source_url
+FROM legado_sources
+WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 0`, "sub_1", "sub_1"), " | ")
+	assert.Contains(t, cleanupPlan, "idx_legado_sources_origin_sub")
+
+	// Old redundant idx_legado_sources_order must be absent at v19.
+	var oldIdx int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_legado_sources_order'`).Scan(&oldIdx))
+	assert.Equal(t, 0, oldIdx)
+}
+
+func TestSourcesSummaryHasLoginUiLifecycleAndMigrationBackfill(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "has-login-ui.db")
+	st, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	repo := legado.NewRepo(st, nil)
+
+	// 1) Import source with loginUi -> summary HasLoginUI=true & persisted column=1.
+	srcURL := "https://login-lifecycle.example.com"
+	saved, err := repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceURL:  srcURL,
+		BookSourceName: "LoginSource",
+		BookSourceType: legado.SourceTypeText,
+		LoginUI:        `[{"name":"user","type":"text"}]`,
+		Enabled:        true,
+	}, false)
+	require.NoError(t, err)
+
+	page, err := repo.ListSourcesSummary(ctx, legado.SourceFilter{Query: "LoginSource"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.True(t, page.Items[0].HasLoginUI)
+
+	// 2) Update same source removing loginUi -> summary HasLoginUI=false.
+	_, err = repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceURL:  srcURL,
+		BookSourceName: "LoginSource",
+		BookSourceType: legado.SourceTypeText,
+		LoginUI:        "",
+		Enabled:        true,
+	}, false)
+	require.NoError(t, err)
+
+	page, err = repo.ListSourcesSummary(ctx, legado.SourceFilter{Query: "LoginSource"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.False(t, page.Items[0].HasLoginUI)
+
+	// 3) RuleSub refresh upsert keeps has_login_ui synchronized in both directions (mainJs loginUi hook -> removed).
+	subURL := "https://example.com/login-sub.json"
+	_, err = repo.UpsertRuleSub(ctx, legado.RuleSub{ID: "sub_login", Name: "LoginSub", URL: subURL})
+	require.NoError(t, err)
+
+	subURL2 := "https://sub-login.example.com"
+	subPayload, merr := json.Marshal([]map[string]any{{
+		"bookSourceUrl":  subURL2,
+		"bookSourceName": "SubMainJSLogin",
+		"bookSourceType": 0,
+		"mainJs":         "function loginUi() { return '[]'; }",
+	}})
+	require.NoError(t, merr)
+	_, err = repo.RefreshRuleSubConditional(ctx, "sub_login", func(context.Context, legado.RuleSub) (legado.RuleSubFetchResult, error) {
+		return legado.RuleSubFetchResult{Raw: subPayload, ETag: "v1"}, nil
+	})
+	require.NoError(t, err)
+	page, err = repo.ListSourcesSummary(ctx, legado.SourceFilter{Query: "SubMainJSLogin"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.True(t, page.Items[0].HasLoginUI)
+
+	// Next refresh removes loginUi hook while only changing mainJs -> diff clause triggers update & resets has_login_ui=0.
+	subPayloadV2, merr := json.Marshal([]map[string]any{{
+		"bookSourceUrl":  subURL2,
+		"bookSourceName": "SubMainJSLogin",
+		"bookSourceType": 0,
+		"mainJs":         "function search() { return []; }",
+	}})
+	require.NoError(t, merr)
+	resV2, err := repo.RefreshRuleSubConditional(ctx, "sub_login", func(context.Context, legado.RuleSub) (legado.RuleSubFetchResult, error) {
+		return legado.RuleSubFetchResult{Raw: subPayloadV2, ETag: "v2"}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, resV2.Updated)
+	page, err = repo.ListSourcesSummary(ctx, legado.SourceFilter{Query: "SubMainJSLogin"})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	assert.False(t, page.Items[0].HasLoginUI)
+	require.NoError(t, st.Close())
+
+	// 4) DownTo(18) -> insert raw pre-00019 rows -> Up(19) verifies SQLite json_extract backfill!
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)")
+	require.NoError(t, err)
+	prov, err := store.NewMigrationProvider(rawDB)
+	require.NoError(t, err)
+	_, err = prov.DownTo(ctx, 18)
+	require.NoError(t, err)
+
+	preID1 := saved.SourceID + "_pre1"
+	preID2 := saved.SourceID + "_pre2"
+	_, err = rawDB.ExecContext(ctx, `
+INSERT INTO legado_sources (source_id, book_source_url, book_source_name, book_source_type, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at)
+VALUES
+  (?, 'https://pre1.example.com', 'PreLoginUI', 0, 1, 1, 0, '', '', '{"bookSourceUrl":"https://pre1.example.com","bookSourceName":"PreLoginUI","loginUi":"[]"}', 100, 0, 1),
+  (?, 'https://pre2.example.com', 'PrePlain', 0, 1, 1, 0, '', '', '{"bookSourceUrl":"https://pre2.example.com","bookSourceName":"PrePlain"}', 100, 0, 1)`, preID1, preID2)
+	require.NoError(t, err)
+
+	_, err = prov.Up(ctx)
+	require.NoError(t, err)
+	require.NoError(t, rawDB.Close())
+
+	st2, err := store.Open(ctx, dbPath)
+	require.NoError(t, err)
+	defer st2.Close()
+	repo2 := legado.NewRepo(st2, nil)
+
+	pPre1, err := repo2.ListSourcesSummary(ctx, legado.SourceFilter{Query: "PreLoginUI"})
+	require.NoError(t, err)
+	require.Len(t, pPre1.Items, 1)
+	assert.True(t, pPre1.Items[0].HasLoginUI)
+
+	pPre2, err := repo2.ListSourcesSummary(ctx, legado.SourceFilter{Query: "PrePlain"})
+	require.NoError(t, err)
+	require.Len(t, pPre2.Items, 1)
+	assert.False(t, pPre2.Items[0].HasLoginUI)
 }
