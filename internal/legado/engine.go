@@ -545,9 +545,6 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 		return RuleSubFetchResult{ETag: respETag, NotModified: true}, nil
 	}
 	raw := resp.Body
-	if int64(len(raw)) > limit {
-		raw = raw[:limit]
-	}
 	if hasJS {
 		transformed, jerr := e.EvalRuleSubJS(ctx, sub, string(raw))
 		if jerr != nil {

@@ -383,3 +383,204 @@ func TestDiscoverSearchSSEDeltaAndMaxSourcesAndDeadline(t *testing.T) {
 	require.Contains(t, string(sse2), "src_fast")
 	require.Contains(t, string(sse2), `"truncated":true`)
 }
+
+func TestDiscoverCatalogColdDynamicTimeoutUnder4500ms(t *testing.T) {
+	ctx := context.Background()
+	stopUpstream := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(8 * time.Second):
+		case <-stopUpstream:
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"title":"Late","url":"/late","type":"url"}]`))
+	}))
+	t.Cleanup(func() {
+		close(stopUpstream)
+		upstream.Close()
+	})
+	u, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	apiSrv, repo, _, userTok := setupPerfAPIServer(t, []string{u.Host}, 32, 5*time.Second)
+	_, err = repo.UpsertSource(ctx, legado.BookSource{
+		SourceID:       "src_hang_dyn",
+		BookSourceURL:  upstream.URL + "/hang",
+		BookSourceName: "Hanging Dynamic",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+		EnabledExplore: true,
+		IsTrusted:      true,
+		ExploreURL:     fmt.Sprintf("@js: java.ajax(%q); result", upstream.URL+"/slow-explore"),
+	}, true)
+	require.NoError(t, err)
+
+	started := time.Now()
+	resp := doBearerJSON(t, apiSrv.URL+"/api/v1/discover/catalog", http.MethodGet, userTok, nil)
+	elapsed := time.Since(started)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	defer resp.Body.Close()
+
+	require.LessOrEqual(t, elapsed, 4500*time.Millisecond, "cold /catalog warmup must honor 4s budget via DoChan+select even when upstream exceeds 8s")
+
+	var cat struct {
+		Sources []struct {
+			ID             string `json:"id"`
+			NeedsKindsLoad bool   `json:"needsKindsLoad"`
+		} `json:"sources"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&cat))
+	found := false
+	for _, s := range cat.Sources {
+		if s.ID == "src_hang_dyn" {
+			found = true
+			require.True(t, s.NeedsKindsLoad)
+		}
+	}
+	require.True(t, found)
+}
+
+func TestLegadoSourcesSummaryGetPatchTrustedAndSubCleanupAPI(t *testing.T) {
+	var baseSrvURL string
+	feedVersion := 1
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/feed.json" {
+			if feedVersion == 1 {
+				_, _ = fmt.Fprintf(w, `[
+					{"bookSourceName":"Alpha","bookSourceUrl":"%s/a","bookSourceGroup":"小说","bookSourceType":0,"enabled":true,"searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".b","name":"a@text","bookUrl":"a@href"}},
+					{"bookSourceName":"Beta Old","bookSourceUrl":"%s/b","bookSourceType":0,"enabled":true},
+					{"bookSourceName":"Beta Final","bookSourceUrl":"%s/b","bookSourceGroup":"奇幻","bookSourceType":0,"enabled":true,"loginUi":"[{\"name\":\"k\",\"type\":\"text\"}]"},
+					{"bookSourceName":"Gamma Remove","bookSourceUrl":"%s/g","bookSourceType":0,"enabled":true}
+				]`, baseSrvURL, baseSrvURL, baseSrvURL, baseSrvURL)
+			} else {
+				_, _ = fmt.Fprintf(w, `[
+					{"bookSourceName":"Alpha","bookSourceUrl":"%s/a","bookSourceGroup":"小说","bookSourceType":0,"enabled":true,"searchUrl":"/s?q={{key}}","ruleSearch":{"bookList":".b","name":"a@text","bookUrl":"a@href"}},
+					{"bookSourceName":"Beta Final","bookSourceUrl":"%s/b","bookSourceGroup":"奇幻","bookSourceType":0,"enabled":true,"loginUi":"[{\"name\":\"k\",\"type\":\"text\"}]"}
+				]`, baseSrvURL, baseSrvURL)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+	baseSrvURL = upstream.URL
+	u, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	apiSrv, _, adminTok, userTok := setupPerfAPIServer(t, []string{u.Host}, 32, 5*time.Second)
+
+	// Non-admin must get 403 on summary & single GET.
+	rUser := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/summary", http.MethodGet, userTok, nil)
+	require.Equal(t, http.StatusForbidden, rUser.StatusCode)
+	_ = rUser.Body.Close()
+
+	// Create trusted RuleSub with defaultEnabled=false and refresh.
+	rSub := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/rule-subs", http.MethodPost, adminTok, map[string]any{
+		"name":           "HTTP Feed",
+		"url":            upstream.URL + "/feed.json",
+		"isTrusted":      true,
+		"defaultEnabled": false,
+	})
+	require.Equal(t, http.StatusCreated, rSub.StatusCode)
+	var subResp struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.NewDecoder(rSub.Body).Decode(&subResp))
+	_ = rSub.Body.Close()
+
+	rRef := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/rule-subs/"+subResp.ID+"/refresh", http.MethodPost, adminTok, nil)
+	require.Equal(t, http.StatusOK, rRef.StatusCode)
+	var refStats struct {
+		Imported   int `json:"imported"`
+		Duplicates int `json:"duplicates"`
+	}
+	require.NoError(t, json.NewDecoder(rRef.Body).Decode(&refStats))
+	_ = rRef.Body.Close()
+	require.Equal(t, 3, refStats.Imported)
+	require.Equal(t, 1, refStats.Duplicates)
+
+	// Paginated summary returns light DTO without raw ruleSearch/loginUi/cookies blobs.
+	rSum1 := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/summary?limit=2&offset=0&subId="+url.QueryEscape(subResp.ID), http.MethodGet, adminTok, nil)
+	require.Equal(t, http.StatusOK, rSum1.StatusCode)
+	sumBytes, err := io.ReadAll(rSum1.Body)
+	_ = rSum1.Body.Close()
+	require.NoError(t, err)
+	require.NotContains(t, string(sumBytes), "ruleSearch")
+	require.NotContains(t, string(sumBytes), "rawJson")
+	var sumPage struct {
+		Items  []legado.SourceSummary `json:"items"`
+		Total  int                    `json:"total"`
+		Limit  int                    `json:"limit"`
+		Offset int                    `json:"offset"`
+	}
+	require.NoError(t, json.Unmarshal(sumBytes, &sumPage))
+	require.Equal(t, 3, sumPage.Total)
+	require.Len(t, sumPage.Items, 2)
+
+	// Query filter matches Beta Final (hasLoginUi=true), GET single returns full JSON.
+	rSumQ := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/summary?q=Beta", http.MethodGet, adminTok, nil)
+	require.Equal(t, http.StatusOK, rSumQ.StatusCode)
+	var sumQ struct {
+		Items []legado.SourceSummary `json:"items"`
+		Total int                    `json:"total"`
+	}
+	require.NoError(t, json.NewDecoder(rSumQ.Body).Decode(&sumQ))
+	_ = rSumQ.Body.Close()
+	require.Equal(t, 1, sumQ.Total)
+	require.Equal(t, "Beta Final", sumQ.Items[0].BookSourceName)
+	require.True(t, sumQ.Items[0].HasLoginUI)
+
+	alphaID := legado.SourceIDFromURL(baseSrvURL + "/a")
+	rOne := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/"+alphaID, http.MethodGet, adminTok, nil)
+	require.Equal(t, http.StatusOK, rOne.StatusCode)
+	var fullAlpha legado.BookSource
+	require.NoError(t, json.NewDecoder(rOne.Body).Decode(&fullAlpha))
+	_ = rOne.Body.Close()
+	require.NotNil(t, fullAlpha.RuleSearch)
+	require.True(t, fullAlpha.IsTrusted)
+
+	// PATCH Alpha enabled=true + custom name MUST preserve isTrusted=true and ruleSearch!
+	rPatch := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/"+alphaID, http.MethodPatch, adminTok, map[string]any{
+		"enabled":        true,
+		"bookSourceName": "Alpha Edited",
+	})
+	require.Equal(t, http.StatusOK, rPatch.StatusCode)
+	var patchedAlpha legado.BookSource
+	require.NoError(t, json.NewDecoder(rPatch.Body).Decode(&patchedAlpha))
+	_ = rPatch.Body.Close()
+	require.True(t, patchedAlpha.Enabled)
+	require.True(t, patchedAlpha.IsTrusted)
+	require.Equal(t, subResp.ID, patchedAlpha.SubID)
+	require.Equal(t, "Alpha Edited", patchedAlpha.BookSourceName)
+	require.NotNil(t, patchedAlpha.RuleSearch)
+
+	// Refresh v2 with ?pruneRemoved=true prunes Gamma while leaving enabled Alpha intact.
+	feedVersion = 2
+	rRef2 := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/rule-subs/"+subResp.ID+"/refresh?pruneRemoved=true", http.MethodPost, adminTok, nil)
+	require.Equal(t, http.StatusOK, rRef2.StatusCode)
+	var refStats2 struct {
+		Pruned int `json:"pruned"`
+	}
+	require.NoError(t, json.NewDecoder(rRef2.Body).Decode(&refStats2))
+	_ = rRef2.Body.Close()
+	require.Equal(t, 1, refStats2.Pruned)
+
+	// Delete sub with ?cleanupSources=true removes remaining disabled Beta, keeps manually enabled Alpha (detached).
+	rDel := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/rule-subs/"+subResp.ID+"?cleanupSources=true", http.MethodDelete, adminTok, nil)
+	require.Equal(t, http.StatusNoContent, rDel.StatusCode)
+	_ = rDel.Body.Close()
+
+	rAfter := doBearerJSON(t, apiSrv.URL+"/api/v1/legado/sources/summary", http.MethodGet, adminTok, nil)
+	require.Equal(t, http.StatusOK, rAfter.StatusCode)
+	var sumAfter struct {
+		Items []legado.SourceSummary `json:"items"`
+		Total int                    `json:"total"`
+	}
+	require.NoError(t, json.NewDecoder(rAfter.Body).Decode(&sumAfter))
+	_ = rAfter.Body.Close()
+	require.Equal(t, 1, sumAfter.Total)
+	require.Equal(t, alphaID, sumAfter.Items[0].SourceID)
+	require.Equal(t, "", sumAfter.Items[0].SubID)
+}

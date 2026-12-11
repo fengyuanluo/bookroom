@@ -237,6 +237,39 @@ type BookSource struct {
 	OrigIndex         int               `json:"-"`
 }
 
+// SourceSummary returns lightweight metadata for paginated /sources tables without rawJson or cookies.
+type SourceSummary struct {
+	SourceID        string `json:"sourceId"`
+	BookSourceURL   string `json:"bookSourceUrl"`
+	BookSourceName  string `json:"bookSourceName"`
+	BookSourceGroup string `json:"bookSourceGroup,omitempty"`
+	BookSourceType  int    `json:"bookSourceType"`
+	CustomOrder     int    `json:"customOrder"`
+	Enabled         bool   `json:"enabled"`
+	EnabledExplore  bool   `json:"enabledExplore"`
+	IsTrusted       bool   `json:"isTrusted,omitempty"`
+	SubID           string `json:"subId,omitempty"`
+	RespondTime     int64  `json:"respondTime"`
+	HasLoginUI      bool   `json:"hasLoginUi,omitempty"`
+}
+
+// SourceSummaryPage holds one paginated slice of SourceSummary entries and total match count.
+type SourceSummaryPage struct {
+	Items  []SourceSummary `json:"items"`
+	Total  int             `json:"total"`
+	Limit  int             `json:"limit"`
+	Offset int             `json:"offset"`
+}
+
+// SourceFilter parameterizes paginated source summary queries.
+type SourceFilter struct {
+	Limit       int
+	Offset      int
+	Query       string
+	EnabledOnly bool
+	SubID       string
+}
+
 // SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
 func SourceIDFromURL(rawURL string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(rawURL)))
@@ -308,6 +341,11 @@ type RuleSubFetchResult struct {
 	Raw         []byte
 	ETag        string
 	NotModified bool
+}
+
+// RuleSubRefreshOptions controls optional cleanup behaviors during RuleSub refresh.
+type RuleSubRefreshOptions struct {
+	PruneRemoved bool
 }
 
 // ReplaceRule mirrors standard Legado ReplaceRule JSON for import/export & chapter purification.

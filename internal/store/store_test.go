@@ -463,7 +463,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	var jsl int64
 	require.NoError(t, st.W.QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&jsl))
-	assert.Equal(t, int64(67108864), jsl)
+	assert.Equal(t, int64(16777216), jsl)
 
 	ps, err := st.Q.GetProviderState(ctx, "openlibrary")
 	require.NoError(t, err)

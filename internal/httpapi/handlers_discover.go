@@ -56,6 +56,10 @@ func (f discoverWriter) VisitImportDiscoverBookResponse(w http.ResponseWriter) e
 func (f discoverWriter) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter) error  { return f(w) }
 func (f discoverWriter) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error     { return f(w) }
 func (f discoverWriter) VisitListLegadoSourcesResponse(w http.ResponseWriter) error      { return f(w) }
+func (f discoverWriter) VisitListLegadoSourcesSummaryResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitGetLegadoSourceResponse(w http.ResponseWriter) error        { return f(w) }
 func (f discoverWriter) VisitExportLegadoSourcesResponse(w http.ResponseWriter) error    { return f(w) }
 func (f discoverWriter) VisitImportLegadoSourcesResponse(w http.ResponseWriter) error    { return f(w) }
 func (f discoverWriter) VisitPatchLegadoSourceResponse(w http.ResponseWriter) error      { return f(w) }
@@ -210,6 +214,20 @@ func derefStr(p *string) string {
 	return strings.TrimSpace(*p)
 }
 
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefBool(p *bool) bool {
+	if p == nil {
+		return false
+	}
+	return *p
+}
+
 func mapWorkerErr(err error) error {
 	if err == nil {
 		return nil
@@ -271,7 +289,7 @@ func (s *Server) evalOrGetDynamicExploreKinds(ctx context.Context, src *legado.B
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
 	sfKey := fmt.Sprintf("%s:%s:%v", src.SourceID, hashExploreRule(src.ExploreURL, src.JSLib, src.Header), forceRefresh)
-	val, err, _ := s.kindsGroup.Do(sfKey, func() (any, error) {
+	ch := s.kindsGroup.DoChan(sfKey, func() (any, error) {
 		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		kinds, kerr := s.Worker.ExploreKinds(kctx, src)
@@ -282,11 +300,16 @@ func (s *Server) evalOrGetDynamicExploreKinds(ctx context.Context, src *legado.B
 		s.kindsCache.setSuccess(src.SourceID, src.ExploreURL, src.JSLib, src.Header, kinds)
 		return kinds, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		kinds, _ := res.Val.([]legado.ExploreKind)
+		return kinds, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	kinds, _ := val.([]legado.ExploreKind)
-	return kinds, nil
 }
 
 func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalogRequestObject) (api.GetDiscoverCatalogResponseObject, error) {
@@ -1204,6 +1227,31 @@ func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWor
 
 // ───────────────────────── Admin-Only Legado Management (OpenAPI bearerAuth:[admin]) ─────────────────────────
 
+func (s *Server) ListLegadoSourcesSummary(ctx context.Context, r api.ListLegadoSourcesSummaryRequestObject) (api.ListLegadoSourcesSummaryResponseObject, error) {
+	page, err := s.Legado.ListSourcesSummary(rc(ctx), legado.SourceFilter{
+		Limit:       derefInt(r.Params.Limit),
+		Offset:      derefInt(r.Params.Offset),
+		Query:       derefStr(r.Params.Q),
+		EnabledOnly: derefBool(r.Params.EnabledOnly),
+		SubID:       derefStr(r.Params.SubId),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return jsonDiscoverResp(http.StatusOK, page), nil
+}
+
+func (s *Server) GetLegadoSource(ctx context.Context, r api.GetLegadoSourceRequestObject) (api.GetLegadoSourceResponseObject, error) {
+	src, err := s.Legado.GetSource(rc(ctx), r.SourceId)
+	if err != nil {
+		return nil, err
+	}
+	if src == nil {
+		return nil, apperr.NotFound("book source not found")
+	}
+	return jsonDiscoverResp(http.StatusOK, src), nil
+}
+
 func (s *Server) ListLegadoSources(ctx context.Context, _ api.ListLegadoSourcesRequestObject) (api.ListLegadoSourcesResponseObject, error) {
 	items, err := s.Legado.ListSources(rc(ctx), false)
 	if err != nil {
@@ -1406,7 +1454,12 @@ func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRu
 	if s.Legado == nil || s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	res, err := s.Legado.RefreshRuleSubConditional(rc(ctx), r.SubId, s.Worker.FetchRuleSubConditional)
+	res, err := s.Legado.RefreshRuleSubConditionalWithOptions(
+		rc(ctx),
+		r.SubId,
+		s.Worker.FetchRuleSubConditional,
+		legado.RuleSubRefreshOptions{PruneRemoved: derefBool(r.Params.PruneRemoved)},
+	)
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
@@ -1416,6 +1469,11 @@ func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRu
 	payload := map[string]any{
 		"subId":       r.SubId,
 		"imported":    res.Imported,
+		"updated":     res.Updated,
+		"unchanged":   res.Unchanged,
+		"duplicates":  res.Duplicates,
+		"conflicts":   res.Conflicts,
+		"pruned":      res.Pruned,
 		"skipped":     res.Skipped,
 		"notModified": res.NotModified,
 		"failed":      res.Failed,
@@ -1427,9 +1485,10 @@ func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRu
 }
 
 func (s *Server) DeleteLegadoRuleSub(ctx context.Context, r api.DeleteLegadoRuleSubRequestObject) (api.DeleteLegadoRuleSubResponseObject, error) {
-	if err := s.Legado.DeleteRuleSub(rc(ctx), r.SubId); err != nil {
+	if _, err := s.Legado.DeleteRuleSubWithOptions(rc(ctx), r.SubId, derefBool(r.Params.CleanupSources)); err != nil {
 		return nil, err
 	}
+	s.kindsCache.clear()
 	return jsonDiscoverResp(http.StatusNoContent, nil), nil
 }
 
