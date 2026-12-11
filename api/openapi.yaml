@@ -1818,6 +1818,26 @@ paths:
               schema: {$ref: '#/components/schemas/DiscoverCatalogResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  /api/v1/discover/sources/{sourceId}/kinds:
+    get:
+      tags: [explore]
+      operationId: getDiscoverSourceKinds
+      summary: Lazily evaluate or return cached Legado ExploreKind categories for a single discover source
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {name: refresh, in: query, schema: {type: boolean, default: false}}
+      responses:
+        '200':
+          description: Source ExploreKind definitions.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverSourceKindsResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
   /api/v1/discover/books:
     get:
       tags: [explore]
@@ -4046,6 +4066,7 @@ components:
         sourceType: {type: integer}
         builtin: {type: boolean}
         enabledExplore: {type: boolean}
+        needsKindsLoad: {type: boolean}
         kinds:
           type: array
           items: {$ref: '#/components/schemas/LegadoExploreKind'}
@@ -4058,6 +4079,14 @@ components:
         sources:
           type: array
           items: {$ref: '#/components/schemas/DiscoverSource'}
+    DiscoverSourceKindsResponse:
+      type: object
+      required: [sourceId, kinds]
+      properties:
+        sourceId: {type: string}
+        kinds:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoExploreKind'}
     DiscoverOriginHit:
       type: object
       required: [sourceId, sourceName]
@@ -4292,6 +4321,9 @@ components:
         showRule: {type: string}
         sourceUrl: {type: string}
         isTrusted: {type: boolean}
+        defaultEnabled:
+          type: boolean
+          description: When false, newly discovered sources imported from this subscription start disabled while preserving existing local enabled states.
     LegadoRuleSubListResponse:
       type: object
       required: [items]

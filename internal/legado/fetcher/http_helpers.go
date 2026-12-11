@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding"
@@ -150,6 +151,15 @@ func decodeTextResponseBody(body []byte, contentType string, maxBodyBytes int64)
 	if label == "" {
 		if label = sniffCharset(body); label == "" {
 			return body, nil
+		}
+	}
+	if strings.EqualFold(label, "utf-8") || strings.EqualFold(label, "utf8") {
+		trimmed := bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+		if int64(len(trimmed)) > maxBodyBytes {
+			return nil, errors.New("response body too large")
+		}
+		if utf8.Valid(trimmed) {
+			return trimmed, nil
 		}
 	}
 	decoded, err := io.ReadAll(io.LimitReader(

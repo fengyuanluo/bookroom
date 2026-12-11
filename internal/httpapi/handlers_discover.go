@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"bookroom/internal/apperr"
 	"bookroom/internal/legado"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/netutil"
 	"bookroom/internal/packager"
 	"bookroom/internal/searchrank"
@@ -42,6 +45,7 @@ func jsonDiscoverResp(status int, payload any, extraHeaders ...[2]string) discov
 }
 
 func (f discoverWriter) VisitGetDiscoverCatalogResponse(w http.ResponseWriter) error     { return f(w) }
+func (f discoverWriter) VisitGetDiscoverSourceKindsResponse(w http.ResponseWriter) error { return f(w) }
 func (f discoverWriter) VisitListDiscoverBooksResponse(w http.ResponseWriter) error      { return f(w) }
 func (f discoverWriter) VisitDiscoverSearchSSEResponse(w http.ResponseWriter) error      { return f(w) }
 func (f discoverWriter) VisitGetDiscoverCoverResponse(w http.ResponseWriter) error       { return f(w) }
@@ -79,9 +83,80 @@ type discoverSourceDTO struct {
 	SourceType     int                  `json:"sourceType"`
 	Builtin        bool                 `json:"builtin,omitempty"`
 	EnabledExplore bool                 `json:"enabledExplore"`
+	NeedsKindsLoad bool                 `json:"needsKindsLoad,omitempty"`
 	Kinds          []legado.ExploreKind `json:"kinds,omitempty"`
 	ExploreScreen  string               `json:"exploreScreen,omitempty"`
 	HasLoginUI     bool                 `json:"hasLoginUi,omitempty"`
+}
+
+const (
+	exploreKindsCacheTTL          = 30 * time.Minute
+	exploreKindsCacheMaxEntries   = 2048
+	exploreKindsCatalogEagerLimit = 6
+)
+
+type cachedExploreKinds struct {
+	exploreHash string
+	kinds       []legado.ExploreKind
+	expiresAt   time.Time
+}
+
+type exploreKindsCache struct {
+	mu      sync.RWMutex
+	entries map[string]cachedExploreKinds
+}
+
+func hashExploreRule(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (c *exploreKindsCache) get(sourceID, exploreURL string) ([]legado.ExploreKind, bool) {
+	now := time.Now()
+	wantHash := hashExploreRule(exploreURL)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ent, ok := c.entries[sourceID]
+	if !ok || ent.exploreHash != wantHash || !now.Before(ent.expiresAt) {
+		return nil, false
+	}
+	return append([]legado.ExploreKind(nil), ent.kinds...), true
+}
+
+func (c *exploreKindsCache) set(sourceID, exploreURL string, kinds []legado.ExploreKind) {
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]cachedExploreKinds)
+	}
+	if len(c.entries) >= exploreKindsCacheMaxEntries {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= exploreKindsCacheMaxEntries {
+			c.entries = make(map[string]cachedExploreKinds)
+		}
+	}
+	c.entries[sourceID] = cachedExploreKinds{
+		exploreHash: hashExploreRule(exploreURL),
+		kinds:       append([]legado.ExploreKind(nil), kinds...),
+		expiresAt:   now.Add(exploreKindsCacheTTL),
+	}
+}
+
+func (c *exploreKindsCache) delete(sourceID string) {
+	c.mu.Lock()
+	delete(c.entries, sourceID)
+	c.mu.Unlock()
+}
+
+func (c *exploreKindsCache) clear() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
 }
 
 func derefStr(p *string) string {
@@ -112,13 +187,8 @@ func mapWorkerErr(err error) error {
 	return apperr.New(http.StatusBadGateway, "upstream_error", err.Error())
 }
 
-func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalogRequestObject) (api.GetDiscoverCatalogResponseObject, error) {
-	rctx := rc(ctx)
-	user := currentUser(ctx)
-
-	// 1. Pinned built-in BookRoom Library source (reuses LibrarySourceID = "library").
-	libKinds, _ := s.Lib.ExploreKinds(rctx, user.ID)
-	convertedLibKinds := make([]legado.ExploreKind, 0, len(libKinds))
+func convertLibraryExploreKinds(libKinds []model.ExploreKind) []legado.ExploreKind {
+	out := make([]legado.ExploreKind, 0, len(libKinds))
 	for _, k := range libKinds {
 		var st *legado.FlexChildStyle
 		if k.Style != nil {
@@ -134,13 +204,21 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 		if typ == "" {
 			typ = "url"
 		}
-		convertedLibKinds = append(convertedLibKinds, legado.ExploreKind{
+		out = append(out, legado.ExploreKind{
 			Title: k.Title,
 			URL:   k.Id,
 			Type:  typ,
 			Style: st,
 		})
 	}
+	return out
+}
+
+func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalogRequestObject) (api.GetDiscoverCatalogResponseObject, error) {
+	rctx := rc(ctx)
+	user := currentUser(ctx)
+
+	libKinds, _ := s.Lib.ExploreKinds(rctx, user.ID)
 	sources := []discoverSourceDTO{{
 		ID:             library.LibrarySourceID,
 		Name:           "BookRoom 书库",
@@ -148,36 +226,146 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 		SourceType:     0,
 		Builtin:        true,
 		EnabledExplore: true,
-		Kinds:          convertedLibKinds,
+		Kinds:          convertLibraryExploreKinds(libKinds),
 	}}
 
 	// 2. Enabled Legado sources (safe public metadata only; never leaks source headers/tokens).
+	// Static exploreUrl entries parse in-process in microseconds; dynamic @js:<js> entries
+	// use cached results or concurrent bounded warmup only when few uncached untrusted sources
+	// exist so /api/v1/discover/catalog never blocks even with hundreds of enabled sources.
 	if s.Legado != nil {
 		list, err := s.Legado.ListSources(rctx, true)
 		if err != nil {
 			return nil, err
 		}
+		baseIdx := len(sources)
+		dynamicPending := make([]int, 0)
+		untrustedDynamic := 0
 		for _, src := range list {
 			var kinds []legado.ExploreKind
-			if src.EnabledExplore && strings.TrimSpace(src.ExploreURL) != "" && s.Worker != nil {
-				kctx, cancel := context.WithTimeout(rctx, 5*time.Second)
-				kinds, _ = s.Worker.ExploreKinds(kctx, &src)
-				cancel()
+			enabledExplore := false
+			needsLoad := false
+			if src.EnabledExplore && strings.TrimSpace(src.ExploreURL) != "" {
+				if staticKinds, isStatic := legado.ParseStaticExploreKinds(src.ExploreURL); isStatic {
+					kinds = staticKinds
+					enabledExplore = len(kinds) > 0
+				} else if cached, ok := s.kindsCache.get(src.SourceID, src.ExploreURL); ok {
+					kinds = cached
+					enabledExplore = len(kinds) > 0
+				} else if s.Worker != nil {
+					enabledExplore = true
+					needsLoad = true
+					dynamicPending = append(dynamicPending, len(sources)-baseIdx)
+					if !src.IsTrusted {
+						untrustedDynamic++
+					}
+				}
 			}
 			sources = append(sources, discoverSourceDTO{
 				ID:             src.SourceID,
 				Name:           src.BookSourceName,
 				Group:          src.BookSourceGroup,
 				SourceType:     src.BookSourceType,
-				EnabledExplore: src.EnabledExplore && len(kinds) > 0,
+				EnabledExplore: enabledExplore,
+				NeedsKindsLoad: needsLoad,
 				Kinds:          kinds,
 				ExploreScreen:  src.ExploreScreen,
 				HasLoginUI:     strings.TrimSpace(src.LoginUI) != "" || strings.Contains(src.MainJS, "loginUi"),
 			})
 		}
+
+		// Warm trusted dynamic sources and (when small) untrusted dynamic sources concurrently.
+		var toWarm []int
+		for _, idx := range dynamicPending {
+			src := list[idx]
+			if src.IsTrusted || untrustedDynamic <= exploreKindsCatalogEagerLimit {
+				toWarm = append(toWarm, idx)
+			}
+		}
+		if len(toWarm) > 0 && s.Worker != nil {
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 6)
+			for _, idx := range toWarm {
+				wg.Add(1)
+				go func(listIdx int) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-rctx.Done():
+						return
+					}
+					src := list[listIdx]
+					kctx, cancel := context.WithTimeout(rctx, 4*time.Second)
+					kinds, kerr := s.Worker.ExploreKinds(kctx, &src)
+					cancel()
+					if kerr == nil {
+						s.kindsCache.set(src.SourceID, src.ExploreURL, kinds)
+						sources[baseIdx+listIdx].Kinds = kinds
+						sources[baseIdx+listIdx].NeedsKindsLoad = false
+						sources[baseIdx+listIdx].EnabledExplore = len(kinds) > 0
+					}
+				}(idx)
+			}
+			wg.Wait()
+		}
 	}
 
 	return jsonDiscoverResp(http.StatusOK, map[string]any{"sources": sources}), nil
+}
+
+func (s *Server) GetDiscoverSourceKinds(ctx context.Context, r api.GetDiscoverSourceKindsRequestObject) (api.GetDiscoverSourceKindsResponseObject, error) {
+	rctx := rc(ctx)
+	sourceID := strings.TrimSpace(r.SourceId)
+	if sourceID == library.LibrarySourceID {
+		libKinds, err := s.Lib.ExploreKinds(rctx, currentUser(ctx).ID)
+		if err != nil {
+			return nil, err
+		}
+		return jsonDiscoverResp(http.StatusOK, map[string]any{
+			"sourceId": library.LibrarySourceID,
+			"kinds":    convertLibraryExploreKinds(libKinds),
+		}), nil
+	}
+	if s.Legado == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
+	}
+	src, err := s.Legado.GetSource(rctx, sourceID)
+	if err != nil || src == nil {
+		return nil, apperr.NotFound("book source not found")
+	}
+	if !src.EnabledExplore || strings.TrimSpace(src.ExploreURL) == "" {
+		return jsonDiscoverResp(http.StatusOK, map[string]any{"sourceId": src.SourceID, "kinds": []legado.ExploreKind{}}), nil
+	}
+	if staticKinds, isStatic := legado.ParseStaticExploreKinds(src.ExploreURL); isStatic {
+		if staticKinds == nil {
+			staticKinds = []legado.ExploreKind{}
+		}
+		return jsonDiscoverResp(http.StatusOK, map[string]any{"sourceId": src.SourceID, "kinds": staticKinds}), nil
+	}
+	forceRefresh := r.Params.Refresh != nil && *r.Params.Refresh
+	if !forceRefresh {
+		if cached, ok := s.kindsCache.get(src.SourceID, src.ExploreURL); ok {
+			if cached == nil {
+				cached = []legado.ExploreKind{}
+			}
+			return jsonDiscoverResp(http.StatusOK, map[string]any{"sourceId": src.SourceID, "kinds": cached}), nil
+		}
+	}
+	if s.Worker == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
+	}
+	kctx, cancel := context.WithTimeout(rctx, 10*time.Second)
+	defer cancel()
+	kinds, err := s.Worker.ExploreKinds(kctx, src)
+	if err != nil {
+		return nil, mapWorkerErr(err)
+	}
+	s.kindsCache.set(src.SourceID, src.ExploreURL, kinds)
+	if kinds == nil {
+		kinds = []legado.ExploreKind{}
+	}
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"sourceId": src.SourceID, "kinds": kinds}), nil
 }
 
 func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksRequestObject) (api.ListDiscoverBooksResponseObject, error) {
@@ -919,6 +1107,7 @@ func (s *Server) ImportLegadoSources(ctx context.Context, r api.ImportLegadoSour
 		}
 		saved = append(saved, out)
 	}
+	s.kindsCache.clear()
 	resp := map[string]any{"items": saved, "imported": len(saved), "failed": len(itemErrs)}
 	if len(itemErrs) > 0 {
 		resp["errors"] = itemErrs
@@ -944,6 +1133,7 @@ func (s *Server) PatchLegadoSource(ctx context.Context, r api.PatchLegadoSourceR
 	if updated == nil {
 		return nil, apperr.NotFound("book source not found")
 	}
+	s.kindsCache.delete(r.SourceId)
 	return jsonDiscoverResp(http.StatusOK, updated), nil
 }
 
@@ -951,6 +1141,7 @@ func (s *Server) DeleteLegadoSource(ctx context.Context, r api.DeleteLegadoSourc
 	if err := s.Legado.DeleteSource(rc(ctx), r.SourceId); err != nil {
 		return nil, err
 	}
+	s.kindsCache.delete(r.SourceId)
 	return jsonDiscoverResp(http.StatusNoContent, nil), nil
 }
 
@@ -1022,6 +1213,7 @@ func (s *Server) RunLegadoLoginAction(ctx context.Context, r api.RunLegadoLoginA
 	}
 	// State changes (cookies/variables additions and deletions) are already persisted transactionally
 	// via Supervisor's OnStateChange delta callback; avoid overwriting with a full snapshot.
+	s.kindsCache.delete(src.SourceID)
 	return jsonDiscoverResp(http.StatusOK, map[string]any{"ok": true, "message": res.Message}), nil
 }
 
@@ -1069,6 +1261,10 @@ func (s *Server) UpsertLegadoRuleSub(ctx context.Context, r api.UpsertLegadoRule
 	} else {
 		sub.IsTrusted = s.Legado.IsURLTrusted(sub.URL)
 	}
+	if b.DefaultEnabled != nil {
+		v := *b.DefaultEnabled
+		sub.DefaultEnabled = &v
+	}
 	saved, err := s.Legado.UpsertRuleSub(rc(ctx), sub)
 	if err != nil {
 		return nil, apperr.BadRequest(err.Error())
@@ -1084,6 +1280,7 @@ func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRu
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
+	s.kindsCache.clear()
 	payload := map[string]any{"subId": r.SubId, "imported": res.Imported, "failed": res.Failed}
 	if len(res.Errors) > 0 {
 		payload["errors"] = res.Errors
@@ -1131,6 +1328,7 @@ func (s *Server) ImportLegadoReplaceRules(ctx context.Context, r api.ImportLegad
 		}
 		saved = append(saved, out)
 	}
+	s.kindsCache.clear()
 	resp := map[string]any{"items": saved, "imported": len(saved), "failed": len(itemErrs)}
 	if len(itemErrs) > 0 {
 		resp["errors"] = itemErrs

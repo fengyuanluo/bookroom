@@ -299,7 +299,7 @@ func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *l
 				if now-sub.Update < intervalSec {
 					continue
 				}
-				rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 				res, rerr := repo.RefreshRuleSub(rctx, sub.ID, worker.FetchRuleSub)
 				cancel()
 				if rerr != nil {

@@ -43,3 +43,9 @@ type rpcResponse struct {
 	Problem   *legado.UpstreamProblem `json:"problem,omitempty"`
 	WorkerPID int                     `json:"workerPid,omitempty"`
 }
+
+// ruleSubRPCResult transports potentially large (>20 MiB) RuleSub payloads as gzip+base64
+// so stdio JSON-RPC frames remain comfortably under maxRPCFrameBytes (24 MiB).
+type ruleSubRPCResult struct {
+	GzipBase64 string `json:"gzipBase64"`
+}
