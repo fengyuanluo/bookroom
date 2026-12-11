@@ -467,10 +467,14 @@ func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
 
 	deletedCnt, err := repo.DeleteRuleSubWithOptions(ctx, subB.ID, true)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), deletedCnt) // subb-disabled + legacy-unowned (both enabled=0)
+	assert.Equal(t, int64(1), deletedCnt) // ONLY subb-disabled (origin_sub_id=subB); legacy-unowned MUST NOT be deleted
 	disabledAfter, err := repo.GetSource(ctx, subBDisabledID)
 	require.NoError(t, err)
 	assert.Nil(t, disabledAfter)
+	legacyAfter, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://legacy-unowned.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, legacyAfter, "manual/legacy source claimed by subscription MUST survive cleanupSources=true")
+	assert.Equal(t, "", legacyAfter.SubID)
 	enabledAfter, err := repo.GetSource(ctx, subBEnabledID)
 	require.NoError(t, err)
 	require.NotNil(t, enabledAfter)
@@ -484,4 +488,225 @@ func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
 	require.Len(t, page.Items, 1)
 	assert.Equal(t, dupSrc.SourceID, page.Items[0].SourceID)
 	assert.True(t, page.Items[0].IsTrusted)
+}
+
+func TestRuleSubCleanupAndPrunePreserveManualAndSharedSources(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "rulesub-round3-preserve.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	var subAVersion atomic.Int32
+	subAVersion.Store(1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/subA.json":
+			if subAVersion.Load() == 1 {
+				w.Header().Set("ETag", `"a-v1"`)
+				_, _ = w.Write([]byte(`[
+					{"bookSourceName":"Shared A","bookSourceUrl":"https://shared.example.com","bookSourceType":0,"enabled":true},
+					{"bookSourceName":"Manual Claimed By A","bookSourceUrl":"https://manual.example.com","bookSourceType":0,"enabled":true},
+					{"bookSourceName":"Exclusive Dropped","bookSourceUrl":"https://exclusive-drop.example.com","bookSourceType":0,"enabled":true},
+					{"bookSourceName":"Exclusive Kept","bookSourceUrl":"https://exclusive-keep.example.com","bookSourceType":0,"enabled":true}
+				]`))
+			} else {
+				// v2 drops shared, manual, and exclusive-drop -> only exclusive-keep stays!
+				w.Header().Set("ETag", `"a-v2"`)
+				_, _ = w.Write([]byte(`[
+					{"bookSourceName":"Exclusive Kept v2","bookSourceUrl":"https://exclusive-keep.example.com","bookSourceType":0,"enabled":true}
+				]`))
+			}
+		case "/subB.json":
+			etag := `"b-v1"`
+			if r.Header.Get("If-None-Match") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", etag)
+			_, _ = w.Write([]byte(`[
+				{"bookSourceName":"Shared B","bookSourceUrl":"https://shared.example.com","bookSourceType":0,"enabled":true}
+			]`))
+		case "/subC.json":
+			w.Header().Set("ETag", `"c-v1"`)
+			_, _ = w.Write([]byte(`[
+				{"bookSourceName":"Exclusive Kept","bookSourceUrl":"https://exclusive-keep.example.com","bookSourceType":0,"enabled":true}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	repo := legado.NewRepo(st, []string{u.Host})
+	eng := legado.NewEngine([]string{u.Host})
+	eng.SetAllowLoopbackForTest(true)
+
+	// 1. Hand-imported manual source (origin_sub_id = "", sub_id = "").
+	_, err = repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceName: "User Manual Source",
+		BookSourceURL:  "https://manual.example.com",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        false,
+	}, false)
+	require.NoError(t, err)
+
+	defFalse := false
+	subA, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub A", URL: srv.URL + "/subA.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+	subB, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub B", URL: srv.URL + "/subB.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+
+	// SubA claims manual + imports shared, exclusive-drop, exclusive-keep.
+	resA1, err := repo.RefreshRuleSubConditional(ctx, subA.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	require.Equal(t, 3, resA1.Imported)
+	require.Equal(t, 1, resA1.Updated)
+
+	// SubB tries to import https://shared.example.com -> conflict recorded + saves ETag/SHA.
+	resB1, err := repo.RefreshRuleSubConditional(ctx, subB.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	require.Equal(t, 1, resB1.Conflicts)
+
+	var subBEtagBefore, subBSHABefore string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT etag, body_sha256 FROM legado_rule_subs WHERE id = ?`, subB.ID).Scan(&subBEtagBefore, &subBSHABefore))
+	require.NotEmpty(t, subBEtagBefore)
+	require.NotEmpty(t, subBSHABefore)
+
+	// 2. Prune SubA (v2 drops manual, shared, and exclusive-drop):
+	//    - exclusive-drop MUST be pruned (Pruned=1)
+	//    - manual MUST NOT be pruned (origin_sub_id='')
+	//    - shared MUST NOT be pruned AND SubB's ETag/SHA MUST be cleared so SubB adopts it on next refresh!
+	subAVersion.Store(2)
+	resA2, err := repo.RefreshRuleSubConditionalWithOptions(ctx, subA.ID, eng.FetchRuleSubWithMeta, legado.RuleSubRefreshOptions{PruneRemoved: true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, resA2.Pruned, "only exclusive origin_sub_id=subA non-shared URL may be pruned")
+
+	droppedSrc, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://exclusive-drop.example.com"))
+	require.NoError(t, err)
+	assert.Nil(t, droppedSrc)
+
+	manualAfterPrune, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://manual.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, manualAfterPrune, "manual source MUST survive pruneRemoved=true")
+
+	sharedAfterPrune, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://shared.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, sharedAfterPrune, "shared URL MUST survive pruneRemoved=true")
+	assert.Equal(t, "", sharedAfterPrune.SubID)
+
+	var subBEtagCleared, subBSHACleared string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT etag, body_sha256 FROM legado_rule_subs WHERE id = ?`, subB.ID).Scan(&subBEtagCleared, &subBSHACleared))
+	assert.Equal(t, "", subBEtagCleared, "conflicting sub ETag MUST be cleared when shared owner releases row")
+	assert.Equal(t, "", subBSHACleared, "conflicting sub body_sha256 MUST be cleared when shared owner releases row")
+
+	// SubB refreshes with unchanged upstream -> NOT 304 (since ETag/SHA cleared), cleanly adopts Shared B!
+	resB2, err := repo.RefreshRuleSubConditional(ctx, subB.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.False(t, resB2.NotModified)
+	assert.Equal(t, 1, resB2.Updated)
+	assert.Equal(t, 0, resB2.Conflicts)
+	sharedOwnedByB, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://shared.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, sharedOwnedByB)
+	assert.Equal(t, subB.ID, sharedOwnedByB.SubID)
+	assert.Equal(t, "Shared B", sharedOwnedByB.BookSourceName)
+
+	// 3. Also test DeleteRuleSubWithOptions(subA, cleanupSources=true) when SubC conflicts on exclusive-keep (not deleted if shared, manual kept)!
+	subC, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub C", URL: srv.URL + "/subC.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+	require.NotEqual(t, subA.ID, subC.ID)
+	resC1, err := repo.RefreshRuleSubConditional(ctx, subC.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.Equal(t, 1, resC1.Conflicts)
+
+	deletedA, err := repo.DeleteRuleSubWithOptions(ctx, subA.ID, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), deletedA)
+	keptShared, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://exclusive-keep.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, keptShared, "shared URL MUST survive DeleteRuleSubWithOptions(..., cleanupSources=true)")
+	assert.Equal(t, "", keptShared.SubID)
+
+	var subCEtag, subCSHA string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT etag, body_sha256 FROM legado_rule_subs WHERE id = ?`, subC.ID).Scan(&subCEtag, &subCSHA))
+	assert.Equal(t, "", subCEtag)
+	assert.Equal(t, "", subCSHA)
+}
+
+func TestRuleSubDeleteDetachesSourcesAndReclaimsDeletedOwner(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "rulesub-round3-detach.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/feed.json":
+			_, _ = w.Write([]byte(`[
+				{"bookSourceName":"Src One","bookSourceUrl":"https://one-detach.example.com","bookSourceType":0,"enabled":true}
+			]`))
+		case "/ghost.json":
+			_, _ = w.Write([]byte(`[
+				{"bookSourceName":"Ghost Adopted","bookSourceUrl":"https://ghost-owner.example.com","bookSourceType":0,"enabled":true}
+			]`))
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	repo := legado.NewRepo(st, []string{u.Host})
+	eng := legado.NewEngine([]string{u.Host})
+	eng.SetAllowLoopbackForTest(true)
+
+	defFalse := false
+	sub1, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub 1", URL: srv.URL + "/feed.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+	_, err = repo.RefreshRuleSubConditional(ctx, sub1.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+
+	// Default DeleteRuleSub (cleanupSources=false) MUST always clear sub_id=''!
+	require.NoError(t, repo.DeleteRuleSub(ctx, sub1.ID))
+	s1After, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://one-detach.example.com"))
+	require.NoError(t, err)
+	require.NotNil(t, s1After)
+	assert.Equal(t, "", s1After.SubID, "non-cleanup DeleteRuleSub MUST clear sub_id to ''")
+
+	// Another subscription can immediately adopt the detached URL without conflict.
+	sub2, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub 2", URL: srv.URL + "/feed.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+	res2, err := repo.RefreshRuleSubConditional(ctx, sub2.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res2.Updated)
+	assert.Equal(t, 0, res2.Conflicts)
+
+	// Legacy row with sub_id pointing to a nonexistent subscription MUST also be treated as unowned on upsert!
+	ghostSrc := legado.BookSource{
+		SourceID:       legado.SourceIDFromURL("https://ghost-owner.example.com"),
+		BookSourceName: "Ghost Legacy",
+		BookSourceURL:  "https://ghost-owner.example.com",
+		BookSourceType: legado.SourceTypeText,
+		SubID:          "sub_nonexistent_legacy",
+		Enabled:        true,
+	}
+	_, err = repo.UpsertSource(ctx, ghostSrc, false)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `UPDATE legado_sources SET sub_id = 'sub_nonexistent_legacy' WHERE source_id = ?`, ghostSrc.SourceID)
+	require.NoError(t, err)
+
+	subGhost, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub Adopter", URL: srv.URL + "/ghost.json", DefaultEnabled: &defFalse})
+	require.NoError(t, err)
+	resGhost, err := repo.RefreshRuleSubConditional(ctx, subGhost.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.Equal(t, 1, resGhost.Updated)
+	assert.Equal(t, 0, resGhost.Conflicts, "non-existent owner sub_id MUST be treated as unowned")
+	adopted, err := repo.GetSource(ctx, ghostSrc.SourceID)
+	require.NoError(t, err)
+	require.NotNil(t, adopted)
+	assert.Equal(t, subGhost.ID, adopted.SubID)
+	assert.Equal(t, "Ghost Adopted", adopted.BookSourceName)
 }

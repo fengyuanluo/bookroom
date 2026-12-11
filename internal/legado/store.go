@@ -129,8 +129,8 @@ func (r *Repo) upsertSourceWith(ctx context.Context, exec sqlExecer, src BookSou
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
@@ -140,15 +140,16 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
-WHERE legado_sources.sub_id IN ('', excluded.sub_id)`,
+WHERE legado_sources.sub_id IN ('', excluded.sub_id)
+  OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	} else {
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=excluded.book_source_group,
@@ -161,7 +162,7 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	}
 	if err != nil {
 		return BookSource{}, err
@@ -607,11 +608,30 @@ FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&id, &name, &enabled, &
 	return &src, nil
 }
 
-// DeleteSource deletes a Legado BookSource by sourceId (and any persisted per-book variables).
+// DeleteSource deletes a Legado BookSource by sourceId, its per-book variables,
+// and invalidates ETag/SHA caches of any RuleSubs whose conflicted URLs pointed to this row.
 func (r *Repo) DeleteSource(ctx context.Context, sourceID string) error {
-	_, _ = r.st.W.ExecContext(ctx, `DELETE FROM legado_book_vars WHERE source_id = ?`, sourceID)
-	_, err := r.st.W.ExecContext(ctx, `DELETE FROM legado_sources WHERE source_id = ?`, sourceID)
-	return err
+	tx, err := r.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var bookURL string
+	_ = tx.QueryRowContext(ctx, `SELECT book_source_url FROM legado_sources WHERE source_id = ?`, sourceID).Scan(&bookURL)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM legado_book_vars WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM legado_sources WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	if bookURL != "" {
+		if err := invalidateSubConflictsForURLs(ctx, tx, []string{bookURL}, ""); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // BatchImportError reports one invalid item encountered during partial batch import.
@@ -902,9 +922,11 @@ func (r *Repo) DeleteRuleSub(ctx context.Context, id string) error {
 	return err
 }
 
-// DeleteRuleSubWithOptions deletes a RuleSub subscription and, when cleanupSources is true,
-// deletes exclusive unenabled (enabled=0) sources belonging to that subscription along with
-// their legado_book_vars while detaching manually enabled (enabled=1) sources by clearing sub_id.
+// DeleteRuleSubWithOptions deletes a RuleSub subscription and always detaches remaining sources
+// by clearing sub_id. When cleanupSources is true, it deletes exclusive disabled sources
+// originally inserted by this subscription (origin_sub_id = id AND enabled = 0) while keeping
+// manually added sources (empty origin_sub_id) and URLs shared with other active subscriptions,
+// invalidating ETag/SHA caches on any conflicting subscriptions pointing to affected URLs.
 func (r *Repo) DeleteRuleSubWithOptions(ctx context.Context, id string, cleanupSources bool) (int64, error) {
 	tx, err := r.st.W.BeginTx(ctx, nil)
 	if err != nil {
@@ -914,19 +936,64 @@ func (r *Repo) DeleteRuleSubWithOptions(ctx context.Context, id string, cleanupS
 
 	var deletedSources int64
 	if cleanupSources {
-		if _, err := tx.ExecContext(ctx, `
-DELETE FROM legado_book_vars
-WHERE source_id IN (SELECT source_id FROM legado_sources WHERE sub_id = ? AND enabled = 0)`, id); err != nil {
-			return 0, err
-		}
-		res, err := tx.ExecContext(ctx, `DELETE FROM legado_sources WHERE sub_id = ? AND enabled = 0`, id)
+		rows, err := tx.QueryContext(ctx, `
+SELECT source_id, book_source_url
+FROM legado_sources
+WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 0`, id, id)
 		if err != nil {
 			return 0, err
 		}
-		deletedSources, _ = res.RowsAffected()
-		if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET sub_id = '' WHERE sub_id = ?`, id); err != nil {
+		type candRow struct {
+			id  string
+			url string
+		}
+		var cands []candRow
+		var candURLs []string
+		for rows.Next() {
+			var c candRow
+			if err := rows.Scan(&c.id, &c.url); err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			cands = append(cands, c)
+			candURLs = append(candURLs, c.url)
+		}
+		if err := rows.Close(); err != nil {
 			return 0, err
 		}
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		if len(cands) > 0 {
+			sharedSet, err := findSharedConflictURLs(ctx, tx, candURLs, id)
+			if err != nil {
+				return 0, err
+			}
+			var deletableIDs, sharedURLs []string
+			for _, c := range cands {
+				if sharedSet[c.url] {
+					sharedURLs = append(sharedURLs, c.url)
+				} else {
+					deletableIDs = append(deletableIDs, c.id)
+				}
+			}
+			if len(sharedURLs) > 0 {
+				if err := invalidateSubConflictsForURLs(ctx, tx, sharedURLs, id); err != nil {
+					return 0, err
+				}
+			}
+			delCnt, err := deleteSourcesAndVarsByID(ctx, tx, deletableIDs)
+			if err != nil {
+				return 0, err
+			}
+			deletedSources = int64(delCnt)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET sub_id = '' WHERE sub_id = ?`, id); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM legado_rule_sub_conflicts WHERE sub_id = ?`, id); err != nil {
+		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM legado_rule_subs WHERE id = ?`, id); err != nil {
 		return 0, err
@@ -977,8 +1044,8 @@ type preparedSubSourceRow struct {
 const upsertSubSourceSQL = `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
@@ -989,7 +1056,10 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
 WHERE
-  legado_sources.sub_id IN ('', excluded.sub_id)
+  (
+    legado_sources.sub_id IN ('', excluded.sub_id)
+    OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)
+  )
   AND (
     legado_sources.book_source_name IS NOT excluded.book_source_name
     OR (legado_sources.book_source_group = '' AND excluded.book_source_group != '')
@@ -1308,22 +1378,26 @@ func (r *Repo) applyRuleSubSourceChunk(
 		r.refreshPrepareCount.Add(1)
 		defer stmt.Close()
 
+		var conflictURLs []string
+		var nonConflictURLs []string
 		for _, item := range chunk {
 			existingSub, exists := owners[item.src.BookSourceURL]
 			if exists && existingSub != "" && existingSub != subID {
 				out.Conflicts++
 				out.Skipped++
+				conflictURLs = append(conflictURLs, item.src.BookSourceURL)
 				continue
 			}
 			res, uerr := stmt.ExecContext(ctx,
 				item.src.SourceID, item.src.BookSourceURL, item.src.BookSourceName,
 				item.src.BookSourceGroup, item.src.BookSourceType,
 				item.src.CustomOrder, item.enabledInt, item.exploreInt, item.trustedInt,
-				item.src.SubID, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
+				item.src.SubID, item.src.SubID, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
 			if uerr != nil {
 				out.Errors = append(out.Errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
 				continue
 			}
+			nonConflictURLs = append(nonConflictURLs, item.src.BookSourceURL)
 			ra, _ := res.RowsAffected()
 			if !exists {
 				if ra > 0 {
@@ -1339,9 +1413,18 @@ func (r *Repo) applyRuleSubSourceChunk(
 				out.Skipped++
 			}
 		}
+		if err := recordSubConflictURLs(ctx, tx, subID, conflictURLs); err != nil {
+			return err
+		}
+		if err := clearSubConflictURLsForSub(ctx, tx, subID, nonConflictURLs); err != nil {
+			return err
+		}
 	}
 
 	if isLast {
+		if err := pruneStaleSubConflictsForSub(ctx, tx, subID, keptURLs); err != nil {
+			return err
+		}
 		if pruneRemoved {
 			pruned, perr := pruneRemovedSubSources(ctx, tx, subID, keptURLs)
 			if perr != nil {
@@ -1369,7 +1452,12 @@ func querySubChunkOwners(ctx context.Context, tx *sql.Tx, chunk []preparedSubSou
 	for _, item := range chunk {
 		args = append(args, item.src.BookSourceURL)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT book_source_url, sub_id FROM legado_sources WHERE book_source_url IN (`+placeholders+`)`, args...)
+	rows, err := tx.QueryContext(ctx, `
+SELECT ls.book_source_url,
+       CASE WHEN ls.sub_id = '' OR rs.id IS NULL THEN '' ELSE ls.sub_id END AS effective_sub_id
+FROM legado_sources ls
+LEFT JOIN legado_rule_subs rs ON rs.id = ls.sub_id
+WHERE ls.book_source_url IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1385,35 +1473,146 @@ func querySubChunkOwners(ctx context.Context, tx *sql.Tx, chunk []preparedSubSou
 	return owners, rows.Err()
 }
 
-func pruneRemovedSubSources(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT source_id, book_source_url FROM legado_sources WHERE sub_id = ? AND enabled = 0`, subID)
-	if err != nil {
-		return 0, err
+func recordSubConflictURLs(ctx context.Context, tx *sql.Tx, subID string, urls []string) error {
+	if len(urls) == 0 {
+		return nil
 	}
-	var staleIDs []string
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO legado_rule_sub_conflicts (book_source_url, sub_id) VALUES (?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, u := range urls {
+		if _, err := stmt.ExecContext(ctx, u, subID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearSubConflictURLsForSub(ctx context.Context, tx *sql.Tx, subID string, urls []string) error {
+	if len(urls) == 0 {
+		return nil
+	}
+	for start := 0; start < len(urls); start += ruleSubChunkSize {
+		batch := urls[start:min(start+ruleSubChunkSize, len(urls))]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, subID)
+		for _, u := range batch {
+			args = append(args, u)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM legado_rule_sub_conflicts WHERE sub_id = ? AND book_source_url IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func pruneStaleSubConflictsForSub(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) error {
+	rows, err := tx.QueryContext(ctx, `SELECT book_source_url FROM legado_rule_sub_conflicts WHERE sub_id = ?`, subID)
+	if err != nil {
+		return err
+	}
+	var stale []string
 	for rows.Next() {
-		var id, u string
-		if err := rows.Scan(&id, &u); err != nil {
+		var u string
+		if err := rows.Scan(&u); err != nil {
 			_ = rows.Close()
-			return 0, err
+			return err
 		}
 		if _, keep := keptURLs[u]; !keep {
-			staleIDs = append(staleIDs, id)
+			stale = append(stale, u)
 		}
 	}
 	if err := rows.Close(); err != nil {
-		return 0, err
+		return err
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return err
 	}
-	if len(staleIDs) == 0 {
+	return clearSubConflictURLsForSub(ctx, tx, subID, stale)
+}
+
+func findSharedConflictURLs(ctx context.Context, tx *sql.Tx, urls []string, excludeSubID string) (map[string]bool, error) {
+	shared := make(map[string]bool)
+	if len(urls) == 0 {
+		return shared, nil
+	}
+	for start := 0; start < len(urls); start += ruleSubChunkSize {
+		batch := urls[start:min(start+ruleSubChunkSize, len(urls))]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(batch)+1)
+		for _, u := range batch {
+			args = append(args, u)
+		}
+		args = append(args, excludeSubID)
+		rows, err := tx.QueryContext(ctx, `
+SELECT DISTINCT c.book_source_url
+FROM legado_rule_sub_conflicts c
+JOIN legado_rule_subs rs ON rs.id = c.sub_id
+WHERE c.book_source_url IN (`+ph+`) AND c.sub_id != ?`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var u string
+			if err := rows.Scan(&u); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			shared[u] = true
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return shared, nil
+}
+
+func invalidateSubConflictsForURLs(ctx context.Context, tx *sql.Tx, urls []string, excludeSubID string) error {
+	if len(urls) == 0 {
+		return nil
+	}
+	for start := 0; start < len(urls); start += ruleSubChunkSize {
+		batch := urls[start:min(start+ruleSubChunkSize, len(urls))]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(batch)+1)
+		for _, u := range batch {
+			args = append(args, u)
+		}
+		args = append(args, excludeSubID)
+		if _, err := tx.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET etag = '', body_sha256 = ''
+WHERE id IN (
+  SELECT sub_id FROM legado_rule_sub_conflicts
+  WHERE book_source_url IN (`+ph+`) AND sub_id != ?
+)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+DELETE FROM legado_rule_sub_conflicts
+WHERE book_source_url IN (`+ph+`) AND sub_id != ?`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteSourcesAndVarsByID(ctx context.Context, tx *sql.Tx, ids []string) (int, error) {
+	if len(ids) == 0 {
 		return 0, nil
 	}
 	totalDeleted := 0
-	for start := 0; start < len(staleIDs); start += ruleSubChunkSize {
-		end := min(start+ruleSubChunkSize, len(staleIDs))
-		batch := staleIDs[start:end]
+	for start := 0; start < len(ids); start += ruleSubChunkSize {
+		batch := ids[start:min(start+ruleSubChunkSize, len(ids))]
 		ph := strings.Repeat("?,", len(batch))
 		ph = ph[:len(ph)-1]
 		args := make([]any, 0, len(batch))
@@ -1432,6 +1631,70 @@ func pruneRemovedSubSources(ctx context.Context, tx *sql.Tx, subID string, keptU
 		}
 	}
 	return totalDeleted, nil
+}
+
+func pruneRemovedSubSources(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) (int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT source_id, book_source_url FROM legado_sources WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 0`, subID, subID)
+	if err != nil {
+		return 0, err
+	}
+	type staleRow struct {
+		id  string
+		url string
+	}
+	var stale []staleRow
+	var staleURLs []string
+	for rows.Next() {
+		var s staleRow
+		if err := rows.Scan(&s.id, &s.url); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if _, keep := keptURLs[s.url]; !keep {
+			stale = append(stale, s)
+			staleURLs = append(staleURLs, s.url)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	sharedSet, err := findSharedConflictURLs(ctx, tx, staleURLs, subID)
+	if err != nil {
+		return 0, err
+	}
+	var deletableIDs, sharedURLs []string
+	for _, s := range stale {
+		if sharedSet[s.url] {
+			sharedURLs = append(sharedURLs, s.url)
+		} else {
+			deletableIDs = append(deletableIDs, s.id)
+		}
+	}
+	if len(sharedURLs) > 0 {
+		for start := 0; start < len(sharedURLs); start += ruleSubChunkSize {
+			batch := sharedURLs[start:min(start+ruleSubChunkSize, len(sharedURLs))]
+			ph := strings.Repeat("?,", len(batch))
+			ph = ph[:len(ph)-1]
+			args := make([]any, 0, len(batch)+1)
+			args = append(args, subID)
+			for _, u := range batch {
+				args = append(args, u)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET sub_id = '' WHERE sub_id = ? AND book_source_url IN (`+ph+`)`, args...); err != nil {
+				return 0, err
+			}
+		}
+		if err := invalidateSubConflictsForURLs(ctx, tx, sharedURLs, subID); err != nil {
+			return 0, err
+		}
+	}
+	return deleteSourcesAndVarsByID(ctx, tx, deletableIDs)
 }
 
 // UpsertReplaceRule saves a Legado ReplaceRule.
