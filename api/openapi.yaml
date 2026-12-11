@@ -1827,7 +1827,7 @@ paths:
         - bearerAuth: []
       parameters:
         - {name: sourceId, in: path, required: true, schema: {type: string, minLength: 1}}
-        - {name: refresh, in: query, schema: {type: boolean, default: false}}
+        - {name: refresh, in: query, schema: {type: boolean, default: false}, description: "Bypass cached kinds and re-evaluate in worker (admin only)."}
       responses:
         '200':
           description: Source ExploreKind definitions.
@@ -1835,6 +1835,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/DiscoverSourceKindsResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/BadRequest'}
 
@@ -1873,7 +1874,7 @@ paths:
         - {name: scope, in: query, schema: {type: string}, description: Optional sourceId or source group filter.}
       responses:
         '200':
-          description: SSE stream emitting `results`, `progress`, `source_error`, and `done` events.
+          description: "SSE stream emitting incremental per-source results (delta=true when carrying only that source's hits), progress, source_error, and done events."
           content:
             text/event-stream:
               schema: {type: string}
@@ -4324,6 +4325,11 @@ components:
         defaultEnabled:
           type: boolean
           description: When false, newly discovered sources imported from this subscription start disabled while preserving existing local enabled states.
+        etag: {type: string, readOnly: true}
+        bodySha256: {type: string, readOnly: true}
+        lastError: {type: string, readOnly: true}
+        failCount: {type: integer, readOnly: true}
+        nextRetryAt: {type: integer, format: int64, readOnly: true}
     LegadoRuleSubListResponse:
       type: object
       required: [items]
@@ -4337,6 +4343,8 @@ components:
       properties:
         subId: {type: string}
         imported: {type: integer}
+        skipped: {type: integer}
+        notModified: {type: boolean}
         failed: {type: integer}
         errors:
           type: array

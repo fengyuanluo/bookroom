@@ -156,6 +156,11 @@ type LegadoRuleSub struct {
 	IsTrusted      int64
 	UpdatedAt      int64
 	DefaultEnabled int64
+	Etag           string
+	BodySha256     string
+	LastError      string
+	FailCount      int64
+	NextRetryAt    int64
 }
 
 type LegadoSource struct {

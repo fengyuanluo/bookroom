@@ -24,13 +24,14 @@ import (
 )
 
 const (
-	defaultHTTPTimeout  = 20 * time.Second
-	ruleSubHTTPTimeout  = 45 * time.Second
-	defaultJSTimeout    = 10 * time.Second
-	maxHTTPBodyBytes    = 10 << 20
-	maxRuleSubBodyBytes = 64 << 20
-	maxTocPages         = 50
-	maxContentPages     = 20
+	defaultHTTPTimeout    = 20 * time.Second
+	ruleSubHTTPTimeout    = 45 * time.Second
+	defaultJSTimeout      = 10 * time.Second
+	maxHTTPBodyBytes      = 10 << 20
+	maxRuleSubBodyBytes   = 64 << 20
+	maxRuleSubJSBodyBytes = 16 << 20
+	maxTocPages           = 50
+	maxContentPages       = 20
 )
 
 var (
@@ -501,6 +502,16 @@ func (e *Engine) isURLTrusted(rawURL string) bool {
 // FetchRuleSub fetches a RuleSub subscription URL and executes optional sub.JS transformation
 // entirely inside the isolated worker engine.
 func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) {
+	res, err := e.FetchRuleSubWithMeta(ctx, sub)
+	if err != nil {
+		return nil, err
+	}
+	return res.Raw, nil
+}
+
+// FetchRuleSubWithMeta fetches a RuleSub subscription URL with conditional If-None-Match support
+// and enforces a strict 16 MiB cap when sub.JS is set (or 64 MiB for plain JSON feeds).
+func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSubFetchResult, error) {
 	subName := strings.TrimSpace(sub.Name)
 	if subName == "" {
 		subName = "rule-sub"
@@ -510,44 +521,80 @@ func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) 
 		BookSourceName: subName,
 		IsTrusted:      sub.IsTrusted && e.isURLTrusted(sub.URL),
 	}
-	raw, _, err := e.fetchURLWithPolicy(ctx, dummy, sub.URL, maxRuleSubBodyBytes, ruleSubHTTPTimeout)
-	if err != nil {
-		return nil, err
+	hasJS := strings.TrimSpace(sub.JS) != ""
+	limit := int64(maxRuleSubBodyBytes)
+	if hasJS {
+		// Prevent worker OOM from combining 64 MiB download + goja UTF-16 string copy.
+		limit = maxRuleSubJSBodyBytes
 	}
-	if strings.TrimSpace(sub.JS) != "" {
+	var extraHeaders map[string]string
+	allowNotModified := false
+	if etag := strings.TrimSpace(sub.ETag); etag != "" {
+		extraHeaders = map[string]string{"If-None-Match": etag}
+		allowNotModified = true
+	}
+	resp, err := e.fetchURLResponseWithPolicy(ctx, dummy, sub.URL, limit, ruleSubHTTPTimeout, extraHeaders, allowNotModified)
+	if err != nil {
+		return RuleSubFetchResult{}, err
+	}
+	respETag := strings.TrimSpace(resp.Headers.Get("ETag"))
+	if resp.StatusCode == http.StatusNotModified {
+		if respETag == "" {
+			respETag = strings.TrimSpace(sub.ETag)
+		}
+		return RuleSubFetchResult{ETag: respETag, NotModified: true}, nil
+	}
+	raw := resp.Body
+	if int64(len(raw)) > limit {
+		raw = raw[:limit]
+	}
+	if hasJS {
 		transformed, jerr := e.EvalRuleSubJS(ctx, sub, string(raw))
 		if jerr != nil {
-			return nil, fmt.Errorf("rule sub js: %w", jerr)
+			return RuleSubFetchResult{}, fmt.Errorf("rule sub js: %w", jerr)
+		}
+		if int64(len(transformed)) > maxRuleSubJSBodyBytes {
+			return RuleSubFetchResult{}, fmt.Errorf("rule sub js output exceeds %d bytes limit", maxRuleSubJSBodyBytes)
 		}
 		if strings.TrimSpace(transformed) != "" {
 			raw = []byte(transformed)
 		}
 	}
-	return raw, nil
+	return RuleSubFetchResult{Raw: raw, ETag: respETag}, nil
 }
 
 // FetchURL performs a single SSRF-guarded fetch using the source's policy and headers.
 func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) ([]byte, string, error) {
-	return e.fetchURLWithPolicy(ctx, src, rawURL, maxBytes, 0)
-}
-
-func (e *Engine) fetchURLWithPolicy(ctx context.Context, src *BookSource, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, string, error) {
-	sr, err := e.openRuntime(ctx, src)
+	resp, err := e.fetchURLResponseWithPolicy(ctx, src, rawURL, maxBytes, 0, nil, false)
 	if err != nil {
 		return nil, "", err
 	}
+	body := resp.Body
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		body = body[:maxBytes]
+	}
+	return body, resp.Headers.Get("Content-Type"), nil
+}
+
+func (e *Engine) fetchURLResponseWithPolicy(ctx context.Context, src *BookSource, rawURL string, maxBytes int64, timeout time.Duration, extraHeaders map[string]string, allowNotModified bool) (*domain.FetchResponse, error) {
+	sr, err := e.openRuntime(ctx, src)
+	if err != nil {
+		return nil, err
+	}
 	defer sr.Close()
 	req, err := urlrule.BuildRequest(ctx, rawURL, sr.baseURL, domain.FetchRequest{
-		SourceKey:      src.BookSourceURL,
-		ConcurrentRate: src.ConcurrentRate,
-		UseCookieJar:   src.EnabledCookieJar,
-		MaxBodyBytes:   maxBytes,
-		Timeout:        timeout,
+		Headers:          extraHeaders,
+		SourceKey:        src.BookSourceURL,
+		ConcurrentRate:   src.ConcurrentRate,
+		UseCookieJar:     src.EnabledCookieJar,
+		MaxBodyBytes:     maxBytes,
+		Timeout:          timeout,
+		AllowNotModified: allowNotModified,
 	}, sr.ps.Eval)
 	if err != nil {
-		return nil, "", mapScriptError(err)
+		return nil, mapScriptError(err)
 	}
-	if maxBytes > 0 && req.MaxBodyBytes <= 0 {
+	if maxBytes > 0 && (req.MaxBodyBytes <= 0 || req.MaxBodyBytes > maxBytes) {
 		req.MaxBodyBytes = maxBytes
 	}
 	if timeout > 0 && req.Timeout <= 0 {
@@ -555,13 +602,9 @@ func (e *Engine) fetchURLWithPolicy(ctx context.Context, src *BookSource, rawURL
 	}
 	resp, err := urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
 	if err != nil {
-		return nil, "", mapScriptError(err)
+		return nil, mapScriptError(err)
 	}
-	body := resp.Body
-	if maxBytes > 0 && int64(len(body)) > maxBytes {
-		body = body[:maxBytes]
-	}
-	return body, resp.Headers.Get("Content-Type"), nil
+	return resp, nil
 }
 
 // IsDynamicExploreURL reports whether exploreURL requires JS evaluation (`@js:` / `<js>`).
@@ -1235,6 +1278,9 @@ func (e *Engine) EvalRuleSubJS(ctx context.Context, sub RuleSub, rawBody string)
 	code := strings.TrimSpace(sub.JS)
 	if code == "" {
 		return rawBody, nil
+	}
+	if int64(len(rawBody)) > maxRuleSubJSBodyBytes {
+		return "", fmt.Errorf("rule sub js input (%d bytes) exceeds %d byte limit", len(rawBody), maxRuleSubJSBodyBytes)
 	}
 	tmpSrc := &BookSource{
 		BookSourceURL:  sub.URL,

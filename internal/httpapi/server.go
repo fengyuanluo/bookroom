@@ -50,24 +50,26 @@ import (
 
 // Deps are the services the handlers call.
 type Deps struct {
-	Cfg           *config.Config
-	Store         *store.Store
-	Auth          *auth.Service
-	Lib           *library.Service
-	Sync          *readest.Sync
-	Storage       *readest.Storage
-	Replicas      *readest.Replicas
-	Vocabulary    *readest.Vocabulary
-	Kosync        *kosync.Service
-	OPDS          *opds.Catalog
-	Stats         *stats.Service
-	Scrape        *scrape.Service
-	ImportFetcher *ImportFetcher
-	Legado        *legado.Repo
-	Worker        *legadoworker.Supervisor
-	Serial        *serial.Service
-	Log           *slog.Logger
-	Version       string
+	Cfg                      *config.Config
+	Store                    *store.Store
+	Auth                     *auth.Service
+	Lib                      *library.Service
+	Sync                     *readest.Sync
+	Storage                  *readest.Storage
+	Replicas                 *readest.Replicas
+	Vocabulary               *readest.Vocabulary
+	Kosync                   *kosync.Service
+	OPDS                     *opds.Catalog
+	Stats                    *stats.Service
+	Scrape                   *scrape.Service
+	ImportFetcher            *ImportFetcher
+	Legado                   *legado.Repo
+	Worker                   *legadoworker.Supervisor
+	Serial                   *serial.Service
+	Log                      *slog.Logger
+	Version                  string
+	DiscoverSearchMaxSources int
+	DiscoverSearchTimeout    time.Duration
 }
 
 // Server implements api.StrictServerInterface.
@@ -78,6 +80,7 @@ type Server struct {
 	trustedProxies []netip.Prefix
 	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
 	importGroup    singleflight.Group
+	kindsGroup     singleflight.Group
 	authLimiter    *authRateLimiter
 	kindsCache     exploreKindsCache
 }
@@ -338,6 +341,11 @@ func (r *trackedMaxBytesReader) Close() error {
 	return r.rc.Close()
 }
 
+// InvalidateDiscoverKindsCache clears cached ExploreKind entries (e.g. after background RuleSub refresh).
+func (s *Server) InvalidateDiscoverKindsCache() {
+	s.kindsCache.clear()
+}
+
 // limitBody bounds request bodies: uploads up to the configured maximum, everything else to 32 MiB
 // (Readest pushes up to ~8 MB of books in one sync).
 func (s *Server) limitBody(c *gin.Context) {
@@ -345,6 +353,7 @@ func (s *Server) limitBody(c *gin.Context) {
 	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp)
 	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/v1/discover/search" || cp == "/api/v1/discover/import" ||
 		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
+		cp == "/api/v1/legado/rule-subs/:subId/refresh" ||
 		isBookDownload(c.Request.Method, cp)
 	if isLongOp {
 		rc := http.NewResponseController(c.Writer)

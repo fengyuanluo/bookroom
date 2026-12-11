@@ -32,6 +32,7 @@ type FetchRequest struct {
 	SkipRateLimit    bool
 	BodyJS           string
 	MaxBodyBytes     int64 // internal override (e.g. large RuleSub feeds); never populated from URL options
+	AllowNotModified bool  // internal override for conditional 304 responses (e.g. RuleSub ETag)
 }
 
 // Headers holds canonical HTTP response headers without importing net/http into domain types.

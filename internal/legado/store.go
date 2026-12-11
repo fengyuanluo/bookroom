@@ -1,13 +1,19 @@
 package legado
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,11 +26,28 @@ import (
 type Repo struct {
 	st           *store.Store
 	trustedHosts []string
+	trustedGuard *netutil.Guard
+
+	subMu    sync.Mutex
+	subLocks map[string]chan struct{}
+
+	// Monotonic counters exposed via DebugRefreshCounts for batch transaction / prepare tests.
+	refreshTxCount      atomic.Int64
+	refreshPrepareCount atomic.Int64
+	refreshRowsAffected atomic.Int64
 }
 
 // NewRepo creates a Repo with optional BOOKROOM_TRUSTED_SOURCE_HOSTS allowlist.
 func NewRepo(st *store.Store, trustedHosts []string) *Repo {
-	return &Repo{st: st, trustedHosts: trustedHosts}
+	return &Repo{
+		st:           st,
+		trustedHosts: trustedHosts,
+		trustedGuard: netutil.MustGuard(netutil.Policy{
+			AllowTrustedInternal: true,
+			TrustedHosts:         trustedHosts,
+		}),
+		subLocks: make(map[string]chan struct{}),
+	}
 }
 
 // IsURLTrusted reports whether rawURL's host/host:port matches BOOKROOM_TRUSTED_SOURCE_HOSTS.
@@ -33,11 +56,39 @@ func (r *Repo) IsURLTrusted(rawURL string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	guard := netutil.MustGuard(netutil.Policy{
-		AllowTrustedInternal: true,
-		TrustedHosts:         r.trustedHosts,
-	})
+	guard := r.trustedGuard
+	if guard == nil {
+		guard = netutil.MustGuard(netutil.Policy{
+			AllowTrustedInternal: true,
+			TrustedHosts:         r.trustedHosts,
+		})
+	}
 	return guard.IsTrustedURL(u)
+}
+
+func (r *Repo) lockRuleSub(ctx context.Context, subID string) (func(), error) {
+	r.subMu.Lock()
+	if r.subLocks == nil {
+		r.subLocks = make(map[string]chan struct{})
+	}
+	ch, ok := r.subLocks[subID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		r.subLocks[subID] = ch
+	}
+	r.subMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// DebugRefreshCounts returns cumulative (txCount, prepareCount, rowsAffected) recorded by RefreshRuleSub.
+func (r *Repo) DebugRefreshCounts() (txCount, prepareCount, rowsAffected int64) {
+	return r.refreshTxCount.Load(), r.refreshPrepareCount.Load(), r.refreshRowsAffected.Load()
 }
 
 // sqlExecer abstracts *sql.DB and *sql.Tx so single and batched writes share one query path.
@@ -285,6 +336,76 @@ WHERE source_id = ?
 	return tx.Commit()
 }
 
+// CatalogSourceMeta holds lightweight discover catalog metadata without unmarshaling full source JSON rules.
+type CatalogSourceMeta struct {
+	SourceID        string
+	BookSourceName  string
+	BookSourceGroup string
+	BookSourceType  int
+	EnabledExplore  bool
+	IsTrusted       bool
+	ExploreURL      string
+	ExploreScreen   string
+	JSLib           string
+	Header          string
+	HasLoginUI      bool
+}
+
+// ListCatalogSources lists source metadata needed by GET /api/v1/discover/catalog without decoding
+// cookies, variables, search/toc/content rules, or large full source JSON blobs in Go heap.
+func (r *Repo) ListCatalogSources(ctx context.Context, enabledOnly bool) ([]CatalogSourceMeta, error) {
+	q := `SELECT
+	  source_id,
+	  book_source_name,
+	  book_source_group,
+	  book_source_type,
+	  enabled_explore,
+	  is_trusted,
+	  COALESCE(CAST(json_extract(raw_json, '$.exploreUrl') AS TEXT), ''),
+	  COALESCE(CAST(json_extract(raw_json, '$.exploreScreen') AS TEXT), ''),
+	  COALESCE(CAST(json_extract(raw_json, '$.jsLib') AS TEXT), ''),
+	  COALESCE(CAST(json_extract(raw_json, '$.header') AS TEXT), ''),
+	  COALESCE(CAST(json_extract(raw_json, '$.loginUi') AS TEXT), ''),
+	  COALESCE(CAST(json_extract(raw_json, '$.mainJs') AS TEXT), '')
+	FROM legado_sources`
+	if enabledOnly {
+		q += ` WHERE enabled = 1`
+	}
+	q += ` ORDER BY custom_order ASC, book_source_name ASC`
+	rows, err := r.st.R.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CatalogSourceMeta
+	for rows.Next() {
+		var m CatalogSourceMeta
+		var explore, trusted int
+		var loginUI, mainJS string
+		if err := rows.Scan(
+			&m.SourceID,
+			&m.BookSourceName,
+			&m.BookSourceGroup,
+			&m.BookSourceType,
+			&explore,
+			&trusted,
+			&m.ExploreURL,
+			&m.ExploreScreen,
+			&m.JSLib,
+			&m.Header,
+			&loginUI,
+			&mainJS,
+		); err != nil {
+			return nil, err
+		}
+		m.EnabledExplore = explore == 1
+		m.IsTrusted = trusted == 1
+		m.HasLoginUI = strings.TrimSpace(loginUI) != "" || strings.Contains(mainJS, "loginUi")
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // ListSources lists stored Legado book sources ordered by custom_order, name.
 func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource, error) {
 	q := `SELECT source_id, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, respond_time, raw_json, cookies_json, variables_json FROM legado_sources`
@@ -387,39 +508,65 @@ type BatchImportError struct {
 
 // RuleSubRefreshResult summarizes a worker-fetched RuleSub refresh.
 type RuleSubRefreshResult struct {
-	Imported int                `json:"imported"`
-	Failed   int                `json:"failed,omitempty"`
-	Errors   []BatchImportError `json:"errors,omitempty"`
+	Imported    int                `json:"imported"`
+	Skipped     int                `json:"skipped,omitempty"`
+	NotModified bool               `json:"notModified,omitempty"`
+	Failed      int                `json:"failed,omitempty"`
+	Errors      []BatchImportError `json:"errors,omitempty"`
+}
+
+func trimBOMJSONBytes(raw []byte) []byte {
+	b := bytes.TrimSpace(raw)
+	b = bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF"))
+	return bytes.TrimSpace(b)
+}
+
+func streamJSONArrayElements(trimmed []byte, arrayErrPrefix string, visit func(idx int, rawElem json.RawMessage)) error {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%s: %w", arrayErrPrefix, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return fmt.Errorf("%s: expected '['", arrayErrPrefix)
+	}
+	i := 0
+	for dec.More() {
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return fmt.Errorf("%s: %w", arrayErrPrefix, err)
+		}
+		visit(i, elem)
+		i++
+	}
+	if _, err := dec.Token(); err != nil {
+		return fmt.Errorf("%s: %w", arrayErrPrefix, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("%s: unexpected trailing JSON data", arrayErrPrefix)
+	}
+	return nil
 }
 
 // ParseBookSourcesPartial parses a single BookSource object or JSON array element-by-element
-// so one malformed entry does not fail the entire batch.
+// in streaming byte mode without creating full-feed string or RawMessage slices.
 func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, error) {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(raw)), "\uFEFF"))
-	if trimmed == "" {
+	trimmed := trimBOMJSONBytes(raw)
+	if len(trimmed) == 0 {
 		return nil, nil, errors.New("empty Legado BookSource JSON")
 	}
-	var elems []json.RawMessage
-	if strings.HasPrefix(trimmed, "[") {
-		if err := json.Unmarshal([]byte(trimmed), &elems); err != nil {
-			return nil, nil, fmt.Errorf("invalid Legado BookSource JSON array: %w", err)
-		}
-	} else if strings.HasPrefix(trimmed, "{") {
-		elems = []json.RawMessage{json.RawMessage(trimmed)}
-	} else {
-		return nil, nil, errors.New("expected Legado BookSource JSON object or array")
-	}
-	valid := make([]BookSource, 0, len(elems))
+	var valid []BookSource
 	var itemErrs []BatchImportError
-	for i, elem := range elems {
+	parseOne := func(i int, elem []byte) {
 		var src BookSource
 		if err := json.Unmarshal(elem, &src); err != nil {
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Error: err.Error()})
-			continue
+			return
 		}
 		if err := src.Normalize(); err != nil {
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: src.BookSourceName, Error: err.Error()})
-			continue
+			return
 		}
 		if !src.IsSupportedTextSource() {
 			itemErrs = append(itemErrs, BatchImportError{
@@ -427,37 +574,40 @@ func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, erro
 				Name:  src.BookSourceName,
 				Error: fmt.Sprintf("unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
 			})
-			continue
+			return
 		}
 		src.OrigIndex = i
 		valid = append(valid, src)
 	}
+	switch trimmed[0] {
+	case '[':
+		if err := streamJSONArrayElements(trimmed, "invalid Legado BookSource JSON array", func(idx int, elem json.RawMessage) {
+			parseOne(idx, elem)
+		}); err != nil {
+			return nil, nil, err
+		}
+	case '{':
+		parseOne(0, trimmed)
+	default:
+		return nil, nil, errors.New("expected Legado BookSource JSON object or array")
+	}
 	return valid, itemErrs, nil
 }
 
-// ParseReplaceRulesPartial parses a ReplaceRule JSON object or array element-by-element.
+// ParseReplaceRulesPartial parses a ReplaceRule JSON object or array element-by-element
+// in streaming byte mode without full-feed string copies.
 func ParseReplaceRulesPartial(raw []byte) ([]ReplaceRule, []BatchImportError, error) {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(raw)), "\uFEFF"))
-	if trimmed == "" {
+	trimmed := trimBOMJSONBytes(raw)
+	if len(trimmed) == 0 {
 		return nil, nil, errors.New("empty ReplaceRule JSON")
 	}
-	var elems []json.RawMessage
-	if strings.HasPrefix(trimmed, "[") {
-		if err := json.Unmarshal([]byte(trimmed), &elems); err != nil {
-			return nil, nil, fmt.Errorf("invalid ReplaceRule JSON array: %w", err)
-		}
-	} else if strings.HasPrefix(trimmed, "{") {
-		elems = []json.RawMessage{json.RawMessage(trimmed)}
-	} else {
-		return nil, nil, errors.New("expected ReplaceRule JSON object or array")
-	}
-	valid := make([]ReplaceRule, 0, len(elems))
+	var valid []ReplaceRule
 	var itemErrs []BatchImportError
-	for i, elem := range elems {
+	parseOne := func(i int, elem []byte) {
 		rules, err := ParseReplaceRulesJSON(elem)
 		if err != nil {
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Error: err.Error()})
-			continue
+			return
 		}
 		for _, rl := range rules {
 			if strings.TrimSpace(rl.Pattern) == "" {
@@ -467,6 +617,18 @@ func ParseReplaceRulesPartial(raw []byte) ([]ReplaceRule, []BatchImportError, er
 			rl.OrigIndex = i
 			valid = append(valid, rl)
 		}
+	}
+	switch trimmed[0] {
+	case '[':
+		if err := streamJSONArrayElements(trimmed, "invalid ReplaceRule JSON array", func(idx int, elem json.RawMessage) {
+			parseOne(idx, elem)
+		}); err != nil {
+			return nil, nil, err
+		}
+	case '{':
+		parseOne(0, trimmed)
+	default:
+		return nil, nil, errors.New("expected ReplaceRule JSON object or array")
 	}
 	return valid, itemErrs, nil
 }
@@ -503,7 +665,9 @@ ON CONFLICT(url) DO UPDATE SET
   auto_update=excluded.auto_update, update_interval=excluded.update_interval,
   silent_update=excluded.silent_update, js=excluded.js, show_rule=excluded.show_rule,
   source_url=excluded.source_url, is_trusted=excluded.is_trusted,
-  default_enabled=excluded.default_enabled, updated_at=excluded.updated_at
+  default_enabled=excluded.default_enabled,
+  etag='', body_sha256='', last_error='', fail_count=0, next_retry_at=0,
+  updated_at=excluded.updated_at
 RETURNING id`,
 		sub.ID, sub.Name, sub.URL, sub.Type, sub.CustomOrder, boolToInt(sub.AutoUpdate),
 		sub.Update, sub.UpdateInterval, boolToInt(sub.SilentUpdate), sub.JS, sub.ShowRule,
@@ -518,7 +682,8 @@ RETURNING id`,
 func (r *Repo) ListRuleSubs(ctx context.Context) ([]RuleSub, error) {
 	rows, err := r.st.R.QueryContext(ctx, `
 SELECT id, name, url, type, custom_order, auto_update, update_ts, update_interval, silent_update,
-       js, show_rule, source_url, is_trusted, default_enabled
+       js, show_rule, source_url, is_trusted, default_enabled,
+       etag, body_sha256, last_error, fail_count, next_retry_at
 FROM legado_rule_subs ORDER BY custom_order ASC, name ASC`)
 	if err != nil {
 		return nil, err
@@ -526,20 +691,49 @@ FROM legado_rule_subs ORDER BY custom_order ASC, name ASC`)
 	defer rows.Close()
 	var out []RuleSub
 	for rows.Next() {
-		var s RuleSub
-		var autoUp, silentUp, trusted, defEnabled int
-		if err := rows.Scan(&s.ID, &s.Name, &s.URL, &s.Type, &s.CustomOrder, &autoUp, &s.Update,
-			&s.UpdateInterval, &silentUp, &s.JS, &s.ShowRule, &s.SourceURL, &trusted, &defEnabled); err != nil {
+		s, err := scanRuleSub(rows)
+		if err != nil {
 			return nil, err
 		}
-		s.AutoUpdate = autoUp == 1
-		s.SilentUpdate = silentUp == 1
-		s.IsTrusted = trusted == 1
-		de := defEnabled == 1
-		s.DefaultEnabled = &de
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+func (r *Repo) getRuleSub(ctx context.Context, subID string) (*RuleSub, error) {
+	row := r.st.R.QueryRowContext(ctx, `
+SELECT id, name, url, type, custom_order, auto_update, update_ts, update_interval, silent_update,
+       js, show_rule, source_url, is_trusted, default_enabled,
+       etag, body_sha256, last_error, fail_count, next_retry_at
+FROM legado_rule_subs WHERE id = ?`, subID)
+	s, err := scanRuleSub(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+type ruleSubScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRuleSub(row ruleSubScanner) (RuleSub, error) {
+	var s RuleSub
+	var autoUp, silentUp, trusted, defEnabled int
+	if err := row.Scan(&s.ID, &s.Name, &s.URL, &s.Type, &s.CustomOrder, &autoUp, &s.Update,
+		&s.UpdateInterval, &silentUp, &s.JS, &s.ShowRule, &s.SourceURL, &trusted, &defEnabled,
+		&s.ETag, &s.BodySHA256, &s.LastError, &s.FailCount, &s.NextRetryAt); err != nil {
+		return RuleSub{}, err
+	}
+	s.AutoUpdate = autoUp == 1
+	s.SilentUpdate = silentUp == 1
+	s.IsTrusted = trusted == 1
+	de := defEnabled == 1
+	s.DefaultEnabled = &de
+	return s, nil
 }
 
 // DeleteRuleSub deletes a RuleSub subscription by id.
@@ -548,92 +742,324 @@ func (r *Repo) DeleteRuleSub(ctx context.Context, id string) error {
 	return err
 }
 
+func (r *Repo) recordRuleSubFailure(ctx context.Context, subID string, prevFailCount int, cause error) {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	nextFail := prevFailCount + 1
+	shift := min(nextFail-1, 3)
+	backoff := min((20*time.Minute)<<shift, 2*time.Hour)
+	now := time.Now().Unix()
+	nextRetry := now + int64(backoff.Seconds())
+	errMsg := ""
+	if cause != nil {
+		errMsg = cause.Error()
+		if len(errMsg) > 512 {
+			cut := 512
+			for cut > 0 && (errMsg[cut]&0xC0) == 0x80 {
+				cut--
+			}
+			errMsg = strings.TrimSpace(errMsg[:cut]) + "…"
+		}
+	}
+	_, _ = r.st.W.ExecContext(wctx, `
+UPDATE legado_rule_subs
+SET last_error = ?, fail_count = ?, next_retry_at = ?, updated_at = ?
+WHERE id = ?`,
+		errMsg, nextFail, nextRetry, now, subID)
+}
+
+type preparedSubSourceRow struct {
+	src        BookSource
+	rawJSON    string
+	enabledInt int
+	exploreInt int
+	trustedInt int
+}
+
+const upsertSubSourceSQL = `
+INSERT INTO legado_sources (
+  source_id, book_source_url, book_source_name, book_source_group, book_source_type,
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(book_source_url) DO UPDATE SET
+  book_source_name=excluded.book_source_name,
+  book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
+  book_source_type=excluded.book_source_type,
+  is_trusted=excluded.is_trusted,
+  sub_id=excluded.sub_id,
+  raw_json=excluded.raw_json,
+  last_update_time=excluded.last_update_time,
+  updated_at=excluded.updated_at
+WHERE
+  legado_sources.book_source_name IS NOT excluded.book_source_name
+  OR (legado_sources.book_source_group = '' AND excluded.book_source_group != '')
+  OR legado_sources.book_source_type IS NOT excluded.book_source_type
+  OR legado_sources.is_trusted IS NOT excluded.is_trusted
+  OR legado_sources.sub_id IS NOT excluded.sub_id
+  OR legado_sources.raw_json IS NOT excluded.raw_json
+  OR legado_sources.last_update_time IS NOT excluded.last_update_time`
+
+const upsertReplaceRuleSQL = `
+INSERT INTO legado_replace_rules (
+  id, name, group_name, pattern, replacement, scope, scope_title, scope_content,
+  exclude_scope, is_enabled, is_regex, timeout_ms, custom_order, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  name=excluded.name, group_name=excluded.group_name, pattern=excluded.pattern,
+  replacement=excluded.replacement, scope=excluded.scope, scope_title=excluded.scope_title,
+  scope_content=excluded.scope_content, exclude_scope=excluded.exclude_scope,
+  is_enabled=excluded.is_enabled, is_regex=excluded.is_regex, timeout_ms=excluded.timeout_ms,
+  custom_order=excluded.custom_order, updated_at=excluded.updated_at
+WHERE
+  legado_replace_rules.name IS NOT excluded.name
+  OR legado_replace_rules.group_name IS NOT excluded.group_name
+  OR legado_replace_rules.pattern IS NOT excluded.pattern
+  OR legado_replace_rules.replacement IS NOT excluded.replacement
+  OR legado_replace_rules.scope IS NOT excluded.scope
+  OR legado_replace_rules.scope_title IS NOT excluded.scope_title
+  OR legado_replace_rules.scope_content IS NOT excluded.scope_content
+  OR legado_replace_rules.exclude_scope IS NOT excluded.exclude_scope
+  OR legado_replace_rules.is_enabled IS NOT excluded.is_enabled
+  OR legado_replace_rules.is_regex IS NOT excluded.is_regex
+  OR legado_replace_rules.timeout_ms IS NOT excluded.timeout_ms
+  OR legado_replace_rules.custom_order IS NOT excluded.custom_order`
+
 // RefreshRuleSub fetches and optionally JS-transforms a RuleSub strictly through fetchSub
-// (executed inside the isolated legado-worker subprocess — never in the main server process)
-// and imports BookSources (type=0) or ReplaceRules (type=3) element-by-element in a single transaction.
+// (executed inside the isolated legado-worker subprocess — never in the main server process).
 func (r *Repo) RefreshRuleSub(ctx context.Context, subID string, fetchSub func(context.Context, RuleSub) ([]byte, error)) (RuleSubRefreshResult, error) {
 	if fetchSub == nil {
 		return RuleSubRefreshResult{}, errors.New("legado: worker fetcher is required for RuleSub refresh")
 	}
-	subs, err := r.ListRuleSubs(ctx)
+	return r.RefreshRuleSubConditional(ctx, subID, func(ctx context.Context, sub RuleSub) (RuleSubFetchResult, error) {
+		raw, err := fetchSub(ctx, sub)
+		if err != nil {
+			return RuleSubFetchResult{}, err
+		}
+		return RuleSubFetchResult{Raw: raw}, nil
+	})
+}
+
+// RefreshRuleSubConditional fetches a RuleSub with HTTP ETag / SHA-256 skip, per-sub mutual
+// exclusion, failure exponential backoff, pre-transaction normalization/marshaling, and a
+// single prepared SQLite UPSERT transaction updating only changed rows.
+func (r *Repo) RefreshRuleSubConditional(ctx context.Context, subID string, fetchSub func(context.Context, RuleSub) (RuleSubFetchResult, error)) (RuleSubRefreshResult, error) {
+	if fetchSub == nil {
+		return RuleSubRefreshResult{}, errors.New("legado: worker fetcher is required for RuleSub refresh")
+	}
+	unlock, err := r.lockRuleSub(ctx, subID)
 	if err != nil {
 		return RuleSubRefreshResult{}, err
 	}
-	var sub *RuleSub
-	for i := range subs {
-		if subs[i].ID == subID {
-			sub = &subs[i]
-			break
-		}
+	defer unlock()
+
+	sub, err := r.getRuleSub(ctx, subID)
+	if err != nil {
+		return RuleSubRefreshResult{}, err
 	}
 	if sub == nil {
 		return RuleSubRefreshResult{}, errors.New("rule sub not found")
 	}
 	effectiveSub := *sub
 	effectiveSub.IsTrusted = sub.IsTrusted && r.IsURLTrusted(sub.URL)
-	raw, err := fetchSub(ctx, effectiveSub)
+	fetchRes, err := fetchSub(ctx, effectiveSub)
 	if err != nil {
+		r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 		return RuleSubRefreshResult{}, err
 	}
+
+	now := time.Now().Unix()
+	finalETag := strings.TrimSpace(fetchRes.ETag)
+	if finalETag == "" {
+		finalETag = sub.ETag
+	}
+	if fetchRes.NotModified {
+		if _, err := r.st.W.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET update_ts = ?, etag = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, now, sub.ID); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
+		return RuleSubRefreshResult{NotModified: true}, nil
+	}
+
+	raw := fetchRes.Raw
+	sum := sha256.Sum256(raw)
+	bodySHA := hex.EncodeToString(sum[:])
+	if bodySHA != "" && bodySHA == sub.BodySHA256 && sub.Update > 0 && effectiveSub.IsTrusted == sub.IsTrusted && sub.FailCount == 0 {
+		if _, err := r.st.W.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET update_ts = ?, etag = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, now, sub.ID); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
+		return RuleSubRefreshResult{NotModified: true}, nil
+	}
+
 	defaultEnabled := sub.DefaultEnabled == nil || *sub.DefaultEnabled
 	var out RuleSubRefreshResult
 	switch sub.Type {
 	case 1: // RSS/subscribe sources — validated as JSON and safely skipped (text books only).
 		var anyJSON any
 		if err := json.Unmarshal(raw, &anyJSON); err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
-	case 3: // ReplaceRules (partial element-by-element import inside single batch tx)
+		if _, err := r.st.W.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET update_ts = ?, etag = ?, body_sha256 = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
+	case 3: // ReplaceRules (pre-validated outside tx, then single batch tx + single prepared stmt)
 		rules, itemErrs, err := ParseReplaceRulesPartial(raw)
 		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
 		out.Errors = append(out.Errors, itemErrs...)
+		prepared := make([]ReplaceRule, 0, len(rules))
+		for _, rl := range rules {
+			if strings.TrimSpace(rl.Pattern) == "" {
+				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: "replace rule pattern is required"})
+				continue
+			}
+			if rl.ID == "" {
+				rl.ID = "rr_" + uuid.NewString()[:8]
+			}
+			if rl.Name == "" {
+				rl.Name = rl.Pattern
+			}
+			if rl.TimeoutMs <= 0 {
+				rl.TimeoutMs = 50
+			}
+			prepared = append(prepared, rl)
+		}
 		tx, err := r.st.W.BeginTx(ctx, nil)
 		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
+		r.refreshTxCount.Add(1)
 		defer func() { _ = tx.Rollback() }()
-		for _, rl := range rules {
-			if _, uerr := r.upsertReplaceRuleWith(ctx, tx, rl); uerr != nil {
+		stmt, err := tx.PrepareContext(ctx, upsertReplaceRuleSQL)
+		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
+			return RuleSubRefreshResult{}, err
+		}
+		r.refreshPrepareCount.Add(1)
+		defer stmt.Close()
+		for _, rl := range prepared {
+			res, uerr := stmt.ExecContext(ctx,
+				rl.ID, rl.Name, rl.Group, rl.Pattern, rl.Replacement, rl.Scope,
+				boolToInt(rl.ScopeTitle), boolToInt(rl.ScopeContent), rl.ExcludeScope,
+				boolToInt(rl.IsEnabled), boolToInt(rl.IsRegex), rl.TimeoutMs, rl.Order, now)
+			if uerr != nil {
 				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: uerr.Error()})
 			} else {
 				out.Imported++
+				if ra, _ := res.RowsAffected(); ra == 0 {
+					out.Skipped++
+				} else {
+					r.refreshRowsAffected.Add(ra)
+				}
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET update_ts = ?, etag = ?, body_sha256 = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
 		if err := tx.Commit(); err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
 		out.Failed = len(out.Errors)
-	default: // 0: BookSources (partial element-by-element import inside single batch tx)
+	default: // 0: BookSources (all normalization/trust/marshaling done BEFORE BeginTx; single tx + single prepared stmt)
 		list, itemErrs, err := ParseBookSourcesPartial(raw)
 		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
 		out.Errors = append(out.Errors, itemErrs...)
-		tx, err := r.st.W.BeginTx(ctx, nil)
-		if err != nil {
-			return RuleSubRefreshResult{}, err
-		}
-		defer func() { _ = tx.Rollback() }()
+		prepared := make([]preparedSubSourceRow, 0, len(list))
 		for _, src := range list {
 			src.SubID = sub.ID
 			src.IsTrusted = effectiveSub.IsTrusted && r.IsURLTrusted(src.BookSourceURL)
 			if !defaultEnabled {
 				src.Enabled = false
 			}
-			if _, uerr := r.upsertSourceWith(ctx, tx, src, true); uerr != nil {
-				out.Errors = append(out.Errors, BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: uerr.Error()})
+			if nerr := src.Normalize(); nerr != nil {
+				out.Errors = append(out.Errors, BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: nerr.Error()})
+				continue
+			}
+			if !src.IsSupportedTextSource() {
+				out.Errors = append(out.Errors, BatchImportError{
+					Index: src.OrigIndex,
+					Name:  src.BookSourceName,
+					Error: fmt.Sprintf("legado: unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
+				})
+				continue
+			}
+			rawBytes, merr := json.Marshal(src)
+			if merr != nil {
+				out.Errors = append(out.Errors, BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: merr.Error()})
+				continue
+			}
+			prepared = append(prepared, preparedSubSourceRow{
+				src:        src,
+				rawJSON:    string(rawBytes),
+				enabledInt: boolToInt(src.Enabled),
+				exploreInt: boolToInt(src.EnabledExplore),
+				trustedInt: boolToInt(src.IsTrusted),
+			})
+		}
+
+		tx, err := r.st.W.BeginTx(ctx, nil)
+		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
+			return RuleSubRefreshResult{}, err
+		}
+		r.refreshTxCount.Add(1)
+		defer func() { _ = tx.Rollback() }()
+
+		stmt, err := tx.PrepareContext(ctx, upsertSubSourceSQL)
+		if err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
+			return RuleSubRefreshResult{}, err
+		}
+		r.refreshPrepareCount.Add(1)
+		defer stmt.Close()
+
+		for _, item := range prepared {
+			res, uerr := stmt.ExecContext(ctx,
+				item.src.SourceID, item.src.BookSourceURL, item.src.BookSourceName,
+				item.src.BookSourceGroup, item.src.BookSourceType,
+				item.src.CustomOrder, item.enabledInt, item.exploreInt, item.trustedInt,
+				item.src.SubID, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
+			if uerr != nil {
+				out.Errors = append(out.Errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
 			} else {
 				out.Imported++
+				if ra, _ := res.RowsAffected(); ra == 0 {
+					out.Skipped++
+				} else {
+					r.refreshRowsAffected.Add(ra)
+				}
 			}
 		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE legado_rule_subs
+SET update_ts = ?, etag = ?, body_sha256 = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
 		if err := tx.Commit(); err != nil {
+			r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
 			return RuleSubRefreshResult{}, err
 		}
 		out.Failed = len(out.Errors)
 	}
-	_, _ = r.st.W.ExecContext(ctx, `UPDATE legado_rule_subs SET update_ts = ?, updated_at = ? WHERE id = ?`, time.Now().Unix(), time.Now().Unix(), sub.ID)
 	return out, nil
 }
 

@@ -47,5 +47,7 @@ type rpcResponse struct {
 // ruleSubRPCResult transports potentially large (>20 MiB) RuleSub payloads as gzip+base64
 // so stdio JSON-RPC frames remain comfortably under maxRPCFrameBytes (24 MiB).
 type ruleSubRPCResult struct {
-	GzipBase64 string `json:"gzipBase64"`
+	GzipBase64  string `json:"gzipBase64,omitempty"`
+	ETag        string `json:"etag,omitempty"`
+	NotModified bool   `json:"notModified,omitempty"`
 }
