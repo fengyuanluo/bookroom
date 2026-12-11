@@ -87,7 +87,7 @@ func TestProductionSnapshotMigration00013(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	assert.Equal(t, 17, gooseVer, "goose must cleanly advance production snapshot to 17")
+	assert.Equal(t, 18, gooseVer, "goose must cleanly advance production snapshot to 18")
 
 	for name, q := range queries {
 		postCount, postDigest := tableDigest(t, st.R, q)
@@ -129,7 +129,15 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	require.Equal(t, 17, gooseVer)
+	require.Equal(t, 18, gooseVer)
+
+	var originSubCol string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('legado_sources') WHERE name = 'origin_sub_id'`).Scan(&originSubCol))
+	require.Equal(t, "origin_sub_id", originSubCol)
+
+	var conflictCnt int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_rule_sub_conflicts`).Scan(&conflictCnt))
+	require.Equal(t, 0, conflictCnt)
 
 	var colName string
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('library_books') WHERE name = 'superseded_at'`).Scan(&colName))

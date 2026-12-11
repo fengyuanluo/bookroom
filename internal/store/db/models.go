@@ -163,6 +163,11 @@ type LegadoRuleSub struct {
 	NextRetryAt    int64
 }
 
+type LegadoRuleSubConflict struct {
+	BookSourceUrl string
+	SubID         string
+}
+
 type LegadoSource struct {
 	SourceID        string
 	BookSourceUrl   string
@@ -180,6 +185,7 @@ type LegadoSource struct {
 	RespondTime     int64
 	LastUpdateTime  int64
 	UpdatedAt       int64
+	OriginSubID     string
 }
 
 type LibraryBook struct {
