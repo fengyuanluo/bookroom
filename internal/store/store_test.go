@@ -451,16 +451,19 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO provider_state (provider, paused_until, updated_at) VALUES ('openlibrary', ?, ?)`, now+60_000, now)
 	require.NoError(t, err)
 
-	// Upgrade to latest schema (00008..00016).
+	// Upgrade to latest schema (00008..00017).
 	_, err = prov.Up(ctx)
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(16), ver)
+	assert.Equal(t, int64(17), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
 	require.NoError(t, err)
+	var jsl int64
+	require.NoError(t, st.W.QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&jsl))
+	assert.Equal(t, int64(67108864), jsl)
 
 	ps, err := st.Q.GetProviderState(ctx, "openlibrary")
 	require.NoError(t, err)
@@ -551,7 +554,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(16), ver)
+	assert.Equal(t, int64(17), ver)
 }
 
 func TestStoreQueryReadCacheAndClose(t *testing.T) {

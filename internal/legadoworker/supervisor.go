@@ -459,30 +459,46 @@ func (s *Supervisor) RunLoginAction(ctx context.Context, src *legado.BookSource,
 	return out, err
 }
 
+// FetchRuleSub fetches and JS-transforms a RuleSub inside the isolated worker process.
 func (s *Supervisor) FetchRuleSub(ctx context.Context, sub legado.RuleSub) ([]byte, error) {
+	res, err := s.FetchRuleSubConditional(ctx, sub)
+	if err != nil {
+		return nil, err
+	}
+	return res.Raw, nil
+}
+
+// FetchRuleSubConditional fetches a RuleSub with conditional ETag support inside legado-worker.
+func (s *Supervisor) FetchRuleSubConditional(ctx context.Context, sub legado.RuleSub) (legado.RuleSubFetchResult, error) {
 	var out ruleSubRPCResult
 	_, err := s.call(ctx, rpcRequest{Method: "fetch_rule_sub", RuleSub: &sub}, &out)
 	if err != nil {
-		return nil, err
+		return legado.RuleSubFetchResult{}, err
+	}
+	if out.NotModified {
+		return legado.RuleSubFetchResult{ETag: out.ETag, NotModified: true}, nil
 	}
 	compressed, err := base64.StdEncoding.DecodeString(out.GzipBase64)
 	if err != nil {
-		return nil, fmt.Errorf("decode ruleSub rpc payload: %w", err)
+		return legado.RuleSubFetchResult{}, fmt.Errorf("decode ruleSub rpc payload: %w", err)
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
-		return nil, fmt.Errorf("gunzip ruleSub rpc payload: %w", err)
+		return legado.RuleSubFetchResult{}, fmt.Errorf("gunzip ruleSub rpc payload: %w", err)
 	}
 	defer gz.Close()
-	const maxDecodedBytes = 64 << 20
+	maxDecodedBytes := int64(64 << 20)
+	if strings.TrimSpace(sub.JS) != "" {
+		maxDecodedBytes = 16 << 20
+	}
 	raw, err := io.ReadAll(io.LimitReader(gz, maxDecodedBytes+1))
 	if err != nil {
-		return nil, err
+		return legado.RuleSubFetchResult{}, err
 	}
 	if int64(len(raw)) > maxDecodedBytes {
-		return nil, errors.New("decoded ruleSub payload exceeds 64 MiB limit")
+		return legado.RuleSubFetchResult{}, fmt.Errorf("decoded ruleSub payload exceeds %d byte limit", maxDecodedBytes)
 	}
-	return raw, nil
+	return legado.RuleSubFetchResult{Raw: raw, ETag: out.ETag}, nil
 }
 
 // TriggerTestPanic invokes the test-only worker panic hook (active only when BOOKROOM_TEST_WORKER=1).

@@ -220,7 +220,7 @@ func (a *app) serve(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		a.ruleSubScheduler(bgCtx, legadoRepo, workerSup)
+		a.ruleSubScheduler(bgCtx, legadoRepo, workerSup, srv.InvalidateDiscoverKindsCache)
 	}()
 	defer func() {
 		bgCancel()
@@ -274,8 +274,8 @@ func (a *app) housekeeping(ctx context.Context) {
 	}
 }
 
-// ruleSubScheduler periodically refreshes RuleSub subscriptions with autoUpdate=true honoring updateInterval (minutes).
-func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *legadoworker.Supervisor) {
+// ruleSubScheduler periodically refreshes RuleSub subscriptions with autoUpdate=true honoring backoff & updateInterval.
+func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *legadoworker.Supervisor, onRefreshed func()) {
 	t := time.NewTicker(10 * time.Minute)
 	defer t.Stop()
 	for {
@@ -283,31 +283,38 @@ func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *l
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			subs, err := repo.ListRuleSubs(ctx)
-			if err != nil {
-				continue
-			}
-			now := time.Now().Unix()
-			for _, sub := range subs {
-				if !sub.AutoUpdate {
-					continue
-				}
-				intervalSec := int64(sub.UpdateInterval) * 60
-				if intervalSec <= 0 {
-					intervalSec = 24 * 3600
-				}
-				if now-sub.Update < intervalSec {
-					continue
-				}
-				rctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-				res, rerr := repo.RefreshRuleSub(rctx, sub.ID, worker.FetchRuleSub)
-				cancel()
-				if rerr != nil {
-					a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "err", rerr)
-				} else if !sub.SilentUpdate {
-					a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", res.Imported, "failed", res.Failed)
-				}
-			}
+			a.runDueRuleSubTick(ctx, time.Now().Unix(), repo, worker.FetchRuleSubConditional, onRefreshed)
+		}
+	}
+}
+
+func (a *app) runDueRuleSubTick(
+	ctx context.Context,
+	now int64,
+	repo *legado.Repo,
+	fetchSub func(context.Context, legado.RuleSub) (legado.RuleSubFetchResult, error),
+	onRefreshed func(),
+) {
+	subs, err := repo.ListRuleSubs(ctx)
+	if err != nil {
+		return
+	}
+	for _, sub := range subs {
+		if !sub.IsDueAutoUpdate(now) {
+			continue
+		}
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		res, rerr := repo.RefreshRuleSubConditional(rctx, sub.ID, fetchSub)
+		cancel()
+		if rerr != nil {
+			a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "failCount", sub.FailCount+1, "err", rerr)
+			continue
+		}
+		if !res.NotModified && onRefreshed != nil {
+			onRefreshed()
+		}
+		if !sub.SilentUpdate {
+			a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", res.Imported, "skipped", res.Skipped, "notModified", res.NotModified, "failed", res.Failed)
 		}
 	}
 }

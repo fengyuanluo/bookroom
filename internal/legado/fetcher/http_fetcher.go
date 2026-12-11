@@ -180,7 +180,7 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 		}
 		lastResp = resp
 		lastErr = nil
-		if req.AllowNonSuccess || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		if req.AllowNonSuccess || (req.AllowNotModified && resp.StatusCode == http.StatusNotModified) || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
 			return resp, nil
 		}
 	}
@@ -266,7 +266,7 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 		respBody = []byte(hex.EncodeToString(respBody))
 	}
 
-	if !req.AllowNonSuccess {
+	if !req.AllowNonSuccess && !(req.AllowNotModified && resp.StatusCode == http.StatusNotModified) {
 		if kind, detail, ok := domain.DetectChallengeResponse(resp.StatusCode, respBody); ok {
 			return nil, domain.NewChallengeError(kind, detail)
 		}

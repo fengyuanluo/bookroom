@@ -196,18 +196,25 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 		if req.RuleSub == nil {
 			err = errors.New("ruleSub is required")
 		} else {
-			var raw []byte
-			raw, err = eng.FetchRuleSub(ctx, *req.RuleSub)
+			var fetched legado.RuleSubFetchResult
+			fetched, err = eng.FetchRuleSubWithMeta(ctx, *req.RuleSub)
 			if err == nil {
-				var buf bytes.Buffer
-				gz := gzip.NewWriter(&buf)
-				if _, werr := gz.Write(raw); werr != nil {
-					_ = gz.Close()
-					err = werr
-				} else if cerr := gz.Close(); cerr != nil {
-					err = cerr
+				if fetched.NotModified {
+					res = ruleSubRPCResult{ETag: fetched.ETag, NotModified: true}
 				} else {
-					res = ruleSubRPCResult{GzipBase64: base64.StdEncoding.EncodeToString(buf.Bytes())}
+					var buf bytes.Buffer
+					gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+					if _, werr := gz.Write(fetched.Raw); werr != nil {
+						_ = gz.Close()
+						err = werr
+					} else if cerr := gz.Close(); cerr != nil {
+						err = cerr
+					} else {
+						res = ruleSubRPCResult{
+							GzipBase64: base64.StdEncoding.EncodeToString(buf.Bytes()),
+							ETag:       fetched.ETag,
+						}
+					}
 				}
 			}
 		}

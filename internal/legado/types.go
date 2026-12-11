@@ -280,6 +280,34 @@ type RuleSub struct {
 	SourceURL      string `json:"sourceUrl,omitempty"`
 	IsTrusted      bool   `json:"isTrusted,omitempty"`
 	DefaultEnabled *bool  `json:"defaultEnabled,omitempty"`
+	ETag           string `json:"etag,omitempty"`
+	BodySHA256     string `json:"bodySha256,omitempty"`
+	LastError      string `json:"lastError,omitempty"`
+	FailCount      int    `json:"failCount,omitempty"`
+	NextRetryAt    int64  `json:"nextRetryAt,omitempty"`
+}
+
+// IsDueAutoUpdate reports whether s should be auto-refreshed at unix timestamp now,
+// honoring failure exponential backoff (NextRetryAt) before UpdateInterval.
+func (s RuleSub) IsDueAutoUpdate(now int64) bool {
+	if !s.AutoUpdate {
+		return false
+	}
+	if s.NextRetryAt > 0 {
+		return now >= s.NextRetryAt
+	}
+	intervalSec := int64(s.UpdateInterval) * 60
+	if intervalSec <= 0 {
+		intervalSec = 24 * 3600
+	}
+	return now-s.Update >= intervalSec
+}
+
+// RuleSubFetchResult carries raw subscription payload plus HTTP conditional-get metadata.
+type RuleSubFetchResult struct {
+	Raw         []byte
+	ETag        string
+	NotModified bool
 }
 
 // ReplaceRule mirrors standard Legado ReplaceRule JSON for import/export & chapter purification.

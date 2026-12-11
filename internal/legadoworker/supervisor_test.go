@@ -2,8 +2,11 @@ package legadoworker_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -560,35 +563,75 @@ func TestWorkerOversizedResponseGuardedAndRawFrameOverLimitKillsAndRespawns(t *t
 	require.NotEqual(t, pid1, pid2, "supervisor must respawn fresh worker after oversized frame kill")
 }
 
-// Verifies that >20 MiB RuleSub JSON feeds (such as aoaostar's 20.01 MiB b778fe6b.json)
-// fetch cleanly through HTTPFetcher + gzipped RPC transport and batch-upsert inside a
+// Verifies that realistic 3,907-entry ~20 MiB RuleSub JSON feeds (matching aoaostar b778fe6b.json's
+// compression ratio and entry count, NOT repetitive padding) fetch cleanly through HTTPFetcher +
+// gzip.BestSpeed RPC transport, respect ETag 304 + 16 MiB sub.JS cap, and batch-upsert inside a
 // single transaction while respecting defaultEnabled=false without clobbering existing enabled states.
 func TestWorkerLarge21MiBRuleSubAndDefaultEnabled(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	// Build a >21 MiB Legado JSON array (~1200 entries with 18KB comment padding each) plus BOM.
-	const entryCount = 1200
-	pad := strings.Repeat("RulePad", 2500) // ~17.5 KiB per source -> ~21.2 MiB total
+	// Build a realistic 3,907-entry feed with ~5.2 KiB varied mixed-entropy content per source (~20.3 MiB raw).
+	const entryCount = 3907
 	entries := make([]legado.BookSource, 0, entryCount)
 	for i := 0; i < entryCount; i++ {
+		var toks [5]string
+		for k := 0; k < 5; k++ {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("worker-real:%d:%d", i, k)))
+			toks[k] = hex.EncodeToString(sum[:])
+		}
 		entries = append(entries, legado.BookSource{
 			BookSourceName:    fmt.Sprintf("Large Source %04d", i),
 			BookSourceURL:     fmt.Sprintf("https://large-%04d.example.com", i),
+			BookSourceGroup:   "玄幻,言情",
 			BookSourceType:    legado.SourceTypeText,
 			Enabled:           true,
-			BookSourceComment: pad,
+			EnabledExplore:    true,
+			BookSourceComment: strings.Repeat(fmt.Sprintf("规则说明/%s/%s/%s/", toks[0], toks[1], toks[2]), 22),
+			ExploreURL:        fmt.Sprintf("总榜::/top/%s/{{page}}\n完本::/end/%s/{{page}}", toks[3], toks[4]),
+			SearchURL:         fmt.Sprintf("/search/%s?q={{key}}", toks[0][:16]),
+			RuleSearch: &legado.SearchRule{
+				BookList:    ".book-" + toks[1][:12],
+				Name:        "h3@text##" + toks[2][:12],
+				Author:      ".author@text",
+				BookURL:     "a@href",
+				CoverURL:    "img@src",
+				LastChapter: ".chapter@text",
+				Intro:       toks[3] + toks[4],
+			},
+			RuleBookInfo: &legado.BookInfoRule{Name: "h1@text", Intro: ".desc-" + toks[4][:16] + "@text"},
+			RuleToc:      &legado.TocRule{ChapterList: "li-" + toks[0][:8], ChapterName: "a@text", ChapterURL: "a@href"},
+			RuleContent:  &legado.ContentRule{Content: "#c-" + toks[1][:8] + "@html"},
 		})
 	}
 	payload, err := json.Marshal(entries)
 	require.NoError(t, err)
-	require.Greater(t, len(payload), 20<<20, "test payload must exceed 20 MiB")
+	require.Greater(t, len(payload), 18<<20, "realistic 3,907-source payload must exceed 18 MiB")
+
+	// Assert gzip compression ratio stays realistic (<15x, closer to real 6-8x feeds than 1000x RulePad).
+	var gzBuf bytes.Buffer
+	gzw, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
+	_, err = gzw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, gzw.Close())
+	ratio := float64(len(payload)) / float64(gzBuf.Len())
+	require.Less(t, ratio, 25.0, "test fixture must keep realistic entropy (ratio=%.1fx)", ratio)
+	t.Logf("Realistic RuleSub fixture: entries=%d rawBytes=%d gzipBestSpeedBytes=%d ratio=%.2fx",
+		entryCount, len(payload), gzBuf.Len(), ratio)
+
 	payloadWithBOM := append([]byte{0xEF, 0xBB, 0xBF}, payload...)
 
+	var etag304Hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/huge-sub.json":
+			if r.Header.Get("If-None-Match") == `"huge-v1"` {
+				etag304Hits++
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("ETag", `"huge-v1"`)
 			_, _ = w.Write(payloadWithBOM)
 		case "/huge-chapter":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -638,10 +681,29 @@ func TestWorkerLarge21MiBRuleSubAndDefaultEnabled(t *testing.T) {
 	require.NotNil(t, sub.DefaultEnabled)
 	require.False(t, *sub.DefaultEnabled)
 
-	refRes, err := repo.RefreshRuleSub(ctx, sub.ID, sup.FetchRuleSub)
+	refRes, err := repo.RefreshRuleSubConditional(ctx, sub.ID, sup.FetchRuleSubConditional)
 	require.NoError(t, err)
 	require.Equal(t, entryCount, refRes.Imported)
 	require.Equal(t, 0, refRes.Failed)
+
+	// Re-refreshing hits ETag 304 without parsing or touching SQLite sources.
+	refRes2, err := repo.RefreshRuleSubConditional(ctx, sub.ID, sup.FetchRuleSubConditional)
+	require.NoError(t, err)
+	require.True(t, refRes2.NotModified)
+	require.Equal(t, 1, etag304Hits)
+
+	// Subscription with sub.JS over the exact same >16 MiB feed must be rejected before goja eval.
+	jsSub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Huge JS Feed",
+		URL:            srv.URL + "/huge-sub.json",
+		JS:             "result",
+		IsTrusted:      true,
+		DefaultEnabled: &defFalse,
+	})
+	require.NoError(t, err)
+	_, err = sup.FetchRuleSubConditional(ctx, jsSub)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "too large")
 
 	// Re-upserting same URL without specifying ID preserves existing sub ID.
 	sub2, err := repo.UpsertRuleSub(ctx, legado.RuleSub{

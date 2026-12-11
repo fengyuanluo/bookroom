@@ -91,7 +91,7 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
 func Open(ctx context.Context, path string) (*Store, error) {
 	pragmas := url.Values{}
-	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-32000)"} {
+	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-32000)", "journal_size_limit(67108864)"} {
 		pragmas.Add("_pragma", p)
 	}
 	w, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode()+"&_txlock=immediate")

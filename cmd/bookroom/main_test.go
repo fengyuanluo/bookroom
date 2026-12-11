@@ -3,16 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/legado"
 	"bookroom/internal/library"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
@@ -267,4 +271,58 @@ func TestOpenConfiguresMemoryLimitAndRespectsEnvGOMEMLIMIT(t *testing.T) {
 	defer a2.store.Close()
 	assert.Zero(t, a2.memLimitBytes)
 	assert.Equal(t, int64(math.MaxInt64), debug.SetMemoryLimit(-1))
+}
+
+func TestRunDueRuleSubTickBackoffAndCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "sched.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	repo := legado.NewRepo(st, nil)
+	sub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Auto Sub",
+		URL:            "https://sub.example.com/list.json",
+		AutoUpdate:     true,
+		UpdateInterval: 60,
+	})
+	require.NoError(t, err)
+
+	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	var fetchCalls int
+	var cacheInvalidations int
+	shouldFail := true
+
+	fetchFn := func(ctx context.Context, s legado.RuleSub) (legado.RuleSubFetchResult, error) {
+		fetchCalls++
+		if shouldFail {
+			return legado.RuleSubFetchResult{}, errors.New("upstream 502")
+		}
+		return legado.RuleSubFetchResult{
+			Raw:  []byte(`[{"bookSourceName":"OK","bookSourceUrl":"https://ok.example.com","bookSourceType":0,"enabled":true}]`),
+			ETag: `"v1"`,
+		}, nil
+	}
+
+	t0 := time.Now().Unix()
+	a.runDueRuleSubTick(ctx, t0, repo, fetchFn, func() { cacheInvalidations++ })
+	require.Equal(t, 1, fetchCalls)
+	require.Equal(t, 0, cacheInvalidations)
+
+	// Next tick 10 minutes later MUST NOT retry immediately while backoff is active.
+	shouldFail = false
+	a.runDueRuleSubTick(ctx, t0+600, repo, fetchFn, func() { cacheInvalidations++ })
+	require.Equal(t, 1, fetchCalls, "10-minute tick must skip RuleSub still inside failure backoff window")
+
+	// Once backoff expires (+25 minutes), tick runs, succeeds, and invalidates discover kinds cache.
+	a.runDueRuleSubTick(ctx, t0+1500, repo, fetchFn, func() { cacheInvalidations++ })
+	require.Equal(t, 2, fetchCalls)
+	require.Equal(t, 1, cacheInvalidations, "successful RuleSub auto-update must invalidate discover kinds cache")
+
+	// Unused import guard check via sub assertion:
+	subs, err := repo.ListRuleSubs(ctx)
+	require.NoError(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, sub.ID, subs[0].ID)
+	require.Equal(t, 0, subs[0].FailCount)
 }
