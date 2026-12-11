@@ -904,7 +904,7 @@ func (r *Repo) DeleteRuleSub(ctx context.Context, id string) error {
 
 // DeleteRuleSubWithOptions deletes a RuleSub subscription and, when cleanupSources is true,
 // deletes exclusive unenabled (enabled=0) sources belonging to that subscription along with
-// their legado_book_vars while detaching manually enabled (enabled=1) sources (sub_id='').
+// their legado_book_vars while detaching manually enabled (enabled=1) sources by clearing sub_id.
 func (r *Repo) DeleteRuleSubWithOptions(ctx context.Context, id string, cleanupSources bool) (int64, error) {
 	tx, err := r.st.W.BeginTx(ctx, nil)
 	if err != nil {
