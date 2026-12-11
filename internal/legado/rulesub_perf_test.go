@@ -81,10 +81,10 @@ func TestRefreshRuleSubSingleTxPrepareETagAndDiffOnly(t *testing.T) {
 	require.NoError(t, err)
 	defer st.Close()
 
-	// Verify WAL journal_size_limit PRAGMA was configured on Open.
+	// Verify 16 MiB WAL journal_size_limit PRAGMA was configured on Open.
 	var jsl int64
 	require.NoError(t, st.W.QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&jsl))
-	assert.Equal(t, int64(67108864), jsl)
+	assert.Equal(t, int64(16777216), jsl)
 
 	const totalSources = 3907
 	feedV1, err := json.Marshal(buildRealisticRuleSubSources(totalSources, -1))
@@ -128,14 +128,17 @@ func TestRefreshRuleSubSingleTxPrepareETagAndDiffOnly(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// 1. Initial refresh: single transaction + single prepared statement + 3907 rows affected.
+	// 1. Initial refresh: 3907 sources committed in <=500-row chunked txs (ceil(3907/500)=8 chunks), 1 prepare per chunk.
+	const expectedChunks = (totalSources + 499) / 500
 	res1, err := repo.RefreshRuleSubConditional(ctx, sub.ID, eng.FetchRuleSubWithMeta)
 	require.NoError(t, err)
 	require.Equal(t, totalSources, res1.Imported)
+	require.Equal(t, 0, res1.Updated)
+	require.Equal(t, 0, res1.Unchanged)
 	require.False(t, res1.NotModified)
 	txs, preps, rows := repo.DebugRefreshCounts()
-	require.Equal(t, int64(1), txs, "entire batch must use exactly one SQLite transaction")
-	require.Equal(t, int64(1), preps, "entire batch must prepare the UPSERT statement once")
+	require.Equal(t, int64(expectedChunks), txs, "batch must commit once per <=500-row chunk")
+	require.Equal(t, int64(expectedChunks), preps, "each chunk transaction must prepare the UPSERT statement once")
 	require.Equal(t, int64(totalSources), rows)
 
 	// 2. Second refresh with matching ETag returns 304 -> zero DB source writes, zero new tx/prepare.
@@ -144,20 +147,22 @@ func TestRefreshRuleSubSingleTxPrepareETagAndDiffOnly(t *testing.T) {
 	require.True(t, res2.NotModified)
 	require.Equal(t, int32(1), etagHits.Load())
 	txs2, preps2, rows2 := repo.DebugRefreshCounts()
-	require.Equal(t, int64(1), txs2)
-	require.Equal(t, int64(1), preps2)
+	require.Equal(t, int64(expectedChunks), txs2)
+	require.Equal(t, int64(expectedChunks), preps2)
 	require.Equal(t, int64(totalSources), rows2)
 
-	// 3. Third refresh with ONLY source #42 changed -> updates ONLY 1 row in SQLite (3906 skipped).
+	// 3. Third refresh with ONLY source #42 changed -> updates ONLY 1 row in SQLite (3906 unchanged).
 	version.Store(2)
 	res3, err := repo.RefreshRuleSubConditional(ctx, sub.ID, eng.FetchRuleSubWithMeta)
 	require.NoError(t, err)
 	require.False(t, res3.NotModified)
-	require.Equal(t, totalSources, res3.Imported)
+	require.Equal(t, 0, res3.Imported)
+	require.Equal(t, 1, res3.Updated)
+	require.Equal(t, totalSources-1, res3.Unchanged)
 	require.Equal(t, totalSources-1, res3.Skipped)
 	txs3, preps3, rows3 := repo.DebugRefreshCounts()
-	require.Equal(t, int64(2), txs3)
-	require.Equal(t, int64(2), preps3)
+	require.Equal(t, int64(expectedChunks*2), txs3)
+	require.Equal(t, int64(expectedChunks*2), preps3)
 	require.Equal(t, int64(totalSources+1), rows3, "diff-only UPSERT must touch only the single modified row")
 }
 
@@ -219,7 +224,8 @@ func TestRefreshRuleSubJS16MiBLimitAndFailureBackoff(t *testing.T) {
 	require.NoError(t, err)
 	resPlain, err := repo.RefreshRuleSubConditional(ctx, plainSub.ID, eng.FetchRuleSubWithMeta)
 	require.NoError(t, err)
-	require.Greater(t, resPlain.Imported, 1000)
+	require.Equal(t, 1, resPlain.Imported)
+	require.Greater(t, resPlain.Duplicates, 1000)
 
 	// 3. Failure backoff prevents immediate retry on the next 10-minute tick.
 	flakySub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
@@ -286,4 +292,196 @@ func TestRuleSubConcurrentLockDeduplicatesWrites(t *testing.T) {
 	txs, _, _ := repo.DebugRefreshCounts()
 	require.Equal(t, int64(1), txs, "serialized second caller must observe unchanged body_sha256 and skip duplicate tx")
 	require.True(t, results[0].NotModified != results[1].NotModified)
+}
+
+func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "rulesub-ownership.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	var trustedSrvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/subA.json":
+			// Duplicate URL within same feed -> last entry ("Last Wins") must be kept, Duplicates=2.
+			_, _ = fmt.Fprintf(w, `[
+				{"bookSourceName":"First Dup","bookSourceUrl":"%s/dup","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"Shared Owner A","bookSourceUrl":"https://shared.example.com","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"Middle Dup","bookSourceUrl":"%s/dup","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"Last Wins","bookSourceUrl":"%s/dup","bookSourceGroup":"精品","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"To Prune","bookSourceUrl":"https://prune.example.com","bookSourceType":0,"enabled":true}
+			]`, trustedSrvURL, trustedSrvURL, trustedSrvURL)
+		case "/subA-v2.json":
+			_, _ = fmt.Fprintf(w, `[
+				{"bookSourceName":"Shared Owner A","bookSourceUrl":"https://shared.example.com","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"Last Wins","bookSourceUrl":"%s/dup","bookSourceGroup":"精品","bookSourceType":0,"enabled":true}
+			]`, trustedSrvURL)
+		case "/subB.json":
+			// Attempts to hijack https://shared.example.com owned by subA, claims unowned legacy, plus unique URL.
+			_, _ = w.Write([]byte(`[
+				{"bookSourceName":"Hijacker Name","bookSourceUrl":"https://shared.example.com","bookSourceGroup":"窃取","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"Claimed Legacy","bookSourceUrl":"https://legacy-unowned.example.com","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"SubB Unique Disabled","bookSourceUrl":"https://subb-disabled.example.com","bookSourceType":0,"enabled":true},
+				{"bookSourceName":"SubB Enabled Kept","bookSourceUrl":"https://subb-enabled.example.com","bookSourceType":0,"enabled":true}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	trustedSrvURL = srv.URL
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	repo := legado.NewRepo(st, []string{u.Host})
+	eng := legado.NewEngine([]string{u.Host})
+	eng.SetAllowLoopbackForTest(true)
+
+	// Unowned source (`sub_id=''`) may be claimed cleanly by a subscription.
+	_, err = repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceName: "Unowned Legacy",
+		BookSourceURL:  "https://legacy-unowned.example.com",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        false,
+	}, false)
+	require.NoError(t, err)
+
+	defFalse := false
+	subA, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Sub A",
+		URL:            srv.URL + "/subA.json",
+		IsTrusted:      true,
+		DefaultEnabled: &defFalse,
+	})
+	require.NoError(t, err)
+
+	resA, err := repo.RefreshRuleSubConditional(ctx, subA.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.Equal(t, 3, resA.Imported)
+	assert.Equal(t, 2, resA.Duplicates)
+	assert.Equal(t, 0, resA.Updated)
+	assert.Equal(t, 0, resA.Conflicts)
+
+	// Verify last duplicate won AND trusted sub marked URL matching TrustedSourceHosts as is_trusted=1.
+	dupSrc, err := repo.GetSource(ctx, legado.SourceIDFromURL(srv.URL+"/dup"))
+	require.NoError(t, err)
+	require.NotNil(t, dupSrc)
+	assert.Equal(t, "Last Wins", dupSrc.BookSourceName)
+	assert.Equal(t, "精品", dupSrc.BookSourceGroup)
+	assert.True(t, dupSrc.IsTrusted)
+	assert.Equal(t, subA.ID, dupSrc.SubID)
+
+	// Capture raw_json before PatchSource to verify PatchSource only updates patched columns.
+	var beforeTrusted int
+	var beforeSubID, beforeRawJSON string
+	require.NoError(t, st.R.QueryRowContext(ctx,
+		`SELECT is_trusted, sub_id, raw_json FROM legado_sources WHERE source_id = ?`, dupSrc.SourceID).
+		Scan(&beforeTrusted, &beforeSubID, &beforeRawJSON))
+	assert.Equal(t, 1, beforeTrusted)
+
+	en := true
+	newName := "Patched Custom Name"
+	emptyGroup := ""
+	patched, err := repo.PatchSource(ctx, dupSrc.SourceID, legado.SourcePatch{
+		Enabled:         &en,
+		BookSourceName:  &newName,
+		BookSourceGroup: &emptyGroup,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, patched)
+	assert.True(t, patched.Enabled)
+	assert.True(t, patched.IsTrusted, "PatchSource must preserve is_trusted=1")
+	assert.Equal(t, subA.ID, patched.SubID, "PatchSource must preserve sub_id")
+	assert.Equal(t, "Patched Custom Name", patched.BookSourceName)
+	assert.Equal(t, "", patched.BookSourceGroup)
+
+	var afterTrusted int
+	var afterSubID, afterRawJSON string
+	require.NoError(t, st.R.QueryRowContext(ctx,
+		`SELECT is_trusted, sub_id, raw_json FROM legado_sources WHERE source_id = ?`, dupSrc.SourceID).
+		Scan(&afterTrusted, &afterSubID, &afterRawJSON))
+	assert.Equal(t, 1, afterTrusted)
+	assert.Equal(t, subA.ID, afterSubID)
+	assert.Equal(t, beforeRawJSON, afterRawJSON, "PatchSource must NOT rewrite raw_json")
+
+	patchedPage, err := repo.ListSourcesSummary(ctx, legado.SourceFilter{Limit: 2, Offset: 0, Query: "Patched"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, patchedPage.Total)
+	require.Len(t, patchedPage.Items, 1)
+	assert.Equal(t, dupSrc.SourceID, patchedPage.Items[0].SourceID)
+	assert.True(t, patchedPage.Items[0].IsTrusted)
+
+	// SubB tries to overwrite shared URL owned by subA -> conflict counted, subA remains owner.
+	subB, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		Name:           "Sub B",
+		URL:            srv.URL + "/subB.json",
+		DefaultEnabled: &defFalse,
+	})
+	require.NoError(t, err)
+	resB, err := repo.RefreshRuleSubConditional(ctx, subB.ID, eng.FetchRuleSubWithMeta)
+	require.NoError(t, err)
+	assert.Equal(t, 2, resB.Imported)
+	assert.Equal(t, 1, resB.Updated)
+	assert.Equal(t, 1, resB.Conflicts)
+
+	sharedSrc, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://shared.example.com"))
+	require.NoError(t, err)
+	assert.Equal(t, subA.ID, sharedSrc.SubID)
+	assert.Equal(t, "Shared Owner A", sharedSrc.BookSourceName)
+
+	claimedLegacy, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://legacy-unowned.example.com"))
+	require.NoError(t, err)
+	assert.Equal(t, subB.ID, claimedLegacy.SubID)
+
+	// Editing defaultEnabled via UpsertRuleSub on existing ID must update defaultEnabled without losing ETag.
+	defTrue := true
+	updatedSubA, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
+		ID:             subA.ID,
+		Name:           subA.Name,
+		URL:            srv.URL + "/subA-v2.json",
+		IsTrusted:      true,
+		DefaultEnabled: &defTrue,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, updatedSubA.DefaultEnabled)
+	assert.True(t, *updatedSubA.DefaultEnabled)
+
+	// Refresh subA-v2 with PruneRemoved=true deletes disabled removed https://prune.example.com.
+	resPrune, err := repo.RefreshRuleSubConditionalWithOptions(ctx, subA.ID, eng.FetchRuleSubWithMeta, legado.RuleSubRefreshOptions{PruneRemoved: true})
+	require.NoError(t, err)
+	assert.Equal(t, 1, resPrune.Pruned)
+	prunedSrc, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://prune.example.com"))
+	require.NoError(t, err)
+	assert.Nil(t, prunedSrc)
+
+	// Enable one SubB source manually + add a book var to an unenabled SubB source, then DeleteRuleSubWithOptions(..., true).
+	subBEnabledID := legado.SourceIDFromURL("https://subb-enabled.example.com")
+	_, err = repo.PatchSource(ctx, subBEnabledID, legado.SourcePatch{Enabled: &en})
+	require.NoError(t, err)
+	subBDisabledID := legado.SourceIDFromURL("https://subb-disabled.example.com")
+	require.NoError(t, repo.UpdateSourceState(ctx, subBDisabledID, legado.SourceState{
+		Variables: map[string]string{"bookVar:https://book/1": "v1"},
+	}))
+
+	deletedCnt, err := repo.DeleteRuleSubWithOptions(ctx, subB.ID, true)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), deletedCnt) // subb-disabled + legacy-unowned (both enabled=0)
+	disabledAfter, err := repo.GetSource(ctx, subBDisabledID)
+	require.NoError(t, err)
+	assert.Nil(t, disabledAfter)
+	enabledAfter, err := repo.GetSource(ctx, subBEnabledID)
+	require.NoError(t, err)
+	require.NotNil(t, enabledAfter)
+	assert.True(t, enabledAfter.Enabled)
+	assert.Equal(t, "", enabledAfter.SubID, "deleted subscription must detach manually enabled sources")
+
+	// Verify ListSourcesSummary pagination & filtering returns lightweight rows without raw rules.
+	page, err := repo.ListSourcesSummary(ctx, legado.SourceFilter{Limit: 2, Offset: 0, Query: "Last Wins"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, dupSrc.SourceID, page.Items[0].SourceID)
+	assert.True(t, page.Items[0].IsTrusted)
 }

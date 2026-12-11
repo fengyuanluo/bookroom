@@ -91,7 +91,7 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
 func Open(ctx context.Context, path string) (*Store, error) {
 	pragmas := url.Values{}
-	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-32000)", "journal_size_limit(67108864)"} {
+	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-32000)", "journal_size_limit(16777216)"} {
 		pragmas.Add("_pragma", p)
 	}
 	w, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode()+"&_txlock=immediate")
@@ -170,6 +170,15 @@ func (s *Store) Close() error {
 	}
 	errs = append(errs, s.R.Close(), s.W.Close())
 	return errors.Join(errs...)
+}
+
+// CheckpointWALTruncate folds WAL frames into the main DB and truncates the WAL file.
+func (s *Store) CheckpointWALTruncate(ctx context.Context) error {
+	if s == nil || s.W == nil {
+		return nil
+	}
+	_, err := s.W.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return err
 }
 
 // Tx runs fn in one write transaction, committing when fn returns nil.
