@@ -1933,6 +1933,27 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '422': {$ref: '#/components/responses/BadRequest'}
 
+  /api/v1/discover/book:
+    get:
+      tags: [explore]
+      operationId: getDiscoverBookInfo
+      summary: Fetch live book detail (Legado BookInfo) for one source + bookUrl, annotated with library membership; table of contents is not fetched
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: source, in: query, required: true, schema: {type: string, minLength: 1}, description: "Legado source ID."}
+        - {name: url, in: query, required: true, schema: {type: string, minLength: 1}, description: "Book URL as returned in a DiscoverOriginHit."}
+      responses:
+        '200':
+          description: Book detail.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DiscoverBookInfo'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
   /api/v1/works/{workId}/check-update:
     post:
       tags: [works]
@@ -2026,6 +2047,10 @@ paths:
         - {name: q, in: query, schema: {type: string}, description: "Case-insensitive substring match against source name, URL, group, or ID."}
         - {name: enabledOnly, in: query, schema: {type: boolean, default: false}}
         - {name: subId, in: query, schema: {type: string}, description: "Filter by owning RuleSub ID (or '__manual__' for unsubscribed sources)."}
+        - {name: group, in: query, schema: {type: string}, description: "Keep sources whose comma/semicolon-separated bookSourceGroup contains this exact group token."}
+        - {name: filter, in: query, schema: {$ref: '#/components/schemas/LegadoSourceListFilter'}}
+        - {name: sort, in: query, schema: {$ref: '#/components/schemas/LegadoSourceSort'}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}, description: "Sort direction (Legado \"reverse sort\" toggle)."}
       responses:
         '200':
           description: Paginated lightweight Legado source summaries.
@@ -2050,6 +2075,177 @@ paths:
               schema:
                 type: array
                 items: {$ref: '#/components/schemas/LegadoBookSource'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [sources]
+      operationId: exportSelectedLegadoSources
+      summary: Export the selected Legado book sources as a standard JSON array (admin only; Legado "export selection")
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoIdList'}
+      responses:
+        '200':
+          description: Legado BookSource JSON array in the current list order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/LegadoBookSource'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/groups:
+    get:
+      tags: [sources]
+      operationId: listLegadoSourceGroups
+      summary: List distinct book source group tokens with source counts (admin only; Legado group menu / group manage)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Group tokens sorted by name.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoGroupListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/groups/rename:
+    post:
+      tags: [sources]
+      operationId: renameLegadoSourceGroup
+      summary: Rename a group token across every book source that carries it (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoGroupRenameRequest'}
+      responses:
+        '200':
+          description: Number of sources updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/groups/remove:
+    post:
+      tags: [sources]
+      operationId: removeLegadoSourceGroup
+      summary: Remove a group token from every book source that carries it; the sources themselves are kept (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoGroupRemoveRequest'}
+      responses:
+        '200':
+          description: Number of sources updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/batch:
+    post:
+      tags: [sources]
+      operationId: batchLegadoSources
+      summary: Apply one Legado selection action to many book sources atomically (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoSourceBatchRequest'}
+      responses:
+        '200':
+          description: Number of sources affected.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/import/preview:
+    post:
+      tags: [sources]
+      operationId: previewLegadoSourceImport
+      summary: Parse pasted text, an uploaded file body, or a remote URL into Legado book sources and classify each against stored sources without writing anything (admin only; Legado ImportBookSourceDialog)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoImportPreviewRequest'}
+      responses:
+        '200':
+          description: Importable sources with new/update/existing status plus automatically skipped unsupported sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceImportPreviewResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
+  /api/v1/legado/sources/import/commit:
+    post:
+      tags: [sources]
+      operationId: commitLegadoSourceImport
+      summary: Import the selected previewed sources applying Legado import options (custom group, keep name/group/enabled); unsupported sources are re-checked and skipped (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoSourceImportCommitRequest'}
+      responses:
+        '201':
+          description: Imported sources.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceImportResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/check:
+    post:
+      tags: [sources]
+      operationId: checkLegadoSourcesSSE
+      summary: Run Legado source validation (domain/search/discovery/info/toc/content) over the selected sources, rewriting their invalid-group markers, streamed over SSE (admin only; Legado CheckSourceService)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoSourceCheckRequest'}
+      responses:
+        '200':
+          description: "SSE stream: `progress` (LegadoSourceCheckProgress), `result` (LegadoSourceCheckResult) per source, then `done` (LegadoSourceCheckDone). Closing the connection cancels remaining checks."
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
 
@@ -2304,6 +2500,155 @@ paths:
               schema:
                 type: array
                 items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+    post:
+      tags: [sources]
+      operationId: exportSelectedLegadoReplaceRules
+      summary: Export the selected Legado ReplaceRules as a JSON array (admin only; Legado "export selection")
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoIdList'}
+      responses:
+        '200':
+          description: ReplaceRule JSON array in list order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/groups:
+    get:
+      tags: [sources]
+      operationId: listLegadoReplaceRuleGroups
+      summary: List distinct ReplaceRule group tokens with rule counts (admin only)
+      security:
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: Group tokens sorted by name.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoGroupListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/groups/rename:
+    post:
+      tags: [sources]
+      operationId: renameLegadoReplaceRuleGroup
+      summary: Rename a group token across every ReplaceRule that carries it (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoGroupRenameRequest'}
+      responses:
+        '200':
+          description: Number of rules updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/groups/remove:
+    post:
+      tags: [sources]
+      operationId: removeLegadoReplaceRuleGroup
+      summary: Remove a group token from every ReplaceRule that carries it (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoGroupRemoveRequest'}
+      responses:
+        '200':
+          description: Number of rules updated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/batch:
+    post:
+      tags: [sources]
+      operationId: batchLegadoReplaceRules
+      summary: Apply one Legado selection action to many ReplaceRules atomically (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoReplaceRuleBatchRequest'}
+      responses:
+        '200':
+          description: Number of rules affected.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoAffectedResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/replace-rules/import/preview:
+    post:
+      tags: [sources]
+      operationId: previewLegadoReplaceRuleImport
+      summary: Parse pasted text, an uploaded file body, or a remote URL into ReplaceRules and classify each against stored rules without writing anything (admin only; Legado ImportReplaceRuleDialog)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoImportPreviewRequest'}
+      responses:
+        '200':
+          description: Importable rules with new/update/existing status plus skipped invalid entries.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoReplaceRuleImportPreviewResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
+  /api/v1/legado/replace-rules/import/commit:
+    post:
+      tags: [sources]
+      operationId: commitLegadoReplaceRuleImport
+      summary: Import the selected previewed ReplaceRules applying the Legado custom-group option (admin only)
+      security:
+        - bearerAuth: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/LegadoReplaceRuleImportCommitRequest'}
+      responses:
+        '201':
+          description: Imported ReplaceRules.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoReplaceRuleImportResponse'}
+        '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
 
@@ -4457,3 +4802,223 @@ components:
         errors:
           type: array
           items: {$ref: '#/components/schemas/LegadoBatchImportError'}
+    LegadoSourceListFilter:
+      type: string
+      description: Legado book source list quick filters (enabled / disabled / need login / no group / explore on / explore off).
+      enum: [enabled, disabled, needLogin, noGroup, enabledExplore, disabledExplore]
+    LegadoSourceSort:
+      type: string
+      description: >-
+        Legado book source sort keys: manual = customOrder, smart = weight (descending by default),
+        name, url, respondTime, updateTime = lastUpdateTime, enabled = enabled first.
+      enum: [manual, smart, name, url, respondTime, updateTime, enabled]
+      default: manual
+    LegadoIdList:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+    LegadoGroupCount:
+      type: object
+      required: [name, count]
+      properties:
+        name: {type: string}
+        count: {type: integer}
+    LegadoGroupListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoGroupCount'}
+    LegadoGroupRenameRequest:
+      type: object
+      required: [from, to]
+      properties:
+        from: {type: string, minLength: 1}
+        to: {type: string, minLength: 1}
+    LegadoGroupRemoveRequest:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1}
+    LegadoAffectedResponse:
+      type: object
+      required: [affected]
+      properties:
+        affected: {type: integer}
+    LegadoSourceBatchRequest:
+      type: object
+      required: [ids, action]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+        action:
+          type: string
+          enum: [enable, disable, enableExplore, disableExplore, toTop, toBottom, addGroup, removeGroup, delete]
+        group:
+          type: string
+          description: Group token for addGroup/removeGroup.
+    LegadoReplaceRuleBatchRequest:
+      type: object
+      required: [ids, action]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+        action:
+          type: string
+          enum: [enable, disable, toTop, toBottom, addGroup, removeGroup, delete]
+        group:
+          type: string
+          description: Group token for addGroup/removeGroup.
+    LegadoImportPreviewRequest:
+      type: object
+      description: Exactly one of `text` (pasted text or uploaded file contents) or `url` (fetched server-side, SSRF-guarded) must be set.
+      properties:
+        text: {type: string}
+        url: {type: string}
+    LegadoImportStatus:
+      type: string
+      description: Legado import dialog state — new (no stored row), update (stored row is older / differs), existing (unchanged).
+      enum: [new, update, existing]
+    LegadoSkippedImport:
+      type: object
+      required: [index, reason]
+      properties:
+        index: {type: integer}
+        name: {type: string}
+        reason:
+          type: string
+          description: unsupportedType = audio/image/video source; requiresBrowser = rules need WebView/browser capabilities; invalid = malformed entry.
+          enum: [unsupportedType, requiresBrowser, invalid]
+        detail: {type: string}
+    LegadoSourceImportPreviewItem:
+      type: object
+      required: [index, status, source]
+      properties:
+        index: {type: integer}
+        status: {$ref: '#/components/schemas/LegadoImportStatus'}
+        source: {$ref: '#/components/schemas/LegadoBookSource'}
+    LegadoSourceImportPreviewResponse:
+      type: object
+      required: [items, skipped]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoSourceImportPreviewItem'}
+        skipped:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoSkippedImport'}
+    LegadoSourceImportCommitRequest:
+      type: object
+      required: [sources]
+      properties:
+        sources:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/LegadoBookSource'}
+        customGroup:
+          type: string
+          description: When non-empty, replaces each source's group, or is appended to it when appendGroup is true.
+        appendGroup: {type: boolean, default: false}
+        keepName: {type: boolean, default: false, description: Keep the stored source name for sources that already exist.}
+        keepGroup: {type: boolean, default: false, description: Keep the stored source group for sources that already exist.}
+        keepEnabled: {type: boolean, default: false, description: Keep the stored enabled / enabledExplore flags for sources that already exist.}
+    LegadoReplaceRuleImportPreviewItem:
+      type: object
+      required: [index, status, rule]
+      properties:
+        index: {type: integer}
+        status: {$ref: '#/components/schemas/LegadoImportStatus'}
+        rule: {$ref: '#/components/schemas/LegadoReplaceRule'}
+    LegadoReplaceRuleImportPreviewResponse:
+      type: object
+      required: [items, skipped]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoReplaceRuleImportPreviewItem'}
+        skipped:
+          type: array
+          items: {$ref: '#/components/schemas/LegadoSkippedImport'}
+    LegadoReplaceRuleImportCommitRequest:
+      type: object
+      required: [rules]
+      properties:
+        rules:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/LegadoReplaceRule'}
+        customGroup: {type: string}
+        appendGroup: {type: boolean, default: false}
+    LegadoSourceCheckRequest:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+        keyword: {type: string, default: 我的, description: Search keyword; a source's own ruleSearch.checkKeyWord wins when set.}
+        timeoutSeconds: {type: integer, minimum: 10, maximum: 600, default: 180}
+        checkDomain: {type: boolean, default: false}
+        checkSearch: {type: boolean, default: true}
+        checkDiscovery: {type: boolean, default: true}
+        checkInfo: {type: boolean, default: true}
+        checkCategory: {type: boolean, default: true, description: Table of contents (skipped for file sources).}
+        checkContent: {type: boolean, default: true}
+    LegadoSourceCheckProgress:
+      type: object
+      required: [done, total]
+      properties:
+        done: {type: integer}
+        total: {type: integer}
+        sourceId: {type: string}
+        sourceName: {type: string}
+    LegadoSourceCheckResult:
+      type: object
+      required: [sourceId, sourceName, ok, invalidGroups, group, respondTime]
+      properties:
+        sourceId: {type: string}
+        sourceName: {type: string}
+        ok: {type: boolean}
+        invalidGroups:
+          type: array
+          description: Legado invalid-group markers now carried by the source (e.g. 搜索失效, 发现失效, 搜索目录失效, 搜索正文失效, 网站失效, js失效, 校验超时, 域名失效).
+          items: {type: string}
+        group: {type: string, description: The source's full group string after the check.}
+        respondTime: {type: integer, format: int64}
+    LegadoSourceCheckDone:
+      type: object
+      required: [total, passed, failed]
+      properties:
+        total: {type: integer}
+        passed: {type: integer}
+        failed: {type: integer}
+    DiscoverBookInfo:
+      type: object
+      required: [sourceId, sourceName, sourceType, bookUrl, name, inLibrary]
+      properties:
+        sourceId: {type: string}
+        sourceName: {type: string}
+        sourceType: {type: integer}
+        bookUrl: {type: string}
+        name: {type: string}
+        author: {type: string}
+        kind: {type: string}
+        intro: {type: string}
+        coverUrl: {type: string}
+        wordCount: {type: string}
+        lastChapter: {type: string}
+        inLibrary: {type: boolean}
+        bookHash: {type: string}
+        workId: {type: string}
+        format: {type: string}
+        isSerial: {type: boolean}
