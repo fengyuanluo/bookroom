@@ -540,6 +540,37 @@ func (r *Repo) BatchSources(ctx context.Context, ids []string, action, group str
 				affected++
 			}
 		}
+	case "clearInvalidGroups":
+		selStmt, err := tx.PrepareContext(ctx, `SELECT book_source_group FROM legado_sources WHERE source_id = ?`)
+		if err != nil {
+			return 0, err
+		}
+		defer selStmt.Close()
+		updStmt, err := tx.PrepareContext(ctx, `UPDATE legado_sources SET book_source_group = ?, updated_at = ? WHERE source_id = ?`)
+		if err != nil {
+			return 0, err
+		}
+		defer updStmt.Close()
+		for _, id := range clean {
+			var cur string
+			if err := selStmt.QueryRowContext(ctx, id).Scan(&cur); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return 0, err
+			}
+			next := RemoveInvalidGroupTokens(cur)
+			if next == cur {
+				continue
+			}
+			res, err := updStmt.ExecContext(ctx, next, now, id)
+			if err != nil {
+				return 0, err
+			}
+			if ra, _ := res.RowsAffected(); ra > 0 {
+				affected++
+			}
+		}
 	case "delete":
 		n, err := deleteSourcesAndVarsByID(ctx, tx, clean)
 		if err != nil {

@@ -13,8 +13,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwaples/rardecode/v2"
+	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"bookroom/internal/apperr"
 	"bookroom/internal/hash"
@@ -287,6 +289,88 @@ func ValidateBookFile(path string, format Format) error {
 		}
 	}
 	return nil
+}
+
+// DetectSpoolFormat sniffs a spooled attachment's leading bytes for a supported format.
+// It is only used to choose the file extension when the upstream sends no usable filename or
+// content type; ValidateBookFile remains the final gate.
+func DetectSpoolFormat(path string) (Format, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var buf [4096]byte
+	n, rerr := io.ReadFull(f, buf[:])
+	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+		return "", false
+	}
+	head := buf[:n]
+	if len(head) == 0 {
+		return "", false
+	}
+	if bytes.HasPrefix(head, []byte("%PDF-")) {
+		return PDF, true
+	}
+	if len(head) >= 68 && bytes.HasPrefix(head[60:], []byte("BOOKMOBI")) {
+		return MOBI, true
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(head, []byte("\xef\xbb\xbf")))
+	if bytes.HasPrefix(trimmed, []byte("<FictionBook")) {
+		return FB2, true
+	}
+	if bytes.HasPrefix(head, []byte("PK\x03\x04")) {
+		if zr, zerr := zip.OpenReader(path); zerr == nil {
+			defer zr.Close()
+			for _, entry := range zr.File {
+				if entry.Name != "mimetype" {
+					continue
+				}
+				rc, oerr := entry.Open()
+				if oerr != nil {
+					break
+				}
+				mt := make([]byte, 64)
+				mn, _ := io.ReadFull(rc, mt)
+				_ = rc.Close()
+				if strings.HasPrefix(strings.TrimSpace(string(mt[:mn])), "application/epub+zip") {
+					return EPUB, true
+				}
+			}
+		}
+		return "", false
+	}
+	if bytes.HasPrefix(head, []byte("Rar!\x1a\x07")) || bytes.HasPrefix(head, []byte("7z\xbc\xaf\x27\x1c")) {
+		return "", false
+	}
+	if looksLikeHTML(head) || looksLikeChallengeHTML(head) {
+		return "", false
+	}
+	if bytes.IndexByte(head, 0) >= 0 {
+		return "", false
+	}
+	if validUTF8Prefix(head) {
+		return TXT, true
+	}
+	if dec, derr := simplifiedchinese.GB18030.NewDecoder().Bytes(head); derr == nil && !bytes.ContainsRune(dec, utf8.RuneError) {
+		return TXT, true
+	}
+	return "", false
+}
+
+// validUTF8Prefix reports whether head is UTF-8 text, tolerating an incomplete trailing rune
+// from the fixed-size sniff window.
+func validUTF8Prefix(head []byte) bool {
+	for range utf8.UTFMax {
+		if utf8.Valid(head) {
+			return true
+		}
+		if len(head) == 0 {
+			return false
+		}
+		head = head[:len(head)-1]
+	}
+	return false
 }
 
 func isBinaryFormat(format Format) bool {

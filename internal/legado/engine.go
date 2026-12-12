@@ -252,7 +252,7 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 				return nil, &prob
 			}
 		}
-		return nil, fmt.Errorf("legado: upstream HTTP %d for %s", resp.StatusCode, resp.URL)
+		return nil, &domain.UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 	return resp, nil
 }
@@ -1179,8 +1179,20 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 }
 
 // LoginUI evaluates dynamic loginUi JS (or mainJs loginUi()) or parses static RowUI JSON along with persisted infoMap values.
+// Malformed JS-object literals and bare web login URLs degrade to Unsupported instead of a 502.
 func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, error) {
-	if src == nil || (strings.TrimSpace(src.LoginUI) == "" && strings.TrimSpace(src.MainJS) == "") {
+	if src == nil {
+		return LoginUIResult{Rows: []RowUI{}, InfoMap: map[string]string{}}, nil
+	}
+	raw := strings.TrimSpace(src.LoginUI)
+	mainJS := strings.TrimSpace(src.MainJS)
+	if raw == "" && mainJS == "" {
+		if u := strings.TrimSpace(src.LoginURL); u != "" {
+			return LoginUIResult{
+				Rows: []RowUI{}, InfoMap: map[string]string{},
+				Unsupported: true, LoginURL: u, Message: "this source uses a web login page",
+			}, nil
+		}
 		return LoginUIResult{Rows: []RowUI{}, InfoMap: map[string]string{}}, nil
 	}
 	sr, err := e.openRuntime(ctx, src)
@@ -1189,8 +1201,7 @@ func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, e
 	}
 	defer sr.Close()
 
-	raw := strings.TrimSpace(src.LoginUI)
-	if raw == "" && strings.TrimSpace(src.MainJS) != "" {
+	if raw == "" && mainJS != "" {
 		raw, err = sr.callMainJSOptional(script.WithStage(ctx, "login"), "loginUi")
 		if err != nil {
 			return LoginUIResult{}, err
@@ -1207,17 +1218,63 @@ func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, e
 		raw = strings.TrimSpace(scriptValToString(val))
 	}
 
-	var rows []RowUI
-	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
-			return LoginUIResult{}, fmt.Errorf("legado: parse loginUi json: %w", err)
-		}
-	}
 	infoMap := sr.infoMap.Snapshot()
 	if infoMap == nil {
 		infoMap = map[string]string{}
 	}
+	if raw == "" {
+		return LoginUIResult{Rows: []RowUI{}, InfoMap: infoMap}, nil
+	}
+	if looksLikeLoginURL(raw) {
+		return LoginUIResult{
+			Rows: []RowUI{}, InfoMap: infoMap,
+			Unsupported: true, LoginURL: raw, Message: "this source uses a web login page",
+		}, nil
+	}
+
+	var rows []RowUI
+	parsed := json.Unmarshal([]byte(raw), &rows) == nil
+	if !parsed && len(raw) <= 256<<10 {
+		// Sources commonly use JS object literals (unquoted keys, trailing commas); evaluate them
+		// inside the existing Goja sandbox and JSON-encode the result.
+		val, verr := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), "JSON.stringify(("+raw+"))", script.Bindings{
+			"source":  sr.dsrc,
+			"baseUrl": sr.baseURL,
+		})
+		if verr == nil {
+			parsed = json.Unmarshal([]byte(scriptValToString(val)), &rows) == nil
+		}
+	}
+	if !parsed {
+		return LoginUIResult{
+			Rows: []RowUI{}, InfoMap: infoMap,
+			Unsupported: true, Message: "this source's login UI could not be parsed",
+		}, nil
+	}
+	if len(rows) > 64 {
+		rows = rows[:64]
+	}
+	if rows == nil {
+		rows = []RowUI{}
+	}
+	for _, r := range rows {
+		if strings.EqualFold(strings.TrimSpace(r.Type), "image") {
+			return LoginUIResult{
+				Rows: rows, InfoMap: infoMap,
+				Unsupported: true, Message: "this source requires an image captcha, which is not supported in this app",
+			}, nil
+		}
+	}
 	return LoginUIResult{Rows: rows, InfoMap: infoMap}, nil
+}
+
+// looksLikeLoginURL matches a loginUi value that is just a web login page URL.
+func looksLikeLoginURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	return !strings.ContainsAny(lower, " \t\r\n")
 }
 
 // RunLoginAction persists infoMap inputs, runs login action JS inside the full Goja sandbox,
@@ -1391,6 +1448,10 @@ func (sr *sourceRuntime) parseBookList(ctx context.Context, raw []byte, baseURL 
 		kind, _ := analyzer.GetString(ctx, r.Kind, el)
 		intro, _ := analyzer.GetString(ctx, r.Intro, el)
 		cover, _ := analyzer.GetURL(ctx, r.CoverURL, el)
+		if cover != "" && (cover == baseURL || cover == sr.baseURL) {
+			// A cover that points at the search/book page is a fabricated fallback, not an image.
+			cover = ""
+		}
 		wordCount, _ := analyzer.GetString(ctx, r.WordCount, el)
 		lastCh, _ := analyzer.GetString(ctx, r.LastChapter, el)
 		bookURL, _ := analyzer.GetURL(ctx, r.BookURL, el)

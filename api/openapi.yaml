@@ -1874,7 +1874,7 @@ paths:
         - {name: scope, in: query, schema: {type: string}, description: Optional sourceId or source group filter.}
       responses:
         '200':
-          description: "SSE stream emitting incremental per-source results (delta=true when carrying only that source's hits), progress, source_error, and done events."
+          description: "SSE stream emitting incremental per-source results (delta=true when carrying only that source's hits), progress (`{searched,total,availableTotal,capped}`), source_error (`{sourceId,sourceName,code,detail,remediation}` with the classified upstream code), and a final done event (`{total,searched,availableTotal,truncated,capped}`). Every enabled source in scope is searched; `total`/`availableTotal` are the full matching count."
           content:
             text/event-stream:
               schema: {type: string}
@@ -2059,6 +2059,36 @@ paths:
               schema: {$ref: '#/components/schemas/LegadoSourceSummaryListResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
+
+  /api/v1/legado/sources/ids:
+    get:
+      tags: [sources]
+      operationId: listLegadoSourceIDs
+      summary: List only the IDs of all Legado book sources matching the summary filters (admin only; select-all without paging)
+      description: |
+        Returns the matching source IDs in the requested order with no pagination, so clients can implement
+        "select all matching the current filter" without materialising every row. Parameters are identical to
+        `/api/v1/legado/sources/summary` except `limit`/`offset`. Queries matching more than 100000 rows are
+        rejected with `413`.
+      security:
+        - bearerAuth: [admin]
+      parameters:
+        - {name: q, in: query, schema: {type: string}, description: "Case-insensitive substring match against source name, URL, group, or ID."}
+        - {name: enabledOnly, in: query, schema: {type: boolean, default: false}}
+        - {name: subId, in: query, schema: {type: string}, description: "Filter by owning RuleSub ID (or '__manual__' for unsubscribed sources)."}
+        - {name: group, in: query, schema: {type: string}, description: "Keep sources whose comma/semicolon-separated bookSourceGroup contains this exact group token."}
+        - {name: filter, in: query, schema: {$ref: '#/components/schemas/LegadoSourceListFilter'}}
+        - {name: sort, in: query, schema: {$ref: '#/components/schemas/LegadoSourceSort'}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}, description: "Sort direction (Legado \"reverse sort\" toggle)."}
+      responses:
+        '200':
+          description: Matching Legado source IDs.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/LegadoSourceIDListResponse'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '413': {$ref: '#/components/responses/BadRequest'}
 
   /api/v1/legado/sources/export:
     get:
@@ -2416,7 +2446,7 @@ paths:
         - bearerAuth: [admin]
       parameters:
         - {name: subId, in: path, required: true, schema: {type: string, minLength: 1}}
-        - {name: pruneRemoved, in: query, schema: {type: boolean, default: false}, description: "Delete exclusive unenabled sources removed from the feed."}
+        - {name: pruneRemoved, in: query, schema: {type: boolean, default: false}, description: "Delete **disabled** exclusive sources that were removed from the feed. Enabled orphans are never deleted implicitly; the response reports them as `orphanedEnabled`."}
       responses:
         '200':
           description: Refresh summary.
@@ -4535,7 +4565,11 @@ components:
       properties:
         sourceId: {type: string, minLength: 1}
         bookUrl: {type: string, minLength: 1}
-        format: {type: string, enum: [epub, txt], default: epub}
+        format:
+          type: string
+          enum: [epub, txt]
+          default: epub
+          description: "Preferred chapter-book container format. Ignored for `bookSourceType=3` file sources, where the format is detected from the attachment (Content-Disposition, extracted archive entry name, or magic bytes)."
         shelf: {type: string}
     DiscoverImportResponse:
       type: object
@@ -4616,6 +4650,14 @@ components:
         subId: {type: string}
         respondTime: {type: integer, format: int64}
         hasLoginUi: {type: boolean}
+    LegadoSourceIDListResponse:
+      type: object
+      required: [ids, total]
+      properties:
+        ids:
+          type: array
+          items: {type: string}
+        total: {type: integer}
     LegadoSourceSummaryListResponse:
       type: object
       required: [items, total, limit, offset]
@@ -4704,6 +4746,15 @@ components:
         infoMap:
           type: object
           additionalProperties: {type: string}
+        unsupported:
+          type: boolean
+          description: "True when the source's login UI cannot be rendered (web login page, captcha image row, or unparseable definition); rows/infoMap are still present and usually empty."
+        message:
+          type: string
+          description: "Human-readable explanation for unsupported login UIs."
+        loginUrl:
+          type: string
+          description: "Web login page URL when the source only supports a browser login."
     LegadoLoginActionRequest:
       type: object
       properties:
@@ -4766,6 +4817,11 @@ components:
         errors:
           type: array
           items: {$ref: '#/components/schemas/LegadoBatchImportError'}
+        orphanedEnabled:
+          type: array
+          items: {type: string}
+          description: "Source IDs still enabled but no longer present in the feed; they are never deleted implicitly. Delete them explicitly with the batch delete action."
+        orphanedEnabledCount: {type: integer}
     LegadoReplaceRule:
       type: object
       additionalProperties: true
@@ -4860,7 +4916,7 @@ components:
           items: {type: string, minLength: 1}
         action:
           type: string
-          enum: [enable, disable, enableExplore, disableExplore, toTop, toBottom, addGroup, removeGroup, delete]
+          enum: [enable, disable, enableExplore, disableExplore, toTop, toBottom, addGroup, removeGroup, clearInvalidGroups, delete]
         group:
           type: string
           description: Group token for addGroup/removeGroup.

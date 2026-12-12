@@ -300,9 +300,18 @@ func mapImportNetErr(err error) *apperr.Error {
 
 var importDetailURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
 
+var upstreamProblemCodeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// importUpstreamStatusErr maps a non-2xx upstream response to an apperr, preserving the upstream
+// RFC 9457 problem code (e.g. auth_required, no_available_credential) instead of collapsing it.
 func importUpstreamStatusErr(resp *http.Response) *apperr.Error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	var code string
 	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		code = "auth_required"
+	case http.StatusForbidden:
+		code = "permission_denied"
 	case http.StatusNotFound:
 		code = "not-found"
 	case http.StatusConflict:
@@ -317,11 +326,25 @@ func importUpstreamStatusErr(resp *http.Response) *apperr.Error {
 		code = "rate-limited"
 	case http.StatusServiceUnavailable:
 		code = "service-unavailable"
-	default:
-		return apperr.Upstream(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), nil)
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	detail := extractImportErrorDetail(resp, body)
+	if len(body) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			if s, ok := obj["code"].(string); ok {
+				if sc := strings.ToLower(strings.TrimSpace(s)); upstreamProblemCodeRe.MatchString(sc) {
+					code = sc
+				}
+			}
+		}
+	}
+	if code == "" {
+		ae := apperr.Upstream(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), nil)
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" && !strings.ContainsAny(ra, "\r\n") && len(ra) <= 64 {
+			ae.Header = http.Header{"Retry-After": {ra}}
+		}
+		return ae
+	}
 	ae := apperr.New(resp.StatusCode, code, detail)
 	if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" && !strings.ContainsAny(ra, "\r\n") && len(ra) <= 64 {
 		ae.Header = http.Header{"Retry-After": {ra}}

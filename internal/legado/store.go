@@ -440,18 +440,8 @@ func escapeSQLLike(s string) string {
 	return s
 }
 
-// ListSourcesSummary returns a paginated slice of lightweight source metadata without scanning or
-// decoding raw_json, cookies_json, or variables_json across non-matching rows.
-func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSummaryPage, error) {
-	limit := f.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 200 {
-		limit = 200
-	}
-	offset := max(f.Offset, 0)
-
+// buildSourceConditions compiles a SourceFilter into WHERE clauses and their args.
+func buildSourceConditions(f SourceFilter) ([]string, []any, error) {
 	conds := make([]string, 0, 3)
 	args := make([]any, 0, 6)
 	if f.EnabledOnly {
@@ -475,9 +465,74 @@ func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSu
 	if f.Filter != "" {
 		cond, ok := sourceListFilterConds[f.Filter]
 		if !ok {
-			return SourceSummaryPage{}, fmt.Errorf("legado: unknown source filter %q", f.Filter)
+			return nil, nil, fmt.Errorf("legado: unknown source filter %q", f.Filter)
 		}
 		conds = append(conds, cond)
+	}
+	return conds, args, nil
+}
+
+// ErrSourceIDListTooLarge is returned when a select-all query would materialise more rows than the cap.
+var ErrSourceIDListTooLarge = errors.New("legado: source ID list exceeds 100000 rows")
+
+const maxSourceIDListRows = 100_000
+
+// ListSourceIDs returns the IDs of every source matching f, in the same order as ListSourcesSummary,
+// without pagination. It backs "select all matching the current filter" in clients.
+func (r *Repo) ListSourceIDs(ctx context.Context, f SourceFilter) ([]string, int, error) {
+	conds, args, err := buildSourceConditions(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	orderSQL, err := sourceSummaryOrderBy(f.Sort, f.Desc)
+	if err != nil {
+		return nil, 0, err
+	}
+	whereSQL := ""
+	if len(conds) > 0 {
+		whereSQL = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := r.st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_sources`+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total > maxSourceIDListRows {
+		return nil, total, ErrSourceIDListTooLarge
+	}
+	rows, err := r.st.R.QueryContext(ctx, `SELECT source_id FROM legado_sources`+whereSQL+` ORDER BY `+orderSQL, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0, total)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return ids, total, nil
+}
+
+// ListSourcesSummary returns a paginated slice of lightweight source metadata without scanning or
+// decoding raw_json, cookies_json, or variables_json across non-matching rows.
+func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSummaryPage, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	offset := max(f.Offset, 0)
+
+	conds, args, err := buildSourceConditions(f)
+	if err != nil {
+		return SourceSummaryPage{}, err
 	}
 	orderSQL, err := sourceSummaryOrderBy(f.Sort, f.Desc)
 	if err != nil {
@@ -683,6 +738,9 @@ type RuleSubRefreshResult struct {
 	NotModified bool               `json:"notModified,omitempty"`
 	Failed      int                `json:"failed,omitempty"`
 	Errors      []BatchImportError `json:"errors,omitempty"`
+	// OrphanedEnabled lists sources still enabled but removed from the feed; never deleted implicitly.
+	OrphanedEnabled      []string `json:"orphanedEnabled,omitempty"`
+	OrphanedEnabledCount int      `json:"orphanedEnabledCount,omitempty"`
 }
 
 func trimBOMJSONBytes(raw []byte) []byte {
@@ -1483,6 +1541,13 @@ func (r *Repo) applyRuleSubSourceChunk(
 		if err := pruneStaleSubConflictsForSub(ctx, tx, subID, keptURLs); err != nil {
 			return err
 		}
+		// Report (never delete) enabled sources that disappeared from the feed.
+		orphaned, oerr := listEnabledOrphanIDs(ctx, tx, subID, keptURLs)
+		if oerr != nil {
+			return oerr
+		}
+		out.OrphanedEnabled = orphaned
+		out.OrphanedEnabledCount = len(orphaned)
 		if pruneRemoved {
 			pruned, perr := pruneRemovedSubSources(ctx, tx, subID, keptURLs)
 			if perr != nil {
@@ -1689,6 +1754,51 @@ func deleteSourcesAndVarsByID(ctx context.Context, tx *sql.Tx, ids []string) (in
 		}
 	}
 	return totalDeleted, nil
+}
+
+// listEnabledOrphanIDs returns sources owned by subID that are still enabled but absent from
+// keptURLs, excluding URLs also tracked by another subscription (shared sources are never orphans).
+func listEnabledOrphanIDs(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT source_id, book_source_url FROM legado_sources WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 1`, subID, subID)
+	if err != nil {
+		return nil, err
+	}
+	var ids, urls []string
+	for rows.Next() {
+		var id, u string
+		if err := rows.Scan(&id, &u); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if _, keep := keptURLs[u]; keep {
+			continue
+		}
+		ids = append(ids, id)
+		urls = append(urls, u)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	shared, err := findSharedConflictURLs(ctx, tx, urls, subID)
+	if err != nil {
+		return nil, err
+	}
+	out := ids[:0]
+	for i, id := range ids {
+		if !shared[urls[i]] {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 func pruneRemovedSubSources(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) (int, error) {

@@ -671,6 +671,11 @@ func parseContentDispositionFilename(cd string) string {
 			}
 		case "filename":
 			if unq := strings.Trim(v, `"`); unq != "" {
+				// Go's mime.FormatMediaType emits percent-encoded plain filenames for non-ASCII
+				// values (filename=%5B…%E6…), so decode before using it as a name.
+				if dec, derr := url.PathUnescape(unq); derr == nil && utf8.ValidString(dec) {
+					unq = dec
+				}
 				plainName = unq
 			}
 		}
@@ -680,12 +685,17 @@ func parseContentDispositionFilename(cd string) string {
 	}
 	if _, params, err := mime.ParseMediaType(cd); err == nil {
 		if fn := strings.TrimSpace(params["filename"]); fn != "" {
+			if dec, derr := url.PathUnescape(fn); derr == nil && utf8.ValidString(dec) {
+				fn = dec
+			}
 			return fn
 		}
 	}
 	return plainName
 }
 
+// resolveImportFilename picks the filename to store an imported book under. reqFilename is only
+// used when the response carries no usable Content-Disposition; URLs are never valid filenames.
 func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat, mediaType string) (string, error) {
 	raw := ""
 	if fn := strings.TrimSpace(parseContentDispositionFilename(contentDisposition)); fn != "" {
@@ -694,11 +704,11 @@ func resolveImportFilename(contentDisposition, reqFilename, finalURL, reqFormat,
 		}
 		raw = fn
 	}
-	if reqFn := strings.TrimSpace(reqFilename); reqFn != "" {
-		if hasUnsafeImportPath(reqFn) {
-			return "", apperr.BadRequest("invalid import filename: path traversal or separators are not allowed")
-		}
-		if raw == "" {
+	if raw == "" {
+		if reqFn := strings.TrimSpace(reqFilename); reqFn != "" {
+			if hasUnsafeImportPath(reqFn) {
+				return "", apperr.BadRequest("invalid import filename: path traversal or separators are not allowed")
+			}
 			raw = reqFn
 		}
 	}

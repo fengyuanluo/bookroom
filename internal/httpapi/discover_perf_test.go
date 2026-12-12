@@ -38,6 +38,7 @@ func setupPerfAPIServer(
 	trusted []string,
 	maxSearchSources int,
 	searchTimeout time.Duration,
+	tweaks ...func(*httpapi.Deps),
 ) (*httptest.Server, *legado.Repo, string, string) {
 	t.Helper()
 	ctx := context.Background()
@@ -63,12 +64,14 @@ func setupPerfAPIServer(
 		ExtraEnv:     []string{"BOOKROOM_HTTPAPI_TEST_WORKER=1"},
 		TrustedHosts: trusted,
 		MemLimitMiB:  128,
-		HardRSSMiB:   256,
+		// Match the production hard-RSS default (512 MiB): the default 16-way source
+		// concurrency needs headroom for 16 concurrent Goja runtimes.
+		HardRSSMiB:   512,
 		PollInterval: 30 * time.Millisecond,
 	})
 	t.Cleanup(sup.Close)
 
-	srv, err := httpapi.New(httpapi.Deps{
+	deps := httpapi.Deps{
 		Cfg: &config.Config{
 			DataDir:            dataDir,
 			MaxUpload:          64 << 20,
@@ -84,7 +87,11 @@ func setupPerfAPIServer(
 		Version:                  "perf-test",
 		DiscoverSearchMaxSources: maxSearchSources,
 		DiscoverSearchTimeout:    searchTimeout,
-	})
+	}
+	for _, tweak := range tweaks {
+		tweak(&deps)
+	}
+	srv, err := httpapi.New(deps)
 	require.NoError(t, err)
 	apiSrv := httptest.NewServer(srv.Handler())
 	t.Cleanup(apiSrv.Close)
@@ -228,7 +235,9 @@ func TestDiscoverCatalogStaticDeferThresholdNegativeCacheKeyAndAdminRefresh(t *t
 	rCat2 := doBearerJSON(t, apiSrv.URL+"/api/v1/discover/catalog", http.MethodGet, userTok, nil)
 	_ = rCat2.Body.Close()
 	rBrokenKinds := doBearerJSON(t, apiSrv.URL+"/api/v1/discover/sources/src_broken_dyn/kinds", http.MethodGet, userTok, nil)
-	require.Equal(t, http.StatusBadGateway, rBrokenKinds.StatusCode)
+	// The worker now classifies the engine's java.ajax failure as script_failed (422) instead of a
+	// literal worker_error (502); the negative cache behavior is what this test pins.
+	require.Equal(t, http.StatusUnprocessableEntity, rBrokenKinds.StatusCode)
 	_ = rBrokenKinds.Body.Close()
 	require.Equal(t, errCallsAfterFirst, dynErrCalls.Load(), "negative cache must prevent repeated worker calls")
 
