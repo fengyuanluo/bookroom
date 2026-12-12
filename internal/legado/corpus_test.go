@@ -830,10 +830,10 @@ func TestReal559LegadoSourcesCorpusParseAndNormalize(t *testing.T) {
 		require.NoError(t, derr, "source %d (%s) failed domain.ParseBookSource", i, src.BookSourceName)
 		require.Equal(t, src.BookSourceURL, dsrc.BookSourceURL)
 	}
-	t.Logf("Hermetic 559-source corpus verified: 559/559 parsed (text=%d, file=%d, search=%d, explore=%d, toc=%d, content=%d)",
-		textCount, fileCount, withSearch, withExplore, withToc, withContent)
-	require.Equal(t, 552, textCount)
-	require.Equal(t, 7, fileCount)
+	t.Logf("Hermetic 559-source corpus verified: %d/559 parsed, %d browser-filtered (text=%d, file=%d, search=%d, explore=%d, toc=%d, content=%d)",
+		len(sources), len(itemErrs), textCount, fileCount, withSearch, withExplore, withToc, withContent)
+	require.Equal(t, 550, textCount)
+	require.Equal(t, 6, fileCount)
 }
 
 // Regression test for Round 5 #5:
