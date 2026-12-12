@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"bookroom/internal/legado/domain"
 	"bookroom/internal/netutil"
 	"bookroom/internal/store"
 )
@@ -108,6 +109,9 @@ func (r *Repo) upsertSourceWith(ctx context.Context, exec sqlExecer, src BookSou
 	if !src.IsSupportedTextSource() {
 		return BookSource{}, fmt.Errorf("legado: unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType)
 	}
+	if feat, ok := SourceRequiresBrowser(src); ok {
+		return BookSource{}, fmt.Errorf("legado: source requires a browser/WebView capability (%s)", feat)
+	}
 	// Trust boundary invariant: manual imports (!fromSub) are NEVER trusted even if their URL
 	// happens to target a host in BOOKROOM_TRUSTED_SOURCE_HOSTS. Only admin-managed trusted
 	// RuleSub subscriptions can yield trusted sources, and only when their host also matches.
@@ -125,13 +129,15 @@ func (r *Repo) upsertSourceWith(ctx context.Context, exec sqlExecer, src BookSou
 	exploreInt := boolToInt(src.EnabledExplore)
 	trustedInt := boolToInt(src.IsTrusted)
 	hasLoginInt := boolToInt(src.HasLoginUI())
+	hasLoginURLInt := boolToInt(src.HasLoginURL())
 
 	if fromSub {
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, has_login_url, weight,
+  raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
@@ -139,19 +145,23 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   is_trusted=excluded.is_trusted,
   sub_id=excluded.sub_id,
   has_login_ui=excluded.has_login_ui,
+  has_login_url=excluded.has_login_url,
+  weight=excluded.weight,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
 WHERE legado_sources.sub_id IN ('', excluded.sub_id)
   OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, hasLoginURLInt, src.Weight,
+			string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	} else {
 		_, err = exec.ExecContext(ctx, `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, has_login_url, weight,
+  raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=excluded.book_source_group,
@@ -161,11 +171,14 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   enabled_explore=excluded.enabled_explore,
   is_trusted=excluded.is_trusted,
   has_login_ui=excluded.has_login_ui,
+  has_login_url=excluded.has_login_url,
+  weight=excluded.weight,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
-			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
+			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, hasLoginURLInt, src.Weight,
+			string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
 	}
 	if err != nil {
 		return BookSource{}, err
@@ -455,6 +468,21 @@ func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSu
 		conds = append(conds, `(book_source_name LIKE ? ESCAPE '\' OR book_source_url LIKE ? ESCAPE '\' OR book_source_group LIKE ? ESCAPE '\' OR source_id LIKE ? ESCAPE '\')`)
 		args = append(args, pat, pat, pat, pat)
 	}
+	if group := strings.TrimSpace(f.Group); group != "" {
+		conds = append(conds, sourceGroupTokenCond)
+		args = append(args, "%"+escapeSQLLike(group)+"%", group)
+	}
+	if f.Filter != "" {
+		cond, ok := sourceListFilterConds[f.Filter]
+		if !ok {
+			return SourceSummaryPage{}, fmt.Errorf("legado: unknown source filter %q", f.Filter)
+		}
+		conds = append(conds, cond)
+	}
+	orderSQL, err := sourceSummaryOrderBy(f.Sort, f.Desc)
+	if err != nil {
+		return SourceSummaryPage{}, err
+	}
 
 	whereSQL := ""
 	if len(conds) > 0 {
@@ -473,7 +501,7 @@ func (r *Repo) ListSourcesSummary(ctx context.Context, f SourceFilter) (SourceSu
 SELECT source_id, book_source_url, book_source_name, book_source_group, book_source_type,
        custom_order, enabled, enabled_explore, is_trusted, sub_id, respond_time, has_login_ui
 FROM legado_sources`+whereSQL+`
-ORDER BY enabled DESC, custom_order ASC, book_source_name ASC
+ORDER BY `+orderSQL+`
 LIMIT ? OFFSET ?`, pageArgs...)
 	if err != nil {
 		return SourceSummaryPage{}, err
@@ -509,9 +537,39 @@ LIMIT ? OFFSET ?`, pageArgs...)
 	}, nil
 }
 
+// sourceRowColumns are the legado_sources columns decoded by scanSourceRow; indexed columns override raw_json.
+const sourceRowColumns = `source_id, book_source_name, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, respond_time, raw_json, cookies_json, variables_json`
+
+// scanSourceRow decodes one sourceRowColumns row; ok is false when raw_json is not a valid BookSource.
+func scanSourceRow(row ruleSubScanner) (src BookSource, ok bool, err error) {
+	var id, name, subID, group, raw, ckRaw, varRaw string
+	var enabled, explore, trusted, order int
+	var respondTime int64
+	if err := row.Scan(&id, &name, &enabled, &explore, &trusted, &subID, &order, &group, &respondTime, &raw, &ckRaw, &varRaw); err != nil {
+		return BookSource{}, false, err
+	}
+	if json.Unmarshal([]byte(raw), &src) != nil {
+		return BookSource{}, false, nil
+	}
+	src.SourceID = id
+	if name != "" {
+		src.BookSourceName = name
+	}
+	src.Enabled = enabled == 1
+	src.EnabledExplore = explore == 1
+	src.IsTrusted = trusted == 1
+	src.SubID = subID
+	src.CustomOrder = order
+	src.RespondTime = respondTime
+	src.BookSourceGroup = group
+	_ = json.Unmarshal([]byte(ckRaw), &src.Cookies)
+	_ = json.Unmarshal([]byte(varRaw), &src.Variables)
+	return src, true, nil
+}
+
 // ListSources lists stored Legado book sources ordered by custom_order, name.
 func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource, error) {
-	q := `SELECT source_id, book_source_name, enabled, enabled_explore, is_trusted, sub_id, custom_order, book_source_group, respond_time, raw_json, cookies_json, variables_json FROM legado_sources`
+	q := `SELECT ` + sourceRowColumns + ` FROM legado_sources`
 	if enabledOnly {
 		q += ` WHERE enabled = 1`
 	}
@@ -523,30 +581,13 @@ func (r *Repo) ListSources(ctx context.Context, enabledOnly bool) ([]BookSource,
 	defer rows.Close()
 	var out []BookSource
 	for rows.Next() {
-		var id, name, subID, group, raw, ckRaw, varRaw string
-		var enabled, explore, trusted, order int
-		var respondTime int64
-		if err := rows.Scan(&id, &name, &enabled, &explore, &trusted, &subID, &order, &group, &respondTime, &raw, &ckRaw, &varRaw); err != nil {
+		src, ok, err := scanSourceRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		var src BookSource
-		if err := json.Unmarshal([]byte(raw), &src); err != nil {
-			continue
+		if ok {
+			out = append(out, src)
 		}
-		src.SourceID = id
-		if name != "" {
-			src.BookSourceName = name
-		}
-		src.Enabled = enabled == 1
-		src.EnabledExplore = explore == 1
-		src.IsTrusted = trusted == 1
-		src.SubID = subID
-		src.CustomOrder = order
-		src.RespondTime = respondTime
-		src.BookSourceGroup = group
-		_ = json.Unmarshal([]byte(ckRaw), &src.Cookies)
-		_ = json.Unmarshal([]byte(varRaw), &src.Variables)
-		out = append(out, src)
 	}
 	return out, rows.Err()
 }
@@ -702,6 +743,14 @@ func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, erro
 				Index: i,
 				Name:  src.BookSourceName,
 				Error: fmt.Sprintf("unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
+			})
+			return
+		}
+		if feat, ok := domain.DetectBrowserFeatureInSourceJSON(elem); ok {
+			itemErrs = append(itemErrs, BatchImportError{
+				Index: i,
+				Name:  src.BookSourceName,
+				Error: fmt.Sprintf("source requires a browser/WebView capability (%s)", feat),
 			})
 			return
 		}
@@ -1023,19 +1072,21 @@ WHERE id = ?`,
 }
 
 type preparedSubSourceRow struct {
-	src         BookSource
-	rawJSON     string
-	enabledInt  int
-	exploreInt  int
-	trustedInt  int
-	hasLoginInt int
+	src            BookSource
+	rawJSON        string
+	enabledInt     int
+	exploreInt     int
+	trustedInt     int
+	hasLoginInt    int
+	hasLoginURLInt int
 }
 
 const upsertSubSourceSQL = `
 INSERT INTO legado_sources (
   source_id, book_source_url, book_source_name, book_source_group, book_source_type,
-  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, raw_json, respond_time, last_update_time, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  custom_order, enabled, enabled_explore, is_trusted, sub_id, origin_sub_id, has_login_ui, has_login_url, weight,
+  raw_json, respond_time, last_update_time, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(book_source_url) DO UPDATE SET
   book_source_name=excluded.book_source_name,
   book_source_group=CASE WHEN legado_sources.book_source_group='' THEN excluded.book_source_group ELSE legado_sources.book_source_group END,
@@ -1043,6 +1094,8 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   is_trusted=excluded.is_trusted,
   sub_id=excluded.sub_id,
   has_login_ui=excluded.has_login_ui,
+  has_login_url=excluded.has_login_url,
+  weight=excluded.weight,
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
@@ -1058,6 +1111,8 @@ WHERE
     OR legado_sources.is_trusted IS NOT excluded.is_trusted
     OR legado_sources.sub_id IS NOT excluded.sub_id
     OR legado_sources.has_login_ui IS NOT excluded.has_login_ui
+    OR legado_sources.has_login_url IS NOT excluded.has_login_url
+    OR legado_sources.weight IS NOT excluded.weight
     OR legado_sources.raw_json IS NOT excluded.raw_json
     OR legado_sources.last_update_time IS NOT excluded.last_update_time
   )`
@@ -1287,6 +1342,14 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 				})
 				continue
 			}
+			if feat, ok := SourceRequiresBrowser(src); ok {
+				out.Errors = append(out.Errors, BatchImportError{
+					Index: src.OrigIndex,
+					Name:  src.BookSourceName,
+					Error: fmt.Sprintf("legado: source requires a browser/WebView capability (%s)", feat),
+				})
+				continue
+			}
 			if prevIdx, exists := posByURL[src.BookSourceURL]; exists {
 				cands[prevIdx].dropped = true
 				out.Duplicates++
@@ -1308,12 +1371,13 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 			}
 			keptURLs[c.src.BookSourceURL] = struct{}{}
 			prepared = append(prepared, preparedSubSourceRow{
-				src:         c.src,
-				rawJSON:     string(rawBytes),
-				enabledInt:  boolToInt(c.src.Enabled),
-				exploreInt:  boolToInt(c.src.EnabledExplore),
-				trustedInt:  boolToInt(c.src.IsTrusted),
-				hasLoginInt: boolToInt(c.src.HasLoginUI()),
+				src:            c.src,
+				rawJSON:        string(rawBytes),
+				enabledInt:     boolToInt(c.src.Enabled),
+				exploreInt:     boolToInt(c.src.EnabledExplore),
+				trustedInt:     boolToInt(c.src.IsTrusted),
+				hasLoginInt:    boolToInt(c.src.HasLoginUI()),
+				hasLoginURLInt: boolToInt(c.src.HasLoginURL()),
 			})
 		}
 
@@ -1385,7 +1449,8 @@ func (r *Repo) applyRuleSubSourceChunk(
 				item.src.SourceID, item.src.BookSourceURL, item.src.BookSourceName,
 				item.src.BookSourceGroup, item.src.BookSourceType,
 				item.src.CustomOrder, item.enabledInt, item.exploreInt, item.trustedInt,
-				item.src.SubID, item.src.SubID, item.hasLoginInt, item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
+				item.src.SubID, item.src.SubID, item.hasLoginInt, item.hasLoginURLInt, item.src.Weight,
+				item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
 			if uerr != nil {
 				out.Errors = append(out.Errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
 				continue
