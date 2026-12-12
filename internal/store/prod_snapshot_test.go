@@ -129,7 +129,7 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	require.Equal(t, 19, gooseVer)
+	require.Equal(t, 21, gooseVer)
 
 	var originSubCol string
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('legado_sources') WHERE name = 'origin_sub_id'`).Scan(&originSubCol))

@@ -781,9 +781,11 @@ func TestReal559LegadoSourcesCorpusParseAndNormalize(t *testing.T) {
 
 	sources, itemErrs, err := legado.ParseBookSourcesPartial(raw)
 	require.NoError(t, err)
-	require.Empty(t, itemErrs, "all 559 real-world sources must parse cleanly")
-	require.Len(t, sources, 559)
-
+	require.Len(t, itemErrs, 3, "only the 3 browser/WebView-dependent real-world sources should be filtered out")
+	for _, ie := range itemErrs {
+		require.Contains(t, ie.Error, "browser/WebView")
+	}
+	require.Len(t, sources, 556)
 	for i, src := range sources {
 		for fieldName, fieldVal := range map[string]string{
 			"header":            src.Header,
