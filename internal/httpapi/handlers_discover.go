@@ -82,6 +82,50 @@ func (f discoverWriter) VisitPatchLegadoReplaceRuleResponse(w http.ResponseWrite
 func (f discoverWriter) VisitDeleteLegadoReplaceRuleResponse(w http.ResponseWriter) error {
 	return f(w)
 }
+func (f discoverWriter) VisitGetDiscoverBookInfoResponse(w http.ResponseWriter) error { return f(w) }
+func (f discoverWriter) VisitExportSelectedLegadoSourcesResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitListLegadoSourceGroupsResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitRenameLegadoSourceGroupResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitRemoveLegadoSourceGroupResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitBatchLegadoSourcesResponse(w http.ResponseWriter) error { return f(w) }
+func (f discoverWriter) VisitPreviewLegadoSourceImportResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitCommitLegadoSourceImportResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitCheckLegadoSourcesSSEResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitExportSelectedLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitListLegadoReplaceRuleGroupsResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitRenameLegadoReplaceRuleGroupResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitRemoveLegadoReplaceRuleGroupResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitBatchLegadoReplaceRulesResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitPreviewLegadoReplaceRuleImportResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitCommitLegadoReplaceRuleImportResponse(w http.ResponseWriter) error {
+	return f(w)
+}
 
 type discoverSourceDTO struct {
 	ID             string               `json:"id"`
@@ -681,7 +725,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			all, err := s.Legado.ListSources(rctx, true)
 			if err == nil {
 				for _, src := range all {
-					if scope != "" && src.SourceID != scope && !strings.EqualFold(src.BookSourceGroup, scope) {
+					if scope != "" && src.SourceID != scope && !legado.HasGroupTokenFold(src.BookSourceGroup, scope) {
 						continue
 					}
 					extSources = append(extSources, src)
@@ -1228,15 +1272,27 @@ func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWor
 // ───────────────────────── Admin-Only Legado Management (OpenAPI bearerAuth:[admin]) ─────────────────────────
 
 func (s *Server) ListLegadoSourcesSummary(ctx context.Context, r api.ListLegadoSourcesSummaryRequestObject) (api.ListLegadoSourcesSummaryResponseObject, error) {
+	var filter, sortKey string
+	if r.Params.Filter != nil {
+		filter = string(*r.Params.Filter)
+	}
+	if r.Params.Sort != nil {
+		sortKey = string(*r.Params.Sort)
+	}
+	desc := r.Params.Order != nil && string(*r.Params.Order) == "desc"
 	page, err := s.Legado.ListSourcesSummary(rc(ctx), legado.SourceFilter{
 		Limit:       derefInt(r.Params.Limit),
 		Offset:      derefInt(r.Params.Offset),
 		Query:       derefStr(r.Params.Q),
 		EnabledOnly: derefBool(r.Params.EnabledOnly),
 		SubID:       derefStr(r.Params.SubId),
+		Group:       derefStr(r.Params.Group),
+		Filter:      filter,
+		Sort:        sortKey,
+		Desc:        desc,
 	})
 	if err != nil {
-		return nil, err
+		return nil, apperr.BadRequest(err.Error())
 	}
 	return jsonDiscoverResp(http.StatusOK, page), nil
 }

@@ -22,6 +22,8 @@ BookRoom 的协议兼容设计、数据模型、同步规则及元数据源调�
 | **Komf** | [Snd-R/komf](https://github.com/Snd-R/komf) | `MIT` | 漫画与轻小说元数据源契约参考（Bangumi、MangaBaka、AniList、MangaDex、MangaUpdates、Comic Vine） |
 | **Tencent / WeChatReading** | [Tencent/WeChatReading](https://github.com/Tencent/WeChatReading) | `Apache-2.0` | 微信读书官方 Agent API（`i.weread.qq.com/api/agent/gateway`）公开契约参考 |
 | **bookroom-sdk** | [fengyuanluo/bookroom-sdk](https://github.com/fengyuanluo/bookroom-sdk) | `Apache-2.0` | 跨服务端共享的统一线协议（`protocol`）、6 列弹性网格（`explore`）与中英文相关性排序（`relevance`） |
+| **Legado** | [gedoor/legado](https://github.com/gedoor/legado) | `GPL-3.0` | 书源 / 替换规则 / 规则订阅数据格式、分组语义、导入预览与分阶段书源校验基准 |
+| **阅读Sigma (legado-E)** | [Luoyacheng/legado-E](https://github.com/Luoyacheng/legado-E) | `GPL-3.0` | 书源管理排序/筛选/分组管理、导入选项、校验失效分组标记与发现/详情工作流对齐参考 |
 
 ## 核心 Go 开源依赖
 

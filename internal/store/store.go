@@ -140,7 +140,7 @@ func NewMigrationProvider(dbConn *sql.DB) (*goose.Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	return goose.NewProvider(goose.DialectSQLite3, dbConn, sub, goose.WithGoMigrations(migration00007))
+	return goose.NewProvider(goose.DialectSQLite3, dbConn, sub, goose.WithGoMigrations(migration00007, migration00021))
 }
 
 func (s *Store) migrate(ctx context.Context) error {

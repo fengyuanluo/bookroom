@@ -2,10 +2,12 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -115,6 +117,108 @@ func DetectBrowserCapabilityIssues(src *BookSource) []string {
 		check("ruleSearch.bookUrl", src.RuleSearch.Value.BookURL)
 	}
 	return issues
+}
+
+// browserOnlyRuleKeys are Legado rule fields that only ever execute inside a WebView, so any non-blank
+// value makes the source browser-dependent (same policy as DetectBrowserCapabilityIssues).
+var browserOnlyRuleKeys = map[string]bool{"webJs": true, "sourceRegex": true}
+
+// nonRuleSourceKeys are top-level BookSource identity and prose fields that are never fetched or executed.
+var nonRuleSourceKeys = map[string]bool{
+	"sourceId": true, "subId": true, "bookSourceName": true, "bookSourceGroup": true,
+	"bookSourceComment": true, "variableComment": true,
+}
+
+// browserHintNeedles is a cheap lowercase pre-filter: a source JSON containing none of them cannot match
+// DetectBrowserFeatureInText or browserOnlyRuleKeys, so most sources skip JSON decoding entirely.
+var browserHintNeedles = []string{"web", "startbrowser", "getverificationcode", "sourceregex"}
+
+// DetectBrowserFeatureInSourceJSON scans every rule, URL, and script field of one Legado BookSource JSON
+// object — including rule objects serialized as JSON strings — with DetectBrowserFeatureInText plus the
+// webJs/sourceRegex field policy, and reports the first browser/WebView-only feature as "<field path>: <feature>".
+// Fields are visited in sorted key order so the reported feature is deterministic.
+func DetectBrowserFeatureInSourceJSON(raw []byte) (string, bool) {
+	if !slicesContainFoldASCII(raw, browserHintNeedles) {
+		return "", false
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return "", false
+	}
+	return scanBrowserFeatureMap("", root, true)
+}
+
+func scanBrowserFeatureMap(prefix string, m map[string]any, root bool) (string, bool) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if root && nonRuleSourceKeys[k] {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		path := k
+		if prefix != "" {
+			path = prefix + "." + k
+		}
+		if feat, ok := scanBrowserFeatureValue(path, k, m[k]); ok {
+			return feat, true
+		}
+	}
+	return "", false
+}
+
+func scanBrowserFeatureValue(path, key string, v any) (string, bool) {
+	switch t := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(t)
+		if trimmed == "" {
+			return "", false
+		}
+		if browserOnlyRuleKeys[key] {
+			return path, true
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var nested map[string]any
+			if json.Unmarshal([]byte(trimmed), &nested) == nil {
+				return scanBrowserFeatureMap(path, nested, false)
+			}
+		}
+		if feat, ok := DetectBrowserFeatureInText(t); ok {
+			return path + ": " + feat, true
+		}
+	case map[string]any:
+		return scanBrowserFeatureMap(path, t, false)
+	case []any:
+		for i, e := range t {
+			if feat, ok := scanBrowserFeatureValue(path+"["+strconv.Itoa(i)+"]", key, e); ok {
+				return feat, true
+			}
+		}
+	}
+	return "", false
+}
+
+// slicesContainFoldASCII reports whether s contains any of the lowercase ASCII needles, ignoring ASCII case.
+func slicesContainFoldASCII(s []byte, needles []string) bool {
+	for _, needle := range needles {
+		n := len(needle)
+	scan:
+		for i := range len(s) - n + 1 {
+			for j := range n {
+				c := s[i+j]
+				if 'A' <= c && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				if c != needle[j] {
+					continue scan
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // DetectChallengeResponse inspects an upstream HTTP status and body for CF/Turnstile/CAPTCHA challenges.

@@ -113,15 +113,17 @@ func unmarshalRuleObject[T any](data []byte, dst *T) error {
 }
 
 type SearchRule struct {
-	BookList    string `json:"bookList,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Author      string `json:"author,omitempty"`
-	Kind        string `json:"kind,omitempty"`
-	Intro       string `json:"intro,omitempty"`
-	CoverURL    string `json:"coverUrl,omitempty"`
-	WordCount   string `json:"wordCount,omitempty"`
-	LastChapter string `json:"lastChapter,omitempty"`
-	BookURL     string `json:"bookUrl,omitempty"`
+	CheckKeyWord string `json:"checkKeyWord,omitempty"`
+	BookList     string `json:"bookList,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Author       string `json:"author,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	Intro        string `json:"intro,omitempty"`
+	CoverURL     string `json:"coverUrl,omitempty"`
+	WordCount    string `json:"wordCount,omitempty"`
+	LastChapter  string `json:"lastChapter,omitempty"`
+	UpdateTime   string `json:"updateTime,omitempty"`
+	BookURL      string `json:"bookUrl,omitempty"`
 }
 
 func (r *SearchRule) UnmarshalJSON(data []byte) error {
@@ -161,10 +163,15 @@ func (r *BookInfoRule) UnmarshalJSON(data []byte) error {
 }
 
 type TocRule struct {
+	PreUpdateJS string `json:"preUpdateJs,omitempty"`
 	ChapterList string `json:"chapterList,omitempty"`
 	ChapterName string `json:"chapterName,omitempty"`
 	ChapterURL  string `json:"chapterUrl,omitempty"`
+	FormatJS    string `json:"formatJs,omitempty"`
 	IsVolume    string `json:"isVolume,omitempty"`
+	IsVIP       string `json:"isVip,omitempty"`
+	IsPay       string `json:"isPay,omitempty"`
+	UpdateTime  string `json:"updateTime,omitempty"`
 	NextTocURL  string `json:"nextTocUrl,omitempty"`
 }
 
@@ -180,8 +187,16 @@ func (r *TocRule) UnmarshalJSON(data []byte) error {
 
 type ContentRule struct {
 	Content        string `json:"content,omitempty"`
+	SubContent     string `json:"subContent,omitempty"`
+	Title          string `json:"title,omitempty"`
 	NextContentURL string `json:"nextContentUrl,omitempty"`
+	WebJS          string `json:"webJs,omitempty"`
+	SourceRegex    string `json:"sourceRegex,omitempty"`
 	ReplaceRegex   string `json:"replaceRegex,omitempty"`
+	ImageStyle     string `json:"imageStyle,omitempty"`
+	ImageDecode    string `json:"imageDecode,omitempty"`
+	PayAction      string `json:"payAction,omitempty"`
+	CallBackJS     string `json:"callBackJs,omitempty"`
 }
 
 func (r *ContentRule) UnmarshalJSON(data []byte) error {
@@ -268,6 +283,15 @@ type SourceFilter struct {
 	Query       string
 	EnabledOnly bool
 	SubID       string
+	// Group keeps rows whose split bookSourceGroup contains this exact token.
+	Group string
+	// Filter is a Legado quick filter: enabled, disabled, needLogin, noGroup, enabledExplore, disabledExplore.
+	Filter string
+	// Sort is a Legado sort key (manual, smart, name, url, respondTime, updateTime, enabled); empty keeps
+	// the default enabled-first manual order.
+	Sort string
+	// Desc reverses the sort direction (Legado "reverse sort").
+	Desc bool
 }
 
 // SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
@@ -300,6 +324,11 @@ func (s *BookSource) IsSupportedTextSource() bool {
 // HasLoginUI reports whether the source defines loginUi rules or a loginUi hook inside mainJs.
 func (s BookSource) HasLoginUI() bool {
 	return strings.TrimSpace(s.LoginUI) != "" || strings.Contains(s.MainJS, "loginUi")
+}
+
+// HasLoginURL reports whether the source defines a non-blank loginUrl.
+func (s BookSource) HasLoginURL() bool {
+	return strings.TrimSpace(s.LoginURL) != ""
 }
 
 // RuleSub mirrors upstream LegadoTeam/legado RuleSub.kt.
