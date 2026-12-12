@@ -1203,6 +1203,7 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 // Tags counts works per library tag.
 func (s *Service) Tags(ctx context.Context) ([]model.TagCount, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT j.value, COUNT(*) FROM works w, json_each(w.tags) j
+		WHERE j.type = 'text' AND j.value IS NOT NULL AND TRIM(j.value) <> ''
 		GROUP BY j.value ORDER BY j.value`)
 	if err != nil {
 		return nil, err

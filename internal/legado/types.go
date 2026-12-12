@@ -79,10 +79,14 @@ type SourceState struct {
 	DeletedVariables []string          `json:"deletedVariables,omitempty"`
 }
 
-// LoginUIResult holds parsed RowUI elements and current saved infoMap values.
+// LoginUIResult holds the rendered login form definition plus persisted infoMap values.
+// Unsupported is set (with Message/LoginURL) when the source's login UI cannot be shown in-app.
 type LoginUIResult struct {
-	Rows    []RowUI           `json:"rows"`
-	InfoMap map[string]string `json:"infoMap"`
+	Rows        []RowUI           `json:"rows"`
+	InfoMap     map[string]string `json:"infoMap"`
+	Unsupported bool              `json:"unsupported,omitempty"`
+	Message     string            `json:"message,omitempty"`
+	LoginURL    string            `json:"loginUrl,omitempty"`
 }
 
 // LoginActionResult holds the output and updated state after executing a loginUi action.

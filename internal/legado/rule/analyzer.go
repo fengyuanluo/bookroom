@@ -190,7 +190,9 @@ func (a *Analyzer) GetURL(ctx context.Context, rule string, input any) (string, 
 			return strings.TrimSpace(urlrule.Absolute(a.ctx.RedirectURL, value)), nil
 		}
 	}
-	if a.ctx.BaseURL != "" {
+	if strings.TrimSpace(rule) != "" && a.ctx.BaseURL != "" && !isExplicitJSONPathRule(rule) && !isJSONInput(input) {
+		// Legado's getUrl falls back to the page URL only for HTML-relative selectors.
+		// JSONPath / @json rules must stay empty when the field is absent.
 		return strings.TrimSpace(urlrule.Absolute(a.ctx.RedirectURL, a.ctx.BaseURL)), nil
 	}
 	return "", nil

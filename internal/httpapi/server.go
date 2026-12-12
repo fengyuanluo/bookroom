@@ -70,6 +70,12 @@ type Deps struct {
 	Version                  string
 	DiscoverSearchMaxSources int
 	DiscoverSearchTimeout    time.Duration
+	// DiscoverSearchPerSourceTimeout bounds one source search. Zero uses the default (30s).
+	DiscoverSearchPerSourceTimeout time.Duration
+	// DiscoverSearchConcurrency caps parallel source searches (1..16). Zero uses the default (16).
+	DiscoverSearchConcurrency int
+	// DiscoverImportConcurrency caps parallel chapter fetches during discover import (1..8). Zero uses the default (4).
+	DiscoverImportConcurrency int
 }
 
 // Server implements api.StrictServerInterface.

@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"bookroom/internal/legado"
+	legadodomain "bookroom/internal/legado/domain"
 	"bookroom/internal/netutil"
 )
 
@@ -267,10 +268,23 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 			resp.ErrorCode = "unsupported_browser_capability"
 		case netutil.IsBlocked(err):
 			resp.ErrorCode = "ssrf_blocked"
-		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, context.Canceled):
 			resp.ErrorCode = "canceled"
+		case errors.Is(err, context.DeadlineExceeded):
+			resp.Problem = &legado.UpstreamProblem{Status: 504, Code: "timeout", Detail: "upstream request timed out"}
+			resp.ErrorCode = "timeout"
 		default:
-			resp.ErrorCode = "worker_error"
+			if ae := legadodomain.ClassifyAppError(err); ae != nil && ae.Code != "" {
+				resp.Problem = &legado.UpstreamProblem{
+					Status:      ae.Status,
+					Code:        string(ae.Code),
+					Detail:      boundedWorkerDetail(ae.Detail, 2048),
+					Remediation: ae.Remediation,
+				}
+				resp.ErrorCode = string(ae.Code)
+			} else {
+				resp.ErrorCode = "worker_error"
+			}
 		}
 		return resp
 	}
@@ -282,6 +296,18 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 	}
 	resp.Result = raw
 	return resp
+}
+
+// boundedWorkerDetail truncates detail on a UTF-8 boundary so RPC frames stay valid JSON strings.
+func boundedWorkerDetail(detail string, maxBytes int) string {
+	if maxBytes <= 0 || len(detail) <= maxBytes {
+		return detail
+	}
+	cut := maxBytes
+	for cut > 0 && (detail[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return strings.TrimSpace(detail[:cut]) + "…"
 }
 
 // ParseWorkerEnv parses BOOKROOM_TRUSTED_SOURCE_HOSTS and BOOKROOM_LEGADO_MEM_LIMIT_MIB.

@@ -7,9 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
+	"path"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +61,9 @@ func (f discoverWriter) VisitCheckSerialWorkUpdateResponse(w http.ResponseWriter
 func (f discoverWriter) VisitRescrapeSerialWorkResponse(w http.ResponseWriter) error     { return f(w) }
 func (f discoverWriter) VisitListLegadoSourcesResponse(w http.ResponseWriter) error      { return f(w) }
 func (f discoverWriter) VisitListLegadoSourcesSummaryResponse(w http.ResponseWriter) error {
+	return f(w)
+}
+func (f discoverWriter) VisitListLegadoSourceIDsResponse(w http.ResponseWriter) error {
 	return f(w)
 }
 func (f discoverWriter) VisitGetLegadoSourceResponse(w http.ResponseWriter) error        { return f(w) }
@@ -147,8 +154,12 @@ const (
 	exploreKindsCatalogEagerLimit           = 6
 	exploreKindsCatalogMaxWarmup            = 6
 	exploreKindsCatalogStaticDeferThreshold = 24
-	defaultDiscoverSearchMaxSources         = 32
-	defaultDiscoverSearchTimeout            = 45 * time.Second
+	// 0 = no cap; a positive Deps.DiscoverSearchMaxSources is only an operator safety ceiling.
+	defaultDiscoverSearchMaxSources       = 0
+	defaultDiscoverSearchTimeout          = 10 * time.Minute
+	defaultDiscoverSearchPerSourceTimeout = 30 * time.Second
+	defaultDiscoverSearchConcurrency      = 16 // == legadoworker.maxWorkerConcurrency
+	defaultDiscoverImportConcurrency      = 4
 )
 
 type cachedExploreKinds struct {
@@ -360,7 +371,10 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 	rctx := rc(ctx)
 	user := currentUser(ctx)
 
-	libKinds, _ := s.Lib.ExploreKinds(rctx, user.ID)
+	libKinds, libErr := s.Lib.ExploreKinds(rctx, user.ID)
+	if libErr != nil && s.Log != nil {
+		s.Log.WarnContext(rctx, "discover catalog: library explore kinds unavailable", "err", truncateErrorDetail(libErr.Error(), 512))
+	}
 	sources := []discoverSourceDTO{{
 		ID:             library.LibrarySourceID,
 		Name:           "BookRoom 书库",
@@ -369,6 +383,7 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 		Builtin:        true,
 		EnabledExplore: true,
 		Kinds:          convertLibraryExploreKinds(libKinds),
+		NeedsKindsLoad: libErr != nil,
 	}}
 
 	// 2. Enabled Legado sources (lightweight column projection; avoids decoding full source JSON).
@@ -634,18 +649,37 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 	}), nil
 }
 
-func (s *Server) maxSearchSources() int {
-	if s.DiscoverSearchMaxSources > 0 {
-		return s.DiscoverSearchMaxSources
-	}
-	return defaultDiscoverSearchMaxSources
-}
+// maxSearchSources returns the operator safety ceiling; 0 or negative means every enabled source is searched.
+func (s *Server) maxSearchSources() int { return max(s.DiscoverSearchMaxSources, 0) }
 
 func (s *Server) searchTimeout() time.Duration {
 	if s.DiscoverSearchTimeout > 0 {
 		return s.DiscoverSearchTimeout
 	}
 	return defaultDiscoverSearchTimeout
+}
+
+func (s *Server) perSourceSearchTimeout() time.Duration {
+	if s.DiscoverSearchPerSourceTimeout > 0 {
+		return s.DiscoverSearchPerSourceTimeout
+	}
+	return defaultDiscoverSearchPerSourceTimeout
+}
+
+func (s *Server) searchConcurrency() int {
+	n := s.DiscoverSearchConcurrency
+	if n == 0 {
+		n = defaultDiscoverSearchConcurrency
+	}
+	return min(max(n, 1), defaultDiscoverSearchConcurrency)
+}
+
+func (s *Server) importConcurrency() int {
+	n := s.DiscoverImportConcurrency
+	if n == 0 {
+		n = defaultDiscoverImportConcurrency
+	}
+	return min(max(n, 1), 8)
 }
 
 func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSERequestObject) (api.DiscoverSearchSSEResponseObject, error) {
@@ -732,9 +766,13 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 				}
 			}
 		}
+		// Trusted sources go first so slow/metered sources never starve them; stable sort keeps repository order.
+		sort.SliceStable(extSources, func(i, j int) bool {
+			return extSources[i].IsTrusted && !extSources[j].IsTrusted
+		})
 		availableTotal := len(extSources)
 		sourcesCapped := false
-		if len(extSources) > maxSources {
+		if maxSources > 0 && len(extSources) > maxSources {
 			extSources = extSources[:maxSources]
 			sourcesCapped = true
 		}
@@ -752,84 +790,106 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 		searchCtx, cancelSearch := context.WithTimeout(rctx, searchTimeout)
 		defer cancelSearch()
 
-		perSourceTimeout := 20 * time.Second
-		if searchTimeout < perSourceTimeout {
-			perSourceTimeout = searchTimeout
-		}
+		// Fixed worker pool: bounded goroutines even with thousands of enabled sources, and jobs are
+		// fed in priority order without allocating one goroutine per source.
+		searchOne := func(source legado.BookSource) {
+			sctx, cancel := context.WithTimeout(searchCtx, s.perSourceSearchTimeout())
+			hits, err := s.Worker.Search(sctx, &source, q, 1)
+			cancel()
+			if err != nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) && rctx.Err() == nil {
+				timedOut.Store(true)
+			}
+			curSearched := int(searched.Add(1))
+			if rctx.Err() != nil {
+				return
+			}
 
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, 6)
-		for _, src := range extSources {
-			wg.Add(1)
-			go func(source legado.BookSource) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-searchCtx.Done():
-					timedOut.Store(true)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
 					return
 				}
-				sctx, cancel := context.WithTimeout(searchCtx, perSourceTimeout)
-				hits, err := s.Worker.Search(sctx, &source, q, 1)
-				cancel()
-
-				if err != nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) && rctx.Err() == nil {
-					timedOut.Store(true)
+				code := "source_error"
+				detail := err.Error()
+				remediation := ""
+				var prob *legado.UpstreamProblem
+				if errors.As(err, &prob) {
+					code = prob.Code
+					detail = prob.Detail
+					remediation = prob.Remediation
+				} else if errors.Is(err, legado.ErrUnsupportedBrowser) {
+					code = "unsupported_browser_capability"
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					code = "timeout"
+					detail = "upstream request timed out"
 				}
-				curSearched := int(searched.Add(1))
-
-				if err != nil {
-					code := "source_error"
-					detail := err.Error()
-					remediation := ""
-					var prob *legado.UpstreamProblem
-					if errors.As(err, &prob) {
-						code = prob.Code
-						detail = prob.Detail
-						remediation = prob.Remediation
-					} else if errors.Is(err, legado.ErrUnsupportedBrowser) {
-						code = "unsupported_browser_capability"
-					}
-					sendEvent("source_error", map[string]any{
-						"sourceId":    source.SourceID,
-						"sourceName":  source.BookSourceName,
-						"code":        code,
-						"detail":      detail,
-						"remediation": remediation,
-					})
-				} else if len(hits) > 0 {
-					srcCandidates := make([]searchrank.Candidate, 0, len(hits))
-					for _, h := range hits {
-						srcCandidates = append(srcCandidates, searchrank.Candidate{
-							Name:        h.Name,
-							Author:      h.Author,
-							Kind:        h.Kind,
-							Intro:       h.Intro,
-							CoverURL:    h.CoverURL,
-							WordCount:   h.WordCount,
-							LastChapter: h.LastChapter,
-							SourceID:    source.SourceID,
-							SourceName:  source.BookSourceName,
-							BookURL:     h.BookURL,
-						})
-					}
-					sendEvent("results", map[string]any{
-						"sourceId": source.SourceID,
-						"delta":    true,
-						"items":    searchrank.MergeAndRank(q, precision, srcCandidates),
+				sendEvent("source_error", map[string]any{
+					"sourceId":    source.SourceID,
+					"sourceName":  source.BookSourceName,
+					"code":        code,
+					"detail":      detail,
+					"remediation": remediation,
+				})
+			} else if len(hits) > 0 {
+				srcCandidates := make([]searchrank.Candidate, 0, len(hits))
+				for _, h := range hits {
+					srcCandidates = append(srcCandidates, searchrank.Candidate{
+						Name:        h.Name,
+						Author:      h.Author,
+						Kind:        h.Kind,
+						Intro:       h.Intro,
+						CoverURL:    h.CoverURL,
+						WordCount:   h.WordCount,
+						LastChapter: h.LastChapter,
+						SourceID:    source.SourceID,
+						SourceName:  source.BookSourceName,
+						BookURL:     h.BookURL,
 					})
 				}
-				sendEvent("progress", map[string]any{"searched": curSearched, "total": total})
-			}(src)
+				sendEvent("results", map[string]any{
+					"sourceId": source.SourceID,
+					"delta":    true,
+					"items":    searchrank.MergeAndRank(q, precision, srcCandidates),
+				})
+			}
+			sendEvent("progress", map[string]any{"searched": curSearched, "total": total})
 		}
+
+		jobs := make(chan legado.BookSource)
+		var wg sync.WaitGroup
+		workers := min(s.searchConcurrency(), len(extSources))
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for source := range jobs {
+					if searchCtx.Err() != nil {
+						timedOut.Store(true)
+						return
+					}
+					searchOne(source)
+				}
+			}()
+		}
+	feed:
+		for _, src := range extSources {
+			select {
+			case jobs <- src:
+			case <-searchCtx.Done():
+				timedOut.Store(true)
+				break feed
+			}
+		}
+		close(jobs)
 		wg.Wait()
-		sendEvent("done", map[string]any{
-			"total":          total,
-			"searched":       int(searched.Load()),
-			"availableTotal": availableTotal,
-			"truncated":      timedOut.Load() || sourcesCapped,
-		})
+		if rctx.Err() == nil {
+			sendEvent("done", map[string]any{
+				"total":          total,
+				"searched":       int(searched.Load()),
+				"availableTotal": availableTotal,
+				"truncated":      timedOut.Load() || sourcesCapped,
+				"capped":         sourcesCapped,
+			})
+		}
 		return nil
 	}), nil
 }
@@ -898,12 +958,15 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 			w.Header().Set("X-Accel-Buffering", "no")
 			w.WriteHeader(http.StatusOK)
 			flusher, _ := w.(http.Flusher)
+			var writeMu sync.Mutex
 
 			emit := func(event string, payload any) {
 				raw, err := json.Marshal(payload)
 				if err != nil {
 					return
 				}
+				writeMu.Lock()
+				defer writeMu.Unlock()
 				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
 				if flusher != nil {
 					flusher.Flush()
@@ -978,8 +1041,7 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 
 	// File-type source (bookSourceType = 3) or explicit downloadUrls.
 	if src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0 {
-		notify("download", 0, 1, "正在下载文件…")
-		res, err := s.importFileSourceBook(ctx, userID, src, info, shelf, tags, covBytes)
+		res, err := s.importFileSourceBook(ctx, userID, src, info, shelf, tags, covBytes, notify)
 		if err != nil {
 			return nil, err
 		}
@@ -1010,33 +1072,93 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 		}
 	}
 
-	chapters := make([]serial.ChapterInput, 0, len(toc))
 	totalCh := len(toc)
+	type chapterSlot struct {
+		idx    int
+		tocIdx int
+		ch     legado.Chapter
+	}
+	slots := make([]chapterSlot, 0, totalCh)
 	for i, ch := range toc {
 		if ch.IsVolume && ch.URL == "" {
 			continue
 		}
-		notify("chapters", i+1, totalCh, ch.Title)
-		var text string
-		if fetchedMap != nil && fetchedMap[ch.URL] != "" {
-			text = fetchedMap[ch.URL]
-		} else {
-			nextURL := ""
-			if i+1 < len(toc) {
-				nextURL = toc[i+1].URL
-			}
-			var cerr error
-			text, cerr = s.Worker.Chapter(ctx, src, ch.URL, nextURL, &info)
-			if cerr != nil {
-				return nil, mapWorkerErr(cerr)
-			}
+		slots = append(slots, chapterSlot{idx: len(slots), tocIdx: i, ch: ch})
+	}
+	// Precompute the "next chapter" URL table once so workers never rescan the TOC.
+	nextURLs := make([]string, len(toc))
+	next := ""
+	for i := len(toc) - 1; i >= 0; i-- {
+		nextURLs[i] = next
+		if strings.TrimSpace(toc[i].URL) != "" {
+			next = toc[i].URL
 		}
-		chapters = append(chapters, serial.ChapterInput{
-			Index:   len(chapters),
-			Title:   ch.Title,
-			URL:     ch.URL,
-			Content: text,
-		})
+	}
+
+	chapters := make([]serial.ChapterInput, len(slots))
+	importCtx, cancelImport := context.WithCancel(ctx)
+	defer cancelImport()
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	// Serialize the counter and its progress event so clients never observe searched values out of order.
+	var progressMu sync.Mutex
+	doneCount := 0
+	jobs := make(chan chapterSlot)
+	workers := min(s.importConcurrency(), len(slots))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for sl := range jobs {
+				if importCtx.Err() != nil {
+					return
+				}
+				text := ""
+				if fetchedMap != nil {
+					text = fetchedMap[sl.ch.URL]
+				}
+				if text == "" {
+					t, cerr := s.Worker.Chapter(importCtx, src, sl.ch.URL, nextURLs[sl.tocIdx], &info)
+					if cerr != nil {
+						if importCtx.Err() == nil {
+							errOnce.Do(func() {
+								firstErr = cerr
+								cancelImport()
+							})
+						}
+						return
+					}
+					text = t
+				}
+				chapters[sl.idx] = serial.ChapterInput{
+					Index:   sl.idx,
+					Title:   sl.ch.Title,
+					URL:     sl.ch.URL,
+					Content: text,
+				}
+				progressMu.Lock()
+				doneCount++
+				notify("chapters", doneCount, totalCh, sl.ch.Title)
+				progressMu.Unlock()
+			}
+		}()
+	}
+feedChapters:
+	for _, sl := range slots {
+		select {
+		case jobs <- sl:
+		case <-importCtx.Done():
+			break feedChapters
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if firstErr != nil {
+		return nil, mapWorkerErr(firstErr)
 	}
 
 	notify("packaging", totalCh, totalCh, "正在打包并写入书库…")
@@ -1073,7 +1195,36 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 	}, nil
 }
 
-func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *legado.BookSource, info legado.BookInfo, shelf string, tags []string, covBytes []byte) (map[string]any, error) {
+// downloadProgressReader reports throttled byte progress while an upstream body is spooled.
+type downloadProgressReader struct {
+	r      io.Reader
+	read   int64
+	total  int64
+	next   int64
+	notify importProgressFunc
+}
+
+const downloadProgressStepBytes = int64(256 << 10)
+
+func (d *downloadProgressReader) Read(p []byte) (int, error) {
+	n, err := d.r.Read(p)
+	if n > 0 {
+		d.read += int64(n)
+		if d.read >= d.next {
+			if d.notify != nil {
+				d.notify("download", int(d.read), int(d.total), "正在下载文件…")
+			}
+			step := downloadProgressStepBytes
+			if d.total > 0 {
+				step = max(step, d.total/20)
+			}
+			d.next = d.read + step
+		}
+	}
+	return n, err
+}
+
+func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *legado.BookSource, info legado.BookInfo, shelf string, tags []string, covBytes []byte, onProgress importProgressFunc) (map[string]any, error) {
 	if len(info.DownloadURLs) == 0 {
 		return nil, apperr.New(http.StatusBadGateway, "download_url_missing", "file source did not return downloadUrls")
 	}
@@ -1083,12 +1234,8 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 		_ = json.Unmarshal([]byte(src.Header), &hdrs)
 	}
 	fetcher := s.importFetcher()
-	if src.IsTrusted && s.Cfg != nil && len(s.Cfg.TrustedSourceHosts) > 0 {
-		fetcher = NewImportFetcher(ImportFetchOptions{
-			TrustedHosts:  s.Cfg.TrustedSourceHosts,
-			HeaderTimeout: s.Cfg.ImportHeaderTimeout,
-		})
-	}
+	// The server-wide fetcher already carries the operator's trusted source hosts
+	// (NewImportFetcher in New); replacing it here would drop test/operator overrides.
 	resp, err := fetcher.FetchBookStream(ctx, importFetchRequest{
 		URL:      dlURL,
 		Headers:  hdrs,
@@ -1097,13 +1244,30 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 	if err != nil {
 		return nil, err
 	}
-	tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
+	contentLength, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64)
+	prog := &downloadProgressReader{
+		r:      resp.Body,
+		total:  contentLength,
+		notify: onProgress,
+	}
+	if onProgress != nil {
+		onProgress("download", 0, int(contentLength), "正在下载文件…")
+	}
+	tmp, err := s.Lib.Spool(&upstreamStreamReader{r: prog})
 	resp.Body.Close()
 	if err != nil {
 		return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
 	}
 	defer os.Remove(tmp)
+	if onProgress != nil {
+		onProgress("download", int(prog.read), int(contentLength), "正在下载文件…")
+	}
 
+	displayName := strings.TrimSpace(info.Name)
+	if displayName == "" {
+		displayName = "book"
+	}
+	var filename string
 	var head [128]byte
 	if fh, oerr := os.Open(tmp); oerr == nil {
 		n, _ := fh.Read(head[:])
@@ -1119,14 +1283,39 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 			}
 			tmp = extractedPath
 			defer os.Remove(extractedPath)
-			info.BookURL = exRes.OriginalEntryName
+			// The extracted entry name (never the archive's own name) decides the format.
+			if base := path.Base(strings.TrimSpace(exRes.OriginalEntryName)); base != "" {
+				if _, ok := library.FormatOf(base); ok {
+					filename = base
+				}
+			}
+			if filename == "" {
+				filename = "book." + exRes.Format.Ext()
+			}
 		}
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	filename, err := resolveImportFilename(resp.Header.Get("Content-Disposition"), info.BookURL, resp.FinalURL, "", strings.ToLower(mediaType))
-	if err != nil {
-		filename = info.Name + ".epub"
+	mediaType = strings.ToLower(mediaType)
+	// Never pass the book page URL as reqFilename: URLs are not filenames, and the request's
+	// preferred format is meaningless for a file source.
+	if filename == "" {
+		if got, ferr := resolveImportFilename(resp.Header.Get("Content-Disposition"), "", resp.FinalURL, "", mediaType); ferr == nil {
+			filename = got
+		}
+	}
+	if filename == "" {
+		if ext := extFromContentType(mediaType); ext != "" {
+			filename = "book." + ext
+		}
+	}
+	if filename == "" {
+		if f, ok := library.DetectSpoolFormat(tmp); ok {
+			filename = "book." + f.Ext()
+		}
+	}
+	if filename == "" {
+		return nil, apperr.Unsupported("cannot determine a supported book format for " + displayName)
 	}
 	var seedMeta *library.Metadata
 	if info.Name != "" || info.Author != "" || info.Intro != "" || len(tags) > 0 {
@@ -1295,6 +1484,33 @@ func (s *Server) ListLegadoSourcesSummary(ctx context.Context, r api.ListLegadoS
 		return nil, apperr.BadRequest(err.Error())
 	}
 	return jsonDiscoverResp(http.StatusOK, page), nil
+}
+
+func (s *Server) ListLegadoSourceIDs(ctx context.Context, r api.ListLegadoSourceIDsRequestObject) (api.ListLegadoSourceIDsResponseObject, error) {
+	var filter, sortKey string
+	if r.Params.Filter != nil {
+		filter = string(*r.Params.Filter)
+	}
+	if r.Params.Sort != nil {
+		sortKey = string(*r.Params.Sort)
+	}
+	desc := r.Params.Order != nil && string(*r.Params.Order) == "desc"
+	ids, total, err := s.Legado.ListSourceIDs(rc(ctx), legado.SourceFilter{
+		Query:       derefStr(r.Params.Q),
+		EnabledOnly: derefBool(r.Params.EnabledOnly),
+		SubID:       derefStr(r.Params.SubId),
+		Group:       derefStr(r.Params.Group),
+		Filter:      filter,
+		Sort:        sortKey,
+		Desc:        desc,
+	})
+	if err != nil {
+		if errors.Is(err, legado.ErrSourceIDListTooLarge) {
+			return nil, apperr.New(http.StatusRequestEntityTooLarge, "too-many-sources", "matching sources exceed 100000; narrow the filter")
+		}
+		return nil, apperr.BadRequest(err.Error())
+	}
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"ids": ids, "total": total}), nil
 }
 
 func (s *Server) GetLegadoSource(ctx context.Context, r api.GetLegadoSourceRequestObject) (api.GetLegadoSourceResponseObject, error) {
@@ -1523,16 +1739,20 @@ func (s *Server) RefreshLegadoRuleSub(ctx context.Context, r api.RefreshLegadoRu
 		s.kindsCache.clear()
 	}
 	payload := map[string]any{
-		"subId":       r.SubId,
-		"imported":    res.Imported,
-		"updated":     res.Updated,
-		"unchanged":   res.Unchanged,
-		"duplicates":  res.Duplicates,
-		"conflicts":   res.Conflicts,
-		"pruned":      res.Pruned,
-		"skipped":     res.Skipped,
-		"notModified": res.NotModified,
-		"failed":      res.Failed,
+		"subId":                r.SubId,
+		"imported":             res.Imported,
+		"updated":              res.Updated,
+		"unchanged":            res.Unchanged,
+		"duplicates":           res.Duplicates,
+		"conflicts":            res.Conflicts,
+		"pruned":               res.Pruned,
+		"skipped":              res.Skipped,
+		"notModified":          res.NotModified,
+		"failed":               res.Failed,
+		"orphanedEnabledCount": res.OrphanedEnabledCount,
+	}
+	if len(res.OrphanedEnabled) > 0 {
+		payload["orphanedEnabled"] = res.OrphanedEnabled
 	}
 	if len(res.Errors) > 0 {
 		payload["errors"] = res.Errors
