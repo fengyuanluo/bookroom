@@ -743,6 +743,10 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 	}
 	precision := r.Params.Precision != nil && *r.Params.Precision
 	scope := derefStr(r.Params.Scope)
+	page := 1
+	if r.Params.Page != nil && *r.Params.Page >= 1 {
+		page = *r.Params.Page
+	}
 
 	maxSources := s.maxSearchSources()
 	searchTimeout := s.searchTimeout()
@@ -769,8 +773,9 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			}
 		}
 
-		// 1. Instant local library hits (<20ms).
-		if scope == "" || scope == library.LibrarySourceID {
+		// 1. Instant local library hits (<20ms). The library has no upstream paging, so local
+		// hits belong to the first page only; deeper pages must not replay them.
+		if page == 1 && (scope == "" || scope == library.LibrarySourceID) {
 			bp, err := s.Lib.List(rctx, userID, library.ListQuery{Q: q, Limit: 50, Desc: true})
 			if err == nil {
 				libCandidates := make([]searchrank.Candidate, 0, len(bp.Items))
@@ -831,6 +836,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 
 		total := len(extSources)
 		var searched atomic.Int32
+		var sourcesWithHits atomic.Int32
 		var timedOut atomic.Bool
 		sendEvent("progress", map[string]any{
 			"searched":       0,
@@ -846,8 +852,11 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 		// fed in priority order without allocating one goroutine per source.
 		searchOne := func(source legado.BookSource) {
 			sctx, cancel := context.WithTimeout(searchCtx, s.perSourceSearchTimeout())
-			hits, err := s.Worker.Search(sctx, &source, q, 1)
+			hits, err := s.Worker.Search(sctx, &source, q, page)
 			cancel()
+			if err == nil && len(hits) > 0 {
+				sourcesWithHits.Add(1)
+			}
 			if err != nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) && rctx.Err() == nil {
 				timedOut.Store(true)
 			}
@@ -940,6 +949,8 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 				"availableTotal": availableTotal,
 				"truncated":      timedOut.Load() || sourcesCapped,
 				"capped":         sourcesCapped,
+				"page":           page,
+				"hasMore":        int(sourcesWithHits.Load()) > 0,
 			})
 		}
 		return nil

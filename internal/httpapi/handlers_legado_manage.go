@@ -171,7 +171,8 @@ func bookURLKey(raw string, depth int) string {
 
 // bookTitleHint extracts a human-readable title from a book URL's last path segment, peeling one
 // level of channel-wrapper `?id=` indirection (e.g. book2api /c/zlib/book?id=https://.../<title>.html).
-// It returns "" for identifier-only slugs so we never search for "12345".
+// It returns "" for identifier-only slugs and opaque route leaves so we never search for "12345"
+// or "book".
 func bookTitleHint(raw string) string {
 	raw = strings.TrimSpace(raw)
 	for depth := 0; depth < 3 && raw != ""; depth++ {
@@ -190,10 +191,10 @@ func bookTitleHint(raw string) string {
 		base = strings.TrimSuffix(base, path.Ext(base))
 		base = strings.NewReplacer("-", " ", "_", " ", "+", " ").Replace(base)
 		base = strings.Join(strings.Fields(base), " ")
-		if hasTitleLetters(base) {
-			return base
+		if !hasTitleLetters(base) || isOpaqueRouteLeaf(base) {
+			return ""
 		}
-		return ""
+		return base
 	}
 	return ""
 }
@@ -211,6 +212,18 @@ func hasTitleLetters(s string) bool {
 		}
 	}
 	return letters >= 2
+}
+
+// isOpaqueRouteLeaf reports API route terminators that name the endpoint, not the book.
+// Channel wrappers such as book2api /c/tg_soshu_shenqi/book?id=<opaque id> expose the title
+// only inside the id (or nowhere), so treating "book" as a title would fire a garbage
+// backfill search for the literal word "book".
+func isOpaqueRouteLeaf(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "book", "books", "bookinfo", "detail", "details", "info", "read", "chapter", "content":
+		return true
+	}
+	return false
 }
 
 // ───────────────────────── BookSource selection, groups, import preview/commit ─────────────────────────
