@@ -21,7 +21,12 @@ import (
 	"bookroom/internal/legado/platform/ssrfnet"
 )
 
-const maxRouteClients = 64
+const (
+	maxRouteClients = 64
+	// maxRetryAfterBackoff caps an upstream Retry-After sleep so a hostile header cannot
+	// stall a 16-way chapter import for minutes.
+	maxRetryAfterBackoff = 5 * time.Second
+)
 
 type routeKey struct {
 	proxy            string
@@ -162,6 +167,11 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 		if attempt > 0 && req.Retry > 0 {
 			base := min(time.Duration(100)*time.Millisecond<<(attempt-1), 2*time.Second)
 			backoff := base/2 + rand.N(base/2+1)
+			// An upstream Retry-After wins over jittered backoff, but never stalls an import.
+			var statusErr *domain.UpstreamStatusError
+			if errors.As(lastErr, &statusErr) && statusErr.RetryAfter > 0 {
+				backoff = min(time.Duration(statusErr.RetryAfter)*time.Second, maxRetryAfterBackoff)
+			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
@@ -181,6 +191,15 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 		lastResp = resp
 		lastErr = nil
 		if req.AllowNonSuccess || (req.AllowNotModified && resp.StatusCode == http.StatusNotModified) || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+			// Trusted sources set AllowNonSuccess to decode problem+json bodies, which otherwise
+			// bypasses status classification. Transient statuses still get the retry budget.
+			if attempt < attempts-1 && req.Retry > 0 && transientStatus(req, resp.StatusCode) {
+				lastErr = &domain.UpstreamStatusError{
+					StatusCode: resp.StatusCode,
+					RetryAfter: parseRetryAfterSeconds(resp.Headers.Get("Retry-After")),
+				}
+				continue
+			}
 			return resp, nil
 		}
 	}
