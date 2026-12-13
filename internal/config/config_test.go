@@ -41,3 +41,43 @@ func TestConfigValidation(t *testing.T) {
 		assert.Equal(t, []string{"bookroom-search:8080", "127.0.0.1:8091"}, cfg.TrustedSourceHosts)
 	})
 }
+
+func TestConcurrencyConfigDefaultsAndClamps(t *testing.T) {
+	load := func(t *testing.T, importConc, workerConc string) *Config {
+		t.Helper()
+		t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+		t.Setenv("BOOKROOM_DISCOVER_IMPORT_CONCURRENCY", importConc)
+		t.Setenv("BOOKROOM_LEGADO_MAX_CONCURRENCY", workerConc)
+		cfg, err := Load()
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("defaults", func(t *testing.T) {
+		cfg := load(t, "", "")
+		assert.Equal(t, 16, cfg.DiscoverImportConcurrency)
+		assert.Equal(t, 32, cfg.LegadoMaxConcurrency)
+	})
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"0", 16}, {"-3", 16}, {"1", 1}, {"4", 4}, {"24", 24}, {"64", 64}, {"65", 64}, {"1000", 64},
+	} {
+		t.Run("import_"+tc.raw, func(t *testing.T) {
+			assert.Equal(t, tc.want, load(t, tc.raw, "").DiscoverImportConcurrency)
+		})
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"0", 32}, {"-1", 32}, {"1", 16}, {"16", 16}, {"31", 31}, {"32", 32}, {"48", 48}, {"64", 64}, {"100", 64},
+	} {
+		t.Run("worker_"+tc.raw, func(t *testing.T) {
+			assert.Equal(t, tc.want, load(t, "", tc.raw).LegadoMaxConcurrency)
+		})
+	}
+}

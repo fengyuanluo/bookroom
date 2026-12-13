@@ -40,6 +40,12 @@ type Config struct {
 	LegadoHardRSSMiB    int           `env:"LEGADO_HARD_RSS_MIB" envDefault:"512"`
 	ImportHeaderTimeout time.Duration `env:"IMPORT_HEADER_TIMEOUT" envDefault:"120s"`
 
+	// DiscoverImportConcurrency bounds parallel chapter fetches per discover import (clamped 1..64, default 16).
+	DiscoverImportConcurrency int `env:"DISCOVER_IMPORT_CONCURRENCY" envDefault:"16"`
+	// LegadoMaxConcurrency is the legado-worker in-flight RPC ceiling (clamped 16..64, default 32).
+	// A default 16-way import therefore leaves 16 slots for concurrent search/explore/bookInfo.
+	LegadoMaxConcurrency int `env:"LEGADO_MAX_CONCURRENCY" envDefault:"32"`
+
 	ScrapeAuto        bool          `env:"SCRAPE_AUTO" envDefault:"true"`
 	ScrapeInterval    time.Duration `env:"SCRAPE_INTERVAL" envDefault:"2s"`
 	GoogleBooksKey    string        `env:"GOOGLE_BOOKS_KEY"`
@@ -101,7 +107,31 @@ func (c *Config) finish() error {
 	if c.MaxUpload <= 0 {
 		return errors.New("config: BOOKROOM_MAX_UPLOAD_BYTES must be positive")
 	}
+	c.DiscoverImportConcurrency = clampInt(c.DiscoverImportConcurrency, defaultDiscoverImportConcurrency, 1, maxDiscoverImportConcurrency)
+	c.LegadoMaxConcurrency = clampInt(c.LegadoMaxConcurrency, defaultLegadoMaxConcurrency, minLegadoMaxConcurrency, maxLegadoMaxConcurrency)
 	return nil
+}
+
+const (
+	defaultDiscoverImportConcurrency = 16
+	maxDiscoverImportConcurrency     = 64
+	defaultLegadoMaxConcurrency      = 32
+	minLegadoMaxConcurrency          = 16
+	maxLegadoMaxConcurrency          = 64
+)
+
+// clampInt maps non-positive values to def and otherwise clamps into [lo, hi].
+func clampInt(v, def, lo, hi int) int {
+	if v <= 0 {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // DBPath is the SQLite database file.

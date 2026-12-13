@@ -74,7 +74,7 @@ type Deps struct {
 	DiscoverSearchPerSourceTimeout time.Duration
 	// DiscoverSearchConcurrency caps parallel source searches (1..16). Zero uses the default (16).
 	DiscoverSearchConcurrency int
-	// DiscoverImportConcurrency caps parallel chapter fetches during discover import (1..8). Zero uses the default (4).
+	// DiscoverImportConcurrency caps parallel chapter fetches during discover import (1..64). Zero uses the default (16).
 	DiscoverImportConcurrency int
 }
 

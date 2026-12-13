@@ -158,8 +158,9 @@ const (
 	defaultDiscoverSearchMaxSources       = 0
 	defaultDiscoverSearchTimeout          = 10 * time.Minute
 	defaultDiscoverSearchPerSourceTimeout = 30 * time.Second
-	defaultDiscoverSearchConcurrency      = 16 // == legadoworker.maxWorkerConcurrency
-	defaultDiscoverImportConcurrency      = 4
+	defaultDiscoverSearchConcurrency      = 16 // bounded below legadoworker's default 32-slot pool
+	defaultDiscoverImportConcurrency      = 16
+	maxDiscoverImportConcurrency          = 64
 )
 
 type cachedExploreKinds struct {
@@ -293,7 +294,11 @@ func mapWorkerErr(err error) error {
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
-		return apperr.New(status, prob.Code, prob.Detail)
+		code := strings.TrimSpace(prob.Code)
+		if code == "" {
+			code = upstreamErrorCode(status)
+		}
+		return apperr.New(status, code, cleanUpstreamDetail(prob.Detail, status))
 	}
 	if errors.Is(err, legado.ErrUnsupportedBrowser) {
 		return apperr.New(http.StatusUnprocessableEntity, "unsupported_browser_capability", err.Error())
@@ -302,6 +307,53 @@ func mapWorkerErr(err error) error {
 		return apperr.New(http.StatusForbidden, "ssrf_blocked", err.Error())
 	}
 	return apperr.New(http.StatusBadGateway, "upstream_error", err.Error())
+}
+
+// upstreamErrorCode is the closed-set fallback for upstream problems that arrive without a code.
+func upstreamErrorCode(status int) string {
+	switch status {
+	case http.StatusUnauthorized:
+		return "auth_required"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusNotFound, http.StatusGone:
+		return "not_found"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "timeout"
+	case http.StatusTooManyRequests:
+		return "rate_limited"
+	default:
+		if status >= 500 {
+			return "upstream_error"
+		}
+		return "bad_request"
+	}
+}
+
+// cleanUpstreamDetail replaces raw transport text ("unexpected status: 517") with an operator- and
+// user-safe sentence while preserving deliberate upstream problem details.
+func cleanUpstreamDetail(detail string, status int) string {
+	detail = strings.TrimSpace(detail)
+	lower := strings.ToLower(detail)
+	raw := detail == "" || strings.HasPrefix(lower, "unexpected status") || strings.Contains(lower, "net/http:")
+	if !raw {
+		return detail
+	}
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return "the upstream book source requires a valid session"
+	case http.StatusNotFound, http.StatusGone:
+		return "the upstream book source has no such book"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "the upstream book source timed out"
+	case http.StatusTooManyRequests:
+		return "the upstream book source is rate limited"
+	default:
+		if status >= 500 {
+			return "the upstream book source is unavailable"
+		}
+		return "the upstream book source rejected the request"
+	}
 }
 
 func convertLibraryExploreKinds(libKinds []model.ExploreKind) []legado.ExploreKind {
@@ -679,7 +731,7 @@ func (s *Server) importConcurrency() int {
 	if n == 0 {
 		n = defaultDiscoverImportConcurrency
 	}
-	return min(max(n, 1), 8)
+	return min(max(n, 1), maxDiscoverImportConcurrency)
 }
 
 func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSERequestObject) (api.DiscoverSearchSSEResponseObject, error) {
@@ -1021,6 +1073,7 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 	if info.BookURL == "" {
 		info.BookURL = bookURL
 	}
+	s.backfillBookInfo(ctx, src, bookURL, &info)
 
 	var covBytes []byte
 	var covMIME string
@@ -1245,6 +1298,9 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 		return nil, err
 	}
 	contentLength, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64)
+	if contentLength < 0 {
+		contentLength = 0 // chunked/unknown length: emit real `current` with `total: 0`
+	}
 	prog := &downloadProgressReader{
 		r:      resp.Body,
 		total:  contentLength,
