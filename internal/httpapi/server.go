@@ -76,6 +76,9 @@ type Deps struct {
 	DiscoverSearchConcurrency int
 	// DiscoverImportConcurrency caps parallel chapter fetches during discover import (1..64). Zero uses the default (16).
 	DiscoverImportConcurrency int
+	// DiscoverImportRetryBackoff overrides the per-chapter retry delay; attempt is 0-based.
+	// Tests inject zero for deterministic fast runs; nil uses 400ms/1200ms with jitter.
+	DiscoverImportRetryBackoff func(attempt int) time.Duration
 }
 
 // Server implements api.StrictServerInterface.

@@ -1055,6 +1055,9 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 			SourceKey:      src.BookSourceURL,
 			ConcurrentRate: src.ConcurrentRate,
 			UseCookieJar:   src.EnabledCookieJar,
+			// Chapter pages are idempotent GETs: two fetcher-level retries absorb transient
+			// EOF/429/5xx blips. A url option `retry` still overrides this value.
+			Retry: 2,
 		}, sr.ps.Eval)
 		if err != nil {
 			return "", mapScriptError(err)

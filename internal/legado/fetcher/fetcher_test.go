@@ -140,13 +140,10 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 	})
 
 	t.Run("does not retry deterministic 4xx statuses", func(t *testing.T) {
-		for _, code := range []int{401, 403, 404, 410, 429} {
+		for _, code := range []int{400, 401, 403, 404, 410, 422} {
 			var hits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)
-				if code == 429 {
-					w.Header().Set("Retry-After", "30")
-				}
 				w.WriteHeader(code)
 			}))
 			f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
@@ -165,9 +162,142 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 			if ae.Status != code {
 				t.Fatalf("status %d classified as %d (%s)", code, ae.Status, ae.Code)
 			}
-			if code == 429 && (ae.Code != apperr.CodeRateLimited || ae.RetryAfter == nil || *ae.RetryAfter != 30) {
-				t.Fatalf("expected 429 CodeRateLimited with RetryAfter=30, got %+v", ae)
+		}
+	})
+
+	t.Run("classifies 429 without retrying when retry budget is zero", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		_, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL})
+		if err == nil {
+			t.Fatalf("expected 429 error")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 attempt without a retry budget, got %d", hits.Load())
+		}
+		ae := domain.ClassifyAppError(err)
+		if ae.Code != apperr.CodeRateLimited || ae.RetryAfter == nil || *ae.RetryAfter != 30 {
+			t.Fatalf("expected 429 CodeRateLimited with RetryAfter=30, got %+v", ae)
+		}
+	})
+
+	t.Run("retries transient GET statuses and replays 429 after Retry-After", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			status     int
+			retryAfter string
+		}{
+			{"502", http.StatusBadGateway, ""},
+			{"503", http.StatusServiceUnavailable, ""},
+			{"408", http.StatusRequestTimeout, ""},
+			{"429", http.StatusTooManyRequests, "1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hits.Add(1) == 1 {
+						if tc.retryAfter != "" {
+							w.Header().Set("Retry-After", tc.retryAfter)
+						}
+						w.WriteHeader(tc.status)
+						return
+					}
+					_, _ = w.Write([]byte("ok"))
+				}))
+				defer srv.Close()
+
+				f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+				start := time.Now()
+				resp, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Retry: 1})
+				elapsed := time.Since(start)
+				if err != nil {
+					t.Fatalf("expected retry to succeed, got %v", err)
+				}
+				if resp.StatusCode != http.StatusOK || string(resp.Body) != "ok" {
+					t.Fatalf("expected 200/ok after retry, got %d %q", resp.StatusCode, resp.Body)
+				}
+				if hits.Load() != 2 {
+					t.Fatalf("expected 2 attempts, got %d", hits.Load())
+				}
+				if tc.status == http.StatusTooManyRequests && elapsed < 900*time.Millisecond {
+					t.Fatalf("Retry-After: 1 must delay the retry; elapsed %s", elapsed)
+				}
+				if elapsed > maxRetryAfterBackoff+3*time.Second {
+					t.Fatalf("retry backoff exceeded the %s cap: %s", maxRetryAfterBackoff, elapsed)
+				}
+			})
+		}
+	})
+
+	// A truncated keep-alive read or an abruptly closed connection is the production failure
+	// mode behind a single blip aborting a 404-chapter import.
+	t.Run("retries idempotent GET transport failures", func(t *testing.T) {
+		for _, mode := range []string{"eof", "unexpected_eof"} {
+			t.Run(mode, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hits.Add(1) > 1 {
+						_, _ = w.Write([]byte("ok"))
+						return
+					}
+					hj, ok := w.(http.Hijacker)
+					if !ok {
+						return
+					}
+					conn, _, err := hj.Hijack()
+					if err != nil {
+						return
+					}
+					if mode == "unexpected_eof" {
+						_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nab"))
+					}
+					_ = conn.Close()
+				}))
+				defer srv.Close()
+
+				f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+				resp, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Retry: 2})
+				if err != nil {
+					t.Fatalf("GET retry after %s failed: %v", mode, err)
+				}
+				if string(resp.Body) != "ok" || hits.Load() != 2 {
+					t.Fatalf("expected 2 attempts ending in ok, got hits=%d body=%q", hits.Load(), resp.Body)
+				}
+			})
+		}
+	})
+
+	// Mutable verbs must never replay once the request may have been delivered.
+	t.Run("never retries POST transport failures", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) > 1 {
+				_, _ = w.Write([]byte("ok"))
+				return
 			}
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}))
+		defer srv.Close()
+
+		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		_, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Method: http.MethodPost, Retry: 3})
+		if err == nil {
+			t.Fatalf("expected POST EOF error")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("POST retried %d times; expected 1", hits.Load())
 		}
 	})
 
