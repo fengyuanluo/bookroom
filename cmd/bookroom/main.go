@@ -68,8 +68,8 @@ func run(args []string) error {
 	case "legado-worker":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		hosts, memMiB := legadoworker.ParseWorkerEnv()
-		return legadoworker.RunWorker(ctx, hosts, memMiB)
+		hosts, memMiB, maxConc := legadoworker.ParseWorkerEnv()
+		return legadoworker.RunWorker(ctx, hosts, memMiB, maxConc)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -180,9 +180,10 @@ func (a *app) serve(ctx context.Context) error {
 	}
 	legadoRepo := legado.NewRepo(a.store, a.cfg.TrustedSourceHosts)
 	workerSup := legadoworker.NewSupervisor(legadoworker.Options{
-		TrustedHosts: a.cfg.TrustedSourceHosts,
-		MemLimitMiB:  a.cfg.LegadoMemLimitMiB,
-		HardRSSMiB:   a.cfg.LegadoHardRSSMiB,
+		TrustedHosts:   a.cfg.TrustedSourceHosts,
+		MemLimitMiB:    a.cfg.LegadoMemLimitMiB,
+		HardRSSMiB:     a.cfg.LegadoHardRSSMiB,
+		MaxConcurrency: a.cfg.LegadoMaxConcurrency,
 		OnStateChange: func(ctx context.Context, sourceID string, state legado.SourceState) {
 			if err := legadoRepo.UpdateSourceState(ctx, sourceID, state); err != nil {
 				a.log.Warn("persist legado source state failed", "sourceId", sourceID, "err", err)
@@ -199,6 +200,7 @@ func (a *app) serve(ctx context.Context) error {
 		Stats: stats.New(a.store), Scrape: a.scrape,
 		Legado: legadoRepo, Worker: workerSup, Serial: serialSvc,
 		Log: a.log, Version: version,
+		DiscoverImportConcurrency: a.cfg.DiscoverImportConcurrency,
 	})
 	if err != nil {
 		return err

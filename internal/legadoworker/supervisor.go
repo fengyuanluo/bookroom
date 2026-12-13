@@ -25,14 +25,15 @@ import (
 
 // Options configures the parent Supervisor managing the legado-worker child process.
 type Options struct {
-	BinaryPath    string   // defaults to os.Executable()
-	Args          []string // defaults to ["legado-worker"]
-	ExtraEnv      []string
-	TrustedHosts  []string
-	MemLimitMiB   int           // soft GOMEMLIMIT inside worker (default 384)
-	HardRSSMiB    int           // hard parent RSS watchdog kill ceiling (default 512)
-	PollInterval  time.Duration // RSS watchdog poll cadence (default 50ms)
-	OnStateChange func(ctx context.Context, sourceID string, state legado.SourceState)
+	BinaryPath     string   // defaults to os.Executable()
+	Args           []string // defaults to ["legado-worker"]
+	ExtraEnv       []string
+	TrustedHosts   []string
+	MemLimitMiB    int           // soft GOMEMLIMIT inside worker (default 384)
+	HardRSSMiB     int           // hard parent RSS watchdog kill ceiling (default 512)
+	MaxConcurrency int           // in-flight RPC ceiling inside worker (clamped 16..64, default 32)
+	PollInterval   time.Duration // RSS watchdog poll cadence (default 50ms)
+	OnStateChange  func(ctx context.Context, sourceID string, state legado.SourceState)
 }
 
 type workerResult struct {
@@ -145,6 +146,7 @@ func NewSupervisor(opts Options) *Supervisor {
 	if len(opts.Args) == 0 {
 		opts.Args = []string{"legado-worker"}
 	}
+	opts.MaxConcurrency = clampWorkerConcurrency(opts.MaxConcurrency)
 	return &Supervisor{opts: opts}
 }
 
@@ -188,6 +190,19 @@ func (s *Supervisor) clearProc(p *workerProc) {
 	s.mu.Unlock()
 }
 
+// setEnv replaces an existing KEY=... entry in place so the child never inherits a stale
+// first-match value from the parent process (exec preserves duplicates; getenv takes the first).
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
+}
+
 func (s *Supervisor) spawnLocked() (*workerProc, error) {
 	bin := s.opts.BinaryPath
 	if bin == "" {
@@ -198,10 +213,10 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 		}
 	}
 	cmd := exec.Command(bin, s.opts.Args...)
-	env := append(os.Environ(),
-		fmt.Sprintf("BOOKROOM_LEGADO_MEM_LIMIT_MIB=%d", s.opts.MemLimitMiB),
-		"BOOKROOM_TRUSTED_SOURCE_HOSTS="+strings.Join(s.opts.TrustedHosts, ","),
-	)
+	env := os.Environ()
+	env = setEnv(env, "BOOKROOM_LEGADO_MEM_LIMIT_MIB", strconv.Itoa(s.opts.MemLimitMiB))
+	env = setEnv(env, "BOOKROOM_LEGADO_MAX_CONCURRENCY", strconv.Itoa(s.opts.MaxConcurrency))
+	env = setEnv(env, "BOOKROOM_TRUSTED_SOURCE_HOSTS", strings.Join(s.opts.TrustedHosts, ","))
 	env = append(env, s.opts.ExtraEnv...)
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()

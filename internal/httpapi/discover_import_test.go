@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -327,7 +328,7 @@ func TestDiscoverImportCancelStopsSiblings(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	apiSrv, repo, userTok := setupImportEnv(t, upstream, 4)
+	apiSrv, repo, userTok := setupImportEnv(t, upstream, 0)
 	seedChapterSource(t, repo, upstream, "src_cancel", "/book/cancel")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -361,5 +362,69 @@ func TestDiscoverImportCancelStopsSiblings(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancelled import did not stop within 2s")
+	}
+}
+
+// The import pool must default to 16 and honour an explicit Deps override. Observed peak
+// in-flight chapter requests is the externally visible contract (worker slots cap 32).
+func TestDiscoverImportConcurrencyObserved(t *testing.T) {
+	const nChapters = 120
+	for _, tc := range []struct {
+		name string
+		dep  int
+		want int32
+	}{
+		{"default_16", 0, 16},
+		{"explicit_4", 4, 4},
+		{"explicit_24", 24, 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var inFlight, peak atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/book/pool":
+					_, _ = fmt.Fprintf(w, `{"name":"并发池之书","author":"作者","tocUrl":"http://%s/toc/pool"}`, r.Host)
+				case r.URL.Path == "/toc/pool":
+					chs := make([]map[string]any, 0, nChapters)
+					for i := range nChapters {
+						chs = append(chs, map[string]any{"title": fmt.Sprintf("第%d章", i+1), "url": fmt.Sprintf("http://%s/chapter/pool/%d", r.Host, i)})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"chapters": chs})
+				case strings.HasPrefix(r.URL.Path, "/chapter/pool/"):
+					cur := inFlight.Add(1)
+					defer inFlight.Add(-1)
+					for {
+						old := peak.Load()
+						if cur <= old || peak.CompareAndSwap(old, cur) {
+							break
+						}
+					}
+					select {
+					case <-time.After(100 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+					_, _ = w.Write([]byte(`{"content":"正文"}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer upstream.Close()
+
+			apiSrv, repo, userTok := setupImportEnv(t, upstream, tc.dep)
+			seedChapterSource(t, repo, upstream, "src_pool", "/book/pool")
+
+			events := importDiscoverSSE(t, apiSrv, userTok, "src_pool", upstream.URL+"/book/pool")
+			var done map[string]any
+			for _, ev := range events {
+				if ev.Event == "done" {
+					require.NoError(t, json.Unmarshal([]byte(ev.Data), &done))
+				}
+			}
+			require.NotNil(t, done)
+			require.Equal(t, float64(nChapters), done["chapterCount"])
+			require.Equal(t, tc.want, peak.Load(), "peak in-flight chapter fetches")
+		})
 	}
 }

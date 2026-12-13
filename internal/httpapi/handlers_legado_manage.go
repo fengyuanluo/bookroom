@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
@@ -45,6 +47,7 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
+	s.backfillBookInfo(rctx, src, bookURL, &info)
 
 	resp := map[string]any{
 		"sourceId":    src.SourceID,
@@ -89,6 +92,125 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 	}
 
 	return jsonDiscoverResp(http.StatusOK, resp), nil
+}
+
+// bookInfoBackfillTimeout bounds the recovery search triggered by an empty detail payload.
+const bookInfoBackfillTimeout = 20 * time.Second
+
+// backfillBookInfo recovers detail metadata when an upstream JSON detail endpoint returns a
+// partial payload with an empty name. BOOK2API · Z-Library does exactly this whenever its mirror
+// scrape fails (200 with only id/downloadUrls), while the same book keeps full metadata in the
+// search feed. We therefore re-query search by the title slug embedded in the book URL and merge
+// ONLY an exact book-URL match, never an approximate one.
+func (s *Server) backfillBookInfo(ctx context.Context, src *legado.BookSource, bookURL string, info *legado.BookInfo) {
+	if s == nil || s.Worker == nil || src == nil || info == nil || strings.TrimSpace(info.Name) != "" {
+		return
+	}
+	query := bookTitleHint(bookURL)
+	if query == "" {
+		return
+	}
+	bctx, cancel := context.WithTimeout(ctx, bookInfoBackfillTimeout)
+	defer cancel()
+	books, err := s.Worker.Search(bctx, src, query, 1)
+	if err != nil {
+		return
+	}
+	want := bookURLKey(bookURL, 0)
+	if want == "" {
+		return
+	}
+	for _, b := range books {
+		if bookURLKey(b.BookURL, 0) != want {
+			continue
+		}
+		if info.Name == "" {
+			info.Name = strings.TrimSpace(b.Name)
+		}
+		if info.Author == "" {
+			info.Author = strings.TrimSpace(b.Author)
+		}
+		if info.Kind == "" {
+			info.Kind = strings.TrimSpace(b.Kind)
+		}
+		if info.Intro == "" {
+			info.Intro = strings.TrimSpace(b.Intro)
+		}
+		if info.CoverURL == "" {
+			info.CoverURL = strings.TrimSpace(b.CoverURL)
+		}
+		if info.WordCount == "" {
+			info.WordCount = strings.TrimSpace(b.WordCount)
+		}
+		if info.LastChapter == "" {
+			info.LastChapter = strings.TrimSpace(b.LastChapter)
+		}
+		return
+	}
+}
+
+// bookURLKey canonicalizes a book URL for equality. Channel wrappers such as
+// /c/zlib/book?id=<upstream-url> compare by the wrapped URL, so a host/prefix difference in the
+// wrapper never defeats the match. query is cleared to ignore tracking parameters.
+func bookURLKey(raw string, depth int) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || depth > 2 {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if id := strings.TrimSpace(u.Query().Get("id")); isHTTPURL(id) && id != raw {
+		return bookURLKey(id, depth+1)
+	}
+	u.Fragment = ""
+	u.RawQuery = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+// bookTitleHint extracts a human-readable title from a book URL's last path segment, peeling one
+// level of channel-wrapper `?id=` indirection (e.g. book2api /c/zlib/book?id=https://.../<title>.html).
+// It returns "" for identifier-only slugs so we never search for "12345".
+func bookTitleHint(raw string) string {
+	raw = strings.TrimSpace(raw)
+	for depth := 0; depth < 3 && raw != ""; depth++ {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		if id := strings.TrimSpace(u.Query().Get("id")); isHTTPURL(id) && id != raw {
+			raw = id
+			continue
+		}
+		base := path.Base(u.Path)
+		if decoded, derr := url.PathUnescape(base); derr == nil {
+			base = decoded
+		}
+		base = strings.TrimSuffix(base, path.Ext(base))
+		base = strings.NewReplacer("-", " ", "_", " ", "+", " ").Replace(base)
+		base = strings.Join(strings.Fields(base), " ")
+		if hasTitleLetters(base) {
+			return base
+		}
+		return ""
+	}
+	return ""
+}
+
+func isHTTPURL(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func hasTitleLetters(s string) bool {
+	letters := 0
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			letters++
+		}
+	}
+	return letters >= 2
 }
 
 // ───────────────────────── BookSource selection, groups, import preview/commit ─────────────────────────

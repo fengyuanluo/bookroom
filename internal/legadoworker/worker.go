@@ -23,15 +23,31 @@ import (
 )
 
 const (
-	maxWorkerConcurrency = 16
-	maxRPCFrameBytes     = 24 << 20 // strictly below supervisor's 32 MiB scanner buffer
+	defaultMaxWorkerConcurrency = 32
+	minWorkerConcurrency        = 16
+	maxWorkerConcurrency        = 64
+	maxRPCFrameBytes            = 24 << 20 // strictly below supervisor's 32 MiB scanner buffer
 )
 
+// clampWorkerConcurrency normalizes BOOKROOM_LEGADO_MAX_CONCURRENCY into [16, 64], defaulting to 32.
+func clampWorkerConcurrency(n int) int {
+	switch {
+	case n <= 0:
+		return defaultMaxWorkerConcurrency
+	case n < minWorkerConcurrency:
+		return minWorkerConcurrency
+	case n > maxWorkerConcurrency:
+		return maxWorkerConcurrency
+	default:
+		return n
+	}
+}
+
 // RunWorker executes the multiplexed stdio NDJSON JSON-RPC worker loop invoked by
-// `bookroom legado-worker`. Incoming requests run concurrently (up to maxWorkerConcurrency)
-// with per-request context cancellation via `method: "cancel"` so one slow source never
-// stalls or kills sibling requests.
-func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) error {
+// `bookroom legado-worker`. Incoming requests run concurrently (up to maxConcurrency,
+// clamped 16..64) with per-request context cancellation via `method: "cancel"` so one
+// slow source never stalls or kills sibling requests.
+func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcurrency int) error {
 	if memLimitMiB <= 0 {
 		memLimitMiB = 384
 	}
@@ -71,7 +87,7 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB int) erro
 
 	var cancelMu sync.Mutex
 	inFlight := make(map[string]context.CancelFunc)
-	sem := make(chan struct{}, maxWorkerConcurrency)
+	sem := make(chan struct{}, clampWorkerConcurrency(maxConcurrency))
 	var wg sync.WaitGroup
 
 	defer func() {
@@ -310,8 +326,9 @@ func boundedWorkerDetail(detail string, maxBytes int) string {
 	return strings.TrimSpace(detail[:cut]) + "…"
 }
 
-// ParseWorkerEnv parses BOOKROOM_TRUSTED_SOURCE_HOSTS and BOOKROOM_LEGADO_MEM_LIMIT_MIB.
-func ParseWorkerEnv() (trustedHosts []string, memLimitMiB int) {
+// ParseWorkerEnv parses BOOKROOM_TRUSTED_SOURCE_HOSTS, BOOKROOM_LEGADO_MEM_LIMIT_MIB and
+// BOOKROOM_LEGADO_MAX_CONCURRENCY for the `legado-worker` child process.
+func ParseWorkerEnv() (trustedHosts []string, memLimitMiB, maxConcurrency int) {
 	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_TRUSTED_SOURCE_HOSTS")); raw != "" {
 		for _, h := range strings.Split(raw, ",") {
 			if t := strings.TrimSpace(h); t != "" {
@@ -325,7 +342,13 @@ func ParseWorkerEnv() (trustedHosts []string, memLimitMiB int) {
 			memLimitMiB = n
 		}
 	}
-	return trustedHosts, memLimitMiB
+	maxConcurrency = defaultMaxWorkerConcurrency
+	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_LEGADO_MAX_CONCURRENCY")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			maxConcurrency = n
+		}
+	}
+	return trustedHosts, memLimitMiB, maxConcurrency
 }
 
 func computeStateDelta(beforeCookies, beforeVars map[string]string, src *legado.BookSource) *legado.SourceState {

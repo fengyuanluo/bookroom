@@ -33,8 +33,8 @@ func TestWorkerHelperProcess(t *testing.T) {
 	if os.Getenv("BOOKROOM_TEST_WORKER") != "1" {
 		return
 	}
-	hosts, mem := legadoworker.ParseWorkerEnv()
-	_ = legadoworker.RunWorker(context.Background(), hosts, mem)
+	hosts, mem, maxConc := legadoworker.ParseWorkerEnv()
+	_ = legadoworker.RunWorker(context.Background(), hosts, mem, maxConc)
 	os.Exit(0)
 }
 

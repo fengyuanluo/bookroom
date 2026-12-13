@@ -53,6 +53,8 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `PROXY_ALLOW_INTERNAL_NAMES` | `false` | 允许代理解析单标签主机名或 `.local`/`.lan`/`.internal` 等内网后缀（`localhost` 仍始终禁止） |
 | `PROXY_TRUSTED_HOSTS` | 空 | 逗号分隔的 `host` 或 `host:port`（启动校验禁止回环、链路本地、CGNAT、私网 IP 及 `localhost`；未写端口时默认仅放行 `80`/`443`），代理访问命中项时跳过私网与端口限制，但仍阻止回环/链路本地 |
 | `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
+| `DISCOVER_IMPORT_CONCURRENCY` | `16` | `POST /api/v1/discover/import` 每本书并行抓取章节的协程上限，钳制 `1..64`；与 `LEGADO_MAX_CONCURRENCY` 配合可保证导入期间仍有余量响应搜索/发现 |
+| `LEGADO_MAX_CONCURRENCY` | `32` | `legado-worker` 子进程同时在途 RPC 上限，钳制 `16..64`；默认 16 路导入时仍保留 16 个槽位处理并发搜索、分类浏览与书籍详情 |
 | `DELEGATED_SEARCH_SECRET` | 空 | ≥16 字符，必须与 `JWT_SECRET` 和 `STORAGE_SECRET` 不同；用于为推荐外部搜索源（如 `bookroom-search`）签发专用 HS256 搜索 JWT（`iss="bookroom"`, `aud="bookroom-search"`, `scope="search"`） |
 | `DELEGATED_SEARCH_TTL` | `15m` | 代签搜索 JWT 有效期 |
 | `PAIR_SEARCH_URL` | 空 | 方案 A+ 一键推荐挂载的配对外部搜索服务 URL（如 `https://bs.example.com`）；配合 `PAIR_SEARCH_ID`（默认 `bookroom-search`）、`PAIR_SEARCH_NAME`（默认 `BookRoom Search`）、`PAIR_SEARCH_AUTH_MODE`（`public`/`token`/`account`/`delegated`）、`PAIR_SEARCH_ENABLED_BY_DEFAULT`（默认 `true`）使用 |
