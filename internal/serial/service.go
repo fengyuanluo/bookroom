@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,7 +187,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		fileBytes = buf.Bytes()
 	}
 
-	bookHash, fullSHA, dstPath, err := s.writeAndSyncLibraryFile(fileBytes, ext)
+	bookHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, ext)
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -200,37 +201,74 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		_ = removeFileAndEmptyDir(dstPath)
+		if !preExisting {
+			_ = removeFileAndEmptyDir(dstPath)
+		}
 		return IngestResult{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			_ = removeFileAndEmptyDir(dstPath)
+			if !preExisting {
+				_ = removeFileAndEmptyDir(dstPath)
+			}
 		}
 	}()
 
-	_, err = tx.ExecContext(ctx, `
+	// Content-addressed dedupe: the exact same EPUB/TXT bytes (same partialMD5) may already
+	// be owned by another work (e.g. a second user, or a duplicate re-import). Reusing that
+	// work keeps library_books.hash unique instead of crashing on INSERT.
+	var existingWorkID string
+	lookupErr := tx.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID)
+	reuseWork := false
+	switch {
+	case lookupErr == nil:
+		reuseWork = true
+		workID = existingWorkID
+		var workTitle, workAuthorsJSON string
+		if werr := tx.QueryRowContext(ctx, `SELECT title, authors FROM works WHERE id = ?`, workID).Scan(&workTitle, &workAuthorsJSON); werr != nil {
+			return IngestResult{}, fmt.Errorf("serial: load reused work: %w", werr)
+		}
+		var workAuthors []string
+		_ = json.Unmarshal([]byte(workAuthorsJSON), &workAuthors)
+		metaHash = ComputeMetaHash(workTitle, strings.Join(workAuthors, ", "), StableIdentifier(workID))
+		var one int
+		if serr := tx.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ? LIMIT 1`, workID).Scan(&one); serr == nil {
+			isSerial = true
+		} else if errors.Is(serr, sql.ErrNoRows) {
+			isSerial = false
+		} else {
+			return IngestResult{}, fmt.Errorf("serial: check serial_sources: %w", serr)
+		}
+	case errors.Is(lookupErr, sql.ErrNoRows):
+		// Fresh import, including a re-import after DELETE /api/v1/books/<hash>.
+	default:
+		return IngestResult{}, fmt.Errorf("serial: lookup library_book: %w", lookupErr)
+	}
+
+	if !reuseWork {
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO works (
   id, primary_hash, title, authors, norm_title, norm_author, description, language, tags,
   work_type, metadata_source, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'zh-CN', ?, 'webnovel', ?, ?, ?)`,
-		workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
-		in.Description, string(tagsJSON), in.SourceID, now, now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
-	}
+			workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
+			in.Description, string(tagsJSON), in.SourceID, now, now)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
+		}
 
-	_, err = tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO library_books (
   hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
   added_by, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		bookHash, workID, format, int64(len(fileBytes)), bookHash+"."+ext, origName, fnMD5, fullSHA,
-		nullableStr(in.UserID), now, now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert library_book: %w", err)
+			bookHash, workID, format, int64(len(fileBytes)), bookHash+"."+ext, origName, fnMD5, fullSHA,
+			nullableStr(in.UserID), now, now)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("serial: insert library_book: %w", err)
+		}
 	}
 
 	if in.UserID != "" {
@@ -244,16 +282,27 @@ INSERT INTO library_books (
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, original_filename, author,
-  group_id, group_name, created_at, updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  group_id, group_name, created_at, updated_at, synced_at, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+ON CONFLICT(user_id, book_hash) DO UPDATE SET
+  meta_hash = excluded.meta_hash,
+  format = excluded.format,
+  title = excluded.title,
+  original_filename = excluded.original_filename,
+  author = excluded.author,
+  group_id = COALESCE(excluded.group_id, books.group_id),
+  group_name = COALESCE(excluded.group_name, books.group_name),
+  updated_at = excluded.updated_at,
+  synced_at = excluded.synced_at,
+  deleted_at = NULL`,
 			in.UserID, bookHash, metaHash, format, in.Title, origName, in.Author,
 			groupID, groupName, now, now, now)
 		if err != nil {
-			return IngestResult{}, fmt.Errorf("serial: insert user book: %w", err)
+			return IngestResult{}, fmt.Errorf("serial: upsert user book: %w", err)
 		}
 	}
 
-	if isSerial {
+	if !reuseWork && isSerial {
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -396,7 +445,7 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	fileBytes := buf.Bytes()
 
 	// Step 1: Write & fsync new EPUB file to FUSE/library BEFORE opening SQLite transaction.
-	newHash, fullSHA, dstPath, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
+	newHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -409,14 +458,18 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	// Step 2: Single SQLite transaction migrating library_books, book_versions, books, book_configs, book_notes.
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		_ = removeFileAndEmptyDir(dstPath)
+		if !preExisting {
+			_ = removeFileAndEmptyDir(dstPath)
+		}
 		return IngestResult{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			_ = removeFileAndEmptyDir(dstPath)
+			if !preExisting {
+				_ = removeFileAndEmptyDir(dstPath)
+			}
 		}
 	}()
 
@@ -597,7 +650,7 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON);
 	}
 	fileBytes := buf.Bytes()
 
-	newHash, fullSHA, dstPath, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
+	newHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -608,14 +661,18 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON);
 
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		_ = removeFileAndEmptyDir(dstPath)
+		if !preExisting {
+			_ = removeFileAndEmptyDir(dstPath)
+		}
 		return IngestResult{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			_ = removeFileAndEmptyDir(dstPath)
+			if !preExisting {
+				_ = removeFileAndEmptyDir(dstPath)
+			}
 		}
 	}()
 
@@ -731,41 +788,56 @@ type cachedChapterRow struct {
 	contentHash string
 }
 
-func (s *Service) writeAndSyncLibraryFile(data []byte, ext string) (bookHash, fullSHA, dstPath string, err error) {
+func (s *Service) writeAndSyncLibraryFile(data []byte, ext string) (bookHash, fullSHA, dstPath string, preExisting bool, err error) {
 	bookHash, err = hash.PartialMD5(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	sum256 := sha256.Sum256(data)
 	fullSHA = hex.EncodeToString(sum256[:])
 	dstPath = s.libraryFilePath(bookHash, ext)
+	// Content-addressed file already on disk: keep it verbatim (never overwrite or delete it).
+	// Its bytes may differ from this pack even under the same partialMD5 (sampled hash), so the
+	// recorded full_sha256 must describe what is actually served.
+	if f, statErr := os.Open(dstPath); statErr == nil {
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return "", "", "", false, copyErr
+		}
+		if closeErr != nil {
+			return "", "", "", false, closeErr
+		}
+		return bookHash, hex.EncodeToString(h.Sum(nil)), dstPath, true, nil
+	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	tmpPath := dstPath + ".tmp-" + uuid.NewString()[:8]
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", "", "", err
+		return "", "", "", false, err
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", "", "", err
+		return "", "", "", false, err
 	}
-	return bookHash, fullSHA, dstPath, nil
+	return bookHash, fullSHA, dstPath, preExisting, nil
 }
 
 func removeFileAndEmptyDir(path string) error {
