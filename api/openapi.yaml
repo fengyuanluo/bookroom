@@ -1872,9 +1872,10 @@ paths:
         - {name: q, in: query, required: true, schema: {type: string, minLength: 1}}
         - {name: precision, in: query, schema: {type: boolean, default: false}}
         - {name: scope, in: query, schema: {type: string}, description: Optional sourceId or source group filter.}
+        - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: "1-based result page forwarded to each upstream book source (defaults to 1)."}
       responses:
         '200':
-          description: "SSE stream emitting incremental per-source results (delta=true when carrying only that source's hits), progress (`{searched,total,availableTotal,capped}`), source_error (`{sourceId,sourceName,code,detail,remediation}` with the classified upstream code), and a final done event (`{total,searched,availableTotal,truncated,capped}`). Every enabled source in scope is searched; `total`/`availableTotal` are the full matching count."
+          description: "SSE stream emitting incremental per-source results (delta=true when carrying only that source's hits), progress (`{searched,total,availableTotal,capped}`), source_error (`{sourceId,sourceName,code,detail,remediation}` with the classified upstream code), and a final done event (`{total,searched,availableTotal,truncated,capped,page,hasMore}`; `hasMore` reports whether any upstream source returned hits for this page, and local library hits are emitted only for `page=1`). Every enabled source in scope is searched; `total`/`availableTotal` are the full matching count."
           content:
             text/event-stream:
               schema: {type: string}
