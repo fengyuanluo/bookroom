@@ -326,3 +326,39 @@ func TestRunDueRuleSubTickBackoffAndCacheInvalidation(t *testing.T) {
 	require.Equal(t, sub.ID, subs[0].ID)
 	require.Equal(t, 0, subs[0].FailCount)
 }
+
+func TestSourceStateQueueCoalescesAndFlushesOnClose(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state-queue.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	repo := legado.NewRepo(st, nil)
+	src, err := repo.UpsertSource(ctx, legado.BookSource{
+		BookSourceName: "Queue Source",
+		BookSourceURL:  "https://queue.example.com",
+		BookSourceType: legado.SourceTypeText,
+		Enabled:        true,
+	}, false)
+	require.NoError(t, err)
+
+	q := newSourceStateQueue(repo, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	q.Enqueue(ctx, src.SourceID, legado.SourceState{
+		Cookies:   map[string]string{"queue.example.com": "a=1", "old.example.com": "x=1"},
+		Variables: map[string]string{"k1": "v1", "k2": "old"},
+	})
+	q.Enqueue(ctx, src.SourceID, legado.SourceState{
+		DeletedCookies:   []string{"old.example.com"},
+		Cookies:          map[string]string{"queue.example.com": "a=1; b=2"},
+		DeletedVariables: []string{"k2"},
+		Variables:        map[string]string{"k3": "v3"},
+	})
+	q.Close()
+
+	reloaded, err := repo.GetSource(ctx, src.SourceID)
+	require.NoError(t, err)
+	require.Equal(t, "a=1; b=2", reloaded.Cookies["queue.example.com"])
+	require.NotContains(t, reloaded.Cookies, "old.example.com")
+	require.Equal(t, "v1", reloaded.Variables["k1"])
+	require.NotContains(t, reloaded.Variables, "k2")
+	require.Equal(t, "v3", reloaded.Variables["k3"])
+}

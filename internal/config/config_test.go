@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -80,4 +81,70 @@ func TestConcurrencyConfigDefaultsAndClamps(t *testing.T) {
 			assert.Equal(t, tc.want, load(t, "", tc.raw).LegadoMaxConcurrency)
 		})
 	}
+}
+
+func TestCheckAndDiscoverSearchConfigBounds(t *testing.T) {
+	t.Run("legado memory and rss clamps", func(t *testing.T) {
+		load := func(t *testing.T, mem, hard string) *Config {
+			t.Helper()
+			t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+			t.Setenv("BOOKROOM_LEGADO_MEM_LIMIT_MIB", mem)
+			t.Setenv("BOOKROOM_LEGADO_HARD_RSS_MIB", hard)
+			cfg, err := Load()
+			require.NoError(t, err)
+			return cfg
+		}
+		assert.Equal(t, 64, load(t, "8", "").LegadoMemLimitMiB)
+		assert.Equal(t, 4096, load(t, "99999", "").LegadoMemLimitMiB)
+		// Hard RSS below 128 clamps up, then must exceed mem (default 384 -> 512).
+		assert.Equal(t, 512, load(t, "", "10").LegadoHardRSSMiB)
+		cfg := load(t, "4096", "1024")
+		assert.Equal(t, 4096, cfg.LegadoMemLimitMiB)
+		assert.Equal(t, 4224, cfg.LegadoHardRSSMiB)
+		assert.Equal(t, 8192, load(t, "4096", "99999").LegadoHardRSSMiB)
+	})
+
+	t.Run("check concurrency defaults and clamps", func(t *testing.T) {
+		load := func(t *testing.T, conc, host string) *Config {
+			t.Helper()
+			t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+			t.Setenv("BOOKROOM_LEGADO_CHECK_CONCURRENCY", conc)
+			t.Setenv("BOOKROOM_LEGADO_CHECK_HOST_CONCURRENCY", host)
+			cfg, err := Load()
+			require.NoError(t, err)
+			return cfg
+		}
+		cfg := load(t, "", "")
+		assert.Equal(t, 16, cfg.LegadoCheckConcurrency)
+		assert.Equal(t, 3, cfg.LegadoCheckHostConcurrency)
+		assert.Equal(t, 16, load(t, "0", "0").LegadoCheckConcurrency)
+		assert.Equal(t, 32, load(t, "999", "999").LegadoCheckConcurrency)
+		assert.Equal(t, 1, load(t, "1", "1").LegadoCheckConcurrency)
+		assert.Equal(t, 3, load(t, "-5", "-5").LegadoCheckHostConcurrency)
+		assert.Equal(t, 1, load(t, "", "1").LegadoCheckHostConcurrency)
+		assert.Equal(t, 16, load(t, "", "99").LegadoCheckHostConcurrency)
+	})
+
+	t.Run("discover search env wiring", func(t *testing.T) {
+		t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_MAX_SOURCES", "-5")
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_TIMEOUT", "45s")
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_PER_SOURCE_TIMEOUT", "7s")
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_CONCURRENCY", "99")
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, 0, cfg.DiscoverSearchMaxSources)
+		assert.Equal(t, 45*time.Second, cfg.DiscoverSearchTimeout)
+		assert.Equal(t, 7*time.Second, cfg.DiscoverSearchPerSourceTimeout)
+		assert.Equal(t, 16, cfg.DiscoverSearchConcurrency)
+
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_TIMEOUT", "0s")
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_PER_SOURCE_TIMEOUT", "0s")
+		t.Setenv("BOOKROOM_DISCOVER_SEARCH_CONCURRENCY", "0")
+		cfg, err = Load()
+		require.NoError(t, err)
+		assert.Equal(t, 10*time.Minute, cfg.DiscoverSearchTimeout)
+		assert.Equal(t, 30*time.Second, cfg.DiscoverSearchPerSourceTimeout)
+		assert.Equal(t, 16, cfg.DiscoverSearchConcurrency)
+	})
 }

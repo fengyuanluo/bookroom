@@ -8,20 +8,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 
+	"golang.org/x/sync/singleflight"
+
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/legado"
+	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
+	"bookroom/internal/netutil"
 	"bookroom/internal/searchrank"
 )
 
@@ -43,7 +48,9 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 	if src == nil {
 		return nil, apperr.NotFound("book source not found")
 	}
-	info, err := s.Worker.BookInfo(rctx, src, bookURL)
+	infoCtx, infoCancel := context.WithTimeout(rctx, discoverSingleCallTimeout)
+	info, err := s.Worker.BookInfo(infoCtx, src, bookURL)
+	infoCancel()
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
@@ -303,13 +310,18 @@ func (s *Server) resolveImportPreviewBytes(ctx context.Context, body *api.Legado
 		return nil, apperr.BadRequest("url must be a valid http or https URL")
 	}
 	// SSRF-guarded plain fetch inside isolated worker (never trusted, never executes JS).
-	raw, err := s.Worker.FetchRuleSub(ctx, legado.RuleSub{
+	fctx, cancel := context.WithTimeout(ctx, discoverSingleCallTimeout)
+	defer cancel()
+	raw, err := s.Worker.FetchRuleSub(fctx, legado.RuleSub{
 		Name:      "import-preview",
 		URL:       rawURL,
 		IsTrusted: false,
 	})
 	if err != nil {
 		return nil, mapWorkerErr(err)
+	}
+	if len(raw) > resolveImportPreviewMaxBytes {
+		return nil, apperr.TooLarge("preview payload exceeds 16 MiB limit")
 	}
 	return raw, nil
 }
@@ -363,15 +375,32 @@ func (s *Server) CommitLegadoSourceImport(ctx context.Context, r api.CommitLegad
 
 // ───────────────────────── CheckSource SSE (Legado CheckSourceService parity) ─────────────────────────
 
+const (
+	maxCheckSourceIDs        = 5000
+	defaultCheckConcurrency  = 16
+	defaultCheckHostConcur   = 3
+	checkDomainTimeout       = 3 * time.Second
+	checkSearchTimeout       = 15 * time.Second
+	checkExploreKindsTimeout = 10 * time.Second
+	checkExploreTimeout      = 15 * time.Second
+	checkInfoTimeout         = 10 * time.Second
+	checkTocTimeout          = 15 * time.Second
+	checkContentTimeout      = 10 * time.Second
+)
+
 type sourceCheckOptions struct {
-	Keyword        string
-	Timeout        time.Duration
-	CheckDomain    bool
-	CheckSearch    bool
-	CheckDiscovery bool
-	CheckInfo      bool
-	CheckCategory  bool
-	CheckContent   bool
+	Keyword           string
+	Timeout           time.Duration
+	CheckDomain       bool
+	CheckSearch       bool
+	CheckDiscovery    bool
+	CheckInfo         bool
+	CheckCategory     bool
+	CheckContent      bool
+	Mode              string
+	Concurrency       int
+	HostFailThreshold int
+	TotalBudget       time.Duration
 }
 
 func parseSourceCheckOptions(b *api.LegadoSourceCheckRequest) sourceCheckOptions {
@@ -384,6 +413,7 @@ func parseSourceCheckOptions(b *api.LegadoSourceCheckRequest) sourceCheckOptions
 		CheckInfo:      true,
 		CheckCategory:  true,
 		CheckContent:   true,
+		Mode:           "deep",
 	}
 	if b == nil {
 		return opt
@@ -419,12 +449,73 @@ func parseSourceCheckOptions(b *api.LegadoSourceCheckRequest) sourceCheckOptions
 	if b.CheckContent != nil {
 		opt.CheckContent = *b.CheckContent
 	}
+	if b.Mode != nil {
+		switch strings.ToLower(strings.TrimSpace(string(*b.Mode))) {
+		case "quick":
+			opt.Mode = "quick"
+		case "search_only":
+			opt.Mode = "search_only"
+		case "deep":
+			opt.Mode = "deep"
+		}
+	}
+	if b.Concurrency != nil && *b.Concurrency > 0 {
+		opt.Concurrency = min(max(*b.Concurrency, 1), 32)
+	}
+	if b.HostFailThreshold != nil {
+		opt.HostFailThreshold = min(max(*b.HostFailThreshold, 0), 50)
+	} else if opt.Mode == "quick" {
+		opt.HostFailThreshold = 3
+	}
+	if b.TotalBudgetSeconds != nil && *b.TotalBudgetSeconds > 0 {
+		sec := min(max(*b.TotalBudgetSeconds, 1), 3600)
+		opt.TotalBudget = time.Duration(sec) * time.Second
+	}
+	switch opt.Mode {
+	case "search_only":
+		opt.CheckSearch = true
+		opt.CheckDiscovery = false
+		opt.CheckInfo = false
+		opt.CheckCategory = false
+		opt.CheckContent = false
+	case "quick":
+		opt.CheckSearch = true
+		opt.CheckInfo = true
+		opt.CheckCategory = true
+		opt.CheckDiscovery = false
+		opt.CheckContent = false
+	}
 	return opt
+}
+
+func (s *Server) checkConcurrencyDefault() int {
+	n := 0
+	if s.Cfg != nil {
+		n = s.Cfg.LegadoCheckConcurrency
+	}
+	if n <= 0 {
+		n = defaultCheckConcurrency
+	}
+	return min(max(n, 1), 32)
+}
+
+func (s *Server) checkHostConcurrencyDefault() int {
+	n := 0
+	if s.Cfg != nil {
+		n = s.Cfg.LegadoCheckHostConcurrency
+	}
+	if n <= 0 {
+		n = defaultCheckHostConcur
+	}
+	return min(max(n, 1), 16)
 }
 
 func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSourcesSSERequestObject) (api.CheckLegadoSourcesSSEResponseObject, error) {
 	if r.Body == nil || len(r.Body.Ids) == 0 {
 		return nil, apperr.BadRequest("ids must not be empty")
+	}
+	if len(r.Body.Ids) > maxCheckSourceIDs {
+		return nil, apperr.BadRequest("ids must not exceed 5000 entries")
 	}
 	if s.Legado == nil || s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
@@ -437,76 +528,205 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 	}
 
 	return discoverWriter(func(w http.ResponseWriter) error {
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		w.WriteHeader(http.StatusOK)
-
-		flusher, _ := w.(http.Flusher)
-		var writeMu sync.Mutex
-		sendEvent := func(event string, payload any) {
-			raw, err := json.Marshal(payload)
-			if err != nil {
-				return
-			}
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
-			if flusher != nil {
-				flusher.Flush()
+		stream := newSSEStream(w)
+		defer stream.close()
+		streamCtx, cancelStream := context.WithCancel(rctx)
+		defer cancelStream()
+		stopKeepalive := stream.startKeepalive(streamCtx, sseKeepAliveInterval, cancelStream)
+		defer stopKeepalive()
+		logWriteErr := func(where string, werr error) {
+			if werr != nil && s.Log != nil {
+				s.Log.Warn("legado check SSE write failed", "where", where, "err", werr)
 			}
 		}
 
 		total := len(sources)
-		sendEvent("progress", map[string]any{"done": 0, "total": total})
+		if err := stream.event("progress", map[string]any{"done": 0, "total": total}); err != nil {
+			logWriteErr("progress", err)
+			cancelStream()
+			return nil
+		}
+
+		parent := legadoworker.WithSkipStateChange(streamCtx)
+		var checkBase context.Context
+		var cancelBudget context.CancelFunc
+		if opt.TotalBudget > 0 {
+			checkBase, cancelBudget = context.WithTimeout(parent, opt.TotalBudget)
+		} else {
+			checkBase, cancelBudget = context.WithCancel(parent)
+		}
+		defer cancelBudget()
+
+		workerMax := s.Worker.MaxConcurrency()
+		reserve := max(4, workerMax/4)
+		workers := opt.Concurrency
+		if workers <= 0 {
+			workers = s.checkConcurrencyDefault()
+		}
+		if limit := workerMax - reserve; workers > limit {
+			workers = limit
+		}
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > total {
+			workers = total
+		}
+
+		hostSem := newHostSemaphore(s.checkHostConcurrencyDefault())
+		breaker := newHostBreaker(opt.HostFailThreshold)
+		var probeGroup singleflight.Group
+		probeDomain := func(src *legado.BookSource, origin string, pctx context.Context) (legadoworker.ProbeDomainResult, error) {
+			key := origin + "\x00" + strconv.FormatBool(src.IsTrusted)
+			ch := probeGroup.DoChan(key, func() (any, error) {
+				sfCtx, cancel := context.WithTimeout(parent, checkDomainTimeout)
+				defer cancel()
+				res, perr := s.Worker.ProbeDomain(sfCtx, origin, src.IsTrusted)
+				return res, perr
+			})
+			select {
+			case res := <-ch:
+				if res.Err != nil {
+					return legadoworker.ProbeDomainResult{}, res.Err
+				}
+				r, _ := res.Val.(legadoworker.ProbeDomainResult)
+				return r, nil
+			case <-pctx.Done():
+				return legadoworker.ProbeDomainResult{}, pctx.Err()
+			}
+		}
 
 		var doneCount, passedCount, failedCount atomic.Int32
-		const maxWorkers = 4
-		sem := make(chan struct{}, maxWorkers)
-		var wg sync.WaitGroup
+		results := make([]*singleCheckResult, total)
 
-		for _, src := range sources {
-			if rctx.Err() != nil {
-				break
-			}
-			sem <- struct{}{}
+		jobs := make(chan int)
+		var wg sync.WaitGroup
+		for range workers {
 			wg.Add(1)
-			go func(src legado.BookSource) {
+			go func() {
 				defer wg.Done()
-				defer func() { <-sem }()
-				if rctx.Err() != nil {
-					return
+				for idx := range jobs {
+					if checkBase.Err() != nil {
+						continue
+					}
+					src := &sources[idx]
+					host := sourceHostKey(src)
+					release, aerr := hostSem.acquire(checkBase, host)
+					if aerr != nil {
+						continue
+					}
+					var res singleCheckResult
+					func() {
+						defer release()
+						if breaker.isTripped(host) {
+							start := time.Now()
+							group := legado.AddGroupTokens(legado.RemoveInvalidGroupTokens(src.BookSourceGroup), "网站失效")
+							res = buildCheckResult(src, group, start)
+							breaker.record(host, res)
+							return
+						}
+						res = s.checkSingleLegadoSource(checkBase, src, opt, probeDomain)
+						breaker.record(host, res)
+					}()
+					if checkBase.Err() != nil {
+						continue
+					}
+					if rctx.Err() != nil || stream.failed() {
+						continue
+					}
+					resCopy := res
+					results[idx] = &resCopy
+					if res.Ok {
+						passedCount.Add(1)
+					} else {
+						failedCount.Add(1)
+					}
+					doneNum := int(doneCount.Add(1))
+					if err := stream.event("result", res); err != nil {
+						logWriteErr("result", err)
+						cancelStream()
+						return
+					}
+					if err := stream.event("progress", map[string]any{
+						"done":       doneNum,
+						"total":      total,
+						"sourceId":   src.SourceID,
+						"sourceName": src.BookSourceName,
+					}); err != nil {
+						logWriteErr("progress", err)
+						cancelStream()
+						return
+					}
 				}
-				res := s.checkSingleLegadoSource(rctx, &src, opt)
-				if rctx.Err() != nil {
-					return
-				}
-				_ = s.Legado.UpdateSourceCheckResult(rctx, src.SourceID, res.Group, res.RespondTime)
-				if res.Ok {
-					passedCount.Add(1)
-				} else {
-					failedCount.Add(1)
-				}
-				done := int(doneCount.Add(1))
-				sendEvent("result", res)
-				sendEvent("progress", map[string]any{
-					"done":       done,
-					"total":      total,
-					"sourceId":   src.SourceID,
-					"sourceName": src.BookSourceName,
-				})
-			}(src)
+			}()
 		}
+	feed:
+		for i := range sources {
+			select {
+			case jobs <- i:
+			case <-checkBase.Done():
+				break feed
+			}
+		}
+		close(jobs)
 		wg.Wait()
 
-		sendEvent("done", map[string]any{
-			"total":  total,
-			"passed": int(passedCount.Load()),
-			"failed": int(failedCount.Load()),
-		})
+		var ordered []singleCheckResult
+		remaining := 0
+		for _, res := range results {
+			if res == nil {
+				remaining++
+				continue
+			}
+			ordered = append(ordered, *res)
+		}
+		failedPersist := s.flushSourceCheckResults(ordered)
+
+		if rctx.Err() == nil && !stream.failed() {
+			truncated := remaining > 0 || errors.Is(checkBase.Err(), context.DeadlineExceeded)
+			donePayload := map[string]any{
+				"total":  total,
+				"passed": int(passedCount.Load()),
+				"failed": int(failedCount.Load()),
+			}
+			if truncated {
+				donePayload["truncated"] = true
+				donePayload["remaining"] = remaining
+			}
+			if failedPersist > 0 {
+				donePayload["failedPersist"] = failedPersist
+			}
+			if err := stream.event("done", donePayload); err != nil {
+				logWriteErr("done", err)
+				cancelStream()
+			}
+		}
 		return nil
 	}), nil
+}
+
+// flushSourceCheckResults persists completed check results in original source order with
+// bounded per-write contexts. Centralizing this here keeps the eventual Repo.UpdateSourceCheckResults
+// batch helper a drop-in replacement.
+func (s *Server) flushSourceCheckResults(results []singleCheckResult) int {
+	if len(results) == 0 {
+		return 0
+	}
+	failed := 0
+	pctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, res := range results {
+		rctx, rcancel := context.WithTimeout(pctx, 5*time.Second)
+		err := s.Legado.UpdateSourceCheckResult(rctx, res.SourceID, res.Group, res.RespondTime)
+		rcancel()
+		if err != nil {
+			failed++
+			if s.Log != nil {
+				s.Log.Warn("persist legado source check result failed", "sourceId", res.SourceID, "err", err)
+			}
+		}
+	}
+	return failed
 }
 
 type singleCheckResult struct {
@@ -518,85 +738,277 @@ type singleCheckResult struct {
 	RespondTime   int64    `json:"respondTime"`
 }
 
-func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.BookSource, opt sourceCheckOptions) singleCheckResult {
-	start := time.Now()
-	group := legado.RemoveInvalidGroupTokens(src.BookSourceGroup)
-	addInvalid := func(tok string) {
-		group = legado.AddGroupTokens(group, tok)
+func buildCheckResult(src *legado.BookSource, group string, start time.Time) singleCheckResult {
+	elapsed := time.Since(start).Milliseconds()
+	if elapsed <= 0 {
+		elapsed = 1
 	}
-	classifyUnexpected := func(err error) {
-		if err == nil {
-			return
+	invalids := legado.InvalidGroupTokens(group)
+	return singleCheckResult{
+		SourceID:      src.SourceID,
+		SourceName:    src.BookSourceName,
+		Ok:            len(invalids) == 0,
+		InvalidGroups: invalids,
+		Group:         group,
+		RespondTime:   elapsed,
+	}
+}
+
+type domainProbeFunc func(src *legado.BookSource, origin string, ctx context.Context) (legadoworker.ProbeDomainResult, error)
+
+func sourceHostKey(src *legado.BookSource) string {
+	if src == nil {
+		return ""
+	}
+	raw := strings.SplitN(strings.TrimSpace(src.BookSourceURL), "#", 2)[0]
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+type hostSemaphore struct {
+	mu    sync.Mutex
+	limit int
+	sems  map[string]chan struct{}
+}
+
+func newHostSemaphore(limit int) *hostSemaphore {
+	if limit <= 0 {
+		limit = 1
+	}
+	return &hostSemaphore{limit: limit, sems: make(map[string]chan struct{})}
+}
+
+func (h *hostSemaphore) acquire(ctx context.Context, host string) (func(), error) {
+	h.mu.Lock()
+	sem := h.sems[host]
+	if sem == nil {
+		sem = make(chan struct{}, h.limit)
+		h.sems[host] = sem
+	}
+	h.mu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type hostBreaker struct {
+	mu          sync.Mutex
+	threshold   int
+	consecutive map[string]int
+}
+
+func newHostBreaker(threshold int) *hostBreaker {
+	return &hostBreaker{threshold: threshold, consecutive: make(map[string]int)}
+}
+
+func (b *hostBreaker) isTripped(host string) bool {
+	if b == nil || b.threshold <= 0 {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.consecutive[host] >= b.threshold
+}
+
+func (b *hostBreaker) record(host string, res singleCheckResult) {
+	if b == nil || b.threshold <= 0 {
+		return
+	}
+	networkFailure := false
+	for _, tok := range res.InvalidGroups {
+		switch tok {
+		case "网站失效", "域名失效", "校验超时":
+			networkFailure = true
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+	}
+	b.mu.Lock()
+	if networkFailure {
+		b.consecutive[host]++
+	} else {
+		b.consecutive[host] = 0
+	}
+	b.mu.Unlock()
+}
+
+type checkInvalidCollector struct {
+	mu     sync.Mutex
+	seen   map[string]struct{}
+	tokens []string
+}
+
+func newCheckInvalidCollector() *checkInvalidCollector {
+	return &checkInvalidCollector{seen: make(map[string]struct{})}
+}
+
+func (c *checkInvalidCollector) add(tok string) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.seen[tok]; ok {
+		return
+	}
+	c.seen[tok] = struct{}{}
+	c.tokens = append(c.tokens, tok)
+}
+
+func (c *checkInvalidCollector) classify(err error) {
+	classifyCheckError(err, c.add)
+}
+
+func (c *checkInvalidCollector) list() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.tokens...)
+}
+
+func classifyCheckError(err error, addInvalid func(string)) {
+	if err == nil {
+		return
+	}
+	var prob *legado.UpstreamProblem
+	if errors.As(err, &prob) {
+		if prob.Code == "timeout" || prob.Status == http.StatusRequestTimeout || prob.Status == http.StatusGatewayTimeout {
 			addInvalid("校验超时")
 			return
 		}
-		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") {
-			addInvalid("校验超时")
-			return
-		}
-		if strings.Contains(lower, "script") || strings.Contains(lower, "goja") || strings.Contains(lower, "js:") || strings.Contains(lower, "js ") {
+		if prob.Code == "unsupported_browser_capability" || prob.Code == "js_error" {
 			addInvalid("js失效")
 			return
 		}
 		addInvalid("网站失效")
+		return
 	}
+	if errors.Is(err, legado.ErrUnsupportedBrowser) {
+		addInvalid("js失效")
+		return
+	}
+	if netutil.IsBlocked(err) {
+		addInvalid("网站失效")
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		addInvalid("校验超时")
+		return
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
+		addInvalid("校验超时")
+	case strings.Contains(lower, "script") || strings.Contains(lower, "goja") || strings.Contains(lower, "js:") || strings.Contains(lower, "js "):
+		addInvalid("js失效")
+	default:
+		addInvalid("网站失效")
+	}
+}
+
+func cloneSourceForCheck(src *legado.BookSource) *legado.BookSource {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Cookies != nil {
+		cp.Cookies = maps.Clone(src.Cookies)
+	}
+	if src.Variables != nil {
+		cp.Variables = maps.Clone(src.Variables)
+	}
+	return &cp
+}
+
+func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.BookSource, opt sourceCheckOptions, probe domainProbeFunc) singleCheckResult {
+	start := time.Now()
+	domainInv := newCheckInvalidCollector()
+	searchInv := newCheckInvalidCollector()
+	discoveryInv := newCheckInvalidCollector()
 
 	checkCtx, cancel := context.WithTimeout(parentCtx, opt.Timeout)
 	defer cancel()
 
-	// Phase 1: domain reachability (SSRF-guarded via isolated worker).
+	// Phase 1: domain reachability via the lightweight probe_domain RPC.
 	domainFailed := false
 	if opt.CheckDomain {
 		rawURL := strings.SplitN(strings.TrimSpace(src.BookSourceURL), "#", 2)[0]
 		u, uerr := url.Parse(rawURL)
 		if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			addInvalid("域名失效")
+			domainInv.add("域名失效")
 			domainFailed = true
 		} else {
 			origin := u.Scheme + "://" + u.Host
-			dctx, dcancel := context.WithTimeout(checkCtx, 3*time.Second)
-			_, derr := s.Worker.FetchRuleSub(dctx, legado.RuleSub{
-				Name:      src.BookSourceName,
-				URL:       origin,
-				IsTrusted: src.IsTrusted,
-			})
+			dctx, dcancel := context.WithTimeout(checkCtx, checkDomainTimeout)
+			var (
+				pres legadoworker.ProbeDomainResult
+				derr error
+			)
+			if probe != nil {
+				pres, derr = probe(src, origin, dctx)
+			} else {
+				pres, derr = s.Worker.ProbeDomain(dctx, origin, src.IsTrusted)
+			}
 			dcancel()
-			if derr != nil && !isDomainReachableErr(derr) {
-				addInvalid("域名失效")
+			if derr != nil || !pres.Reachable {
+				domainInv.add("域名失效")
 				domainFailed = true
 			}
 		}
 	}
 
-	// Phase 2: search -> info -> toc -> content
-	if !domainFailed && opt.CheckSearch && checkCtx.Err() == nil {
-		if strings.TrimSpace(src.SearchURL) == "" && strings.TrimSpace(src.MainJS) == "" {
-			addInvalid("搜索链接规则为空")
-		} else {
-			kw := opt.Keyword
-			if src.RuleSearch != nil && strings.TrimSpace(src.RuleSearch.CheckKeyWord) != "" {
-				kw = strings.TrimSpace(strings.SplitN(src.RuleSearch.CheckKeyWord, "::", 2)[0])
-			}
-			hits, err := s.Worker.Search(checkCtx, src, kw, 1)
-			if err != nil {
-				classifyUnexpected(err)
-			} else if len(hits) == 0 {
-				addInvalid("搜索失效")
-			} else {
-				s.checkSourceBook(checkCtx, src, hits[0].BookURL, true, opt, addInvalid, classifyUnexpected)
-			}
-		}
-	}
+	// Phase 2 & 3: search chain and discovery chain run in parallel when both are enabled.
+	if !domainFailed && checkCtx.Err() == nil {
+		searchCopy := cloneSourceForCheck(src)
+		discoveryCopy := cloneSourceForCheck(src)
 
-	// Phase 3: discovery -> info -> toc -> content
-	if !domainFailed && opt.CheckDiscovery && strings.TrimSpace(src.ExploreURL) != "" && checkCtx.Err() == nil {
-		kinds, kerr := s.evalOrGetDynamicExploreKinds(checkCtx, src, true)
-		if kerr != nil {
-			classifyUnexpected(kerr)
-		} else {
+		runSearch := func(inv *checkInvalidCollector) {
+			if !opt.CheckSearch {
+				return
+			}
+			if strings.TrimSpace(searchCopy.SearchURL) == "" && strings.TrimSpace(searchCopy.MainJS) == "" {
+				inv.add("搜索链接规则为空")
+				return
+			}
+			kw := opt.Keyword
+			if searchCopy.RuleSearch != nil && strings.TrimSpace(searchCopy.RuleSearch.CheckKeyWord) != "" {
+				kw = strings.TrimSpace(strings.SplitN(searchCopy.RuleSearch.CheckKeyWord, "::", 2)[0])
+			}
+			sctx, scancel := context.WithTimeout(checkCtx, checkSearchTimeout)
+			hits, err := s.Worker.Search(sctx, searchCopy, kw, 1)
+			scancel()
+			if err != nil {
+				inv.classify(err)
+				return
+			}
+			if len(hits) == 0 {
+				inv.add("搜索失效")
+				return
+			}
+			s.checkSourceBook(checkCtx, searchCopy, hits[0].BookURL, true, opt, inv)
+		}
+
+		runDiscovery := func(inv *checkInvalidCollector) {
+			if !opt.CheckDiscovery || strings.TrimSpace(discoveryCopy.ExploreURL) == "" {
+				return
+			}
+			var kinds []legado.ExploreKind
+			if staticKinds, ok := legado.ParseStaticExploreKinds(discoveryCopy.ExploreURL); ok {
+				kinds = staticKinds
+			} else {
+				kctx, kcancel := context.WithTimeout(checkCtx, checkExploreKindsTimeout)
+				var kerr error
+				kinds, kerr = s.evalOrGetDynamicExploreKinds(kctx, discoveryCopy, false)
+				kcancel()
+				if kerr != nil {
+					inv.classify(kerr)
+					return
+				}
+			}
 			firstURL := ""
 			for _, k := range kinds {
 				if strings.TrimSpace(k.URL) != "" {
@@ -605,29 +1017,69 @@ func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.
 				}
 			}
 			if firstURL == "" {
-				addInvalid("发现规则为空")
-			} else {
-				hits, err := s.Worker.Explore(checkCtx, src, firstURL, 1)
-				if err != nil {
-					classifyUnexpected(err)
-				} else if len(hits) == 0 {
-					addInvalid("发现失效")
-				} else {
-					s.checkSourceBook(checkCtx, src, hits[0].BookURL, false, opt, addInvalid, classifyUnexpected)
-				}
+				inv.add("发现规则为空")
+				return
 			}
+			ectx, ecancel := context.WithTimeout(checkCtx, checkExploreTimeout)
+			hits, err := s.Worker.Explore(ectx, discoveryCopy, firstURL, 1)
+			ecancel()
+			if err != nil {
+				inv.classify(err)
+				return
+			}
+			if len(hits) == 0 {
+				inv.add("发现失效")
+				return
+			}
+			s.checkSourceBook(checkCtx, discoveryCopy, hits[0].BookURL, false, opt, inv)
+		}
+
+		if opt.CheckSearch && opt.CheckDiscovery && strings.TrimSpace(discoveryCopy.ExploreURL) != "" {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				runSearch(searchInv)
+			}()
+			go func() {
+				defer wg.Done()
+				runDiscovery(discoveryInv)
+			}()
+			wg.Wait()
+		} else {
+			runSearch(searchInv)
+			runDiscovery(discoveryInv)
 		}
 	}
 
 	if errors.Is(checkCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
-		addInvalid("校验超时")
+		switch {
+		case opt.CheckSearch:
+			searchInv.add("校验超时")
+		case opt.CheckDiscovery:
+			discoveryInv.add("校验超时")
+		default:
+			domainInv.add("校验超时")
+		}
 	}
 
+	group := legado.RemoveInvalidGroupTokens(src.BookSourceGroup)
+	invalids := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, inv := range []*checkInvalidCollector{domainInv, searchInv, discoveryInv} {
+		for _, tok := range inv.list() {
+			if _, ok := seen[tok]; ok {
+				continue
+			}
+			seen[tok] = struct{}{}
+			invalids = append(invalids, tok)
+			group = legado.AddGroupTokens(group, tok)
+		}
+	}
 	elapsed := time.Since(start).Milliseconds()
 	if elapsed <= 0 {
 		elapsed = 1
 	}
-	invalids := legado.InvalidGroupTokens(group)
 	return singleCheckResult{
 		SourceID:      src.SourceID,
 		SourceName:    src.BookSourceName,
@@ -644,31 +1096,45 @@ func (s *Server) checkSourceBook(
 	bookURL string,
 	isSearch bool,
 	opt sourceCheckOptions,
-	addInvalid func(string),
-	classifyUnexpected func(error),
+	inv *checkInvalidCollector,
 ) {
-	if !opt.CheckInfo || strings.TrimSpace(bookURL) == "" {
-		return
-	}
 	bookType := "搜索"
 	if !isSearch {
 		bookType = "发现"
 	}
-	info, err := s.Worker.BookInfo(ctx, src, bookURL)
-	if err != nil {
-		classifyUnexpected(err)
+	if strings.TrimSpace(bookURL) == "" {
+		inv.add(bookType + "失效")
 		return
 	}
-	if !opt.CheckCategory || src.BookSourceType == legado.SourceTypeFile {
+	if !opt.CheckInfo && !opt.CheckCategory && !opt.CheckContent {
+		return
+	}
+	var info legado.BookInfo
+	if opt.CheckInfo {
+		ictx, icancel := context.WithTimeout(ctx, checkInfoTimeout)
+		fetched, err := s.Worker.BookInfo(ictx, src, bookURL)
+		icancel()
+		if err != nil {
+			inv.classify(err)
+			return
+		}
+		info = fetched
+	}
+	if !opt.CheckCategory && !opt.CheckContent {
+		return
+	}
+	if src.BookSourceType == legado.SourceTypeFile {
 		return
 	}
 	tocURL := strings.TrimSpace(info.TocURL)
 	if tocURL == "" {
 		tocURL = bookURL
 	}
-	chs, err := s.Worker.Toc(ctx, src, tocURL, &info)
+	tctx, tcancel := context.WithTimeout(ctx, checkTocTimeout)
+	chs, err := s.Worker.Toc(tctx, src, tocURL, &info)
+	tcancel()
 	if err != nil {
-		classifyUnexpected(err)
+		inv.classify(err)
 		return
 	}
 	filtered := make([]legado.Chapter, 0, 2)
@@ -682,7 +1148,7 @@ func (s *Server) checkSourceBook(
 		}
 	}
 	if len(filtered) == 0 {
-		addInvalid(bookType + "目录失效")
+		inv.add(bookType + "目录失效")
 		return
 	}
 	if !opt.CheckContent {
@@ -692,24 +1158,16 @@ func (s *Server) checkSourceBook(
 	if len(filtered) > 1 {
 		nextURL = filtered[1].URL
 	}
-	content, err := s.Worker.Chapter(ctx, src, filtered[0].URL, nextURL, &info)
+	cctx, ccancel := context.WithTimeout(ctx, checkContentTimeout)
+	content, err := s.Worker.Chapter(cctx, src, filtered[0].URL, nextURL, &info)
+	ccancel()
 	if err != nil {
-		classifyUnexpected(err)
+		inv.classify(err)
 		return
 	}
 	if strings.TrimSpace(content) == "" {
-		addInvalid(bookType + "正文失效")
+		inv.add(bookType + "正文失效")
 	}
-}
-
-// isDomainReachableErr returns true when the upstream host responded over HTTP (even with 4xx/5xx),
-// proving the domain itself is reachable.
-func isDomainReachableErr(err error) bool {
-	if err == nil {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "unexpected status:") || strings.Contains(lower, "http 4") || strings.Contains(lower, "http 5")
 }
 
 // ───────────────────────── ReplaceRule selection, groups, import preview/commit ─────────────────────────

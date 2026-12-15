@@ -45,6 +45,16 @@ type Config struct {
 	// LegadoMaxConcurrency is the legado-worker in-flight RPC ceiling (clamped 16..64, default 32).
 	// A default 16-way import therefore leaves 16 slots for concurrent search/explore/bookInfo.
 	LegadoMaxConcurrency int `env:"LEGADO_MAX_CONCURRENCY" envDefault:"32"`
+	// LegadoCheckConcurrency bounds concurrent source checks (clamped 1..32, default 16).
+	LegadoCheckConcurrency int `env:"LEGADO_CHECK_CONCURRENCY" envDefault:"16"`
+	// LegadoCheckHostConcurrency bounds concurrent checks per source host (clamped 1..16, default 3).
+	LegadoCheckHostConcurrency int `env:"LEGADO_CHECK_HOST_CONCURRENCY" envDefault:"3"`
+
+	// Discover search fan-out guards.
+	DiscoverSearchMaxSources       int           `env:"DISCOVER_SEARCH_MAX_SOURCES" envDefault:"0"`
+	DiscoverSearchTimeout          time.Duration `env:"DISCOVER_SEARCH_TIMEOUT" envDefault:"10m"`
+	DiscoverSearchPerSourceTimeout time.Duration `env:"DISCOVER_SEARCH_PER_SOURCE_TIMEOUT" envDefault:"30s"`
+	DiscoverSearchConcurrency      int           `env:"DISCOVER_SEARCH_CONCURRENCY" envDefault:"16"`
 
 	ScrapeAuto        bool          `env:"SCRAPE_AUTO" envDefault:"true"`
 	ScrapeInterval    time.Duration `env:"SCRAPE_INTERVAL" envDefault:"2s"`
@@ -109,15 +119,46 @@ func (c *Config) finish() error {
 	}
 	c.DiscoverImportConcurrency = clampInt(c.DiscoverImportConcurrency, defaultDiscoverImportConcurrency, 1, maxDiscoverImportConcurrency)
 	c.LegadoMaxConcurrency = clampInt(c.LegadoMaxConcurrency, defaultLegadoMaxConcurrency, minLegadoMaxConcurrency, maxLegadoMaxConcurrency)
+	c.LegadoMemLimitMiB = clampInt(c.LegadoMemLimitMiB, defaultLegadoMemLimitMiB, minLegadoMemLimitMiB, maxLegadoMemLimitMiB)
+	c.LegadoHardRSSMiB = clampInt(c.LegadoHardRSSMiB, defaultLegadoHardRSSMiB, minLegadoHardRSSMiB, maxLegadoHardRSSMiB)
+	if c.LegadoHardRSSMiB <= c.LegadoMemLimitMiB {
+		c.LegadoHardRSSMiB = min(maxLegadoHardRSSMiB, c.LegadoMemLimitMiB+128)
+	}
+	c.LegadoCheckConcurrency = clampInt(c.LegadoCheckConcurrency, defaultLegadoCheckConcurrency, 1, maxLegadoCheckConcurrency)
+	c.LegadoCheckHostConcurrency = clampInt(c.LegadoCheckHostConcurrency, defaultLegadoCheckHostConcurrency, 1, maxLegadoCheckHostConcurrency)
+	if c.DiscoverSearchMaxSources < 0 {
+		c.DiscoverSearchMaxSources = 0
+	}
+	if c.DiscoverSearchTimeout <= 0 {
+		c.DiscoverSearchTimeout = defaultDiscoverSearchTimeout
+	}
+	if c.DiscoverSearchPerSourceTimeout <= 0 {
+		c.DiscoverSearchPerSourceTimeout = defaultDiscoverSearchPerSourceTimeout
+	}
+	c.DiscoverSearchConcurrency = clampInt(c.DiscoverSearchConcurrency, defaultDiscoverSearchConcurrency, 1, maxDiscoverSearchConcurrency)
 	return nil
 }
 
 const (
-	defaultDiscoverImportConcurrency = 16
-	maxDiscoverImportConcurrency     = 64
-	defaultLegadoMaxConcurrency      = 32
-	minLegadoMaxConcurrency          = 16
-	maxLegadoMaxConcurrency          = 64
+	defaultDiscoverImportConcurrency      = 16
+	maxDiscoverImportConcurrency          = 64
+	defaultLegadoMaxConcurrency           = 32
+	minLegadoMaxConcurrency               = 16
+	maxLegadoMaxConcurrency               = 64
+	defaultLegadoMemLimitMiB              = 384
+	minLegadoMemLimitMiB                  = 64
+	maxLegadoMemLimitMiB                  = 4096
+	defaultLegadoHardRSSMiB               = 512
+	minLegadoHardRSSMiB                   = 128
+	maxLegadoHardRSSMiB                   = 8192
+	defaultLegadoCheckConcurrency         = 16
+	maxLegadoCheckConcurrency             = 32
+	defaultLegadoCheckHostConcurrency     = 3
+	maxLegadoCheckHostConcurrency         = 16
+	defaultDiscoverSearchTimeout          = 10 * time.Minute
+	defaultDiscoverSearchPerSourceTimeout = 30 * time.Second
+	defaultDiscoverSearchConcurrency      = 16
+	maxDiscoverSearchConcurrency          = 16
 )
 
 // clampInt maps non-positive values to def and otherwise clamps into [lo, hi].

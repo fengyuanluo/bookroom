@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,6 +87,8 @@ type Server struct {
 	trustedProxies []netip.Prefix
 	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
 	importGroup    singleflight.Group
+	importMu       sync.Mutex
+	importWaiters  map[string]*importCallWaiter
 	kindsGroup     singleflight.Group
 	authLimiter    *authRateLimiter
 	kindsCache     exploreKindsCache
@@ -145,6 +148,7 @@ func New(d Deps) (*Server, error) {
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
 		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
+		importWaiters: map[string]*importCallWaiter{},
 	}
 	for path, item := range spec.Paths.Map() {
 		ginPath := toGinPath(path)
@@ -360,6 +364,7 @@ func (s *Server) limitBody(c *gin.Context) {
 	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/v1/discover/search" || cp == "/api/v1/discover/import" ||
 		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
 		cp == "/api/v1/legado/rule-subs/:subId/refresh" ||
+		cp == "/api/v1/legado/sources/check" ||
 		isBookDownload(c.Request.Method, cp)
 	if isLongOp {
 		rc := http.NewResponseController(c.Writer)
@@ -827,20 +832,60 @@ type tokenBucket struct {
 	lastSeen time.Time
 }
 
+const (
+	authLimiterMaxEntries = 16384
+	authLimiterSweepEvery = time.Minute
+	authLimiterStaleAfter = 15 * time.Minute
+)
+
 type authRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*tokenBucket
+	mu        sync.Mutex
+	buckets   map[string]*tokenBucket
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func newAuthRateLimiter() *authRateLimiter {
-	return &authRateLimiter{buckets: make(map[string]*tokenBucket)}
+	l := &authRateLimiter{
+		buckets: make(map[string]*tokenBucket),
+		stopCh:  make(chan struct{}), doneCh: make(chan struct{}),
+	}
+	go l.sweepLoop()
+	runtime.SetFinalizer(l, func(l *authRateLimiter) { l.Close() })
+	return l
+}
+
+func (l *authRateLimiter) Close() {
+	if l == nil {
+		return
+	}
+	l.closeOnce.Do(func() {
+		close(l.stopCh)
+		<-l.doneCh
+	})
+}
+
+func (l *authRateLimiter) sweepLoop() {
+	defer close(l.doneCh)
+	ticker := time.NewTicker(authLimiterSweepEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.stopCh:
+			return
+		case now := <-ticker.C:
+			l.mu.Lock()
+			l.sweepLocked(now)
+			l.mu.Unlock()
+		}
+	}
 }
 
 func (l *authRateLimiter) allowTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	l.maybeSweepLocked(now)
 	b1 := l.getLocked(k1, cap1, refill1, now)
 	b2 := l.getLocked(k2, cap2, refill2, now)
 	if b1.tokens < 1 || b2.tokens < 1 {
@@ -867,7 +912,6 @@ func (l *authRateLimiter) penalize(k string, capacity float64, refill time.Durat
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	l.maybeSweepLocked(now)
 	b := l.getLocked(k, capacity, refill, now)
 	if b.tokens >= 1 {
 		b.tokens -= 1
@@ -879,6 +923,9 @@ func (l *authRateLimiter) penalize(k string, capacity float64, refill time.Durat
 func (l *authRateLimiter) getLocked(k string, capacity float64, refill time.Duration, now time.Time) *tokenBucket {
 	b, ok := l.buckets[k]
 	if !ok {
+		if len(l.buckets) >= authLimiterMaxEntries {
+			l.evictOldestLocked()
+		}
 		b = &tokenBucket{tokens: capacity, lastFill: now, lastSeen: now}
 		l.buckets[k] = b
 		return b
@@ -909,14 +956,27 @@ func refillBucket(b *tokenBucket, capacity float64, refill time.Duration, now ti
 	b.lastFill = now
 }
 
-func (l *authRateLimiter) maybeSweepLocked(now time.Time) {
-	if len(l.buckets) < 4096 {
-		return
-	}
+func (l *authRateLimiter) sweepLocked(now time.Time) {
 	for k, b := range l.buckets {
-		if now.Sub(b.lastSeen) > 15*time.Minute {
+		if now.Sub(b.lastSeen) > authLimiterStaleAfter {
 			delete(l.buckets, k)
 		}
+	}
+}
+
+func (l *authRateLimiter) evictOldestLocked() {
+	var (
+		oldestKey  string
+		oldestSeen time.Time
+	)
+	for k, b := range l.buckets {
+		if oldestKey == "" || b.lastSeen.Before(oldestSeen) {
+			oldestKey = k
+			oldestSeen = b.lastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(l.buckets, oldestKey)
 	}
 }
 

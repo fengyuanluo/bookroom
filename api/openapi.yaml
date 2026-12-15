@@ -5022,6 +5022,7 @@ components:
         ids:
           type: array
           minItems: 1
+          maxItems: 5000
           items: {type: string, minLength: 1}
         keyword: {type: string, default: 我的, description: Search keyword; a source's own ruleSearch.checkKeyWord wins when set.}
         timeoutSeconds: {type: integer, minimum: 10, maximum: 600, default: 180}
@@ -5031,6 +5032,14 @@ components:
         checkInfo: {type: boolean, default: true}
         checkCategory: {type: boolean, default: true, description: Table of contents (skipped for file sources).}
         checkContent: {type: boolean, default: true}
+        concurrency: {type: integer, minimum: 1, maximum: 32, description: Parallel source checks for this batch; clamped to available worker slots. Defaults to BOOKROOM_LEGADO_CHECK_CONCURRENCY.}
+        mode:
+          type: string
+          enum: [deep, quick, search_only]
+          default: deep
+          description: "deep runs all enabled phases; quick checks Search+Info+Toc only with host circuit breaking; search_only checks Search only."
+        hostFailThreshold: {type: integer, minimum: 0, maximum: 50, description: Consecutive network failures on one host before skipping later sources on that host as 网站失效 (0 disables; defaults to 3 in quick mode).}
+        totalBudgetSeconds: {type: integer, minimum: 0, maximum: 3600, description: Optional total wall-clock budget for the batch; unscheduled sources are reported in done.remaining with truncated=true.}
     LegadoSourceCheckProgress:
       type: object
       required: [done, total]
@@ -5059,6 +5068,9 @@ components:
         total: {type: integer}
         passed: {type: integer}
         failed: {type: integer}
+        truncated: {type: boolean, description: True when the batch stopped early due to totalBudgetSeconds or worker-slot cancellation.}
+        remaining: {type: integer, description: Sources not completed before the batch ended.}
+        failedPersist: {type: integer, description: Check results whose group/respondTime could not be persisted.}
     DiscoverBookInfo:
       type: object
       required: [sourceId, sourceName, sourceType, bookUrl, name, inLibrary]

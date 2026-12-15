@@ -346,6 +346,7 @@ func (s *Service) issueVerified(ctx context.Context, authenticated User) (Tokens
 // Refresh consumes a refresh token and issues a new pair.
 func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	var out Tokens
+	expired := false
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		row, err := q.TakeRefreshToken(ctx, hashToken(refresh))
 		if store.IsNotFound(err) {
@@ -355,7 +356,9 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 			return err
 		}
 		if row.ExpiresAt < time.Now().UnixMilli() {
-			return apperr.Unauthorized("refresh token expired")
+			// Commit the DELETE performed by TakeRefreshToken, then reject outside the tx.
+			expired = true
+			return nil
 		}
 		ur, err := q.GetUser(ctx, row.UserID)
 		if err != nil {
@@ -364,7 +367,13 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		out, err = s.issue(ctx, q, fromRow(ur))
 		return err
 	})
-	return out, err
+	if err != nil {
+		return Tokens{}, err
+	}
+	if expired {
+		return Tokens{}, apperr.Unauthorized("refresh token expired")
+	}
+	return out, nil
 }
 
 // Logout revokes one refresh token and its paired access token JTI.
@@ -436,12 +445,14 @@ func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string
 }
 
 // RevokeAccessToken adds an access token's JTI to the persisted and in-memory revocation deny-list until it expires.
-func (s *Service) RevokeAccessToken(token string) {
+func (s *Service) RevokeAccessToken(token string) error {
 	jti, exp, ok := s.parseAccessJTI(token)
 	if !ok || !exp.After(time.Now()) {
-		return
+		return nil
 	}
-	s.revokeJTI(context.Background(), jti, exp)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.revokeJTI(ctx, jti, exp)
 }
 
 // PruneExpiredJTIs removes expired entries from both the in-memory map and SQLite revoked_jtis table.
@@ -482,17 +493,24 @@ func (s *Service) parseAccessJTI(token string) (string, time.Time, bool) {
 	return jti, exp.Time, true
 }
 
-func (s *Service) revokeJTI(ctx context.Context, jti string, exp time.Time) {
+func (s *Service) revokeJTI(ctx context.Context, jti string, exp time.Time) error {
 	if jti == "" || !exp.After(time.Now()) {
-		return
+		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var writeErr error
 	if s.st != nil && s.st.WQ != nil {
-		_ = s.st.WQ.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+		if err := s.st.WQ.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
 			Jti: jti, ExpiresAt: exp.UnixMilli(),
-		})
+		}); err != nil {
+			writeErr = fmt.Errorf("auth: persist revoked jti: %w", err)
+		}
 	}
+	// Keep local revocation effective even if SQLite persistence failed.
 	s.cacheRevokedJTI(jti, exp)
 	s.maybePruneExpiredJTIs(ctx)
+	return writeErr
 }
 
 func (s *Service) cacheRevokedJTI(jti string, exp time.Time) {
@@ -561,7 +579,11 @@ func (s *Service) isJTIRevoked(ctx context.Context, jti string) bool {
 	}
 	expMs, err := s.st.Q.GetRevokedJTI(ctx, jti)
 	if err != nil {
-		return false
+		if store.IsNotFound(err) {
+			return false
+		}
+		// Fail closed when overflow misses cannot be verified against SQLite.
+		return true
 	}
 	if expMs <= now.UnixMilli() {
 		return false

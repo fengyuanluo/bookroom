@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -41,27 +42,69 @@ type workerResult struct {
 	err  error
 }
 
-type workerProc struct {
-	cmd         *exec.Cmd
-	pid         int
-	stdinMu     sync.Mutex
-	stdin       io.WriteCloser
-	pendingMu   sync.Mutex
-	pending     map[string]chan workerResult
-	killedByRSS atomic.Bool
-	closed      bool
-	stopWatch   chan struct{}
-	done        chan struct{}
+type skipStateChangeKey struct{}
+
+// WithSkipStateChange disables OnStateChange callbacks for RPCs made with the returned context
+// (used by read-only source checks).
+func WithSkipStateChange(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipStateChangeKey{}, true)
 }
 
-func (p *workerProc) writeLine(payload []byte) error {
+func skipStateChange(ctx context.Context) bool {
+	v, _ := ctx.Value(skipStateChangeKey{}).(bool)
+	return v
+}
+
+const (
+	workerWriteTimeout          = 5 * time.Second
+	maxConsecutiveWriteTimeouts = 3
+)
+
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
+type workerProc struct {
+	cmd                 *exec.Cmd
+	pid                 int
+	stdinMu             sync.Mutex
+	stdin               io.WriteCloser
+	pendingMu           sync.Mutex
+	pending             map[string]chan workerResult
+	killedByRSS         atomic.Bool
+	closed              bool
+	stopWatch           chan struct{}
+	done                chan struct{}
+	writeTimeoutStreak  atomic.Int32
+	leakedInflightSlots atomic.Int32
+}
+
+func (p *workerProc) writeLine(payload []byte, timeout time.Duration) error {
 	p.stdinMu.Lock()
 	defer p.stdinMu.Unlock()
 	if p.stdin == nil {
 		return ErrWorkerCrashed
 	}
+	if timeout <= 0 {
+		timeout = workerWriteTimeout
+	}
+	if dl, ok := p.stdin.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = dl.SetWriteDeadline(time.Time{}) }()
+	}
 	_, err := p.stdin.Write(payload)
 	return err
+}
+
+func isWriteTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (p *workerProc) register(id string) (chan workerResult, bool) {
@@ -134,11 +177,18 @@ type Supervisor struct {
 
 // NewSupervisor creates a Supervisor (child process is spawned lazily on first call).
 func NewSupervisor(opts Options) *Supervisor {
-	if opts.MemLimitMiB <= 0 {
-		opts.MemLimitMiB = 384
-	}
+	opts.MemLimitMiB = clampWorkerMemLimit(opts.MemLimitMiB)
 	if opts.HardRSSMiB <= 0 {
 		opts.HardRSSMiB = 512
+	}
+	if opts.HardRSSMiB < 128 {
+		opts.HardRSSMiB = 128
+	}
+	if opts.HardRSSMiB > 8192 {
+		opts.HardRSSMiB = 8192
+	}
+	if opts.HardRSSMiB <= opts.MemLimitMiB {
+		opts.HardRSSMiB = min(8192, opts.MemLimitMiB+128)
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 50 * time.Millisecond
@@ -148,6 +198,14 @@ func NewSupervisor(opts Options) *Supervisor {
 	}
 	opts.MaxConcurrency = clampWorkerConcurrency(opts.MaxConcurrency)
 	return &Supervisor{opts: opts}
+}
+
+// MaxConcurrency reports the configured worker RPC concurrency ceiling.
+func (s *Supervisor) MaxConcurrency() int {
+	if s == nil || s.opts.MaxConcurrency <= 0 {
+		return defaultMaxWorkerConcurrency
+	}
+	return s.opts.MaxConcurrency
 }
 
 // Close terminates the child worker if running and waits for its goroutines to exit.
@@ -330,11 +388,20 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 		}
 	}
 
-	if err := p.writeLine(payload); err != nil {
+	if err := p.writeLine(payload, 0); err != nil {
 		p.unregister(req.ID)
-		p.kill()
+		if isWriteTimeout(err) {
+			p.writeTimeoutStreak.Add(1)
+			p.leakedInflightSlots.Add(1)
+			if p.writeTimeoutStreak.Load() >= maxConsecutiveWriteTimeouts || p.leakedInflightSlots.Load() >= int32(max(1, s.MaxConcurrency()/2)) {
+				p.kill()
+			}
+		} else {
+			p.kill()
+		}
 		return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, err)
 	}
+	p.writeTimeoutStreak.Store(0)
 
 	select {
 	case <-ctx.Done():
@@ -342,7 +409,7 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 		// Send targeted cancel RPC so ONLY this request aborts inside the worker;
 		// sibling concurrent requests keep running undisturbed and worker stays alive!
 		cancelLine, _ := json.Marshal(rpcRequest{ID: "cancel-" + req.ID, Method: "cancel", CancelID: req.ID})
-		_ = p.writeLine(append(cancelLine, '\n'))
+		_ = p.writeLine(append(cancelLine, '\n'), time.Second)
 		return p.pid, ctx.Err()
 	case res := <-respCh:
 		if res.err != nil {
@@ -351,7 +418,7 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 		resp := res.resp
 		if resp.State != nil && req.Source != nil {
 			applyStateDelta(req.Source, *resp.State)
-			if s.opts.OnStateChange != nil && req.Source.SourceID != "" {
+			if s.opts.OnStateChange != nil && req.Source.SourceID != "" && !skipStateChange(ctx) {
 				s.opts.OnStateChange(ctx, req.Source.SourceID, *resp.State)
 			}
 		}
@@ -559,6 +626,13 @@ func applyStateDelta(src *legado.BookSource, delta legado.SourceState) {
 			src.Variables[k] = v
 		}
 	}
+}
+
+// ProbeDomain performs a lightweight SSRF-guarded domain reachability probe inside the worker.
+func (s *Supervisor) ProbeDomain(ctx context.Context, rawURL string, trusted bool) (ProbeDomainResult, error) {
+	var out ProbeDomainResult
+	_, err := s.call(ctx, rpcRequest{Method: "probe_domain", URL: rawURL, Trusted: trusted}, &out)
+	return out, err
 }
 
 func (s *Supervisor) FetchCover(ctx context.Context, src *legado.BookSource, coverURL string) (legado.CoverResult, error) {

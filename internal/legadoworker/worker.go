@@ -11,11 +11,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
+	"net/url"
 	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"bookroom/internal/legado"
 	legadodomain "bookroom/internal/legado/domain"
@@ -44,13 +47,11 @@ func clampWorkerConcurrency(n int) int {
 }
 
 // RunWorker executes the multiplexed stdio NDJSON JSON-RPC worker loop invoked by
-// `bookroom legado-worker`. Incoming requests run concurrently (up to maxConcurrency,
-// clamped 16..64) with per-request context cancellation via `method: "cancel"` so one
-// slow source never stalls or kills sibling requests.
+// `bookroom legado-worker`. Incoming requests run on a bounded worker pool (maxConcurrency,
+// clamped 16..64) fed by a bounded job queue with per-request cancellation via `method: "cancel"`
+// so one slow source never stalls or kills sibling requests and overload never piles up goroutines.
 func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcurrency int) error {
-	if memLimitMiB <= 0 {
-		memLimitMiB = 384
-	}
+	memLimitMiB = clampWorkerMemLimit(memLimitMiB)
 	debug.SetMemoryLimit(int64(memLimitMiB) << 20)
 	debug.SetGCPercent(50)
 	// Ensure kernel OOM-killer always targets the worker before main bookroom process.
@@ -85,19 +86,75 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 		writeMu.Unlock()
 	}
 
+	type workerJob struct {
+		req    rpcRequest
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
+	maxConc := clampWorkerConcurrency(maxConcurrency)
+	jobs := make(chan workerJob, maxConc*2)
 	var cancelMu sync.Mutex
 	inFlight := make(map[string]context.CancelFunc)
-	sem := make(chan struct{}, clampWorkerConcurrency(maxConcurrency))
-	var wg sync.WaitGroup
+	var workersWG sync.WaitGroup
+	for range maxConc {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			for job := range jobs {
+				func() {
+					defer job.cancel()
+					defer func() {
+						cancelMu.Lock()
+						delete(inFlight, job.req.ID)
+						cancelMu.Unlock()
+					}()
+					defer func() {
+						if rec := recover(); rec != nil {
+							sendResp(rpcResponse{
+								ID:        job.req.ID,
+								Error:     fmt.Sprintf("legado worker request panic: %v", rec),
+								ErrorCode: "worker_panic",
+								WorkerPID: pid,
+							})
+						}
+					}()
+					if job.ctx.Err() != nil {
+						sendResp(rpcResponse{ID: job.req.ID, Error: job.ctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
+						return
+					}
+					r := job.req
+					var beforeCookies, beforeVars map[string]string
+					if r.Source != nil {
+						r.Source.Cookies = maps.Clone(r.State.Cookies)
+						r.Source.Variables = maps.Clone(r.State.Variables)
+						beforeCookies = maps.Clone(r.State.Cookies)
+						beforeVars = maps.Clone(r.State.Variables)
+					}
+					resp := handleRPC(job.ctx, eng, r, pid, trustedHosts)
+					if r.Source != nil {
+						if delta := computeStateDelta(beforeCookies, beforeVars, r.Source); delta != nil {
+							resp.State = delta
+						}
+					}
+					sendResp(resp)
+				}()
+			}
+		}()
+	}
 
-	defer func() {
-		cancelMu.Lock()
-		for _, fn := range inFlight {
-			fn()
-		}
-		cancelMu.Unlock()
-		wg.Wait()
-	}()
+	var stopOnce sync.Once
+	stopWorkers := func() {
+		stopOnce.Do(func() {
+			cancelMu.Lock()
+			for _, fn := range inFlight {
+				fn()
+			}
+			cancelMu.Unlock()
+			close(jobs)
+			workersWG.Wait()
+		})
+	}
+	defer stopWorkers()
 
 	for scanner.Scan() {
 		select {
@@ -131,50 +188,20 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 		cancelMu.Lock()
 		inFlight[req.ID] = reqCancel
 		cancelMu.Unlock()
-
-		wg.Add(1)
-		go func(r rpcRequest, rctx context.Context, rcancel context.CancelFunc) {
-			defer wg.Done()
-			defer func() {
-				rcancel()
-				cancelMu.Lock()
-				delete(inFlight, r.ID)
-				cancelMu.Unlock()
-			}()
-			defer func() {
-				if rec := recover(); rec != nil {
-					sendResp(rpcResponse{
-						ID:        r.ID,
-						Error:     fmt.Sprintf("legado worker request panic: %v", rec),
-						ErrorCode: "worker_panic",
-						WorkerPID: pid,
-					})
-				}
-			}()
-
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-rctx.Done():
-				sendResp(rpcResponse{ID: r.ID, Error: rctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
-				return
-			}
-
-			var beforeCookies, beforeVars map[string]string
-			if r.Source != nil {
-				r.Source.Cookies = maps.Clone(r.State.Cookies)
-				r.Source.Variables = maps.Clone(r.State.Variables)
-				beforeCookies = maps.Clone(r.State.Cookies)
-				beforeVars = maps.Clone(r.State.Variables)
-			}
-			resp := handleRPC(rctx, eng, r, pid)
-			if r.Source != nil {
-				if delta := computeStateDelta(beforeCookies, beforeVars, r.Source); delta != nil {
-					resp.State = delta
-				}
-			}
-			sendResp(resp)
-		}(req, reqCtx, reqCancel)
+		select {
+		case jobs <- workerJob{req: req, ctx: reqCtx, cancel: reqCancel}:
+		default:
+			cancelMu.Lock()
+			delete(inFlight, req.ID)
+			cancelMu.Unlock()
+			reqCancel()
+			sendResp(rpcResponse{
+				ID:        req.ID,
+				Error:     "legado worker at capacity",
+				ErrorCode: "worker_busy",
+				WorkerPID: pid,
+			})
+		}
 	}
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -182,8 +209,20 @@ func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 	return nil
 }
 
-func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int) rpcResponse {
+func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int, trustedHosts []string) rpcResponse {
 	resp := rpcResponse{ID: req.ID, WorkerPID: pid}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := 120 * time.Second
+		switch req.Method {
+		case "fetch_rule_sub":
+			timeout = 60 * time.Second
+		case "probe_domain":
+			timeout = 3 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	var (
 		res any
 		err error
@@ -191,6 +230,8 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int)
 	switch req.Method {
 	case "ping":
 		res = map[string]any{"ok": true, "pid": pid}
+	case "probe_domain":
+		res = probeDomain(ctx, trustedHosts, req.URL, req.Trusted)
 	case "explore_kinds":
 		res, err = eng.ExploreKinds(ctx, req.Source)
 	case "search":
@@ -326,6 +367,89 @@ func boundedWorkerDetail(detail string, maxBytes int) string {
 	return strings.TrimSpace(detail[:cut]) + "…"
 }
 
+func clampWorkerMemLimit(n int) int {
+	switch {
+	case n <= 0:
+		return 384
+	case n < 64:
+		return 64
+	case n > 4096:
+		return 4096
+	default:
+		return n
+	}
+}
+
+// probeDomain performs a lightweight SSRF-guarded reachability probe with HEAD and a
+// GET Range: bytes=0-0 fallback. Response bodies are discarded immediately.
+func probeDomain(ctx context.Context, trustedHosts []string, rawURL string, trusted bool) ProbeDomainResult {
+	rawURL = strings.TrimSpace(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ProbeDomainResult{Reachable: false, ErrorCode: "invalid_url"}
+	}
+	policy := netutil.Policy{DialTimeout: 3 * time.Second}
+	if trusted && len(trustedHosts) > 0 {
+		policy.AllowTrustedInternal = true
+		policy.TrustedHosts = trustedHosts
+	}
+	guard, err := netutil.NewGuard(policy)
+	if err != nil {
+		return ProbeDomainResult{Reachable: false, ErrorCode: "blocked"}
+	}
+	if err := guard.ValidateURL(u); err != nil {
+		if netutil.IsBlocked(err) {
+			return ProbeDomainResult{Reachable: false, ErrorCode: "blocked"}
+		}
+		return ProbeDomainResult{Reachable: false, ErrorCode: "invalid_url"}
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	client := guard.NewHTTPClient(3 * time.Second)
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodHead, u.String(), nil)
+	if err != nil {
+		return ProbeDomainResult{Reachable: false, ErrorCode: "invalid_url"}
+	}
+	resp, err := client.Do(req)
+	if err == nil && resp != nil && resp.StatusCode != http.StatusMethodNotAllowed && resp.StatusCode != http.StatusNotImplemented {
+		resp.Body.Close()
+		return ProbeDomainResult{Reachable: true, Status: resp.StatusCode}
+	}
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err != nil && pctx.Err() != nil {
+		return ProbeDomainResult{Reachable: false, ErrorCode: "timeout"}
+	}
+	getReq, gerr := http.NewRequestWithContext(pctx, http.MethodGet, u.String(), nil)
+	if gerr != nil {
+		return ProbeDomainResult{Reachable: false, ErrorCode: "invalid_url"}
+	}
+	getReq.Header.Set("Range", "bytes=0-0")
+	getResp, gerr := client.Do(getReq)
+	if gerr != nil {
+		return ProbeDomainResult{Reachable: false, ErrorCode: classifyProbeError(pctx, gerr)}
+	}
+	if getResp != nil {
+		status := getResp.StatusCode
+		getResp.Body.Close()
+		return ProbeDomainResult{Reachable: true, Status: status}
+	}
+	return ProbeDomainResult{Reachable: false, ErrorCode: "network"}
+}
+
+func classifyProbeError(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case netutil.IsBlocked(err):
+		return "blocked"
+	default:
+		return "network"
+	}
+}
+
 // ParseWorkerEnv parses BOOKROOM_TRUSTED_SOURCE_HOSTS, BOOKROOM_LEGADO_MEM_LIMIT_MIB and
 // BOOKROOM_LEGADO_MAX_CONCURRENCY for the `legado-worker` child process.
 func ParseWorkerEnv() (trustedHosts []string, memLimitMiB, maxConcurrency int) {
@@ -338,10 +462,11 @@ func ParseWorkerEnv() (trustedHosts []string, memLimitMiB, maxConcurrency int) {
 	}
 	memLimitMiB = 384
 	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_LEGADO_MEM_LIMIT_MIB")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 64 {
+		if n, err := strconv.Atoi(raw); err == nil {
 			memLimitMiB = n
 		}
 	}
+	memLimitMiB = clampWorkerMemLimit(memLimitMiB)
 	maxConcurrency = defaultMaxWorkerConcurrency
 	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_LEGADO_MAX_CONCURRENCY")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
