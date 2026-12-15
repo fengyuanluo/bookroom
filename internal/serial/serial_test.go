@@ -270,7 +270,10 @@ func openTestStore(t *testing.T) (*store.Store, string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	now := time.Now().UnixMilli()
-	for _, u := range []struct{ id, name string; admin int }{{"u1", "alice", 1}, {"u2", "bob", 0}} {
+	for _, u := range []struct {
+		id, name string
+		admin    int
+	}{{"u1", "alice", 1}, {"u2", "bob", 0}} {
 		_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES (?, ?, 'hash', ?, ?, ?)`, u.id, u.name, u.admin, now, now)
 		require.NoError(t, err)
 	}

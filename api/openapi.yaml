@@ -5022,7 +5022,6 @@ components:
         ids:
           type: array
           minItems: 1
-          maxItems: 5000
           items: {type: string, minLength: 1}
         keyword: {type: string, default: 我的, description: Search keyword; a source's own ruleSearch.checkKeyWord wins when set.}
         timeoutSeconds: {type: integer, minimum: 10, maximum: 600, default: 180}

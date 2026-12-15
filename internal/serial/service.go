@@ -809,9 +809,6 @@ func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, da
 	reusableWork := false
 	if existing, qerr := s.st.Q.GetLibraryBook(ctx, bookHash); qerr == nil {
 		if workID == "" {
-			if existing.Size != int64(len(data)) {
-				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
-			}
 			reusableWork = true
 		} else {
 			if existing.WorkID != workID {
@@ -1217,7 +1214,7 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-
+}
 
 func removeFileAndEmptyDir(path string) error {
 	if path == "" {
