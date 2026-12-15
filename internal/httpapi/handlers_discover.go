@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"os"
@@ -24,6 +26,7 @@ import (
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/legado"
+	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
 	"bookroom/internal/netutil"
@@ -164,6 +167,10 @@ const (
 	resolveImportPreviewMaxBytes          = 16 << 20
 	discoverImportTotalBudget             = 30 * time.Minute
 	discoverRuleSubRefreshTimeout         = 2 * time.Minute
+	// discoverChapterImportAttempts is the total per-chapter budget: initial try + 2 replays.
+	discoverChapterImportAttempts = 3
+	// discoverChapterRetryBase scales 400ms → 1200ms; each step adds up to 25% jitter.
+	discoverChapterRetryBase = 400 * time.Millisecond
 )
 
 type cachedExploreKinds struct {
@@ -741,6 +748,90 @@ func (s *Server) importConcurrency() int {
 	return min(max(n, 1), maxDiscoverImportConcurrency)
 }
 
+// chapterRetryDelay returns the wait before retry attempt n (0-based): 400ms then 1200ms,
+// each with up to 25% jitter. Deps.DiscoverImportRetryBackoff overrides it for tests.
+func (s *Server) chapterRetryDelay(attempt int) time.Duration {
+	if s.DiscoverImportRetryBackoff != nil {
+		return s.DiscoverImportRetryBackoff(attempt)
+	}
+	base := discoverChapterRetryBase
+	for range attempt {
+		base *= 3
+	}
+	return base + rand.N(base/4+1)
+}
+
+// transientChapterError reports whether a chapter failure is worth replaying. Only upstream
+// blips qualify (5xx, 408, 429, timeout, worker crash, transport reset). Client and policy
+// errors are permanent and must fail fast instead of burning the retry budget.
+func transientChapterError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, legado.ErrUnsupportedBrowser) || netutil.IsBlocked(err) {
+		return false
+	}
+	if errors.Is(err, legadoworker.ErrWorkerCrashed) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var prob *legado.UpstreamProblem
+	if errors.As(err, &prob) {
+		switch prob.Code {
+		case "not_found", "auth_required", "forbidden", "bad_request",
+			"unsupported_browser_capability", "ssrf_blocked", "challenge_required",
+			"script_failed", "canceled":
+			return false
+		case "upstream_error", "timeout", "rate_limited", "worker_error":
+			return true
+		}
+		switch {
+		case prob.Status == http.StatusRequestTimeout,
+			prob.Status == http.StatusTooManyRequests,
+			prob.Status >= 500:
+			return true
+		case prob.Status >= 400:
+			return false
+		}
+		return false
+	}
+	// Unclassified worker RPC failures are transport-level (EOF, reset, TLS, deadline).
+	return true
+}
+
+// fetchChapterWithRetry replays a chapter fetch up to discoverChapterImportAttempts times on
+// transient upstream failures. Context cancellation aborts both the backoff and the fetch.
+func (s *Server) fetchChapterWithRetry(ctx context.Context, src *legado.BookSource, chapterURL, nextURL string, info *legado.BookInfo) (string, error) {
+	var lastErr error
+	for attempt := range discoverChapterImportAttempts {
+		if attempt > 0 {
+			if delay := s.chapterRetryDelay(attempt - 1); delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return "", ctx.Err()
+				case <-timer.C:
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		text, err := s.Worker.Chapter(ctx, src, chapterURL, nextURL, info)
+		if err == nil {
+			return text, nil
+		}
+		lastErr = err
+		if !transientChapterError(err) {
+			return "", err
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return "", cerr
+		}
+	}
+	return "", lastErr
+}
+
 func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSERequestObject) (api.DiscoverSearchSSEResponseObject, error) {
 	rctx := rc(ctx)
 	userID := currentUser(ctx).ID
@@ -1049,7 +1140,14 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 				return err
 			}
 
+			// Track the last stage so a failed import is diagnosable from logs alone.
+			var progressMu sync.Mutex
+			lastStage := ""
+			lastCurrent, lastTotal := 0, 0
 			res, err := s.runDiscoverImport(streamCtx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, func(stage string, current, total int, message string) {
+				progressMu.Lock()
+				lastStage, lastCurrent, lastTotal = stage, current, total
+				progressMu.Unlock()
 				_ = emit("progress", map[string]any{
 					"stage":   stage,
 					"current": current,
@@ -1067,6 +1165,18 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 					code = ae.Code
 					detail = ae.Detail
 				}
+				progressMu.Lock()
+				stage, current, total := lastStage, lastCurrent, lastTotal
+				progressMu.Unlock()
+				slog.WarnContext(rctx, "discover import failed",
+					"source_id", reqSourceID,
+					"book_url", reqBookURL,
+					"code", code,
+					"detail", truncateErrorDetail(detail, maxErrorDetailBytes),
+					"stage", stage,
+					"current", current,
+					"total", total,
+				)
 				_ = emit("error", map[string]any{"code": code, "detail": detail})
 				return nil
 			}
@@ -1201,7 +1311,7 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 					text = fetchedMap[sl.ch.URL]
 				}
 				if text == "" {
-					t, cerr := s.Worker.Chapter(importCtx, src, sl.ch.URL, nextURLs[sl.tocIdx], &info)
+					t, cerr := s.fetchChapterWithRetry(importCtx, src, sl.ch.URL, nextURLs[sl.tocIdx], &info)
 					if cerr != nil {
 						if importCtx.Err() == nil {
 							errOnce.Do(func() {

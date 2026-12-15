@@ -49,32 +49,58 @@ func (e *errRequestSent) Error() string {
 
 func (e *errRequestSent) Unwrap() error { return e.underlying }
 
+// retryable reports whether err may be replayed for req. Idempotent verbs (GET/HEAD) may retry
+// transient upstream blips (keep-alive EOF/reset, 408, 429, 5xx) because replaying them cannot
+// duplicate a side effect; mutable verbs stay strict once bytes may have been written.
 func retryable(req domain.FetchRequest, err error) bool {
 	method := strings.ToUpper(req.Method)
 	if method == "" {
 		method = http.MethodGet
 	}
-	if method != http.MethodGet && method != http.MethodHead && errors.As(err, new(*errRequestSent)) {
+	idempotent := method == http.MethodGet || method == http.MethodHead
+	var sent *errRequestSent
+	requestSent := errors.As(err, &sent)
+	if !idempotent && requestSent {
 		return false
 	}
 	if errors.Is(err, domain.ErrFetchBlocked) || errors.Is(err, ssrfnet.ErrBlocked) || errors.Is(err, ssrfnet.ErrCredentialedDowngrade) {
 		return false
 	}
-	ae := domain.ClassifyAppError(err)
-	if (ae.Status >= 400 && ae.Status < 500) ||
-		ae.Code == apperr.CodeChallengeRequired ||
-		ae.Code == apperr.CodeUnsupportedBrowserCapability ||
-		ae.Code == apperr.CodeSSRFBlocked ||
-		ae.Code == apperr.CodeRateLimited {
-		return false
-	}
 	if errors.Is(err, errResponseTooLarge) || errors.Is(err, ssrfnet.ErrTooManyRedirects) {
 		return false
 	}
+	// A truncated/reset response body is a transient upstream keep-alive or proxy blip.
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return idempotent
+	}
+	ae := domain.ClassifyAppError(err)
+	switch ae.Code {
+	case apperr.CodeChallengeRequired, apperr.CodeUnsupportedBrowserCapability, apperr.CodeSSRFBlocked:
+		return false
+	}
+	if ae.Code == apperr.CodeRateLimited || ae.Status == http.StatusRequestTimeout {
+		return idempotent
+	}
+	if ae.Status >= 500 {
+		return true
+	}
+	if ae.Status >= 400 && ae.Status < 500 {
 		return false
 	}
 	return true
+}
+
+// transientStatus reports whether a non-2xx status returned with AllowNonSuccess is worth
+// replaying. Only idempotent verbs qualify; 408/429/5xx are upstream blips.
+func transientStatus(req domain.FetchRequest, status int) bool {
+	method := strings.ToUpper(req.Method)
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	return status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500
 }
 
 func hasGzipMagic(body []byte) bool {

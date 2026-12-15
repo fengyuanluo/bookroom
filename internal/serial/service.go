@@ -236,7 +236,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		fileBytes = buf.Bytes()
 	}
 
-	bookHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, workID, fileBytes, ext)
+	bookHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, "", fileBytes, ext)
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -280,30 +280,66 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		}
 	}()
 
-	if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
-		return IngestResult{}, err
+	// Content-addressed dedupe: the exact same EPUB/TXT bytes (same partialMD5) may already
+	// be owned by another work (e.g. a second user, or a duplicate re-import). Reusing that
+	// work keeps library_books.hash unique instead of crashing on INSERT.
+	var existingWorkID string
+	lookupErr := tx.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID)
+	reuseWork := false
+	switch {
+	case lookupErr == nil:
+		reuseWork = true
+		workID = existingWorkID
+		if createdCover {
+			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		}
+		var workTitle, workAuthorsJSON string
+		if werr := tx.QueryRowContext(ctx, `SELECT title, authors FROM works WHERE id = ?`, workID).Scan(&workTitle, &workAuthorsJSON); werr != nil {
+			return IngestResult{}, fmt.Errorf("serial: load reused work: %w", werr)
+		}
+		var workAuthors []string
+		_ = json.Unmarshal([]byte(workAuthorsJSON), &workAuthors)
+		metaHash = ComputeMetaHash(workTitle, strings.Join(workAuthors, ", "), StableIdentifier(workID))
+		var one int
+		if serr := tx.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ? LIMIT 1`, workID).Scan(&one); serr == nil {
+			isSerial = true
+		} else if errors.Is(serr, sql.ErrNoRows) {
+			isSerial = false
+		} else {
+			return IngestResult{}, fmt.Errorf("serial: check serial_sources: %w", serr)
+		}
+	case errors.Is(lookupErr, sql.ErrNoRows):
+		// Fresh import, including a re-import after DELETE /api/v1/books/<hash>.
+	default:
+		return IngestResult{}, fmt.Errorf("serial: lookup library_book: %w", lookupErr)
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	if !reuseWork {
+		if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+			return IngestResult{}, err
+		}
+
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO works (
   id, primary_hash, title, authors, norm_title, norm_author, description, language, tags,
   work_type, metadata_source, cover_file, cover_hash, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'zh-CN', ?, 'webnovel', ?, ?, ?, ?, ?)`,
-		workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
-		in.Description, string(tagsJSON), in.SourceID, coverFile, coverHash, now, now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
-	}
+			workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
+			in.Description, string(tagsJSON), in.SourceID, coverFile, coverHash, now, now)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
+		}
 
-	_, err = tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO library_books (
   hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
   added_by, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		bookHash, workID, format, int64(len(fileBytes)), bookHash+"."+ext, origName, fnMD5, fullSHA,
-		nullableStr(in.UserID), now, now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert library_book: %w", err)
+			bookHash, workID, format, int64(len(fileBytes)), bookHash+"."+ext, origName, fnMD5, fullSHA,
+			nullableStr(in.UserID), now, now)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("serial: insert library_book: %w", err)
+		}
 	}
 
 	if in.UserID != "" {
@@ -319,12 +355,24 @@ INSERT INTO library_books (
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, original_filename, author,
-  group_id, group_name, group_updated_at, created_at, updated_at, synced_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  group_id, group_name, group_updated_at, created_at, updated_at, synced_at, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+ON CONFLICT(user_id, book_hash) DO UPDATE SET
+  meta_hash = excluded.meta_hash,
+  format = excluded.format,
+  title = excluded.title,
+  original_filename = excluded.original_filename,
+  author = excluded.author,
+  group_id = COALESCE(excluded.group_id, books.group_id),
+  group_name = COALESCE(excluded.group_name, books.group_name),
+  group_updated_at = COALESCE(excluded.group_updated_at, books.group_updated_at),
+  updated_at = excluded.updated_at,
+  synced_at = excluded.synced_at,
+  deleted_at = NULL`,
 			in.UserID, bookHash, metaHash, format, in.Title, origName, in.Author,
 			groupID, groupName, groupUpdatedAt, now, now, now)
 		if err != nil {
-			return IngestResult{}, fmt.Errorf("serial: insert user book: %w", err)
+			return IngestResult{}, fmt.Errorf("serial: upsert user book: %w", err)
 		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO user_work_states (
@@ -341,7 +389,7 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
 		}
 	}
 
-	if isSerial {
+	if !reuseWork && isSerial {
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -758,16 +806,23 @@ func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, da
 	fullSHA = hex.EncodeToString(sum256[:])
 	dstPath = s.libraryFilePath(bookHash, ext)
 
-	// Refuse to reuse/overwrite a hash already recorded for another work or with differing bytes.
+	reusableWork := false
 	if existing, qerr := s.st.Q.GetLibraryBook(ctx, bookHash); qerr == nil {
-		if workID != "" && existing.WorkID != workID {
-			return "", "", "", false, apperr.Conflict("file hash already belongs to another work")
-		}
-		if existing.Size != int64(len(data)) {
-			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
-		}
-		if existing.FullSha256 != "" && existing.FullSha256 != fullSHA {
-			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different content")
+		if workID == "" {
+			if existing.Size != int64(len(data)) {
+				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
+			}
+			reusableWork = true
+		} else {
+			if existing.WorkID != workID {
+				return "", "", "", false, apperr.Conflict("file hash already belongs to another work")
+			}
+			if existing.Size != int64(len(data)) {
+				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
+			}
+			if existing.FullSha256 != "" && existing.FullSha256 != fullSHA {
+				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different content")
+			}
 		}
 	} else if !store.IsNotFound(qerr) {
 		return "", "", "", false, qerr
@@ -781,14 +836,13 @@ func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, da
 		if herr != nil {
 			return "", "", "", false, herr
 		}
-		if diskSHA != fullSHA {
+		if !reusableWork && diskSHA != fullSHA {
 			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
 		}
-		return bookHash, fullSHA, dstPath, false, nil
+		return bookHash, diskSHA, dstPath, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return "", "", "", false, statErr
 	}
-
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
 		return "", "", "", false, err
 	}
@@ -817,14 +871,14 @@ func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, da
 		return "", "", "", false, err
 	}
 	if !published {
-		// A concurrent writer won the path; make sure it holds identical bytes.
 		diskSHA, herr := fileSHA256(dstPath)
 		if herr != nil {
 			return "", "", "", false, herr
 		}
-		if diskSHA != fullSHA {
+		if !reusableWork && diskSHA != fullSHA {
 			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
 		}
+		fullSHA = diskSHA
 	}
 	return bookHash, fullSHA, dstPath, published, nil
 }
@@ -1163,7 +1217,7 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
+
 
 func removeFileAndEmptyDir(path string) error {
 	if path == "" {

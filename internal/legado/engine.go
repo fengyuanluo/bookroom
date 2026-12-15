@@ -1438,6 +1438,9 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
 			ConcurrentRate: sr.dsrc.ConcurrentRate,
 			UseCookieJar:   sr.dsrc.EnabledCookieJar,
+			// Chapter pages are idempotent GETs: two fetcher-level retries absorb transient
+			// EOF/429/5xx blips. A url option `retry` still overrides this value.
+			Retry: 2,
 		}, sr.ps.Eval)
 		if err != nil {
 			return "", mapScriptError(err)

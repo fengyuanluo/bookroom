@@ -3,11 +3,15 @@ package serial_test
 import (
 	"archive/zip"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -230,16 +234,53 @@ VALUES ('u1', ?, 'note-1', ?, 'annotation', ?, '这是第2章的正文内容', '
 	require.Error(t, err, "static TXT snapshots must not support in-place serial updates")
 }
 
-func TestSerialMillisecondTimestampsCoverWorkStateAndReferenceMigration(t *testing.T) {
+// deterministicText returns stable, poorly-compressible text. Sized so partialMD5's sparse
+// samples (1 KiB at offsets 1024<<2i) all land inside the chapter payload, never in the
+// trailing content.opf that carries the random dc:identifier: identical chapters then yield
+// an identical content-addressed bookHash across separately generated work IDs.
+func deterministicText(seed string, n int) string {
+	sum := sha256.Sum256([]byte(seed))
+	var b strings.Builder
+	b.Grow(n + sha256.Size*2)
+	for b.Len() < n {
+		sum = sha256.Sum256(sum[:])
+		b.WriteString(hex.EncodeToString(sum[:]))
+	}
+	return b.String()[:n]
+}
+
+func identicalChapters(n int) []serial.ChapterInput {
+	chapters := make([]serial.ChapterInput, n)
+	for i := range n {
+		chapters[i] = serial.ChapterInput{
+			Index:   i,
+			Title:   fmt.Sprintf("第%d章 星海", i+1),
+			URL:     fmt.Sprintf("https://uaa.example/ch/%d", i+1),
+			Content: deterministicText(fmt.Sprintf("seed-%d", i), 64<<10),
+		}
+	}
+	return chapters
+}
+
+func openTestStore(t *testing.T) (*store.Store, string) {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(dataDir, "bookroom.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
-
 	now := time.Now().UnixMilli()
-	_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES ('u1', 'alice', 'hash', 1, ?, ?)`, now, now)
-	require.NoError(t, err)
+	for _, u := range []struct{ id, name string; admin int }{{"u1", "alice", 1}, {"u2", "bob", 0}} {
+		_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES (?, ?, 'hash', ?, ?, ?)`, u.id, u.name, u.admin, now, now)
+		require.NoError(t, err)
+	}
+	return st, dataDir
+}
+
+func TestSerialMillisecondTimestampsCoverWorkStateAndReferenceMigration(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir := openTestStore(t)
+	now := time.Now().UnixMilli()
 
 	svc := serial.New(st, dataDir)
 	chapters := []serial.ChapterInput{
@@ -425,4 +466,120 @@ func TestSerialConcurrentAppendAndRebuildSameHashRollbackSafety(t *testing.T) {
 	require.Equal(t, 4, cachedCount)
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE work_id=? AND superseded_at IS NULL`, res1.WorkID).Scan(&activeCount))
 	require.Equal(t, 1, activeCount)
+}
+
+// Re-importing a book after DELETE /api/v1/books/<hash> (works + library_books removed,
+// books soft-deleted) must revive the tombstoned books row instead of hitting
+// UNIQUE(user_id, book_hash) at packaging time.
+func TestIngestBookRevivesSoftDeletedUserBook(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir := openTestStore(t)
+	svc := serial.New(st, dataDir)
+	now := time.Now().UnixMilli()
+
+	in := serial.IngestInput{
+		UserID:      "u1",
+		Shelf:       "玄幻",
+		SourceID:    "src_uaa",
+		BookURL:     "https://uaa.example/book/42",
+		TocURL:      "https://uaa.example/toc/42",
+		Title:       "深空彼岸",
+		Author:      "辰东",
+		Description: "浩瀚宇宙中的新篇章。",
+		Format:      "EPUB",
+		Chapters:    identicalChapters(5),
+	}
+	res1, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err)
+	require.FileExists(t, res1.FilePath)
+
+	// Simulate the DELETE /api/v1/books/<hash> handler.
+	_, err = st.W.ExecContext(ctx, `DELETE FROM library_books WHERE hash = ?`, res1.Hash)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `DELETE FROM works WHERE id = ?`, res1.WorkID)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `UPDATE books SET deleted_at = ?, updated_at = ? WHERE user_id = 'u1' AND book_hash = ?`, now, now, res1.Hash)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(res1.FilePath))
+
+	res2, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err, "re-import must not crash on the books UNIQUE tombstone")
+	require.Equal(t, res1.Hash, res2.Hash, "identical chapters must reproduce the same content-addressed hash")
+	require.NotEqual(t, res1.WorkID, res2.WorkID, "deleted work must be recreated")
+	require.True(t, svc.IsSerialWork(ctx, res2.WorkID))
+	require.FileExists(t, res2.FilePath)
+
+	var deletedAt sql.NullInt64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT deleted_at FROM books WHERE user_id = 'u1' AND book_hash = ?`, res2.Hash).Scan(&deletedAt))
+	require.False(t, deletedAt.Valid, "re-import must clear deleted_at on the tombstone")
+	var bookRows int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE user_id = 'u1' AND book_hash = ?`, res2.Hash).Scan(&bookRows))
+	require.Equal(t, 1, bookRows, "revival must not duplicate the user book row")
+
+	var count int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM works WHERE id = ?`, res2.WorkID).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE hash = ? AND work_id = ?`, res2.Hash, res2.WorkID).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_sources WHERE work_id = ?`, res2.WorkID).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_chapters WHERE work_id = ?`, res2.WorkID).Scan(&count))
+	require.Equal(t, 5, count)
+}
+
+// Importing identical bytes whose partialMD5 already exists in library_books (same user twice,
+// or a second user) must reuse the existing work instead of violating library_books.hash.
+func TestIngestBookIdempotentWhenLibraryBookAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir := openTestStore(t)
+	svc := serial.New(st, dataDir)
+
+	in := serial.IngestInput{
+		UserID:      "u1",
+		Shelf:       "玄幻",
+		SourceID:    "src_uaa",
+		BookURL:     "https://uaa.example/book/42",
+		TocURL:      "https://uaa.example/toc/42",
+		Title:       "深空彼岸",
+		Author:      "辰东",
+		Description: "浩瀚宇宙中的新篇章。",
+		Format:      "EPUB",
+		Chapters:    identicalChapters(5),
+	}
+	res1, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err)
+	fileInfo, err := os.Stat(res1.FilePath)
+	require.NoError(t, err)
+
+	res2, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err, "duplicate import for the same user must not violate library_books.hash")
+	require.Equal(t, res1.Hash, res2.Hash)
+	require.Equal(t, res1.WorkID, res2.WorkID, "identical bytes must reuse the existing work")
+	require.Equal(t, res1.MetaHash, res2.MetaHash, "reused work must keep the same meta_hash")
+
+	in.UserID = "u2"
+	res3, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err, "second user importing identical bytes must not violate library_books.hash")
+	require.Equal(t, res1.Hash, res3.Hash)
+	require.Equal(t, res1.WorkID, res3.WorkID)
+
+	var count int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM works WHERE id = ?`, res1.WorkID).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE hash = ?`, res1.Hash).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_sources WHERE work_id = ?`, res1.WorkID).Scan(&count))
+	require.Equal(t, 1, count)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_chapters WHERE work_id = ?`, res1.WorkID).Scan(&count))
+	require.Equal(t, 5, count)
+
+	// Both users keep a live books row pointing at the single work file.
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM books WHERE book_hash = ? AND deleted_at IS NULL`, res1.Hash).Scan(&count))
+	require.Equal(t, 2, count)
+
+	// The pre-existing content-addressed file must remain intact.
+	require.FileExists(t, res1.FilePath)
+	after, err := os.Stat(res1.FilePath)
+	require.NoError(t, err)
+	require.Equal(t, fileInfo.Size(), after.Size())
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,8 @@ func setupImportEnv(t *testing.T, upstream *httptest.Server, chapterConcurrency 
 	apiSrv, repo, adminTok, _ := setupPerfAPIServer(t, []string{u.Host}, 0, time.Minute, func(d *httpapi.Deps) {
 		d.ImportFetcher = httpapi.NewImportFetcher(httpapi.ImportFetchOptions{AllowLoopback: true})
 		d.DiscoverImportConcurrency = chapterConcurrency
+		// Deterministic chapter retries: no wall-clock backoff in tests.
+		d.DiscoverImportRetryBackoff = func(int) time.Duration { return 0 }
 	})
 	return apiSrv, repo, adminTok
 }
@@ -427,4 +430,217 @@ func TestDiscoverImportConcurrencyObserved(t *testing.T) {
 			require.Equal(t, tc.want, peak.Load(), "peak in-flight chapter fetches")
 		})
 	}
+}
+
+// A 16-way import must survive individual transient upstream blips: 5xx, 429, and raw
+// connection resets are replayed at both the fetcher and worker levels instead of aborting
+// the whole download on the first bad chapter (production: 404-chapter Legado source).
+func TestDiscoverImportRetriesTransientChapterFailures(t *testing.T) {
+	const nChapters = 40
+	// Initial upstream failures per chapter index before content is served.
+	failPlan := map[int]int{3: 1, 7: 2, 11: 1, 13: 1, 17: 4}
+	var mu sync.Mutex
+	hits := make(map[int]int)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/book/retry":
+			_, _ = fmt.Fprintf(w, `{"name":"重试之书","author":"作者","tocUrl":"http://%s/toc/retry"}`, r.Host)
+		case r.URL.Path == "/toc/retry":
+			chs := make([]map[string]any, 0, nChapters)
+			for i := range nChapters {
+				chs = append(chs, map[string]any{
+					"title": fmt.Sprintf("第%d章", i+1),
+					"url":   fmt.Sprintf("http://%s/chapter/retry/%d", r.Host, i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"chapters": chs})
+		case strings.HasPrefix(r.URL.Path, "/chapter/retry/"):
+			idx, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/chapter/retry/"))
+			mu.Lock()
+			hits[idx]++
+			n := hits[idx]
+			mu.Unlock()
+			if n <= failPlan[idx] {
+				switch idx {
+				case 7:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case 11:
+					w.WriteHeader(http.StatusTooManyRequests)
+				case 13:
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+							return
+						}
+					}
+					w.WriteHeader(http.StatusBadGateway)
+				default:
+					w.WriteHeader(http.StatusBadGateway)
+				}
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"content":"正文 %d"}`, idx)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	apiSrv, repo, userTok := setupImportEnv(t, upstream, 16)
+	seedChapterSource(t, repo, upstream, "src_retry", "/book/retry")
+
+	events := importDiscoverSSE(t, apiSrv, userTok, "src_retry", upstream.URL+"/book/retry")
+	var done map[string]any
+	var errData string
+	for _, ev := range events {
+		if ev.Event == "error" {
+			errData = ev.Data
+		}
+		if ev.Event == "done" {
+			require.NoError(t, json.Unmarshal([]byte(ev.Data), &done))
+		}
+	}
+	if errData != "" {
+		mu.Lock()
+		t.Fatalf("transient blips must not abort the import: %s hits=%v", errData, hits)
+	}
+	require.NotNil(t, done, "import must finish with a done event")
+	require.Equal(t, float64(nChapters), done["chapterCount"], "every chapter must be imported")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, hits[0], "healthy chapters are fetched exactly once")
+	require.GreaterOrEqual(t, hits[3], 2, "502 chapter must be replayed")
+	require.GreaterOrEqual(t, hits[7], 3, "503 chapter must be replayed")
+	require.GreaterOrEqual(t, hits[11], 2, "429 chapter must be replayed")
+	require.Equal(t, 2, hits[13], "connection drop must be replayed exactly once")
+	require.Equal(t, 5, hits[17], "chapter failing four attempts succeeds on the fifth")
+}
+
+// Permanent client/policy errors must fail fast: no retry budget may be spent on them.
+func TestDiscoverImportPermanentChapterErrorFailsFast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want string
+	}{
+		{"not_found", http.StatusNotFound, "not_found"},
+		{"forbidden", http.StatusForbidden, "forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const nChapters = 8
+			const target = 3
+			var targetHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/book/perm":
+					_, _ = fmt.Fprintf(w, `{"name":"永久错误之书","author":"作者","tocUrl":"http://%s/toc/perm"}`, r.Host)
+				case r.URL.Path == "/toc/perm":
+					chs := make([]map[string]any, 0, nChapters)
+					for i := range nChapters {
+						chs = append(chs, map[string]any{
+							"title": fmt.Sprintf("第%d章", i+1),
+							"url":   fmt.Sprintf("http://%s/chapter/perm/%d", r.Host, i),
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"chapters": chs})
+				case strings.HasPrefix(r.URL.Path, "/chapter/perm/"):
+					idx, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/chapter/perm/"))
+					if idx == target {
+						targetHits.Add(1)
+						w.WriteHeader(tc.code)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"content":"正文 %d"}`, idx)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer upstream.Close()
+
+			apiSrv, repo, userTok := setupImportEnv(t, upstream, 4)
+			seedChapterSource(t, repo, upstream, "src_perm", "/book/perm")
+
+			events := importDiscoverSSE(t, apiSrv, userTok, "src_perm", upstream.URL+"/book/perm")
+			code := ""
+			for _, ev := range events {
+				require.NotEqual(t, "done", ev.Event, "permanent chapter error must abort the import: %s", ev.Data)
+				if ev.Event != "error" {
+					continue
+				}
+				var p map[string]any
+				require.NoError(t, json.Unmarshal([]byte(ev.Data), &p))
+				code, _ = p["code"].(string)
+			}
+			require.Equal(t, tc.want, code, "SSE error must carry the upstream code")
+			require.Equal(t, int32(1), targetHits.Load(), "permanent errors must not be retried")
+		})
+	}
+}
+
+// Cancellation must abort in-flight retries instead of replaying a chapter with a dead context.
+func TestDiscoverImportCancellationStopsChapterRetries(t *testing.T) {
+	const nChapters = 6
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var retryHits atomic.Int32
+	var cancelOnce sync.Once
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/book/cxlretry":
+			_, _ = fmt.Fprintf(w, `{"name":"取消重试之书","author":"作者","tocUrl":"http://%s/toc/cxlretry"}`, r.Host)
+		case r.URL.Path == "/toc/cxlretry":
+			chs := make([]map[string]any, 0, nChapters)
+			for i := range nChapters {
+				chs = append(chs, map[string]any{
+					"title": fmt.Sprintf("第%d章", i+1),
+					"url":   fmt.Sprintf("http://%s/chapter/cxlretry/%d", r.Host, i),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"chapters": chs})
+		case r.URL.Path == "/chapter/cxlretry/0":
+			// Cancel as soon as the first transient failure is observed: the retry must not fire.
+			retryHits.Add(1)
+			cancelOnce.Do(cancel)
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasPrefix(r.URL.Path, "/chapter/cxlretry/"):
+			select {
+			case <-time.After(5 * time.Second):
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	apiSrv, repo, userTok := setupImportEnv(t, upstream, 0)
+	seedChapterSource(t, repo, upstream, "src_cxlretry", "/book/cxlretry")
+
+	body, _ := json.Marshal(map[string]any{"sourceId": "src_cxlretry", "bookUrl": upstream.URL + "/book/cxlretry"})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiSrv.URL+"/api/v1/discover/import?stream=1", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+userTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled import did not finish within 3s")
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, int32(1), retryHits.Load(), "no chapter retry may start after cancellation")
 }
