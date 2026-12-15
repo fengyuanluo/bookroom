@@ -554,9 +554,10 @@ func TestCoverHeadersAndCrossHostRedirectStripping(t *testing.T) {
 	}
 
 	svc := New(nil, nil, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), prov)
-	// Reuse newCoverClient's CheckRedirect logic while allowing loopback in test transport.
+	// Reuse the redirect policy while allowing loopback in the test transport (production dial guard blocks it).
 	c := newCoverClient()
 	c.Transport = http.DefaultTransport
+	c.CheckRedirect = defaultRedirectChecker()
 	svc.SetCoverHTTPClient(c)
 
 	cov, ext := svc.fetchCover(context.Background(), prov, redirSrv.URL+"/start.jpg")

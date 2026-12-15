@@ -40,7 +40,11 @@ const (
 	transportPauseThreshold = 3
 	// maxErrorSnippetLen caps error message snippets extracted from upstream responses.
 	maxErrorSnippetLen = 240
+	// maxSecrets bounds the per-client redaction list so repeated OAuth token refreshes never grow it without limit.
+	maxSecrets = 64
 )
+
+var crossOriginStrippedHeaders = []string{"X-Goog-Api-Key", "Authorization", "Cookie", "Referer"}
 
 var (
 	sensitiveQueryRe  = regexp.MustCompile(`(?i)([?&](?:api_?key|key|token|secret|access_token|app_key|app_secret|password|client_secret)=)([^&\s"'\)]+)`)
@@ -122,12 +126,13 @@ func RedactError(err error, secrets ...string) error {
 
 // HTTPClient is a rate-limited, error-classifying HTTP fetcher shared by metadata providers.
 type HTTPClient struct {
-	id      string
-	http    *http.Client
-	limiter *rate.Limiter
-	ua      string
-	quota   func(*http.Response) time.Time
-	secrets []string
+	id            string
+	http          *http.Client
+	limiter       *rate.Limiter
+	ua            string
+	quota         func(*http.Response) time.Time
+	secrets       []string
+	pinnedSecrets int
 
 	mu             sync.Mutex
 	until          time.Time
@@ -165,23 +170,28 @@ func newSafeHTTPClient(timeout time.Duration) *http.Client {
 			DialContext:           (&net.Dialer{Timeout: dialTimeout, Control: guard.DialControl}).DialContext,
 			TLSHandshakeTimeout:   tlsTimeout,
 			ResponseHeaderTimeout: timeout,
+			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       90 * time.Second,
 		},
-		CheckRedirect: safeCheckRedirect,
+		CheckRedirect: netutil.RedirectPolicy{
+			MaxRedirects:               5,
+			BlockCredentialedDowngrade: true,
+			ValidateURL:                guard.ValidateURL,
+			StripHeadersOnCrossOrigin:  crossOriginStrippedHeaders,
+		}.CheckFunc(),
 	}
 }
 
-func safeCheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return errors.New("scrape: too many redirects")
-	}
-	if !validHTTPURL(req.URL) {
-		return errors.New("scrape: invalid redirect URL")
-	}
-	if len(via) > 0 && (!strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
-		netutil.StripHeaders(req.Header, "X-Goog-Api-Key")
-	}
-	return nil
+// defaultRedirectChecker validates scheme/port-only redirects for injected test clients that have no
+// dial-time guard, while still blocking credentialed https->http downgrades and stripping cross-origin secrets.
+func defaultRedirectChecker() func(*http.Request, []*http.Request) error {
+	return netutil.RedirectPolicy{
+		MaxRedirects:               5,
+		BlockCredentialedDowngrade: true,
+		ValidateURL:                netutil.ValidHTTPURL,
+		StripHeadersOnCrossOrigin:  crossOriginStrippedHeaders,
+	}.CheckFunc()
 }
 
 func validHTTPURL(u *url.URL) bool {
@@ -195,7 +205,7 @@ func (c *HTTPClient) SetHTTPClient(hc *http.Client) {
 	}
 	cp := *hc
 	if cp.CheckRedirect == nil {
-		cp.CheckRedirect = safeCheckRedirect
+		cp.CheckRedirect = defaultRedirectChecker()
 	}
 	c.mu.Lock()
 	if cp.Timeout <= 0 && c.http != nil && c.http.Timeout > 0 {
@@ -247,13 +257,17 @@ func (c *HTTPClient) SetQuotaFunc(fn func(*http.Response) time.Time) {
 func (c *HTTPClient) SetSecrets(secrets ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]string, 0, len(secrets))
+	out := make([]string, 0, min(len(secrets), maxSecrets))
 	for _, s := range secrets {
-		if s != "" {
+		if s != "" && !slices.Contains(out, s) {
 			out = append(out, s)
 		}
 	}
+	if len(out) > maxSecrets {
+		out = out[len(out)-maxSecrets:]
+	}
 	c.secrets = out
+	c.pinnedSecrets = len(out)
 }
 
 // AddSecret appends secret strings (e.g. a runtime OAuth token) to the client's redaction list.
@@ -261,9 +275,32 @@ func (c *HTTPClient) AddSecret(secrets ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, secret := range secrets {
-		if secret != "" && !slices.Contains(c.secrets, secret) {
-			c.secrets = append(c.secrets, secret)
+		if secret == "" || slices.Contains(c.secrets, secret) {
+			continue
 		}
+		if len(c.secrets) >= maxSecrets {
+			// Preserve configured static credentials and evict the oldest dynamic secret (e.g. rotated OAuth token).
+			drop := 0
+			if c.pinnedSecrets > 0 && c.pinnedSecrets < len(c.secrets) {
+				drop = c.pinnedSecrets
+			}
+			c.secrets = append(c.secrets[:drop], c.secrets[drop+1:]...)
+		}
+		c.secrets = append(c.secrets, secret)
+	}
+}
+
+// snapshotPauseState captures the in-memory pause/failure window so diagnostic probes can restore it.
+func (c *HTTPClient) snapshotPauseState() func() {
+	c.mu.Lock()
+	until := c.until
+	failures := c.consecFailures
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.until = until
+		c.consecFailures = failures
+		c.mu.Unlock()
 	}
 }
 
@@ -639,10 +676,6 @@ func copyHeaders(dst, src http.Header) {
 	}
 }
 
-func truncateSnippet(s string, maxLen int) string {
-	return normalizeErrorSummary(s, maxLen)
-}
-
 func isSSRFError(err error) bool {
 	if err == nil {
 		return false
@@ -659,6 +692,12 @@ func isRetryableTransportError(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "x509:") ||
+		strings.Contains(lower, "tls:") ||
+		strings.Contains(lower, "unsupported protocol scheme") {
 		return false
 	}
 	return true

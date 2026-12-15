@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
@@ -25,6 +26,8 @@ const (
 	OpenSearch  = "application/opensearchdescription+xml"
 	pageSize    = 25
 	maxOPDSPage = 1_000_000
+	// maxOPDSOffsetFallback bounds direct ?page=N jumps that miss the cursor cache; deep pages must use cursors.
+	maxOPDSOffsetFallback = 10_000
 )
 
 type link struct {
@@ -117,18 +120,24 @@ func (c *Catalog) cursorKey(userID, feedID string, q BookQuery, page int) pageKe
 	return pageKey{userID: userID, feedID: feedID, sort: q.Sort, status: q.Status, tag: q.Tag, q: q.Q, shelf: shelf, page: page}
 }
 
+func (c *Catalog) pruneExpiredCursorsLocked(now time.Time) {
+	for k, e := range c.cursors {
+		if now.After(e.expiresAt) {
+			delete(c.cursors, k)
+		}
+	}
+}
+
 func (c *Catalog) lookupCursor(k pageKey) string {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cursors == nil {
 		return ""
 	}
+	c.pruneExpiredCursorsLocked(now)
 	e, ok := c.cursors[k]
 	if !ok {
-		return ""
-	}
-	if time.Now().After(e.expiresAt) {
-		delete(c.cursors, k)
 		return ""
 	}
 	return e.cursor
@@ -145,15 +154,9 @@ func (c *Catalog) saveCursor(k pageKey, cur string) {
 	if c.cursors == nil {
 		c.cursors = make(map[pageKey]cursorEntry)
 	}
+	c.pruneExpiredCursorsLocked(now)
 	if len(c.cursors) >= opdsCursorMaxItems {
-		for existingKey, existing := range c.cursors {
-			if now.After(existing.expiresAt) {
-				delete(c.cursors, existingKey)
-			}
-		}
-		if len(c.cursors) >= opdsCursorMaxItems {
-			clear(c.cursors)
-		}
+		clear(c.cursors)
 	}
 	c.cursors[k] = cursorEntry{cursor: cur, expiresAt: now.Add(opdsCursorTTL)}
 }
@@ -249,7 +252,11 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 		if cached := c.lookupCursor(c.cursorKey(userID, id, q, q.Page)); cached != "" {
 			lq.Cursor = cached
 		} else {
-			lq.Cursor = cursorFor((q.Page - 1) * pageSize)
+			offset := (q.Page - 1) * pageSize
+			if offset > maxOPDSOffsetFallback {
+				return nil, apperr.BadRequest("page jump too deep without cursor; use cursor pagination")
+			}
+			lq.Cursor = cursorFor(offset)
 		}
 	}
 	page, err := c.Lib.List(ctx, userID, lq)
@@ -395,6 +402,9 @@ func bookEntry(base string, b *model.Book, coverType string) entry {
 	}
 	if b.HasCover {
 		cover := fmt.Sprintf("%s/opds/books/%s/cover", base, b.Hash)
+		if b.CoverHash != nil && *b.CoverHash != "" {
+			cover += "?v=" + url.QueryEscape(*b.CoverHash)
+		}
 		if coverType == "" {
 			coverType = "image/jpeg"
 		}
@@ -414,10 +424,13 @@ func mediaType(f model.BookFormat) string {
 }
 
 func truncate(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
+	if n <= 0 {
+		return "…"
+	}
+	if utf8.RuneCountInString(s) <= n {
 		return s
 	}
+	r := []rune(s)
 	return string(r[:n]) + "…"
 }
 

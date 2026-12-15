@@ -3,6 +3,7 @@ package readest
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -19,6 +20,15 @@ import (
 
 // batch bounds the IN (...) lists of one query.
 const batch = 500
+
+// Push array caps keep a single sync transaction bounded so one client cannot stall the write pool.
+const (
+	maxSyncPushBooks     = 2000
+	maxSyncPushConfigs   = 2000
+	maxSyncPushNotes     = 2000
+	maxSyncPushStatBooks = 2000
+	maxSyncPushStatPages = 5000
+)
 
 // Sync implements GET/POST /api/sync.
 type Sync struct {
@@ -39,7 +49,9 @@ type PullParams struct {
 	Type     string
 	Book     string
 	MetaHash string
-	Limit    int
+	// Limit bounds the page size for books (`type=books` or unfiltered) and stat_pages (`type=stats` or
+	// unfiltered); configs and notes are always returned in full for the requested `since` cursor.
+	Limit int
 }
 
 // Pull returns rows changed since the cursor.
@@ -63,7 +75,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 
 	if p.Type == "" || p.Type == "books" {
 		var rows []db.Book
-		if p.Limit > 0 && p.Type == "books" {
+		if p.Limit > 0 {
 			rows, err = q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(p.Limit)})
 			if err == nil && len(rows) == p.Limit {
 				// Complete the page to its trailing synced_at so a strict `> cursor` skips nothing.
@@ -196,6 +208,22 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 // Push merges a client's changes and returns the authoritative rows.
 func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRequest) (model.ReadestPushResponse, error) {
 	res := model.ReadestPushResponse{Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{}}
+	limits := []struct {
+		name string
+		n    int
+		max  int
+	}{
+		{"books", lenDeref(req.Books), maxSyncPushBooks},
+		{"configs", lenDeref(req.Configs), maxSyncPushConfigs},
+		{"notes", lenDeref(req.Notes), maxSyncPushNotes},
+		{"statBooks", lenDeref(req.StatBooks), maxSyncPushStatBooks},
+		{"statPages", lenDeref(req.StatPages), maxSyncPushStatPages},
+	}
+	for _, l := range limits {
+		if l.n > l.max {
+			return res, Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("%s length %d exceeds max %d", l.name, l.n, l.max))
+		}
+	}
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		touchedWorks := map[string]bool{}
@@ -338,6 +366,13 @@ func parseSinceCursor(raw string) (int64, error) {
 
 func validStatFloat(v, maxVal float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxVal
+}
+
+func lenDeref[T any](p *[]T) int {
+	if p == nil {
+		return 0
+	}
+	return len(*p)
 }
 
 func uniqueStrings(in []string) []string {

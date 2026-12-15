@@ -49,6 +49,15 @@ func (b *BaseProvider) ResetPause() {
 	}
 }
 
+// SnapshotProbePause captures the HTTP client's in-memory pause window and returns a restore func.
+// Diagnostic probes use it so a probe 429/transport failure cannot poison the live provider pause state.
+func (b *BaseProvider) SnapshotProbePause() func() {
+	if b.client == nil {
+		return func() {}
+	}
+	return b.client.snapshotPauseState()
+}
+
 // Enabled reports whether the provider is enabled and returns the canonical disabled reason otherwise.
 func (b *BaseProvider) Enabled() (bool, string) {
 	if !b.On {

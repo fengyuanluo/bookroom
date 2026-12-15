@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/apperr"
 	"bookroom/internal/library"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
@@ -199,4 +202,44 @@ func TestOPDSKeysetPaginationStableUnderConcurrentInserts(t *testing.T) {
 	var jump feed
 	require.NoError(t, xml.Unmarshal(jumpFeed.Body, &jump))
 	require.Len(t, jump.Entries, 6)
+}
+
+func TestOPDSCoverVersionAndDeepPageGuard(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dir, "opds-cover.db"))
+	require.NoError(t, err)
+	defer st.Close()
+	lib, err := library.New(st, dir, 64<<20, false)
+	require.NoError(t, err)
+
+	ep := testutil.WriteEPUB(t, dir, "cover.epub", testutil.EPUB{Title: "Covered", Author: "A", Cover: true})
+	book, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+	require.True(t, book.HasCover)
+	require.NotNil(t, book.CoverHash)
+
+	cat := &Catalog{Lib: lib}
+	out, err := cat.Books(ctx, "https://br.example", "", "All", "all", "/opds/books?sort=added", BookQuery{Sort: "added"})
+	require.NoError(t, err)
+	var parsed feed
+	require.NoError(t, xml.Unmarshal(out.Body, &parsed))
+	require.Len(t, parsed.Entries, 1)
+	var coverHref string
+	for _, l := range parsed.Entries[0].Links {
+		if l.Rel == "http://opds-spec.org/image" {
+			coverHref = l.Href
+		}
+	}
+	require.NotEmpty(t, coverHref)
+	u, err := url.Parse(coverHref)
+	require.NoError(t, err)
+	assert.Equal(t, *book.CoverHash, u.Query().Get("v"))
+	assert.True(t, strings.HasPrefix(coverHref, "https://br.example/opds/books/"+book.Hash+"/cover?v="))
+
+	// Deep direct page jumps without a cached cursor must be rejected to avoid huge OFFSET scans.
+	_, err = cat.Books(ctx, "https://br.example", "", "All", "all", "/opds/books?sort=added", BookQuery{Sort: "added", Page: 5000})
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusBadRequest, ae.Status)
 }

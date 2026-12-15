@@ -240,43 +240,68 @@ func keepOmittedConfigColumns(client, server *db.BookConfig, om configOmitted) *
 	return &out
 }
 
+// parseTTSPacks decodes one packs JSON blob into destination->ordered unique names.
+func parseTTSPacks(raw *string) map[string][]string {
+	merged := map[string][]string{}
+	if raw == nil {
+		return merged
+	}
+	var packs map[string]json.RawMessage
+	if json.Unmarshal([]byte(*raw), &packs) != nil {
+		return merged
+	}
+	for dest, rawVal := range packs {
+		var names []any
+		if json.Unmarshal(rawVal, &names) != nil {
+			continue
+		}
+		list := merged[dest]
+		if list == nil {
+			list = []string{}
+		}
+		for _, n := range names {
+			if s, ok := n.(string); ok && !slices.Contains(list, s) {
+				list = append(list, s)
+			}
+		}
+		merged[dest] = list
+	}
+	return merged
+}
+
+func encodeTTSPacks(packs map[string][]string) string {
+	out, _ := json.Marshal(packs)
+	return string(out)
+}
+
+func mergeParsedTTSPacks(dst, src map[string][]string) {
+	for dest, names := range src {
+		list := dst[dest]
+		if list == nil {
+			list = []string{}
+		}
+		for _, s := range names {
+			if !slices.Contains(list, s) {
+				list = append(list, s)
+			}
+		}
+		dst[dest] = list
+	}
+}
+
 // mergeTTSPacks unions read-aloud pack names per destination (utils/ttsPacks.ts). The result is
 // canonical JSON (sorted destinations), so two unions compare by text.
 func mergeTTSPacks(a, b *string) *string {
 	if a == nil && b == nil {
 		return nil
 	}
-	merged := map[string][]string{}
-	for _, side := range []*string{a, b} {
-		if side == nil {
-			continue
-		}
-		var packs map[string]json.RawMessage
-		if json.Unmarshal([]byte(*side), &packs) != nil {
-			continue
-		}
-		for dest, raw := range packs {
-			var names []any
-			if json.Unmarshal(raw, &names) != nil {
-				continue
-			}
-			list := merged[dest]
-			if list == nil {
-				list = []string{}
-			}
-			for _, n := range names {
-				if s, ok := n.(string); ok && !slices.Contains(list, s) {
-					list = append(list, s)
-				}
-			}
-			merged[dest] = list
-		}
-	}
-	out, _ := json.Marshal(merged)
-	return new(string(out))
+	merged := parseTTSPacks(a)
+	mergeParsedTTSPacks(merged, parseTTSPacks(b))
+	return new(encodeTTSPacks(merged))
 }
 
 // resolveTTSPacksMerge returns the union and whether it differs from the stored packs.
+// Each side is parsed at most once; a nil/empty client fast-path only canonicalizes the server packs.
 func resolveTTSPacksMerge(client, server *string) (*string, bool) {
 	var serverPacks *string
 	if server != nil && *server != "" {
@@ -286,14 +311,21 @@ func resolveTTSPacksMerge(client, server *string) (*string, bool) {
 	if client != nil && *client != "" {
 		clientPacks = client
 	}
-	merged := mergeTTSPacks(serverPacks, clientPacks)
-	if merged == nil {
-		return nil, false
+	if clientPacks == nil {
+		if serverPacks == nil {
+			return nil, false
+		}
+		canonical := encodeTTSPacks(parseTTSPacks(serverPacks))
+		return new(canonical), false
 	}
+	serverParsed := parseTTSPacks(serverPacks)
 	var canonicalServer *string
 	if serverPacks != nil {
-		canonicalServer = mergeTTSPacks(serverPacks, nil)
+		cs := encodeTTSPacks(serverParsed)
+		canonicalServer = &cs
 	}
+	mergeParsedTTSPacks(serverParsed, parseTTSPacks(clientPacks))
+	merged := new(encodeTTSPacks(serverParsed))
 	return merged, !nullableEq(merged, canonicalServer)
 }
 
@@ -398,6 +430,12 @@ func dedupeNotes(notes []db.BookNote, key func(*db.BookNote) string) []db.BookNo
 
 // jsonEqual compares two JSON texts structurally (JSON.stringify of the parsed value), nil equal to "null".
 func jsonEqual(a, b *string) bool {
+	if a == b {
+		return true
+	}
+	if a != nil && b != nil && *a == *b {
+		return true
+	}
 	norm := func(s *string) string {
 		if s == nil {
 			return "null"

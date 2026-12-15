@@ -200,6 +200,7 @@ type Service struct {
 	st       *store.Store
 	lib      *library.Service
 	mu       sync.RWMutex
+	configMu sync.Mutex // serializes provider config mutations outside s.mu (no SQLite/factory under s.mu)
 	entries  []*providerEntry
 	envFn    func(string) string
 	interval time.Duration
@@ -421,26 +422,27 @@ func (s *Service) recordError(ctx context.Context, id string, err error, secrets
 		return
 	}
 	msg := normalizeErrorSummary(RedactString(err.Error(), secrets...), maxLastErrorLen)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
 		Provider: id, LastError: msg, UpdatedAt: time.Now().UnixMilli(),
 	}); dbErr != nil {
 		s.log.Warn("scrape: persist last_error", "provider", id, "err", dbErr)
 	}
+	s.mu.Lock()
 	if e, ok := s.findEntryLocked(id); ok {
 		e.lastError = msg
 	}
+	s.mu.Unlock()
 }
 
 func (s *Service) clearError(ctx context.Context, id string) {
 	if s.st == nil || ctx.Err() != nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
 	e, ok := s.findEntryLocked(id)
-	if !ok || e.lastError == "" {
+	needClear := ok && e.lastError != ""
+	s.mu.RUnlock()
+	if !needClear {
 		return
 	}
 	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
@@ -449,7 +451,11 @@ func (s *Service) clearError(ctx context.Context, id string) {
 		s.log.Warn("scrape: clear last_error", "provider", id, "err", dbErr)
 		return
 	}
-	e.lastError = ""
+	s.mu.Lock()
+	if e, ok := s.findEntryLocked(id); ok && e.lastError != "" {
+		e.lastError = ""
+	}
+	s.mu.Unlock()
 }
 
 // Providers lists every source sorted by effective priority ASC, ID ASC with full descriptor and runtime state.
@@ -587,13 +593,19 @@ func isJSONNull(raw json.RawMessage) bool {
 // UpdateProvider validates and persists runtime configuration overrides for provider id,
 // rebuilding its active instance without storing secrets in SQLite.
 func (s *Service) UpdateProvider(ctx context.Context, id string, req model.UpdateMetadataProviderRequest) (model.MetadataProviderInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 
-	entry, ok := s.findEntryLocked(id)
+	s.mu.RLock()
+	liveEntry, ok := s.findEntryLocked(id)
 	if !ok {
+		s.mu.RUnlock()
 		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
 	}
+	snap := *liveEntry
+	snap.settings = maps.Clone(liveEntry.settings)
+	s.mu.RUnlock()
+	entry := &snap
 
 	nextEnabled := entry.enabledOverride
 	if !isOmitted(req.Enabled) {
@@ -680,6 +692,8 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 				if strings.EqualFold(k, "language") && !ValidWikiLanguage(*val) {
 					return model.MetadataProviderInfo{}, apperr.BadRequest("language must be a valid lowercase language tag")
 				}
+				// Legacy/test-only compatibility: built-in providers do not expose baseUrl in
+				// SettingsSchema; custom providers/tests may still validate it through here.
 				if strings.EqualFold(k, "baseUrl") {
 					if err := validateBaseURL(*val); err != nil {
 						return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
@@ -729,6 +743,18 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 		dbPriority = &v
 	}
 
+	// Validate/apply non-factory Configurable providers before persisting, restoring the old config on persist failure.
+	var cfg Configurable
+	oldRC := entry.buildRuntimeConfig(entry.enabledOverride, entry.rateLimitOverride, entry.settings)
+	if nextProv == nil {
+		if c, ok := liveEntry.provider.(Configurable); ok {
+			if err := c.Configure(entry.buildRuntimeConfig(nextEnabled, nextRate, nextSettings)); err != nil {
+				return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
+			}
+			cfg = c
+		}
+	}
+
 	if s.st != nil {
 		if err := s.st.WQ.UpsertProviderConfig(ctx, db.UpsertProviderConfigParams{
 			Provider:     id,
@@ -738,20 +764,25 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 			SettingsJson: settingsJSON,
 			UpdatedAt:    time.Now().UnixMilli(),
 		}); err != nil {
+			if cfg != nil {
+				_ = cfg.Configure(oldRC)
+			}
 			return model.MetadataProviderInfo{}, err
 		}
 	}
 
-	entry.enabledOverride = nextEnabled
-	entry.priorityOverride = nextPriority
-	entry.rateLimitOverride = nextRate
-	entry.settings = nextSettings
-	if nextProv != nil {
-		entry.provider = nextProv
-	} else if err := entry.rebuild(); err != nil {
-		return model.MetadataProviderInfo{}, err
+	s.mu.Lock()
+	if live, ok := s.findEntryLocked(id); ok {
+		live.enabledOverride = nextEnabled
+		live.priorityOverride = nextPriority
+		live.rateLimitOverride = nextRate
+		live.settings = nextSettings
+		if nextProv != nil {
+			live.provider = nextProv
+		}
 	}
 	s.sortEntriesLocked()
+	s.mu.Unlock()
 
 	var row db.ProviderState
 	var hasRow bool
@@ -760,7 +791,11 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 			row, hasRow = r, true
 		}
 	}
-	return entry.toAPI(row, hasRow), nil
+	updated, ok := s.snapshotEntry(id)
+	if !ok {
+		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
+	}
+	return updated.toAPI(row, hasRow), nil
 }
 
 // ReorderProviders sets sequential priorities (10, 20, ...) for the given provider IDs.
@@ -916,6 +951,11 @@ func (s *Service) TestProvider(ctx context.Context, id string, req model.TestMet
 			return model.TestMetadataProviderResponse{}, apperr.BadRequest(err.Error())
 		}
 		probeProv = isolated
+	} else if isolator, ok := probeProv.(interface{ SnapshotProbePause() func() }); ok {
+		// Without a factory the live provider instance is probed; snapshot and restore its in-memory
+		// HTTPClient pause window so diagnostic failures never affect production traffic.
+		restore := isolator.SnapshotProbePause()
+		defer restore()
 	}
 
 	testCtx, cancel := context.WithTimeout(ctx, perProviderTest)
@@ -1241,7 +1281,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 			if item.cand.ISBN != "" {
 				seenISBN[item.cand.ISBN] = struct{}{}
 			}
-			if titleKey != "" {
+			if item.cand.ISBN == "" && titleKey != "" {
 				seenTitle[titleKey] = struct{}{}
 			}
 			out = append(out, item)
@@ -1253,15 +1293,24 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 	}
 
 	var (
-		mu       sync.Mutex
-		scored   []scoredCandidate
-		errList  = slices.Clone(res.Errors)
-		finished = make([]bool, totalTasks)
-		wg       sync.WaitGroup
+		mu          sync.Mutex
+		scored      []scoredCandidate
+		errList     = slices.Clone(res.Errors)
+		finished    = make([]bool, totalTasks)
+		searchEnded bool
+		wg          sync.WaitGroup
 	)
 
 	totalTimeout := s.effectiveSearchTotalTimeout()
 	perProvTimeout := s.effectivePerProviderSearch()
+	if s.searchTotalBudgetOverride <= 0 {
+		// Scale the total budget to the actual number of dispatch waves so a large provider set is not
+		// prematurely cut off; explicit test overrides keep full control.
+		waves := (totalTasks + searchConcurrency - 1) / searchConcurrency
+		if adaptive := perProvTimeout * time.Duration(waves); adaptive > totalTimeout {
+			totalTimeout = adaptive
+		}
+	}
 	searchCtx, searchCancel := context.WithTimeout(ctx, totalTimeout)
 	defer searchCancel()
 
@@ -1276,13 +1325,16 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 				s.log.Error("scrape: provider search panic", "provider", task.entry.desc.ID, "rank", task.rank, "panic", r, "stack", string(debug.Stack()))
 				secrets := task.entry.secrets()
 				panicErr := fmt.Errorf("%s: panic: %v", task.entry.desc.ID, r)
-				s.recordError(ctx, task.entry.desc.ID, panicErr, secrets...)
 				mu.Lock()
+				defer mu.Unlock()
+				if searchEnded {
+					return
+				}
+				s.recordError(searchCtx, task.entry.desc.ID, panicErr, secrets...)
 				errList = append(errList, model.ProviderError{
 					Provider: task.entry.desc.ID,
 					Message:  normalizeErrorSummary(RedactString(panicErr.Error(), secrets...), maxLastErrorLen),
 				})
-				mu.Unlock()
 			}
 		}()
 
@@ -1293,13 +1345,20 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 		secrets := task.entry.secrets()
 		if err != nil {
 			err = RedactError(err, secrets...)
-			pe := providerError(ctx, s, task.entry.desc.ID, err, secrets...)
 			mu.Lock()
+			defer mu.Unlock()
+			if searchEnded {
+				return
+			}
+			pe := providerError(searchCtx, s, task.entry.desc.ID, err, secrets...)
 			errList = append(errList, pe)
-			mu.Unlock()
 			return
 		}
-		s.clearError(ctx, task.entry.desc.ID)
+		mu.Lock()
+		if !searchEnded {
+			s.clearError(searchCtx, task.entry.desc.ID)
+		}
+		mu.Unlock()
 
 		prio := task.entry.effectivePriority()
 		supportsISBN := task.entry.desc.Capabilities.ISBN
@@ -1314,7 +1373,9 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 		providerCands = dedupAndCapProvider(providerCands, maxCandidatesPerProvider)
 		if len(providerCands) > 0 {
 			mu.Lock()
-			scored = append(scored, providerCands...)
+			if !searchEnded {
+				scored = append(scored, providerCands...)
+			}
 			mu.Unlock()
 		}
 	}
@@ -1377,11 +1438,13 @@ dispatchLoop:
 	}
 
 	mu.Lock()
-	for i := 0; i < dispatchedCount; i++ {
+	searchEnded = true
+	searchCancel()
+	for i := range dispatchedCount {
 		if !finished[i] {
 			errList = append(errList, model.ProviderError{
 				Provider: tasks[i].entry.desc.ID,
-				Message:  fmt.Sprintf("timeout: provider exceeded %s search budget", totalTimeout),
+				Message:  fmt.Sprintf("timeout: provider exceeded %s per-provider search budget", perProvTimeout),
 			})
 		}
 	}
@@ -1469,7 +1532,9 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req model.Appl
 	if until := s.pausedUntil(ctx, entry.desc.ID); time.Now().Before(until) {
 		return model.Book{}, rateLimitedError(&PauseError{Provider: entry.desc.ID, RetryAt: until})
 	}
-	c, err := entry.provider.Get(ctx, req.ProviderId)
+	getCtx, getCancel := context.WithTimeout(ctx, s.effectivePerProviderAutoFill())
+	c, err := entry.provider.Get(getCtx, req.ProviderId)
+	getCancel()
 	secrets := entry.secrets()
 	if errors.Is(err, ErrNotFound) {
 		return model.Book{}, apperr.NotFound("the source has no record " + req.ProviderId)
@@ -1712,6 +1777,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	var lastErr error
 	matched := false
 	attemptedHealthy := 0
+	healthyAnswered := false
 	attemptedTotal := 0
 	maxProviders := s.effectiveAutoFillMaxProviders()
 	perProvTimeout := s.effectivePerProviderAutoFill()
@@ -1775,6 +1841,15 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 				s.recordError(ctx, e.desc.ID, pe, secrets...)
 				lastErr = pe
 			}
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+			// Overall/per-provider search budget exhaustion is not an upstream provider failure: never
+			// persist it to provider_state.last_error.
+			if fillCtx.Err() != nil {
+				lastErr = fillCtx.Err()
+			} else if err != nil {
+				lastErr = err
+			}
+			s.log.Warn("scrape: provider fill budget exceeded", "provider", e.desc.ID, "work_id", workID, "err", lastErr)
 		case err != nil:
 			attemptedHealthy++
 			err = RedactError(err, secrets...)
@@ -1783,6 +1858,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			lastErr = err
 		case done:
 			attemptedHealthy++
+			healthyAnswered = true
 			matched = true
 			s.clearError(ctx, e.desc.ID)
 			if updated, cov, werr := s.lib.WorkMetadata(fillCtx, workID); werr == nil {
@@ -1793,6 +1869,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			}
 		default:
 			attemptedHealthy++
+			healthyAnswered = true
 			s.clearError(ctx, e.desc.ID)
 		}
 	}
@@ -1803,11 +1880,11 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	if paused != nil && attemptedHealthy == 0 {
 		return "", paused
 	}
-	if lastErr != nil {
-		return "", lastErr
-	}
 	if fillCtx.Err() != nil {
 		return "", fillCtx.Err()
+	}
+	if lastErr != nil && !healthyAnswered {
+		return "", lastErr
 	}
 	return string(model.ScrapeJobNoMatch), nil
 }

@@ -81,6 +81,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 	}
 	now := time.Now()
 	nowMs := now.UnixMilli()
+	resultStamp := nowMs
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		prev, prevErr := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document})
 		hasPrev := prevErr == nil
@@ -160,6 +161,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 			}
 		}
 
+		resultStamp = stamp
 		if err := q.UpsertKosyncProgress(ctx, db.UpsertKosyncProgressParams{
 			UserID: userID, Document: in.Document, Progress: in.Progress, Percentage: in.Percentage,
 			Device: in.Device, DeviceID: deref(in.DeviceId), Timestamp: stamp,
@@ -174,7 +176,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 	if err != nil {
 		return model.KosyncPutResult{}, err
 	}
-	return model.KosyncPutResult{Document: in.Document, Timestamp: now.Unix()}, nil
+	return model.KosyncPutResult{Document: in.Document, Timestamp: resultStamp / 1000}, nil
 }
 
 // mirror writes the XPointer into book_configs and books using the resolved monotonic progress clock.
@@ -247,6 +249,7 @@ func bookExists(ctx context.Context, q *db.Queries, userID, bookHash string) (li
 // (binary checksum mode), the book whose file name hashes to it (file-name mode), or an EPUB with the same
 // title and first author. New links are saved when save is set.
 func resolve(ctx context.Context, q *db.Queries, userID, document string, metadata *map[string]any, save bool) (string, bool, error) {
+	staleDeleted := false
 	if h, err := q.GetKosyncLink(ctx, db.GetKosyncLinkParams{UserID: userID, Document: document}); err == nil {
 		live, _, err := bookExists(ctx, q, userID, h)
 		if err != nil {
@@ -255,26 +258,36 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 		if live {
 			return h, false, nil
 		}
-	} else if !store.IsNotFound(err) {
-		return "", false, err
-	}
-	if b, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: document}); err == nil {
-		if b.DeletedAt == nil {
-			return document, false, nil
+		// Stale link: drop it before re-resolving so ON CONFLICT DO NOTHING cannot keep the dead target.
+		if err := q.DeleteKosyncLink(ctx, db.DeleteKosyncLinkParams{UserID: userID, Document: document}); err != nil {
+			return "", false, err
 		}
-	} else if !store.IsNotFound(err) {
-		return "", false, err
-	}
-	if _, err := q.GetLibraryBook(ctx, document); err == nil {
-		return document, false, nil
+		staleDeleted = true
 	} else if !store.IsNotFound(err) {
 		return "", false, err
 	}
 	link := ""
-	if hashes, err := q.UserBookHashesByFilenameMD5(ctx, db.UserBookHashesByFilenameMD5Params{UserID: userID, FilenameMd5: document}); err != nil {
+	direct := false
+	if b, err := q.GetBook(ctx, db.GetBookParams{UserID: userID, BookHash: document}); err == nil {
+		if b.DeletedAt == nil {
+			link, direct = document, true
+		}
+	} else if !store.IsNotFound(err) {
 		return "", false, err
-	} else if len(hashes) > 0 {
-		link = hashes[0]
+	}
+	if link == "" {
+		if _, err := q.GetLibraryBook(ctx, document); err == nil {
+			link, direct = document, true
+		} else if !store.IsNotFound(err) {
+			return "", false, err
+		}
+	}
+	if link == "" {
+		if hashes, err := q.UserBookHashesByFilenameMD5(ctx, db.UserBookHashesByFilenameMD5Params{UserID: userID, FilenameMd5: document}); err != nil {
+			return "", false, err
+		} else if len(hashes) > 0 {
+			link = hashes[0]
+		}
 	}
 	if link == "" {
 		if hashes, err := q.LibraryHashesByFilenameMD5(ctx, document); err != nil {
@@ -323,12 +336,16 @@ func resolve(ctx context.Context, q *db.Queries, userID, document string, metada
 	if link == "" {
 		return "", false, nil
 	}
-	if save {
+	newLink := staleDeleted || !direct
+	if save && (newLink || staleDeleted) {
+		if err := q.DeleteKosyncLink(ctx, db.DeleteKosyncLinkParams{UserID: userID, Document: document}); err != nil {
+			return "", false, err
+		}
 		if err := q.SaveKosyncLink(ctx, db.SaveKosyncLinkParams{UserID: userID, Document: document, BookHash: link}); err != nil {
 			return "", false, err
 		}
 	}
-	return link, true, nil
+	return link, newLink, nil
 }
 
 func firstAuthor(s string) string {
