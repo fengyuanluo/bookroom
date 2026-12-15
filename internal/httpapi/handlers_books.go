@@ -292,7 +292,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		importSeedMetaDigest(seedMeta),
 	}, "\x00")
 	baseCtx := rc(ctx)
-	waitCtx, releaseWaiter := s.acquireImportWaiter(sfKey)
+	waitCtx, releaseWaiter := s.acquireImportWaiter(baseCtx, sfKey)
 	defer releaseWaiter()
 	if err := baseCtx.Err(); err != nil {
 		return nil, err
@@ -407,11 +407,11 @@ type importCallWaiter struct {
 
 // acquireImportWaiter registers one waiter for a singleflight import key. The shared leader
 // context is canceled once the last waiter disconnects, stopping orphaned upstream fetches.
-func (s *Server) acquireImportWaiter(key string) (context.Context, func()) {
+func (s *Server) acquireImportWaiter(baseCtx context.Context, key string) (context.Context, func()) {
 	s.importMu.Lock()
 	w := s.importWaiters[key]
 	if w == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
 		w = &importCallWaiter{ctx: ctx, cancel: cancel}
 		s.importWaiters[key] = w
 	}

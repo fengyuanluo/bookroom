@@ -902,9 +902,7 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	if sub.Name == "" {
 		sub.Name = sub.URL
 	}
-	if sub.ID == "" {
-		sub.ID = "sub_" + uuid.NewString()[:8]
-	}
+	hadExplicitID := sub.ID != ""
 	defaultEnabled := true
 	if sub.DefaultEnabled != nil {
 		defaultEnabled = *sub.DefaultEnabled
@@ -914,6 +912,11 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	existingByURL, err := r.getRuleSubByURL(ctx, sub.URL)
 	if err != nil {
 		return RuleSub{}, err
+	}
+	if !hadExplicitID && existingByURL != nil {
+		sub.ID = existingByURL.ID
+	} else if sub.ID == "" {
+		sub.ID = "sub_" + uuid.NewString()[:8]
 	}
 	if sub.ID != "" {
 		existing, err := r.getRuleSub(ctx, sub.ID)

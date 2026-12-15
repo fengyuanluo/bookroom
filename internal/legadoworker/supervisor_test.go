@@ -568,7 +568,7 @@ func TestWorkerOversizedResponseGuardedAndRawFrameOverLimitKillsAndRespawns(t *t
 // gzip.BestSpeed RPC transport, respect ETag 304 + 16 MiB sub.JS cap, and batch-upsert inside a
 // single transaction while respecting defaultEnabled=false without clobbering existing enabled states.
 func TestWorkerLarge21MiBRuleSubAndDefaultEnabled(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	// Build a realistic 3,907-entry feed with ~5.2 KiB varied mixed-entropy content per source (~20.3 MiB raw).

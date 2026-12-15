@@ -172,9 +172,24 @@ func TestUpsertRuleSubDuplicateURLConflict(t *testing.T) {
 	require.NoError(t, err)
 	defer st.Close()
 	repo := legado.NewRepo(st, nil)
-	_, err = repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "One", URL: "https://dup.example.com/sub.json"})
+	sub1, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "One", URL: "https://dup.example.com/sub.json"})
 	require.NoError(t, err)
-	_, err = repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Two", URL: "https://dup.example.com/sub.json"})
+
+	// Re-upserting without an explicit ID updates the existing sub by URL.
+	reupserted, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "One Renamed", URL: "https://dup.example.com/sub.json"})
+	require.NoError(t, err)
+	require.Equal(t, sub1.ID, reupserted.ID)
+
+	// Explicit different ID reusing an existing URL returns ErrConflict.
+	_, err = repo.UpsertRuleSub(ctx, legado.RuleSub{ID: "sub_explicit_conflict", Name: "Two", URL: "https://dup.example.com/sub.json"})
+	require.Error(t, err)
+	require.ErrorIs(t, err, domain.ErrConflict)
+
+	// Updating an existing sub's URL to collide with another sub returns ErrConflict.
+	sub2, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Two", URL: "https://other.example.com/sub.json"})
+	require.NoError(t, err)
+	sub2.URL = "https://dup.example.com/sub.json"
+	_, err = repo.UpsertRuleSub(ctx, sub2)
 	require.Error(t, err)
 	require.ErrorIs(t, err, domain.ErrConflict)
 }
