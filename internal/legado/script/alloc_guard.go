@@ -11,6 +11,7 @@ import (
 const (
 	maxJSAllocBytes           = 8 << 20  // 8 MiB per native JS string/buffer allocation
 	maxJSCumulativeAllocBytes = 32 << 20 // 32 MiB cumulative guarded allocations per execution
+	maxEvalHTTPResponseBytes  = 32 << 20 // 32 MiB total HTTP response bytes per single JS eval
 	maxJSArrayOpLength        = 1 << 20  // 1M elements for Array.prototype.{join,fill}
 	maxJSByteArrayLen         = 16 << 20 // 16 MiB cap for bytesFromJS
 	maxJSStringArrayLen       = 4096     // max elements for jsStringArray
@@ -412,12 +413,19 @@ var lockBuiltinsProgram = goja.MustCompile("lock_sandbox_builtins.js", `
 
 // HardenSandboxVM configures stack limits, native allocation caps, and ReDoS-safe RegExp guards on vm.
 func HardenSandboxVM(vm *goja.Runtime) error {
+	return hardenSandboxVM(vm, rewriteDefault)
+}
+
+func hardenSandboxVM(vm *goja.Runtime, rewrite func(string) string) error {
 	if vm == nil {
 		return nil
 	}
 	getOrCreateVMGuardState(vm)
 	vm.SetMaxCallStackSize(maxJSCallStackSize)
-	if err := installSafeAllocGuards(vm); err != nil {
+	if rewrite == nil {
+		rewrite = rewriteDefault
+	}
+	if err := installSafeAllocGuards(vm, rewrite); err != nil {
 		return err
 	}
 	if err := installSafeRegExp(vm); err != nil {
@@ -427,7 +435,7 @@ func HardenSandboxVM(vm *goja.Runtime) error {
 	return err
 }
 
-func installSafeAllocGuards(vm *goja.Runtime) error {
+func installSafeAllocGuards(vm *goja.Runtime, rewrite func(string) string) error {
 	state := getOrCreateVMGuardState(vm)
 	val, err := vm.RunProgram(safeAllocGuardProgram)
 	if err != nil {
@@ -455,12 +463,12 @@ func installSafeAllocGuards(vm *goja.Runtime) error {
 		}
 		if asFuncBody {
 			const prefix, suffix = "function __brsFn(){\n", "\n}"
-			rewritten := rewriteDefault(prefix + code + suffix)
+			rewritten := rewrite(prefix + code + suffix)
 			if strings.HasPrefix(rewritten, prefix) && strings.HasSuffix(rewritten, suffix) {
 				return rewritten[len(prefix) : len(rewritten)-len(suffix)]
 			}
 		}
-		return rewriteDefault(code)
+		return rewrite(code)
 	})
 	_, err = fn(
 		goja.Undefined(),

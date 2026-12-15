@@ -596,6 +596,42 @@ func (r *Repo) UpdateSourceCheckResult(ctx context.Context, sourceID, newGroup s
 	return err
 }
 
+// SourceCheckUpdate is one source's updated check result for batch persistence.
+type SourceCheckUpdate struct {
+	SourceID    string
+	Group       string
+	RespondTime int64
+}
+
+// UpdateSourceCheckResults batch-updates check results inside a single BEGIN IMMEDIATE
+// write transaction (the write pool is configured with _txlock=immediate).
+func (r *Repo) UpdateSourceCheckResults(ctx context.Context, updates []SourceCheckUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := r.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx,
+		`UPDATE legado_sources SET book_source_group = ?, respond_time = ?, updated_at = ? WHERE source_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().Unix()
+	for _, update := range updates {
+		if strings.TrimSpace(update.SourceID) == "" {
+			continue
+		}
+		if _, err := stmt.ExecContext(ctx, update.Group, update.RespondTime, now, update.SourceID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // ListReplaceRulesByIDs returns ReplaceRules matching ids in the requested order.
 func (r *Repo) ListReplaceRulesByIDs(ctx context.Context, ids []string) ([]ReplaceRule, error) {
 	clean := dedupStrings(ids)

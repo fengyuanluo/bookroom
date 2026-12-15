@@ -191,7 +191,7 @@ func TestSandboxEvalRegexExpansionErrorTruncationAndIsolation(t *testing.T) {
 			if len(msg) > 2048 {
 				t.Fatalf("error message too long (%d bytes)", len(msg))
 			}
-			if time.Since(start) > 3*time.Second {
+			if time.Since(start) > regexBombBudget() {
 				t.Fatalf("%s took too long (%v)", tc.code, time.Since(start))
 			}
 		}

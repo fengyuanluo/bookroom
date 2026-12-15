@@ -16,6 +16,7 @@ import (
 
 	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/fetcher"
+	"bookroom/internal/legado/platform/apperr"
 	"bookroom/internal/legado/platform/ssrfnet"
 	"bookroom/internal/legado/rule"
 	urlrule "bookroom/internal/legado/rule/url"
@@ -24,21 +25,27 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 20 * time.Second
-	ruleSubHTTPTimeout    = 45 * time.Second
-	defaultJSTimeout      = 10 * time.Second
-	maxHTTPBodyBytes      = 10 << 20
-	maxRuleSubBodyBytes   = 64 << 20
-	maxRuleSubJSBodyBytes = 16 << 20
-	maxTocPages           = 50
-	maxContentPages       = 20
+	defaultHTTPTimeout        = 20 * time.Second
+	ruleSubHTTPTimeout        = 45 * time.Second
+	defaultJSTimeout          = 10 * time.Second
+	probeTimeout              = 8 * time.Second
+	maxHTTPBodyBytes          = 10 << 20
+	maxRuleSubBodyBytes       = 64 << 20
+	maxRuleSubJSBodyBytes     = 16 << 20
+	maxTocPages               = 50
+	maxContentPages           = 20
+	defaultMaxRegexIn         = 4 << 20
+	tocPaginationBudget       = 2 * time.Minute
+	contentPaginationBudget   = 2 * time.Minute
+	chapterBatchBudget        = 5 * time.Minute
+	defaultEngineMemoryBudget = 256 << 20
+	engineProgramCacheSize    = 4096
 )
 
 var (
 	htmlBreakRe  = regexp.MustCompile(`(?i)<\s*(?:br\s*/?|/?p(?:\s[^>]*)?|/?div(?:\s[^>]*)?)\s*>`)
 	htmlTagRe    = regexp.MustCompile(`<[^>]+>`)
 	urlJSSegment = regexp.MustCompile(`(?is)<js>([\w\W]*?)</js>|@js:([\w\W]*)`)
-	pageAngleRe  = regexp.MustCompile(`<([^<>]*),([^<>]*)>`)
 	blankLinesRe = regexp.MustCompile(`\n{3,}`)
 )
 
@@ -49,18 +56,31 @@ type Engine struct {
 	trustedHosts         []string
 	allowLoopbackForTest bool
 	cache                *script.NamespacedCache
+	budget               *script.MemoryBudget
+	programCache         *script.ProgramCache
+	rewriteCache         *script.RewriteCache
+	infoMapStore         *script.InfoMapStore
 
 	mu               sync.Mutex
 	untrustedFetcher *fetcher.HTTPFetcher
 	trustedFetcher   *fetcher.HTTPFetcher
+
+	// stateMu synchronizes snapshots/merges of caller-owned BookSource
+	// Cookies/Variables/ConcurrentRate fields across concurrent requests.
+	stateMu sync.Mutex
 }
 
 // NewEngine creates an Engine with an explicit trusted-host allowlist (BOOKROOM_TRUSTED_SOURCE_HOSTS).
 // Untrusted sources NEVER receive trusted-host or private-network privileges.
 func NewEngine(trustedHosts []string) *Engine {
+	rewriteCache := script.NewRewriteCache(1024)
 	e := &Engine{
 		trustedHosts: append([]string(nil), trustedHosts...),
 		cache:        script.NewNamespacedCache(),
+		budget:       script.NewMemoryBudget(defaultEngineMemoryBudget),
+		programCache: script.NewProgramCacheWithRewrite(engineProgramCacheSize, rewriteCache),
+		rewriteCache: rewriteCache,
+		infoMapStore: script.NewInfoMapStore(nil),
 	}
 	e.rebuildFetchersLocked()
 	return e
@@ -106,22 +126,126 @@ func (e *Engine) baseFetcherFor(src *BookSource) *fetcher.HTTPFetcher {
 	return e.untrustedFetcher
 }
 
-// toDomainSource converts BookRoom's BookSource DTO into the migrated domain.BookSource.
+// toDomainSource converts BookRoom's BookSource DTO into the migrated domain.BookSource
+// using direct struct conversion and Legado default filling (no JSON round-trips).
 func toDomainSource(src *BookSource) (*domain.BookSource, error) {
 	if src == nil {
 		return nil, errors.New("legado: source is nil")
 	}
-	cp := *src
-	if strings.TrimSpace(cp.BookSourceName) == "" {
-		cp.BookSourceName = "source"
+	name := strings.TrimSpace(src.BookSourceName)
+	if name == "" {
+		name = "source"
 	}
-	raw, err := json.Marshal(&cp)
-	if err != nil {
-		return nil, err
+	if strings.TrimSpace(src.BookSourceURL) == "" {
+		return nil, domain.ErrMissingBookSourceURL
 	}
-	dsrc, err := domain.ParseBookSource(raw)
-	if err != nil {
-		return nil, err
+	dsrc := &domain.BookSource{
+		SourceID:          src.SourceID,
+		BookSourceURL:     src.BookSourceURL,
+		BookSourceName:    name,
+		BookSourceGroup:   src.BookSourceGroup,
+		BookSourceType:    src.BookSourceType,
+		BookURLPattern:    src.BookURLPattern,
+		CustomOrder:       src.CustomOrder,
+		Enabled:           src.Enabled,
+		EnabledExplore:    src.EnabledExplore,
+		EventListener:     src.EventListener,
+		CustomButton:      src.CustomButton,
+		HomepageModules:   src.HomepageModules,
+		JSLib:             src.JSLib,
+		EnabledCookieJar:  src.EnabledCookieJar,
+		ConcurrentRate:    src.ConcurrentRate,
+		Header:            src.Header,
+		LoginURL:          src.LoginURL,
+		LoginUI:           src.LoginUI,
+		LoginCheckJS:      src.LoginCheckJS,
+		CoverDecodeJS:     src.CoverDecodeJS,
+		BookSourceComment: src.BookSourceComment,
+		VariableComment:   src.VariableComment,
+		LastUpdateTime:    src.LastUpdateTime,
+		RespondTime:       src.RespondTime,
+		Weight:            src.Weight,
+		ExploreURL:        src.ExploreURL,
+		ExploreScreen:     src.ExploreScreen,
+		SearchURL:         src.SearchURL,
+	}
+	if dsrc.RespondTime <= 0 {
+		dsrc.RespondTime = domain.DefaultRespondTime
+	}
+	if src.RuleExplore != nil {
+		ruleExplore := &domain.ExploreRule{
+			BookList:    src.RuleExplore.BookList,
+			Name:        src.RuleExplore.Name,
+			Author:      src.RuleExplore.Author,
+			Intro:       src.RuleExplore.Intro,
+			Kind:        src.RuleExplore.Kind,
+			LastChapter: src.RuleExplore.LastChapter,
+			UpdateTime:  src.RuleExplore.UpdateTime,
+			BookURL:     src.RuleExplore.BookURL,
+			CoverURL:    src.RuleExplore.CoverURL,
+			WordCount:   src.RuleExplore.WordCount,
+		}
+		dsrc.RuleExplore.Value = ruleExplore
+	}
+	if src.RuleSearch != nil {
+		dsrc.RuleSearch.Value = &domain.SearchRule{
+			CheckKeyWord: src.RuleSearch.CheckKeyWord,
+			BookList:     src.RuleSearch.BookList,
+			Name:         src.RuleSearch.Name,
+			Author:       src.RuleSearch.Author,
+			Intro:        src.RuleSearch.Intro,
+			Kind:         src.RuleSearch.Kind,
+			LastChapter:  src.RuleSearch.LastChapter,
+			UpdateTime:   src.RuleSearch.UpdateTime,
+			BookURL:      src.RuleSearch.BookURL,
+			CoverURL:     src.RuleSearch.CoverURL,
+			WordCount:    src.RuleSearch.WordCount,
+		}
+	}
+	if src.RuleBookInfo != nil {
+		dsrc.RuleBookInfo.Value = &domain.BookInfoRule{
+			Init:         src.RuleBookInfo.Init,
+			Name:         src.RuleBookInfo.Name,
+			Author:       src.RuleBookInfo.Author,
+			Intro:        src.RuleBookInfo.Intro,
+			Kind:         src.RuleBookInfo.Kind,
+			LastChapter:  src.RuleBookInfo.LastChapter,
+			UpdateTime:   src.RuleBookInfo.UpdateTime,
+			CoverURL:     src.RuleBookInfo.CoverURL,
+			TocURL:       src.RuleBookInfo.TocURL,
+			WordCount:    src.RuleBookInfo.WordCount,
+			CanReName:    src.RuleBookInfo.CanReName,
+			DownloadURLs: src.RuleBookInfo.DownloadURLs,
+		}
+	}
+	if src.RuleToc != nil {
+		dsrc.RuleToc.Value = &domain.TocRule{
+			PreUpdateJS: src.RuleToc.PreUpdateJS,
+			ChapterList: src.RuleToc.ChapterList,
+			ChapterName: src.RuleToc.ChapterName,
+			ChapterURL:  src.RuleToc.ChapterURL,
+			FormatJS:    src.RuleToc.FormatJS,
+			IsVolume:    src.RuleToc.IsVolume,
+			IsVIP:       src.RuleToc.IsVIP,
+			IsPay:       src.RuleToc.IsPay,
+			UpdateTime:  src.RuleToc.UpdateTime,
+			NextTocURL:  src.RuleToc.NextTocURL,
+		}
+	}
+	if src.RuleContent != nil {
+		dsrc.RuleContent.Value = &domain.ContentRule{
+			Content:        src.RuleContent.Content,
+			SubContent:     src.RuleContent.SubContent,
+			Title:          src.RuleContent.Title,
+			NextContentURL: src.RuleContent.NextContentURL,
+			WebJS:          src.RuleContent.WebJS,
+			SourceRegex:    src.RuleContent.SourceRegex,
+			ReplaceRegex:   src.RuleContent.ReplaceRegex,
+			ImageStyle:     src.RuleContent.ImageStyle,
+			ImageDecode:    src.RuleContent.ImageDecode,
+			PayAction:      src.RuleContent.PayAction,
+			CallBackJS:     src.RuleContent.CallBackJS,
+		}
 	}
 	dsrc.SourceID = src.SourceID
 	return dsrc, nil
@@ -192,7 +316,7 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 	}
 	if f.dsrc != nil {
 		if req.SourceKey == "" {
-			req.SourceKey = f.dsrc.BookSourceURL
+			req.SourceKey = script.NormalizeSourceKey(f.dsrc.BookSourceURL)
 		}
 		if req.ConcurrentRate == "" {
 			req.ConcurrentRate = f.dsrc.ConcurrentRate
@@ -272,42 +396,52 @@ func mapFetchError(err error) error {
 
 // sourceRuntime bundles the migrated domain/fetcher/script session for a single engine operation.
 type sourceRuntime struct {
-	src                  *BookSource
-	dsrc                 *domain.BookSource
-	baseURL              string
-	vars                 *mapVarRepo
-	sessCookies          *fetcher.SessionCookieStore
-	memCookies           *script.MemoryCookieStore
-	initialDomainCookies map[string]string
-	seededDomainKeys     map[string]string
-	infoMap              *script.InfoMap
-	fetcher              *sourceFetcher
-	rt                   *script.Runtime
-	ps                   *script.PageSession
+	engine                *Engine
+	src                   *BookSource
+	dsrc                  *domain.BookSource
+	baseURL               string
+	vars                  *mapVarRepo
+	sessCookies           *fetcher.SessionCookieStore
+	memCookies            *script.MemoryCookieStore
+	initialCookies        map[string]string
+	initialVariables      map[string]string
+	initialConcurrentRate string
+	initialDomainCookies  map[string]string
+	seededDomainKeys      map[string]string
+	infoMap               *script.InfoMap
+	fetcher               *sourceFetcher
+	rt                    *script.Runtime
+	ps                    *script.PageSession
 }
 
 func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRuntime, error) {
 	if src == nil {
 		return nil, errors.New("legado: source is nil")
 	}
-	dsrc, err := toDomainSource(src)
+	e.stateMu.Lock()
+	snapshot := *src
+	snapshot.Cookies = copyMap(src.Cookies)
+	snapshot.Variables = copyMap(src.Variables)
+	e.stateMu.Unlock()
+
+	dsrc, err := toDomainSource(&snapshot)
 	if err != nil {
 		return nil, err
 	}
-	for _, rawField := range []string{src.SearchURL, src.ExploreURL, src.Header} {
+	for _, rawField := range []string{snapshot.SearchURL, snapshot.ExploreURL, snapshot.Header} {
 		if feat, ok := domain.DetectBrowserFeatureInText(rawField); ok {
 			return nil, fmt.Errorf("%w: %s", ErrUnsupportedBrowser, feat)
 		}
 	}
 
-	vars := newMapVarRepo(src.Variables)
+	vars := newMapVarRepo(snapshot.Variables)
 	sessCookies := fetcher.NewSessionCookieStore()
 	memCookies := script.NewMemoryCookieStore(sessCookies)
 	// Always seed persisted cookies into CookieStore regardless of enabledCookieJar (matching
 	// upstream Legado AnalyzeUrl.kt:752-774 & CookieStore.kt:26-39); enabledCookieJar only gates
 	// automatic saving of HTTP response Set-Cookie headers.
 	seededKeys := map[string]string{}
-	for host, rawCookie := range src.Cookies {
+	for host, rawCookie := range snapshot.Cookies {
 		if strings.TrimSpace(rawCookie) != "" {
 			u := host
 			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
@@ -327,8 +461,8 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	}
 
 	extraHdrs := map[string]string{}
-	if strings.TrimSpace(src.Header) != "" {
-		rawHdr := strings.TrimSpace(src.Header)
+	if strings.TrimSpace(snapshot.Header) != "" {
+		rawHdr := strings.TrimSpace(snapshot.Header)
 		if !strings.HasPrefix(strings.ToLower(rawHdr), "@js:") && !strings.HasPrefix(strings.ToLower(rawHdr), "<js>") {
 			for k, v := range urlrule.ParseHeaderObject(rawHdr) {
 				extraHdrs[k] = fmt.Sprint(v)
@@ -344,20 +478,23 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 		extraHdrs:  extraHdrs,
 	}
 
-	infoMap := script.NewInfoMapStore(vars).Get(ctx, src.BookSourceURL)
+	infoMap := e.infoMapStore.GetFor(ctx, src.BookSourceURL, vars)
 
-	baseURL := sourceBaseURL(src.BookSourceURL)
+	baseURL := sourceBaseURL(snapshot.BookSourceURL)
 	rt := script.NewRuntime(script.Policy{
-		AllowLog:  true,
-		Timeout:   defaultJSTimeout,
-		SourceKey: src.BookSourceURL,
-		BaseURL:   baseURL,
-		Fetcher:   sf,
-		Source:    dsrc,
-		Cookie:    sessCookies,
-		Cache:     e.cache,
-		Variables: vars,
-		InfoMap:   infoMap,
+		AllowLog:     true,
+		Timeout:      defaultJSTimeout,
+		SourceKey:    script.NormalizeSourceKey(snapshot.BookSourceURL),
+		BaseURL:      baseURL,
+		Fetcher:      sf,
+		Source:       dsrc,
+		Cookie:       sessCookies,
+		Cache:        e.cache,
+		Variables:    vars,
+		InfoMap:      infoMap,
+		MemoryBudget: e.budget,
+		ProgramCache: e.programCache,
+		RewriteCache: e.rewriteCache,
 	})
 	ps, err := rt.NewPageSession(ctx, dsrc)
 	if err != nil {
@@ -365,7 +502,7 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	}
 
 	// Evaluate JS-backed source.header if configured.
-	if rawHdr := strings.TrimSpace(src.Header); strings.HasPrefix(strings.ToLower(rawHdr), "@js:") || strings.HasPrefix(strings.ToLower(rawHdr), "<js>") {
+	if rawHdr := strings.TrimSpace(snapshot.Header); strings.HasPrefix(strings.ToLower(rawHdr), "@js:") || strings.HasPrefix(strings.ToLower(rawHdr), "<js>") {
 		hdrCode := stripJSWrapper(rawHdr)
 		if val, jerr := ps.EvalWithBindings(ctx, hdrCode, script.Bindings{"source": dsrc, "baseUrl": baseURL}); jerr == nil && val != nil {
 			for k, v := range urlrule.ParseHeaderObject(fmt.Sprint(val)) {
@@ -375,37 +512,97 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	}
 
 	return &sourceRuntime{
-		src:                  src,
-		dsrc:                 dsrc,
-		baseURL:              baseURL,
-		vars:                 vars,
-		sessCookies:          sessCookies,
-		memCookies:           memCookies,
-		initialDomainCookies: initialDomCookies,
-		seededDomainKeys:     seededKeys,
-		infoMap:              infoMap,
-		fetcher:              sf,
-		rt:                   rt,
-		ps:                   ps,
+		engine:                e,
+		src:                   src,
+		dsrc:                  dsrc,
+		baseURL:               baseURL,
+		vars:                  vars,
+		sessCookies:           sessCookies,
+		memCookies:            memCookies,
+		initialCookies:        snapshot.Cookies,
+		initialVariables:      snapshot.Variables,
+		initialConcurrentRate: snapshot.ConcurrentRate,
+		initialDomainCookies:  initialDomCookies,
+		seededDomainKeys:      seededKeys,
+		infoMap:               infoMap,
+		fetcher:               sf,
+		rt:                    rt,
+		ps:                    ps,
 	}, nil
 }
 
-func (sr *sourceRuntime) Close() {
+func (sr *sourceRuntime) Close(ctx context.Context) {
 	if sr == nil {
 		return
 	}
-	if sr.src != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sr.infoMap != nil && sr.vars != nil {
+		_ = sr.infoMap.SaveIfNeededTo(context.WithoutCancel(ctx), sr.vars)
+	}
+	if sr.engine != nil && sr.src != nil {
 		st := sr.snapshotState()
-		sr.src.Cookies = st.Cookies
-		sr.src.Variables = st.Variables
+		sr.engine.applySourceState(sr, st)
 	}
 	if sr.ps != nil {
 		sr.ps.Close()
 	}
 }
 
+func (e *Engine) applySourceState(sr *sourceRuntime, st SourceState) {
+	if sr == nil || sr.src == nil {
+		return
+	}
+	e.stateMu.Lock()
+	defer e.stateMu.Unlock()
+	src := sr.src
+	currentCookies := copyMap(src.Cookies)
+	for k, initial := range sr.initialCookies {
+		newVal, ok := st.Cookies[k]
+		if !ok {
+			if cur, exists := currentCookies[k]; exists && cur == initial {
+				delete(currentCookies, k)
+			}
+			continue
+		}
+		if newVal != initial {
+			currentCookies[k] = newVal
+		}
+	}
+	for k, newVal := range st.Cookies {
+		if _, existed := sr.initialCookies[k]; !existed {
+			currentCookies[k] = newVal
+		}
+	}
+	src.Cookies = currentCookies
+
+	currentVars := copyMap(src.Variables)
+	for k, initial := range sr.initialVariables {
+		newVal, ok := st.Variables[k]
+		if !ok {
+			if cur, exists := currentVars[k]; exists && cur == initial {
+				delete(currentVars, k)
+			}
+			continue
+		}
+		if newVal != initial {
+			currentVars[k] = newVal
+		}
+	}
+	for k, newVal := range st.Variables {
+		if _, existed := sr.initialVariables[k]; !existed {
+			currentVars[k] = newVal
+		}
+	}
+	src.Variables = currentVars
+	if sr.dsrc != nil && sr.dsrc.ConcurrentRate != sr.initialConcurrentRate {
+		src.ConcurrentRate = sr.dsrc.ConcurrentRate
+	}
+}
+
 func (sr *sourceRuntime) snapshotState() SourceState {
-	cookies := copyMap(sr.src.Cookies)
+	cookies := copyMap(sr.initialCookies)
 	if sr.sessCookies != nil {
 		currentDomains := sr.sessCookies.Domains()
 		baseHost := ""
@@ -462,6 +659,47 @@ func mapScriptError(err error) error {
 	return mapFetchError(err)
 }
 
+func shouldPropagateRuleError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, script.ErrScriptTimeout) || errors.Is(err, script.ErrScriptFailed) ||
+		errors.Is(err, rule.ErrScriptUnavailable) || errors.Is(err, script.ErrUnsafeGlobal) ||
+		errors.Is(err, script.ErrScriptUnsupported) || errors.Is(err, domain.ErrUnsupportedBrowser) {
+		return true
+	}
+	if _, ok := apperr.As(err); ok {
+		return true
+	}
+	return false
+}
+
+func wrapRuleFieldError(field string, err error) error {
+	if !shouldPropagateRuleError(err) {
+		return nil
+	}
+	if field == "" {
+		return err
+	}
+	return fmt.Errorf("%s: %w", field, err)
+}
+
+func samePageURL(a, b string) bool {
+	normalize := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if i := strings.IndexByte(raw, '#'); i >= 0 {
+			raw = raw[:i]
+		}
+		return strings.TrimRight(raw, "/")
+	}
+	a = normalize(a)
+	b = normalize(b)
+	return a != "" && a == b
+}
+
 func sourceBaseURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -511,6 +749,7 @@ func (e *Engine) FetchRuleSub(ctx context.Context, sub RuleSub) ([]byte, error) 
 
 // FetchRuleSubWithMeta fetches a RuleSub subscription URL with conditional If-None-Match support
 // and enforces a strict 16 MiB cap when sub.JS is set (or 64 MiB for plain JSON feeds).
+// One lazy sourceRuntime is shared across fetch + sub.JS so no VM is created unless JS exists.
 func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSubFetchResult, error) {
 	subName := strings.TrimSpace(sub.Name)
 	if subName == "" {
@@ -533,7 +772,12 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 		extraHeaders = map[string]string{"If-None-Match": etag}
 		allowNotModified = true
 	}
-	resp, err := e.fetchURLResponseWithPolicy(ctx, dummy, sub.URL, limit, ruleSubHTTPTimeout, extraHeaders, allowNotModified)
+	sr, err := e.openRuntime(ctx, dummy)
+	if err != nil {
+		return RuleSubFetchResult{}, err
+	}
+	defer sr.Close(ctx)
+	resp, err := e.fetchURLResponseWithRuntime(ctx, sr, sub.URL, limit, ruleSubHTTPTimeout, extraHeaders, allowNotModified)
 	if err != nil {
 		return RuleSubFetchResult{}, err
 	}
@@ -546,7 +790,7 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 	}
 	raw := resp.Body
 	if hasJS {
-		transformed, jerr := e.EvalRuleSubJS(ctx, sub, string(raw))
+		transformed, jerr := e.evalRuleSubJSWithRuntime(ctx, sr, sub, string(raw))
 		if jerr != nil {
 			return RuleSubFetchResult{}, fmt.Errorf("rule sub js: %w", jerr)
 		}
@@ -560,30 +804,32 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 	return RuleSubFetchResult{Raw: raw, ETag: respETag}, nil
 }
 
-// FetchURL performs a single SSRF-guarded fetch using the source's policy and headers.
-func (e *Engine) FetchURL(ctx context.Context, src *BookSource, rawURL string, maxBytes int64) ([]byte, string, error) {
-	resp, err := e.fetchURLResponseWithPolicy(ctx, src, rawURL, maxBytes, 0, nil, false)
-	if err != nil {
-		return nil, "", err
-	}
-	body := resp.Body
-	if maxBytes > 0 && int64(len(body)) > maxBytes {
-		body = body[:maxBytes]
-	}
-	return body, resp.Headers.Get("Content-Type"), nil
-}
-
 func (e *Engine) fetchURLResponseWithPolicy(ctx context.Context, src *BookSource, rawURL string, maxBytes int64, timeout time.Duration, extraHeaders map[string]string, allowNotModified bool) (*domain.FetchResponse, error) {
 	sr, err := e.openRuntime(ctx, src)
 	if err != nil {
 		return nil, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
+	return e.fetchURLResponseWithRuntime(ctx, sr, rawURL, maxBytes, timeout, extraHeaders, allowNotModified)
+}
+
+func (e *Engine) fetchURLResponseWithRuntime(ctx context.Context, sr *sourceRuntime, rawURL string, maxBytes int64, timeout time.Duration, extraHeaders map[string]string, allowNotModified bool) (*domain.FetchResponse, error) {
+	sourceKey := ""
+	concurrentRate := ""
+	useCookieJar := false
+	if sr.dsrc != nil {
+		sourceKey = script.NormalizeSourceKey(sr.dsrc.BookSourceURL)
+		concurrentRate = sr.dsrc.ConcurrentRate
+		useCookieJar = sr.dsrc.EnabledCookieJar
+	} else if sr.src != nil {
+		sourceKey = script.NormalizeSourceKey(sr.src.BookSourceURL)
+		useCookieJar = sr.src.EnabledCookieJar
+	}
 	req, err := urlrule.BuildRequest(ctx, rawURL, sr.baseURL, domain.FetchRequest{
 		Headers:          extraHeaders,
-		SourceKey:        src.BookSourceURL,
-		ConcurrentRate:   src.ConcurrentRate,
-		UseCookieJar:     src.EnabledCookieJar,
+		SourceKey:        sourceKey,
+		ConcurrentRate:   concurrentRate,
+		UseCookieJar:     useCookieJar,
 		MaxBodyBytes:     maxBytes,
 		Timeout:          timeout,
 		AllowNotModified: allowNotModified,
@@ -602,6 +848,62 @@ func (e *Engine) fetchURLResponseWithPolicy(ctx context.Context, src *BookSource
 		return nil, mapScriptError(err)
 	}
 	return resp, nil
+}
+
+// ProbeResult reports domain reachability from ProbeDomain.
+type ProbeResult struct {
+	Reachable bool
+	Status    int
+	ErrorCode string
+	Error     string
+}
+
+// ProbeDomain probes an origin URL through the SSRF-guarded source fetcher using
+// HEAD with a GET Range: bytes=0-0 fallback, closing response bodies immediately.
+func (e *Engine) ProbeDomain(ctx context.Context, src *BookSource, origin string) (ProbeResult, error) {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		return ProbeResult{ErrorCode: "invalid_origin", Error: "origin is required"}, errors.New("legado: probe origin is required")
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ProbeResult{ErrorCode: "invalid_origin", Error: "origin must be an http(s) URL"}, errors.New("legado: invalid probe origin")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	req := domain.FetchRequest{
+		URL:             u.String(),
+		Method:          http.MethodHead,
+		Headers:         map[string]string{},
+		AllowNonSuccess: true,
+	}
+	if src != nil {
+		e.stateMu.Lock()
+		req.SourceKey = script.NormalizeSourceKey(src.BookSourceURL)
+		req.ConcurrentRate = src.ConcurrentRate
+		e.stateMu.Unlock()
+	}
+	base := e.baseFetcherFor(src)
+	status, _, perr := base.Probe(probeCtx, req)
+	if perr != nil {
+		result := ProbeResult{Reachable: false, Error: perr.Error()}
+		switch {
+		case errors.Is(perr, netutil.ErrBlocked) || errors.Is(perr, ssrfnet.ErrBlocked) || errors.Is(perr, domain.ErrFetchBlocked):
+			result.ErrorCode = string(apperr.CodeSSRFBlocked)
+		case errors.Is(perr, context.DeadlineExceeded) || errors.Is(perr, context.Canceled) || strings.Contains(strings.ToLower(perr.Error()), "timeout"):
+			result.ErrorCode = string(apperr.CodeTimeout)
+		default:
+			result.ErrorCode = string(apperr.CodeUpstreamError)
+		}
+		if probeCtx.Err() != nil && ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		return result, nil
+	}
+	return ProbeResult{Reachable: status > 0, Status: status}, nil
 }
 
 // IsDynamicExploreURL reports whether exploreURL requires JS evaluation (`@js:` / `<js>`).
@@ -636,7 +938,7 @@ func (e *Engine) ExploreKinds(ctx context.Context, src *BookSource) ([]ExploreKi
 	if err != nil {
 		return nil, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "explore"), stripJSWrapper(raw), script.Bindings{
 		"source":  sr.dsrc,
@@ -694,7 +996,7 @@ func (e *Engine) Search(ctx context.Context, src *BookSource, key string, page i
 	if err != nil {
 		return nil, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	if strings.TrimSpace(src.MainJS) != "" {
 		return sr.callMainJSList(script.WithStage(ctx, "search"), "search", map[string]any{"key": key, "page": page})
@@ -707,9 +1009,9 @@ func (e *Engine) Search(ctx context.Context, src *BookSource, key string, page i
 		return nil, err
 	}
 	req, err := urlrule.BuildRequest(ctx, rendered, sr.baseURL, domain.FetchRequest{
-		SourceKey:      src.BookSourceURL,
-		ConcurrentRate: src.ConcurrentRate,
-		UseCookieJar:   src.EnabledCookieJar,
+		SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+		ConcurrentRate: sr.dsrc.ConcurrentRate,
+		UseCookieJar:   sr.dsrc.EnabledCookieJar,
 	}, sr.ps.Eval)
 	if err != nil {
 		return nil, mapScriptError(err)
@@ -733,7 +1035,7 @@ func (e *Engine) Explore(ctx context.Context, src *BookSource, exploreURL string
 	if err != nil {
 		return nil, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	if strings.TrimSpace(src.MainJS) != "" {
 		return sr.callMainJSList(script.WithStage(ctx, "explore"), "getExplore", map[string]any{"url": exploreURL, "page": page})
@@ -743,9 +1045,9 @@ func (e *Engine) Explore(ctx context.Context, src *BookSource, exploreURL string
 		return nil, err
 	}
 	req, err := urlrule.BuildRequest(ctx, rendered, sr.baseURL, domain.FetchRequest{
-		SourceKey:      src.BookSourceURL,
-		ConcurrentRate: src.ConcurrentRate,
-		UseCookieJar:   src.EnabledCookieJar,
+		SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+		ConcurrentRate: sr.dsrc.ConcurrentRate,
+		UseCookieJar:   sr.dsrc.EnabledCookieJar,
 	}, sr.ps.Eval)
 	if err != nil {
 		return nil, mapScriptError(err)
@@ -770,11 +1072,11 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 	if err != nil {
 		return BookInfo{}, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	savedBookVar := ""
-	if src.Variables != nil {
-		savedBookVar = src.Variables["bookVar:"+bookURL]
+	if v, _, verr := sr.vars.GetVariable(ctx, src.BookSourceURL, "bookVar:"+bookURL); verr == nil {
+		savedBookVar = v
 	}
 
 	if strings.TrimSpace(src.MainJS) != "" {
@@ -802,9 +1104,9 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 	}
 
 	req, err := urlrule.BuildRequest(ctx, bookURL, sr.baseURL, domain.FetchRequest{
-		SourceKey:      src.BookSourceURL,
-		ConcurrentRate: src.ConcurrentRate,
-		UseCookieJar:   src.EnabledCookieJar,
+		SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+		ConcurrentRate: sr.dsrc.ConcurrentRate,
+		UseCookieJar:   sr.dsrc.EnabledCookieJar,
 	}, sr.ps.Eval)
 	if err != nil {
 		return BookInfo{}, mapScriptError(err)
@@ -829,14 +1131,21 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 		Script:      sr.ps,
 		Book:        dbook,
 		Source:      sr.dsrc,
+		MaxRegexIn:  defaultMaxRegexIn,
 	})
 	var input any = string(resp.Body)
 	r := src.RuleBookInfo
 	if r == nil {
 		r = &BookInfoRule{}
 	}
+	stageCtx := script.WithStage(ctx, "bookInfo")
 	if strings.TrimSpace(r.Init) != "" {
-		if initVal, ierr := analyzer.GetStringRaw(script.WithStage(ctx, "bookInfo"), r.Init, input); ierr == nil && initVal != "" {
+		initVal, ierr := analyzer.GetStringRaw(stageCtx, r.Init, input)
+		if ierr != nil {
+			if fe := wrapRuleFieldError("ruleBookInfo.init", ierr); fe != nil {
+				return BookInfo{}, mapScriptError(fe)
+			}
+		} else if initVal != "" {
 			input = initVal
 		}
 	}
@@ -845,35 +1154,72 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 		BookURL:    bookURL,
 		SourceType: src.BookSourceType,
 	}
-	stageCtx := script.WithStage(ctx, "bookInfo")
-	if v, _ := analyzer.GetString(stageCtx, r.Name, input); v != "" {
-		info.Name = strings.TrimSpace(v)
+	getString := func(field, ruleText string) (string, error) {
+		v, err := analyzer.GetString(stageCtx, ruleText, input)
+		if err != nil {
+			if fe := wrapRuleFieldError("ruleBookInfo."+field, err); fe != nil {
+				return "", mapScriptError(fe)
+			}
+			return "", nil
+		}
+		return strings.TrimSpace(v), nil
 	}
-	if v, _ := analyzer.GetString(stageCtx, r.Author, input); v != "" {
-		info.Author = strings.TrimSpace(v)
+	if v, err := getString("name", r.Name); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.Name = v
 	}
-	if v, _ := analyzer.GetString(stageCtx, r.Kind, input); v != "" {
-		info.Kind = strings.TrimSpace(v)
+	if v, err := getString("author", r.Author); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.Author = v
 	}
-	if v, _ := analyzer.GetString(stageCtx, r.Intro, input); v != "" {
-		info.Intro = strings.TrimSpace(v)
+	if v, err := getString("kind", r.Kind); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.Kind = v
 	}
-	if v, _ := analyzer.GetString(stageCtx, r.WordCount, input); v != "" {
-		info.WordCount = strings.TrimSpace(v)
+	if v, err := getString("intro", r.Intro); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.Intro = v
 	}
-	if v, _ := analyzer.GetString(stageCtx, r.LastChapter, input); v != "" {
-		info.LastChapter = strings.TrimSpace(v)
+	if v, err := getString("wordCount", r.WordCount); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.WordCount = v
 	}
-	if v, _ := analyzer.GetURL(stageCtx, r.CoverURL, input); v != "" {
-		info.CoverURL = v
+	if v, err := getString("lastChapter", r.LastChapter); err != nil {
+		return BookInfo{}, err
+	} else if v != "" {
+		info.LastChapter = v
 	}
-	if v, _ := analyzer.GetURL(stageCtx, r.TocURL, input); v != "" {
+	if v, err := analyzer.GetURLStrict(stageCtx, r.CoverURL, input); err != nil {
+		if fe := wrapRuleFieldError("ruleBookInfo.coverUrl", err); fe != nil {
+			return BookInfo{}, mapScriptError(fe)
+		}
+	} else if v != "" {
+		if !samePageURL(v, resp.URL) && !samePageURL(v, sr.baseURL) && !samePageURL(v, bookURL) {
+			info.CoverURL = v
+		}
+	}
+	if v, err := analyzer.GetURL(stageCtx, r.TocURL, input); err != nil {
+		if fe := wrapRuleFieldError("ruleBookInfo.tocUrl", err); fe != nil {
+			return BookInfo{}, mapScriptError(fe)
+		}
+		info.TocURL = resp.URL
+	} else if v != "" {
 		info.TocURL = v
 	} else {
 		info.TocURL = resp.URL
 	}
 	if strings.TrimSpace(r.DownloadURLs) != "" {
-		urls, _ := analyzer.GetURLList(stageCtx, r.DownloadURLs, input)
+		urls, err := analyzer.GetURLList(stageCtx, r.DownloadURLs, input)
+		if err != nil {
+			if fe := wrapRuleFieldError("ruleBookInfo.downloadUrls", err); fe != nil {
+				return BookInfo{}, mapScriptError(fe)
+			}
+		}
 		for _, u := range urls {
 			if strings.TrimSpace(u) != "" {
 				info.DownloadURLs = append(info.DownloadURLs, strings.TrimSpace(u))
@@ -896,7 +1242,7 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 	if err != nil {
 		return nil, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	var book *BookInfo
 	if len(bookOpt) > 0 {
@@ -904,7 +1250,7 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 	}
 
 	if strings.TrimSpace(src.MainJS) != "" {
-		bookObj := buildMainJSBookArg(src, book, tocURL)
+		bookObj := sr.buildMainJSBookArg(ctx, book, tocURL)
 		raw, err := sr.callMainJS(script.WithStage(ctx, "toc"), "getChapters", bookObj)
 		if err != nil {
 			return nil, err
@@ -940,26 +1286,31 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 	}
 	listRule, reverse := rule.NormalizeListRule(r.ChapterList)
 
+	paginationCtx, cancel := context.WithTimeout(ctx, tocPaginationBudget)
+	defer cancel()
 	dbook := toDomainBook(src, book, tocURL)
 	visited := map[string]bool{}
 	nextURL := tocURL
 	var chapters []Chapter
 
 	for page := 0; page < maxTocPages && nextURL != "" && !visited[nextURL]; page++ {
+		if err := paginationCtx.Err(); err != nil {
+			return nil, err
+		}
 		visited[nextURL] = true
-		req, err := urlrule.BuildRequest(ctx, nextURL, sr.baseURL, domain.FetchRequest{
-			SourceKey:      src.BookSourceURL,
-			ConcurrentRate: src.ConcurrentRate,
-			UseCookieJar:   src.EnabledCookieJar,
+		req, err := urlrule.BuildRequest(paginationCtx, nextURL, sr.baseURL, domain.FetchRequest{
+			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+			ConcurrentRate: sr.dsrc.ConcurrentRate,
+			UseCookieJar:   sr.dsrc.EnabledCookieJar,
 		}, sr.ps.Eval)
 		if err != nil {
 			return nil, mapScriptError(err)
 		}
-		resp, err := urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
+		resp, err := urlrule.Fetch(paginationCtx, sr.fetcher, req, sr.ps.Eval)
 		if err != nil {
 			return nil, mapScriptError(err)
 		}
-		stageCtx := script.WithStage(ctx, "toc")
+		stageCtx := script.WithStage(paginationCtx, "toc")
 		analyzer := rule.NewAnalyzer(rule.Context{
 			BaseURL:     resp.URL,
 			RedirectURL: resp.URL,
@@ -967,21 +1318,38 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 			Script:      sr.ps,
 			Book:        dbook,
 			Source:      sr.dsrc,
+			MaxRegexIn:  defaultMaxRegexIn,
 		})
-		elems, err := analyzer.GetElements(stageCtx, listRule, string(resp.Body))
+		input := string(resp.Body)
+		elems, err := analyzer.GetElements(stageCtx, listRule, input)
 		if err != nil {
 			return nil, mapScriptError(err)
 		}
 		for _, el := range elems {
-			title, _ := analyzer.GetString(stageCtx, r.ChapterName, el)
+			title, err := analyzer.GetString(stageCtx, r.ChapterName, el)
+			if err != nil {
+				if fe := wrapRuleFieldError("ruleToc.chapterName", err); fe != nil {
+					return nil, mapScriptError(fe)
+				}
+			}
 			title = strings.TrimSpace(title)
 			if title == "" {
 				continue
 			}
-			chURL, _ := analyzer.GetURL(stageCtx, r.ChapterURL, el)
+			chURL, err := analyzer.GetURL(stageCtx, r.ChapterURL, el)
+			if err != nil {
+				if fe := wrapRuleFieldError("ruleToc.chapterUrl", err); fe != nil {
+					return nil, mapScriptError(fe)
+				}
+			}
 			isVol := false
 			if strings.TrimSpace(r.IsVolume) != "" {
-				v, _ := analyzer.GetString(stageCtx, r.IsVolume, el)
+				v, err := analyzer.GetString(stageCtx, r.IsVolume, el)
+				if err != nil {
+					if fe := wrapRuleFieldError("ruleToc.isVolume", err); fe != nil {
+						return nil, mapScriptError(fe)
+					}
+				}
 				v = strings.TrimSpace(strings.ToLower(v))
 				isVol = v == "true" || v == "1"
 			}
@@ -994,7 +1362,13 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 		}
 		nextURL = ""
 		if strings.TrimSpace(r.NextTocURL) != "" {
-			if nu, _ := analyzer.GetURL(stageCtx, r.NextTocURL, string(resp.Body)); nu != "" && !visited[nu] {
+			nu, err := analyzer.GetURL(stageCtx, r.NextTocURL, input)
+			if err != nil {
+				if fe := wrapRuleFieldError("ruleToc.nextTocUrl", err); fe != nil {
+					return nil, mapScriptError(fe)
+				}
+			}
+			if nu != "" && !visited[nu] {
 				nextURL = nu
 			}
 		}
@@ -1024,16 +1398,20 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 	if err != nil {
 		return "", err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	var book *BookInfo
 	if len(bookOpt) > 0 {
 		book = bookOpt[0]
 	}
+	return e.chapterWithRuntime(ctx, sr, chapterURL, nextChapterURL, book)
+}
 
+func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chapterURL, nextChapterURL string, book *BookInfo) (string, error) {
+	src := sr.src
 	if strings.TrimSpace(src.MainJS) != "" {
 		chArg := map[string]any{"url": chapterURL}
-		bookArg := buildMainJSBookArg(src, book, "")
+		bookArg := sr.buildMainJSBookArg(ctx, book, "")
 		return sr.callMainJS(script.WithStage(ctx, "content"), "getContent", chArg, bookArg, nextChapterURL)
 	}
 
@@ -1042,6 +1420,8 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 		return "", nil
 	}
 
+	paginationCtx, cancel := context.WithTimeout(ctx, contentPaginationBudget)
+	defer cancel()
 	dbook := toDomainBook(src, book, "")
 	dch := &domain.BookChapter{URL: chapterURL, BaseURL: sr.baseURL, BookURL: dbook.BookURL}
 
@@ -1050,11 +1430,14 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 	var parts []string
 
 	for page := 0; page < maxContentPages && curURL != "" && !visited[curURL]; page++ {
+		if err := paginationCtx.Err(); err != nil {
+			return "", err
+		}
 		visited[curURL] = true
-		req, err := urlrule.BuildRequest(ctx, curURL, sr.baseURL, domain.FetchRequest{
-			SourceKey:      src.BookSourceURL,
-			ConcurrentRate: src.ConcurrentRate,
-			UseCookieJar:   src.EnabledCookieJar,
+		req, err := urlrule.BuildRequest(paginationCtx, curURL, sr.baseURL, domain.FetchRequest{
+			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+			ConcurrentRate: sr.dsrc.ConcurrentRate,
+			UseCookieJar:   sr.dsrc.EnabledCookieJar,
 			// Chapter pages are idempotent GETs: two fetcher-level retries absorb transient
 			// EOF/429/5xx blips. A url option `retry` still overrides this value.
 			Retry: 2,
@@ -1062,11 +1445,11 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 		if err != nil {
 			return "", mapScriptError(err)
 		}
-		resp, err := urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
+		resp, err := urlrule.Fetch(paginationCtx, sr.fetcher, req, sr.ps.Eval)
 		if err != nil {
 			return "", mapScriptError(err)
 		}
-		stageCtx := script.WithStage(ctx, "content")
+		stageCtx := script.WithStage(paginationCtx, "content")
 		analyzer := rule.NewAnalyzer(rule.Context{
 			BaseURL:     resp.URL,
 			RedirectURL: resp.URL,
@@ -1075,8 +1458,10 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 			Book:        dbook,
 			Chapter:     dch,
 			Source:      sr.dsrc,
+			MaxRegexIn:  defaultMaxRegexIn,
 		})
-		rawPart, err := analyzer.GetString(stageCtx, r.Content, string(resp.Body))
+		input := string(resp.Body)
+		rawPart, err := analyzer.GetString(stageCtx, r.Content, input)
 		if err != nil {
 			return "", mapScriptError(err)
 		}
@@ -1086,7 +1471,12 @@ func (e *Engine) Chapter(ctx context.Context, src *BookSource, chapterURL, nextC
 		}
 		curURL = ""
 		if strings.TrimSpace(r.NextContentURL) != "" {
-			nu, _ := analyzer.GetURL(stageCtx, r.NextContentURL, string(resp.Body))
+			nu, err := analyzer.GetURL(stageCtx, r.NextContentURL, input)
+			if err != nil {
+				if fe := wrapRuleFieldError("ruleContent.nextContentUrl", err); fe != nil {
+					return "", mapScriptError(fe)
+				}
+			}
 			if nu != "" && nu != nextChapterURL && !visited[nu] {
 				curURL = nu
 			}
@@ -1114,15 +1504,14 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	} else if bookURL != "" {
 		book = &BookInfo{BookURL: bookURL}
 	}
+	sr, err := e.openRuntime(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	defer sr.Close(ctx)
 
 	if strings.TrimSpace(src.MainJS) != "" {
-		sr, err := e.openRuntime(ctx, src)
-		if err != nil {
-			return nil, err
-		}
-		defer sr.Close()
-
-		bookArg := buildMainJSBookArg(src, book, "")
+		bookArg := sr.buildMainJSBookArg(ctx, book, "")
 		chArgs := make([]map[string]any, 0, len(chapters))
 		for _, ch := range chapters {
 			chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
@@ -1153,9 +1542,10 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 				}
 			}
 			// Merge any chapter text populated via java.cacheContent(url, text).
+			sourceKey := script.NormalizeSourceKey(src.BookSourceURL)
 			for _, ch := range chapters {
 				if out[ch.URL] == "" {
-					if cached, ok := e.cache.Get(src.BookSourceURL, "chapter_cache:"+ch.URL); ok && cached != "" {
+					if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
 						out[ch.URL] = cached
 					}
 				}
@@ -1166,13 +1556,18 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 		}
 	}
 
+	batchCtx, cancel := context.WithTimeout(ctx, chapterBatchBudget)
+	defer cancel()
 	out := make(map[string]string, len(chapters))
 	for i, ch := range chapters {
+		if err := batchCtx.Err(); err != nil {
+			return nil, err
+		}
 		nextURL := ""
 		if i+1 < len(chapters) {
 			nextURL = chapters[i+1].URL
 		}
-		txt, err := e.Chapter(ctx, src, ch.URL, nextURL, book)
+		txt, err := e.chapterWithRuntime(batchCtx, sr, ch.URL, nextURL, book)
 		if err != nil {
 			return nil, err
 		}
@@ -1202,7 +1597,7 @@ func (e *Engine) LoginUI(ctx context.Context, src *BookSource) (LoginUIResult, e
 	if err != nil {
 		return LoginUIResult{}, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	if raw == "" && mainJS != "" {
 		raw, err = sr.callMainJSOptional(script.WithStage(ctx, "login"), "loginUi")
@@ -1290,7 +1685,7 @@ func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap ma
 	if err != nil {
 		return LoginActionResult{}, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	if len(infoMap) > 0 {
 		for k, v := range infoMap {
@@ -1324,6 +1719,9 @@ func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap ma
 		}
 		msg = strings.TrimSpace(scriptValToString(val))
 	}
+	if sr.infoMap != nil && sr.vars != nil {
+		_ = sr.infoMap.SaveNowTo(context.WithoutCancel(ctx), sr.vars)
+	}
 	return LoginActionResult{
 		Message: msg,
 		State:   sr.snapshotState(),
@@ -1339,16 +1737,36 @@ func (e *Engine) EvalRuleSubJS(ctx context.Context, sub RuleSub, rawBody string)
 	if int64(len(rawBody)) > maxRuleSubJSBodyBytes {
 		return "", fmt.Errorf("rule sub js input (%d bytes) exceeds %d byte limit", len(rawBody), maxRuleSubJSBodyBytes)
 	}
+	trusted := sub.IsTrusted && e.isURLTrusted(sub.URL)
 	tmpSrc := &BookSource{
 		BookSourceURL:  sub.URL,
 		BookSourceName: sub.Name,
-		IsTrusted:      sub.IsTrusted,
+		IsTrusted:      trusted,
 	}
 	sr, err := e.openRuntime(ctx, tmpSrc)
 	if err != nil {
 		return "", err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
+	return e.evalRuleSubJSWithRuntime(ctx, sr, sub, rawBody)
+}
+
+func (e *Engine) evalRuleSubJSWithRuntime(ctx context.Context, sr *sourceRuntime, sub RuleSub, rawBody string) (string, error) {
+	code := strings.TrimSpace(sub.JS)
+	if code == "" {
+		return rawBody, nil
+	}
+	if int64(len(rawBody)) > maxRuleSubJSBodyBytes {
+		return "", fmt.Errorf("rule sub js input (%d bytes) exceeds %d byte limit", len(rawBody), maxRuleSubJSBodyBytes)
+	}
+	trusted := sub.IsTrusted && e.isURLTrusted(sub.URL)
+	if sr.src != nil {
+		sr.src.IsTrusted = trusted
+	}
+	if sr.fetcher != nil && sr.fetcher.src != nil {
+		// RuleSub dummy sources are private to this runtime; keep trust consistent with EvalRuleSubJS.
+		sr.fetcher.src.IsTrusted = trusted
+	}
 	val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "ruleSub"), stripJSWrapper(code), script.Bindings{
 		"result":  rawBody,
 		"baseUrl": sub.URL,
@@ -1368,12 +1786,12 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 	if err != nil {
 		return CoverResult{}, err
 	}
-	defer sr.Close()
+	defer sr.Close(ctx)
 
 	req, err := urlrule.BuildRequest(ctx, coverURL, sr.baseURL, domain.FetchRequest{
-		SourceKey:      src.BookSourceURL,
-		ConcurrentRate: src.ConcurrentRate,
-		UseCookieJar:   src.EnabledCookieJar,
+		SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
+		ConcurrentRate: sr.dsrc.ConcurrentRate,
+		UseCookieJar:   sr.dsrc.EnabledCookieJar,
 	}, sr.ps.Eval)
 	if err != nil {
 		return CoverResult{}, mapScriptError(err)
@@ -1386,20 +1804,13 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 	ct := resp.Headers.Get("Content-Type")
 
 	if decodeJS := strings.TrimSpace(src.CoverDecodeJS); decodeJS != "" {
-		val, derr := sr.ps.EvalWithBindings(script.WithStage(ctx, "cover"), stripJSWrapper(decodeJS), script.Bindings{
-			"src":     coverURL,
-			"result":  base64.StdEncoding.EncodeToString(data),
-			"baseUrl": sr.baseURL,
-			"source":  sr.dsrc,
-		})
+		decoded, derr := e.decodeCoverWithJS(ctx, sr, src, coverURL, data)
 		if derr != nil {
 			return CoverResult{}, mapScriptError(derr)
 		}
-		if s := strings.TrimSpace(scriptValToString(val)); s != "" {
-			if decoded, berr := base64.StdEncoding.DecodeString(s); berr == nil && len(decoded) > 0 {
-				data = decoded
-				ct = http.DetectContentType(data)
-			}
+		if len(decoded) > 0 {
+			data = decoded
+			ct = http.DetectContentType(data)
 		}
 	}
 	if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
@@ -1410,12 +1821,51 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 	return CoverResult{Data: data, ContentType: ct}, nil
 }
 
+func (e *Engine) decodeCoverWithJS(ctx context.Context, sr *sourceRuntime, src *BookSource, coverURL string, data []byte) ([]byte, error) {
+	encodeLen := int64(base64.StdEncoding.EncodedLen(len(data)))
+	if e.budget != nil {
+		if err := e.budget.Acquire(encodeLen); err != nil {
+			return nil, err
+		}
+		defer e.budget.Release(encodeLen)
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	val, derr := sr.ps.EvalWithBindings(script.WithStage(ctx, "cover"), stripJSWrapper(src.CoverDecodeJS), script.Bindings{
+		"src":     coverURL,
+		"result":  encoded,
+		"baseUrl": sr.baseURL,
+		"source":  sr.dsrc,
+	})
+	if derr != nil {
+		return nil, derr
+	}
+	s := strings.TrimSpace(scriptValToString(val))
+	if s == "" {
+		return nil, nil
+	}
+	decodeLen := int64(base64.StdEncoding.DecodedLen(len(s)))
+	if e.budget != nil {
+		if err := e.budget.Acquire(decodeLen); err != nil {
+			return nil, err
+		}
+		defer e.budget.Release(decodeLen)
+	}
+	decoded, berr := base64.StdEncoding.DecodeString(s)
+	if berr != nil || len(decoded) == 0 {
+		return nil, nil
+	}
+	return decoded, nil
+}
+
 // EvalJS evaluates standalone JavaScript inside the hardened Goja sandbox (used in tests and OOM checks).
 func (e *Engine) EvalJS(ctx context.Context, code string) (string, error) {
 	rt := script.NewRuntime(script.Policy{
-		AllowLog: true,
-		Timeout:  defaultJSTimeout,
-		Cache:    e.cache,
+		AllowLog:     true,
+		Timeout:      defaultJSTimeout,
+		Cache:        e.cache,
+		MemoryBudget: e.budget,
+		ProgramCache: e.programCache,
+		RewriteCache: e.rewriteCache,
 	})
 	val, err := rt.Eval(ctx, code, nil)
 	if err != nil {
@@ -1435,29 +1885,72 @@ func (sr *sourceRuntime) parseBookList(ctx context.Context, raw []byte, baseURL 
 		SourceURL:   sr.src.BookSourceURL,
 		Script:      sr.ps,
 		Source:      sr.dsrc,
+		MaxRegexIn:  defaultMaxRegexIn,
 	})
-	elems, err := analyzer.GetElements(ctx, listRule, string(raw))
+	input := string(raw)
+	elems, err := analyzer.GetElements(ctx, listRule, input)
 	if err != nil {
 		return nil, mapScriptError(err)
 	}
 	out := make([]SearchBook, 0, len(elems))
 	for _, el := range elems {
-		name, _ := analyzer.GetString(ctx, r.Name, el)
+		name, err := analyzer.GetString(ctx, r.Name, el)
+		if err != nil {
+			if fe := wrapRuleFieldError("ruleSearch.name", err); fe != nil {
+				return nil, mapScriptError(fe)
+			}
+		}
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
 		}
-		author, _ := analyzer.GetString(ctx, r.Author, el)
-		kind, _ := analyzer.GetString(ctx, r.Kind, el)
-		intro, _ := analyzer.GetString(ctx, r.Intro, el)
-		cover, _ := analyzer.GetURL(ctx, r.CoverURL, el)
-		if cover != "" && (cover == baseURL || cover == sr.baseURL) {
+		getString := func(field, ruleText string) (string, error) {
+			v, err := analyzer.GetString(ctx, ruleText, el)
+			if err != nil {
+				if fe := wrapRuleFieldError("ruleSearch."+field, err); fe != nil {
+					return "", mapScriptError(fe)
+				}
+				return "", nil
+			}
+			return v, nil
+		}
+		author, err := getString("author", r.Author)
+		if err != nil {
+			return nil, err
+		}
+		kind, err := getString("kind", r.Kind)
+		if err != nil {
+			return nil, err
+		}
+		intro, err := getString("intro", r.Intro)
+		if err != nil {
+			return nil, err
+		}
+		cover, err := analyzer.GetURL(ctx, r.CoverURL, el)
+		if err != nil {
+			if fe := wrapRuleFieldError("ruleSearch.coverUrl", err); fe != nil {
+				return nil, mapScriptError(fe)
+			}
+			cover = ""
+		}
+		if cover != "" && (samePageURL(cover, baseURL) || samePageURL(cover, sr.baseURL)) {
 			// A cover that points at the search/book page is a fabricated fallback, not an image.
 			cover = ""
 		}
-		wordCount, _ := analyzer.GetString(ctx, r.WordCount, el)
-		lastCh, _ := analyzer.GetString(ctx, r.LastChapter, el)
-		bookURL, _ := analyzer.GetURL(ctx, r.BookURL, el)
+		wordCount, err := getString("wordCount", r.WordCount)
+		if err != nil {
+			return nil, err
+		}
+		lastCh, err := getString("lastChapter", r.LastChapter)
+		if err != nil {
+			return nil, err
+		}
+		bookURL, err := analyzer.GetURL(ctx, r.BookURL, el)
+		if err != nil {
+			if fe := wrapRuleFieldError("ruleSearch.bookUrl", err); fe != nil {
+				return nil, mapScriptError(fe)
+			}
+		}
 		out = append(out, SearchBook{
 			Name:        name,
 			Author:      strings.TrimSpace(author),
@@ -1530,17 +2023,8 @@ func (sr *sourceRuntime) renderTemplateURL(ctx context.Context, rawTemplate, sta
 		out = res
 	}
 
-	// Expand Legado `<firstPage,otherPage>` conditional page templates.
-	out = pageAngleRe.ReplaceAllStringFunc(out, func(tok string) string {
-		m := pageAngleRe.FindStringSubmatch(tok)
-		if len(m) != 3 {
-			return tok
-		}
-		if page <= 1 {
-			return m[1]
-		}
-		return m[2]
-	})
+	// Expand Legado `<page1,page2,...>` page-list placeholders (including multi-page lists).
+	out = urlrule.ReplacePagePlaceholders(out, page)
 
 	// Standard placeholders.
 	out = strings.ReplaceAll(out, "{{key}}", url.QueryEscape(keyword))
@@ -1662,7 +2146,8 @@ func (sr *sourceRuntime) callMainJSList(ctx context.Context, fnName string, para
 	return items, nil
 }
 
-func buildMainJSBookArg(src *BookSource, book *BookInfo, fallbackTocURL string) map[string]any {
+func (sr *sourceRuntime) buildMainJSBookArg(ctx context.Context, book *BookInfo, fallbackTocURL string) map[string]any {
+	src := sr.src
 	arg := map[string]any{
 		"origin":     src.BookSourceURL,
 		"originName": src.BookSourceName,
@@ -1677,8 +2162,10 @@ func buildMainJSBookArg(src *BookSource, book *BookInfo, fallbackTocURL string) 
 		arg["intro"] = book.Intro
 		arg["coverUrl"] = book.CoverURL
 		arg["variable"] = book.Variable
-		if book.Variable == "" && src.Variables != nil && book.BookURL != "" {
-			arg["variable"] = src.Variables["bookVar:"+book.BookURL]
+		if book.Variable == "" && book.BookURL != "" && sr.vars != nil {
+			if v, ok, err := sr.vars.GetVariable(ctx, src.BookSourceURL, "bookVar:"+book.BookURL); err == nil && ok {
+				arg["variable"] = v
+			}
 		}
 	}
 	if arg["tocUrl"] == nil || arg["tocUrl"] == "" {

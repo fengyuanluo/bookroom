@@ -94,14 +94,20 @@ func utcDate(t time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
+// activeBucketsQuery mirrors StatActiveBuckets but is scanned row-by-row so streak computation never
+// materializes the full 15-minute bucket history in memory.
+const activeBucketsQuery = `
+SELECT DISTINCT CAST((p.start_time / 900) * 900 AS INTEGER) AS bucket
+FROM stat_pages p
+LEFT JOIN stat_books b ON b.user_id = p.user_id AND b.book_hash = p.book_hash
+WHERE p.user_id = ? AND p.start_time >= 0 AND p.duration >= 0
+  AND p.deleted_at IS NULL AND (b.deleted_at IS NULL OR p.start_time * 1000 >= b.deleted_at)
+ORDER BY bucket ASC`
+
 // Summary totals a range in SQL and computes streaks from deduplicated active 15-minute buckets.
 func (s *Service) Summary(ctx context.Context, userID string, r Range) (model.StatsSummary, error) {
 	from, to := r.From.Unix(), r.To.Unix()
 	agg, err := s.st.Q.StatSummaryRange(ctx, db.StatSummaryRangeParams{UserID: userID, FromS: from, ToS: to})
-	if err != nil {
-		return model.StatsSummary{}, err
-	}
-	buckets, err := s.st.Q.StatActiveBuckets(ctx, userID)
 	if err != nil {
 		return model.StatsSummary{}, err
 	}
@@ -112,13 +118,33 @@ func (s *Service) Summary(ctx context.Context, userID string, r Range) (model.St
 		TotalPages:   agg.TotalPages,
 		BooksRead:    int(agg.BooksRead),
 	}
-	var allDays []time.Time
-	var curDayEnd int64
-	for _, ts := range buckets {
-		if len(allDays) == 0 || ts >= curDayEnd {
+	rows, err := s.st.QueryRead(ctx, activeBucketsQuery, userID)
+	if err != nil {
+		return model.StatsSummary{}, err
+	}
+	defer rows.Close()
+
+	var (
+		lastDay      time.Time
+		curDayEnd    int64
+		run, longest int
+	)
+	for rows.Next() {
+		var ts int64
+		if err := rows.Scan(&ts); err != nil {
+			return model.StatsSummary{}, err
+		}
+		if lastDay.IsZero() || ts >= curDayEnd {
 			t := time.Unix(ts, 0).In(r.Loc)
 			y, m, d := t.Date()
-			allDays = append(allDays, time.Date(y, m, d, 0, 0, 0, 0, time.UTC))
+			day := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+			if !lastDay.IsZero() && day.Sub(lastDay) == 24*time.Hour {
+				run++
+			} else {
+				run = 1
+			}
+			lastDay = day
+			longest = max(longest, run)
 			ny, nm, nd := nextCalendarDay(y, m, d)
 			curDayEnd = dayStart(ny, nm, nd, r.Loc).Unix()
 			if ts >= from && ts < to {
@@ -126,7 +152,16 @@ func (s *Service) Summary(ctx context.Context, userID string, r Range) (model.St
 			}
 		}
 	}
-	out.CurrentStreak, out.LongestStreak = streaks(allDays, time.Now().In(r.Loc))
+	if err := rows.Err(); err != nil {
+		return model.StatsSummary{}, err
+	}
+	if !lastDay.IsZero() {
+		today := utcDate(time.Now().In(r.Loc))
+		if lastDay.Equal(today) || lastDay.Equal(today.AddDate(0, 0, -1)) {
+			out.CurrentStreak = run
+		}
+	}
+	out.LongestStreak = longest
 	return out, nil
 }
 

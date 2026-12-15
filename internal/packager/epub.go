@@ -101,8 +101,27 @@ func ChapterFilename(idx int) string {
 // BuildChapterXHTML cleans plain/lightly-marked chapter text into a deterministic EPUB 3.2 XHTML5 document
 // and returns (xhtmlBytes, sha256Hex). Existing chapters stored in serial_chapters are reused verbatim
 // so Readest/Foliate EPUB CFI highlights never drift on incremental serial updates.
+// cleanXMLText strips characters forbidden by XML 1.0 (C0 controls except TAB/LF/CR,
+// lone surrogates, and noncharacters outside the XML Char production).
+func cleanXMLText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == 0x9 || r == 0xA || r == 0xD:
+			return r
+		case r >= 0x20 && r <= 0xD7FF:
+			return r
+		case r >= 0xE000 && r <= 0xFFFD:
+			return r
+		case r >= 0x10000 && r <= 0x10FFFF:
+			return r
+		default:
+			return -1
+		}
+	}, s)
+}
+
 func BuildChapterXHTML(title, rawText string) ([]byte, string) {
-	title = strings.TrimSpace(title)
+	title = cleanXMLText(strings.TrimSpace(title))
 	if title == "" {
 		title = "未命名章节"
 	}
@@ -113,9 +132,9 @@ func BuildChapterXHTML(title, rawText string) ([]byte, string) {
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE html>` + "\n")
 	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="zh-CN">` + "\n")
-	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(title) + `</title><link rel="stylesheet" type="text/css" href="../styles/book.css"/></head>` + "\n")
+	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(cleanXMLText(title)) + `</title><link rel="stylesheet" type="text/css" href="../styles/book.css"/></head>` + "\n")
 	b.WriteString(`<body><section epub:type="chapter">` + "\n")
-	b.WriteString(`<h1 class="chapter-title">` + html.EscapeString(title) + `</h1>` + "\n")
+	b.WriteString(`<h1 class="chapter-title">` + html.EscapeString(cleanXMLText(title)) + `</h1>` + "\n")
 	for _, p := range paras {
 		b.WriteString(`<p>` + html.EscapeString(p) + `</p>` + "\n")
 	}
@@ -133,7 +152,7 @@ func normalizeParagraphs(raw string) []string {
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
 		// Trim ASCII spaces, tabs, and full-width Chinese spaces (U+3000) since CSS text-indent handles indentation cleanly.
-		clean := strings.Trim(line, " \t\u3000\u00a0")
+		clean := cleanXMLText(strings.Trim(line, " \t\u3000\u00a0"))
 		if clean == "" {
 			continue
 		}
@@ -361,6 +380,6 @@ func buildContentOPF(meta EPUBMeta, chapters []EPUBChapter, hasCover bool, cover
 
 func xmlEscape(s string) string {
 	var buf bytes.Buffer
-	_ = xml.EscapeText(&buf, []byte(s))
+	_ = xml.EscapeText(&buf, []byte(cleanXMLText(s)))
 	return buf.String()
 }

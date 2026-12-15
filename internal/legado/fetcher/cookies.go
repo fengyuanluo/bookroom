@@ -232,13 +232,6 @@ type CookieManager struct {
 	cache   *cookieLRU
 }
 
-func NewCookieManager(repo domain.CookieRepository, session *SessionCookieStore) *CookieManager {
-	if session == nil {
-		session = NewSessionCookieStore()
-	}
-	return &CookieManager{repo: repo, session: session, cache: newCookieLRU(cookieCacheCapacity)}
-}
-
 func (m *CookieManager) Load(ctx context.Context, rawURL, requestCookie string) (string, error) {
 	if m == nil {
 		return requestCookie, nil

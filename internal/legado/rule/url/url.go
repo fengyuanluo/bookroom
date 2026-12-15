@@ -272,21 +272,6 @@ func Absolute(baseURL, raw string) string {
 	return parsed.String()
 }
 
-func AbsolutePreservingOptions(baseURL, raw string) string {
-	raw = strings.TrimSpace(raw)
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != ',' || !strings.HasPrefix(strings.TrimSpace(raw[i+1:]), "{") {
-			continue
-		}
-		absolute := absolutePlain(baseURL, raw[:i])
-		if absolute == "" {
-			return ""
-		}
-		return absolute + raw[i:]
-	}
-	return absolutePlain(baseURL, raw)
-}
-
 func trimControlSpace(s string) string {
 	return strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
 }
@@ -323,11 +308,6 @@ func absolutePlain(baseURL, raw string) string {
 		return raw
 	}
 	return base.ResolveReference(ref).String()
-}
-
-// SplitURLAndOptions separates a Legado URL rule from a trailing `,{"..."}` option object if present.
-func SplitURLAndOptions(raw string) (string, string, bool) {
-	return splitAttribute(raw)
 }
 
 func splitAttribute(raw string) (string, string, bool) {

@@ -32,6 +32,14 @@ type rpcRequest struct {
 	Chapters       []legado.Chapter   `json:"chapters,omitempty"`
 	InfoMap        map[string]string  `json:"infoMap,omitempty"`
 	RuleSub        *legado.RuleSub    `json:"ruleSub,omitempty"`
+	Trusted        bool               `json:"trusted,omitempty"`
+}
+
+// ProbeDomainResult is the structured reply for the lightweight probe_domain RPC.
+type ProbeDomainResult struct {
+	Reachable bool   `json:"reachable"`
+	Status    int    `json:"status,omitempty"`
+	ErrorCode string `json:"errorCode,omitempty"`
 }
 
 type rpcResponse struct {

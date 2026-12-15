@@ -147,6 +147,8 @@ func (g *Guard) NewTransport() (*http.Transport, error) {
 		case "http", "https":
 			// Validate target URL and DNS resolution before routing through HTTP/HTTPS proxies
 			// without blocking operator-configured local/Docker proxy endpoints themselves.
+			// DNS pinning for the proxy hop itself is enforced by WrapRoundTripper; this
+			// callback remains as defense-in-depth for the actual request URL.
 			tr.Proxy = func(req *http.Request) (*url.URL, error) {
 				if err := g.validateProxyTargetURL(req.Context(), req.URL); err != nil {
 					return nil, err
@@ -197,10 +199,91 @@ func (g *Guard) NewClient(timeout time.Duration) (*http.Client, error) {
 		return nil, err
 	}
 	return &http.Client{
-		Transport:     tr,
+		Transport:     g.WrapRoundTripper(tr),
 		Timeout:       timeout,
 		CheckRedirect: g.CheckRedirect,
 	}, nil
+}
+
+// WrapRoundTripper returns tr when no HTTP(S) proxy is configured, otherwise a
+// round tripper that pins plain-HTTP targets to the validated resolved IP so the
+// proxy cannot re-resolve DNS (eliminating DNS-rebinding TOCTOU). HTTPS targets
+// traversed through an HTTP proxy cannot be IP-pinned without breaking TLS SNI
+// verification, so non-trusted hostnames are rejected with ErrBlocked (explicit
+// constraint: use direct/socks5, a trusted host, or a literal IP).
+func (g *Guard) WrapRoundTripper(tr *http.Transport) http.RoundTripper {
+	if g == nil || tr == nil {
+		return tr
+	}
+	pu, err := url.Parse(strings.TrimSpace(g.opts.ProxyURL))
+	if err != nil || pu == nil {
+		return tr
+	}
+	switch strings.ToLower(pu.Scheme) {
+	case "http", "https":
+		return &pinnedProxyTransport{guard: g, base: tr}
+	default:
+		return tr
+	}
+}
+
+type pinnedProxyTransport struct {
+	guard *Guard
+	base  *http.Transport
+}
+
+func (t *pinnedProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return t.base.RoundTrip(req)
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return t.base.RoundTrip(req)
+	}
+	if t.guard.isTrusted(req.URL) || net.ParseIP(req.URL.Hostname()) != nil {
+		return t.base.RoundTrip(req)
+	}
+	if err := t.guard.ValidateParsedURL(req.URL); err != nil {
+		return nil, err
+	}
+	if scheme == "https" {
+		return nil, fmt.Errorf("%w: http proxy cannot pin DNS for https hostname %q; use direct/socks5 or a trusted host",
+			ErrBlocked, req.URL.Hostname())
+	}
+	ips, err := t.guard.lookupAndValidateHost(req.Context(), req.URL.Hostname())
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("%w: no resolved address for %q", ErrBlocked, req.URL.Hostname())
+	}
+	clone := req.Clone(req.Context())
+	u := *req.URL
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	u.Host = net.JoinHostPort(ips[0].String(), port)
+	if req.Host != "" {
+		clone.Host = req.Host
+	} else {
+		clone.Host = req.URL.Host
+	}
+	clone.URL = &u
+	resp, err := t.base.RoundTrip(clone)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		resp.Request = req
+	}
+	return resp, nil
+}
+
+func (t *pinnedProxyTransport) CloseIdleConnections() {
+	if t.base != nil {
+		t.base.CloseIdleConnections()
+	}
 }
 
 // CheckRedirect validates the upcoming hop (`req.URL`), blocks credentialed https->http downgrades,

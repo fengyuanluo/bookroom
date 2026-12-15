@@ -12,15 +12,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/legado"
+	"bookroom/internal/library"
 	"bookroom/internal/packager"
 	"bookroom/internal/serial"
 	"bookroom/internal/store"
+	"bookroom/internal/testutil"
 )
 
 func readZipEntry(t *testing.T, zipPath, name string) []byte {
@@ -55,7 +58,7 @@ func TestSerialEPUB3UpdateCFIPreservationAndOrphanCleanup(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	// Create a test user for Readest books/book_configs/book_notes rows.
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES ('u1', 'alice', 'hash', 1, ?, ?)`, now, now)
 	require.NoError(t, err)
 
@@ -266,12 +269,206 @@ func openTestStore(t *testing.T) (*store.Store, string) {
 	st, err := store.Open(ctx, filepath.Join(dataDir, "bookroom.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
-	now := time.Now().Unix()
-	for _, u := range []struct{ id, name string }{{"u1", "alice"}, {"u2", "bob"}} {
-		_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES (?, ?, 'hash', 0, ?, ?)`, u.id, u.name, now, now)
+	now := time.Now().UnixMilli()
+	for _, u := range []struct {
+		id, name string
+		admin    int
+	}{{"u1", "alice", 1}, {"u2", "bob", 0}} {
+		_, err = st.W.ExecContext(ctx, `INSERT INTO users (id, username, password_hash, is_admin, created_at, updated_at) VALUES (?, ?, 'hash', ?, ?, ?)`, u.id, u.name, u.admin, now, now)
 		require.NoError(t, err)
 	}
 	return st, dataDir
+}
+
+func TestSerialMillisecondTimestampsCoverWorkStateAndReferenceMigration(t *testing.T) {
+	ctx := context.Background()
+	st, dataDir := openTestStore(t)
+	now := time.Now().UnixMilli()
+
+	svc := serial.New(st, dataDir)
+	chapters := []serial.ChapterInput{
+		{Index: 0, Title: "第一章", URL: "https://example/1", Content: "第一章正文"},
+		{Index: 1, Title: "第二章", URL: "https://example/2", Content: "第二章正文"},
+	}
+	res1, err := svc.IngestBook(ctx, serial.IngestInput{
+		UserID:     "u1",
+		Shelf:      " 玄幻 / 连载 ",
+		SourceID:   "src",
+		BookURL:    "https://example/book",
+		Title:      "时序连载",
+		Author:     "作者甲",
+		Format:     "EPUB",
+		Chapters:   chapters,
+		CoverBytes: testutil.PNG(t),
+		CoverMIME:  "image/png",
+	})
+	require.NoError(t, err)
+	require.True(t, res1.IsSerial)
+	require.FileExists(t, res1.FilePath)
+
+	var workCreated, workUpdated int64
+	var coverFile, coverHash string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT created_at, updated_at, cover_file, cover_hash FROM works WHERE id = ?`, res1.WorkID).Scan(&workCreated, &workUpdated, &coverFile, &coverHash))
+	require.Greater(t, workCreated, int64(1_000_000_000_000))
+	require.Greater(t, workUpdated, int64(1_000_000_000_000))
+	require.NotEmpty(t, coverFile)
+	require.NotEmpty(t, coverHash)
+	coverPath := filepath.Join(dataDir, "covers", coverFile[:2], coverFile)
+	require.FileExists(t, coverPath)
+
+	var lbCreated, lbUpdated int64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT created_at, updated_at FROM library_books WHERE hash = ?`, res1.Hash).Scan(&lbCreated, &lbUpdated))
+	require.Greater(t, lbCreated, int64(1_000_000_000_000))
+	require.Greater(t, lbUpdated, int64(1_000_000_000_000))
+
+	var bookCreated, bookUpdated, bookSynced int64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT created_at, updated_at, synced_at FROM books WHERE user_id='u1' AND book_hash = ?`, res1.Hash).Scan(&bookCreated, &bookUpdated, &bookSynced))
+	require.Greater(t, bookCreated, int64(1_000_000_000_000))
+	require.Greater(t, bookUpdated, int64(1_000_000_000_000))
+	require.Greater(t, bookSynced, int64(1_000_000_000_000))
+
+	var ssChecked, ssUpdated int64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT last_checked_at, last_updated_at FROM serial_sources WHERE work_id = ?`, res1.WorkID).Scan(&ssChecked, &ssUpdated))
+	require.Greater(t, ssChecked, int64(1_000_000_000_000))
+	require.Greater(t, ssUpdated, int64(1_000_000_000_000))
+
+	var stateShelf string
+	var stateClock int64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT group_name, group_updated_at FROM user_work_states WHERE user_id='u1' AND work_id = ?`, res1.WorkID).Scan(&stateShelf, &stateClock))
+	require.Equal(t, "玄幻/连载", stateShelf)
+	require.Greater(t, stateClock, int64(1_000_000_000_000))
+
+	libSvc, err := library.New(st, dataDir, 1<<30, false)
+	require.NoError(t, err)
+	shelf := "玄幻/连载"
+	page, err := libSvc.List(ctx, "u1", library.ListQuery{Shelf: &shelf, Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, res1.Hash, page.Items[0].Hash)
+	require.Greater(t, page.Items[0].AddedAt.UnixMilli(), int64(1_000_000_000_000))
+
+	// Timestamp ordering across works must use millisecond clock values (not 1970-relative seconds).
+	time.Sleep(5 * time.Millisecond)
+	resNewer, err := svc.IngestBook(ctx, serial.IngestInput{
+		UserID:   "u1",
+		Shelf:    shelf,
+		SourceID: "src",
+		Title:    "时序连载二",
+		Author:   "作者乙",
+		Format:   "EPUB",
+		Chapters: []serial.ChapterInput{{Index: 0, Title: "第一章", URL: "https://example/new/1", Content: "正文"}},
+	})
+	require.NoError(t, err)
+	ordered, err := libSvc.List(ctx, "u1", library.ListQuery{Q: "时序连载", Sort: "added", Desc: true, Limit: 10})
+	require.NoError(t, err)
+	require.Equal(t, 2, ordered.Total)
+	require.Len(t, ordered.Items, 2)
+	require.Equal(t, resNewer.WorkID, *ordered.Items[0].WorkId, "newer millisecond work must sort first")
+	require.Equal(t, res1.WorkID, *ordered.Items[1].WorkId)
+
+	// Seed references that must migrate on version switch.
+	_, err = st.W.ExecContext(ctx, `UPDATE user_work_states SET progress = '[1,10]', progress_book_hash = ?, last_read_at = ? WHERE user_id='u1' AND work_id = ?`, res1.Hash, now, res1.WorkID)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `INSERT INTO kosync_links (user_id, document, book_hash) VALUES ('u1', 'doc-1', ?)`, res1.Hash)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at) VALUES ('u1', ?, '时序连载', '作者甲', ?)`, res1.Hash, now)
+	require.NoError(t, err)
+	_, err = st.W.ExecContext(ctx, `INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, updated_at) VALUES ('u1', ?, 1, 100, 20, 10, ?)`, res1.Hash, now)
+	require.NoError(t, err)
+
+	res2, err := svc.AppendChapters(ctx, res1.WorkID, []serial.ChapterInput{
+		{Index: 2, Title: "第三章", URL: "https://example/3", Content: "第三章正文"},
+	}, nil, "")
+	require.NoError(t, err)
+	require.Greater(t, res2.Hash, "")
+	require.NotEqual(t, res1.Hash, res2.Hash)
+
+	var verCreated int64
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT created_at FROM book_versions WHERE work_id=? AND new_hash=?`, res1.WorkID, res2.Hash).Scan(&verCreated))
+	require.Greater(t, verCreated, int64(1_000_000_000_000))
+
+	var migratedStateHash string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT progress_book_hash FROM user_work_states WHERE user_id='u1' AND work_id = ?`, res1.WorkID).Scan(&migratedStateHash))
+	require.Equal(t, res2.Hash, migratedStateHash)
+
+	var linkedHash string
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT book_hash FROM kosync_links WHERE user_id='u1' AND document='doc-1'`).Scan(&linkedHash))
+	require.Equal(t, res2.Hash, linkedHash)
+
+	var oldStatBooks, newStatBooks int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM stat_books WHERE book_hash = ?`, res1.Hash).Scan(&oldStatBooks))
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM stat_books WHERE book_hash = ?`, res2.Hash).Scan(&newStatBooks))
+	require.Zero(t, oldStatBooks)
+	require.Equal(t, 1, newStatBooks)
+
+	var oldStatPages, newStatPages int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM stat_pages WHERE book_hash = ?`, res1.Hash).Scan(&oldStatPages))
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM stat_pages WHERE book_hash = ?`, res2.Hash).Scan(&newStatPages))
+	require.Zero(t, oldStatPages)
+	require.Equal(t, 1, newStatPages)
+}
+
+func TestSerialConcurrentAppendAndRebuildSameHashRollbackSafety(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "bookroom.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+
+	svc := serial.New(st, dataDir)
+	initial := []serial.ChapterInput{
+		{Index: 0, Title: "第一章", URL: "u1", Content: "正文一"},
+		{Index: 1, Title: "第二章", URL: "u2", Content: "正文二"},
+	}
+	res1, err := svc.IngestBook(ctx, serial.IngestInput{
+		SourceID: "src", Title: "并发连载", Author: "作者", Format: "EPUB", Chapters: initial,
+	})
+	require.NoError(t, err)
+
+	// Deterministic rebuild of identical content restores the original hash without deleting the file.
+	resSame, err := svc.RebuildAllChapters(ctx, res1.WorkID, initial, nil, "")
+	require.NoError(t, err)
+	require.Equal(t, res1.Hash, resSame.Hash)
+	require.FileExists(t, res1.FilePath)
+	var activeCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE work_id=? AND superseded_at IS NULL`, res1.WorkID).Scan(&activeCount))
+	require.Equal(t, 1, activeCount)
+
+	// Rollback of the same-hash rebuild must not delete the pre-existing active file.
+	svc.TestHookFailBeforeCommit = func() error { return errors.New("injected failure") }
+	_, err = svc.RebuildAllChapters(ctx, res1.WorkID, initial, nil, "")
+	require.Error(t, err)
+	svc.TestHookFailBeforeCommit = nil
+	require.FileExists(t, res1.FilePath)
+
+	// Concurrent appends must serialize per work without losing chapters.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = svc.AppendChapters(ctx, res1.WorkID, []serial.ChapterInput{{
+				Index:   100 + i,
+				Title:   fmt.Sprintf("新增%d", i),
+				URL:     fmt.Sprintf("https://example/%d", i),
+				Content: fmt.Sprintf("新增正文%d", i),
+			}}, nil, "")
+		}(i)
+	}
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+
+	var chapterCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT chapter_count FROM serial_sources WHERE work_id=?`, res1.WorkID).Scan(&chapterCount))
+	require.Equal(t, 4, chapterCount)
+	var cachedCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_chapters WHERE work_id=?`, res1.WorkID).Scan(&cachedCount))
+	require.Equal(t, 4, cachedCount)
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_books WHERE work_id=? AND superseded_at IS NULL`, res1.WorkID).Scan(&activeCount))
+	require.Equal(t, 1, activeCount)
 }
 
 // Re-importing a book after DELETE /api/v1/books/<hash> (works + library_books removed,
@@ -281,7 +478,7 @@ func TestIngestBookRevivesSoftDeletedUserBook(t *testing.T) {
 	ctx := context.Background()
 	st, dataDir := openTestStore(t)
 	svc := serial.New(st, dataDir)
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 
 	in := serial.IngestInput{
 		UserID:      "u1",

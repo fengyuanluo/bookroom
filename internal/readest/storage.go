@@ -141,6 +141,9 @@ func (s *Storage) verify(token, op string) (*grant, error) {
 	if err != nil || g.Op != op || g.Subject == "" {
 		return nil, Fail(http.StatusForbidden, "Invalid or expired signature")
 	}
+	if !strings.HasPrefix(g.Key, g.Subject+"/") {
+		return nil, Fail(http.StatusForbidden, "Invalid or expired signature")
+	}
 	return &g, nil
 }
 
@@ -376,14 +379,46 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 		os.Remove(tmp)
 	}
 	tmp = ""
+	backup := ""
 	defer func() {
 		if staging != "" {
 			os.Remove(staging)
 		}
+		if backup != "" {
+			os.Remove(backup)
+		}
 	}()
+	// Flush the staging file before any rename/DB commit so a crash cannot leave stored=1 pointing at
+	// unwritten bytes.
+	if err := fsyncPath(staging); err != nil {
+		return err
+	}
 
 	_, prevErr := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: userID, FileKey: key})
+	if prevErr != nil && !store.IsNotFound(prevErr) {
+		return prevErr
+	}
 	hadExisting := prevErr == nil
+	if hadExisting {
+		backup = p + ".bak"
+		if err := os.Rename(p, backup); err != nil {
+			if !store.IsNotFound(err) && !os.IsNotExist(err) {
+				return err
+			}
+			hadExisting = false
+			backup = ""
+		}
+	}
+	if err := os.Rename(staging, p); err != nil {
+		if hadExisting {
+			_ = os.Rename(backup, p)
+			backup = ""
+		}
+		return err
+	}
+	staging = ""
+	syncDir(filepath.Dir(p))
+
 	now := time.Now().UnixMilli()
 	if err := s.st.Tx(ctx, func(q *db.Queries) error {
 		if err := q.ReserveFile(ctx, db.ReserveFileParams{UserID: userID, FileKey: key, BookHash: bookHash,
@@ -392,16 +427,38 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 		}
 		return q.MarkFileStored(ctx, db.MarkFileStoredParams{FileSize: st.Size(), UpdatedAt: now, UserID: userID, FileKey: key})
 	}); err != nil {
-		return err
-	}
-	if err := os.Rename(staging, p); err != nil {
-		if !hadExisting {
-			_ = s.st.WQ.DeleteFile(context.Background(), db.DeleteFileParams{UserID: userID, FileKey: key})
+		// DB commit failed: roll back the finalized disk object (restoring the previous object if any).
+		_ = os.Remove(p)
+		if hadExisting {
+			_ = os.Rename(backup, p)
+			backup = ""
 		}
 		return err
 	}
-	staging = ""
+	if backup != "" {
+		os.Remove(backup)
+		backup = ""
+	}
 	return nil
+}
+
+func fsyncPath(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 func copyStagingFile(src, dst string) error {
@@ -415,6 +472,11 @@ func copyStagingFile(src, dst string) error {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
 		out.Close()
 		os.Remove(dst)
 		return err
@@ -578,86 +640,120 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	if err := rows.Err(); err != nil {
 		return model.StorageListResponse{}, err
 	}
-	// Every other file of the same book or replica comes along (Readest groups them in its UI).
-	seenHash, seenRep := map[string]bool{}, map[string]bool{}
-	var hashes, replicaIDs []*string
+	pageSize := p.PageSize
+	offset := (p.Page - 1) * pageSize
+	baseTotal := total
+	occupied := make(map[string]bool, len(order)+2)
 	for _, k := range order {
-		if h := files[k].BookHash; h != nil && !seenHash[*h] {
-			seenHash[*h] = true
-			hashes = append(hashes, h)
-		}
-		if r := files[k].ReplicaID; r != nil && !seenRep[*r] {
-			seenRep[*r] = true
-			replicaIDs = append(replicaIDs, r)
-		}
+		occupied[k] = true
 	}
-	absorb := func(fs []db.File, err error) error {
-		for _, f := range fs {
-			if _, ok := files[f.FileKey]; !ok {
-				files[f.FileKey] = f
-				order = append(order, f.FileKey)
+
+	var synthetic []model.StorageFile
+	if p.BookHash != "" {
+		matchesSearch := func(key string) bool {
+			return p.Search == "" || strings.Contains(strings.ToLower(key), strings.ToLower(p.Search))
+		}
+		inBaseQuery := func(key string) bool {
+			f, err := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: user.ID, FileKey: key})
+			return err == nil && f.Stored == 1 && f.BookHash != nil && *f.BookHash == p.BookHash
+		}
+		if bf, err := s.lib.BookFile(ctx, p.BookHash); err == nil {
+			key := fmt.Sprintf("%s/Readest/Books/%s/%s", user.ID, p.BookHash, filepath.Base(bf.Path))
+			if matchesSearch(key) && !inBaseQuery(key) {
+				created := bf.Modified.UnixMilli()
+				synthetic = append(synthetic, model.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
+					CreatedAt: *isoMillis(&created), UpdatedAt: *isoMillis(&created)})
+			}
+			if cf, _, err := s.lib.CoverFile(ctx, p.BookHash); err == nil {
+				coverKey := fmt.Sprintf("%s/Readest/Books/%s/cover.png", user.ID, p.BookHash)
+				if matchesSearch(coverKey) && !inBaseQuery(coverKey) {
+					st, _ := os.Stat(cf.Path)
+					size := int64(0)
+					if st != nil {
+						size = st.Size()
+					}
+					mod := cf.Modified.UnixMilli()
+					synthetic = append(synthetic, model.StorageFile{FileKey: coverKey, FileSize: size, BookHash: &p.BookHash,
+						CreatedAt: *isoMillis(&mod), UpdatedAt: *isoMillis(&mod)})
+				}
 			}
 		}
-		return err
 	}
-	for start := 0; start < len(hashes); start += batch {
-		if err := absorb(s.st.Q.StoredFilesByBookHashes(ctx, db.StoredFilesByBookHashesParams{
-			UserID: user.ID, Hashes: hashes[start:min(start+batch, len(hashes))],
-		})); err != nil {
-			return model.StorageListResponse{}, err
+	// Synthetic library rows occupy positions [baseTotal, baseTotal+len(synthetic)) after the SQL rows,
+	// so they are paginated and counted consistently on every page instead of only page 1.
+	total = baseTotal + len(synthetic)
+	var syntheticPage []model.StorageFile
+	for i, sf := range synthetic {
+		pos := baseTotal + i
+		if pos >= offset && pos < offset+pageSize {
+			syntheticPage = append(syntheticPage, sf)
+			occupied[sf.FileKey] = true
 		}
 	}
-	for start := 0; start < len(replicaIDs); start += batch {
-		if err := absorb(s.st.Q.StoredFilesByReplicaIDs(ctx, db.StoredFilesByReplicaIDsParams{
-			UserID: user.ID, Ids: replicaIDs[start:min(start+batch, len(replicaIDs))],
-		})); err != nil {
-			return model.StorageListResponse{}, err
+
+	// Every other file of the same book or replica comes along (Readest groups them in its UI), but
+	// never past the requested page size.
+	remaining := pageSize - len(order) - len(syntheticPage)
+	var absorbed []db.File
+	if remaining > 0 && (len(order) > 0) {
+		seenHash, seenRep := map[string]bool{}, map[string]bool{}
+		var hashes, replicaIDs []*string
+		for _, k := range order {
+			if h := files[k].BookHash; h != nil && !seenHash[*h] {
+				seenHash[*h] = true
+				hashes = append(hashes, h)
+			}
+			if r := files[k].ReplicaID; r != nil && !seenRep[*r] {
+				seenRep[*r] = true
+				replicaIDs = append(replicaIDs, r)
+			}
+		}
+		absorb := func(fs []db.File, err error) error {
+			if err != nil {
+				return err
+			}
+			for _, f := range fs {
+				if remaining <= 0 {
+					break
+				}
+				if occupied[f.FileKey] {
+					continue
+				}
+				occupied[f.FileKey] = true
+				files[f.FileKey] = f
+				absorbed = append(absorbed, f)
+				remaining--
+			}
+			return nil
+		}
+		for start := 0; start < len(hashes) && remaining > 0; start += batch {
+			if err := absorb(s.st.Q.StoredFilesByBookHashes(ctx, db.StoredFilesByBookHashesParams{
+				UserID: user.ID, Hashes: hashes[start:min(start+batch, len(hashes))],
+			})); err != nil {
+				return model.StorageListResponse{}, err
+			}
+		}
+		for start := 0; start < len(replicaIDs) && remaining > 0; start += batch {
+			if err := absorb(s.st.Q.StoredFilesByReplicaIDs(ctx, db.StoredFilesByReplicaIDsParams{
+				UserID: user.ID, Ids: replicaIDs[start:min(start+batch, len(replicaIDs))],
+			})); err != nil {
+				return model.StorageListResponse{}, err
+			}
 		}
 	}
-	res := model.StorageListResponse{Files: []model.StorageFile{}, Page: p.Page, PageSize: p.PageSize}
+	res := model.StorageListResponse{Files: make([]model.StorageFile, 0, min(pageSize, len(order)+len(syntheticPage)+len(absorbed))), Page: p.Page, PageSize: pageSize}
 	for _, k := range order {
 		f := files[k]
 		res.Files = append(res.Files, model.StorageFile{FileKey: f.FileKey, FileSize: f.FileSize, BookHash: f.BookHash,
 			ReplicaKind: f.ReplicaKind, ReplicaId: f.ReplicaID, CreatedAt: *isoMillis(&f.CreatedAt), UpdatedAt: *isoMillis(&f.UpdatedAt)})
 	}
-	if p.BookHash != "" {
-		matchesSearch := func(key string) bool {
-			return p.Search == "" || strings.Contains(strings.ToLower(key), strings.ToLower(p.Search))
-		}
-		if bf, err := s.lib.BookFile(ctx, p.BookHash); err == nil {
-			key := fmt.Sprintf("%s/Readest/Books/%s/%s", user.ID, p.BookHash, filepath.Base(bf.Path))
-			if matchesSearch(key) {
-				if _, exists := files[key]; !exists {
-					total++
-					if p.Page == 1 {
-						created := bf.Modified.UnixMilli()
-						res.Files = append(res.Files, model.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
-							CreatedAt: *isoMillis(&created), UpdatedAt: *isoMillis(&created)})
-					}
-				}
-			}
-			if cf, _, err := s.lib.CoverFile(ctx, p.BookHash); err == nil {
-				coverKey := fmt.Sprintf("%s/Readest/Books/%s/cover.png", user.ID, p.BookHash)
-				if matchesSearch(coverKey) {
-					if _, exists := files[coverKey]; !exists {
-						total++
-						if p.Page == 1 {
-							st, _ := os.Stat(cf.Path)
-							size := int64(0)
-							if st != nil {
-								size = st.Size()
-							}
-							mod := cf.Modified.UnixMilli()
-							res.Files = append(res.Files, model.StorageFile{FileKey: coverKey,
-								FileSize: size, BookHash: &p.BookHash, CreatedAt: *isoMillis(&mod), UpdatedAt: *isoMillis(&mod)})
-						}
-					}
-				}
-			}
-		}
+	res.Files = append(res.Files, syntheticPage...)
+	for _, f := range absorbed {
+		res.Files = append(res.Files, model.StorageFile{FileKey: f.FileKey, FileSize: f.FileSize, BookHash: f.BookHash,
+			ReplicaKind: f.ReplicaKind, ReplicaId: f.ReplicaID, CreatedAt: *isoMillis(&f.CreatedAt), UpdatedAt: *isoMillis(&f.UpdatedAt)})
 	}
 	res.Total = total
-	res.TotalPages = (total + p.PageSize - 1) / p.PageSize
+	res.TotalPages = (total + pageSize - 1) / pageSize
 	return res, nil
 }
 

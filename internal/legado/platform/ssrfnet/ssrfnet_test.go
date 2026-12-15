@@ -245,16 +245,6 @@ func TestCrossOrigin307PostBodyBlockedAndSensitiveHeaders(t *testing.T) {
 	}
 }
 
-func TestResinResolverDeterministicAnonymousBucket(t *testing.T) {
-	res, err := ssrfnet.NewProxyResolver("http://resin:2260", "tok", "Default", "brs", "")
-	require.NoError(t, err)
-	u1 := res.ForAccount("zlib", "")
-	u2 := res.ForAccount("zlib", "")
-	require.Equal(t, u1, u2)
-	require.Contains(t, u1, "brs-zlib-anon")
-	require.NotEqual(t, u1, res.ForAccount("zlib", "user@example.com"))
-}
-
 func TestNegativeMaxRedirectsDisablesRedirectsAndTransportHookRuns(t *testing.T) {
 	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

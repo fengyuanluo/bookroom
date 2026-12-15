@@ -51,6 +51,9 @@ type Policy struct {
 	FileRoot         string
 	FileQuota        *FileQuota
 	InfoMap          *InfoMap
+	MemoryBudget     *MemoryBudget
+	ProgramCache     *ProgramCache
+	RewriteCache     *RewriteCache
 	OnReUiView       func(deltaUp bool)
 	OnUpUiData       func(data map[string]any)
 	OnReGetBook      func(ctx context.Context, book *domain.Book) error
@@ -59,30 +62,94 @@ type Policy struct {
 
 // Runtime executes sandboxed Legado JS via Goja with bounded VM concurrency and zero global GC mutation.
 type Runtime struct {
-	policy    Policy
-	timeout   time.Duration
-	vmSem     chan struct{}
-	cache     *NamespacedCache
-	fileCache *FileCache
-	cookie    *MemoryCookieStore
-	variables domain.VariableRepository
-	fileQuota *FileQuota
-	programs  *programCache
-	callSites *programCache
-	logs      *logBuffer
-	ttfCache  *ttfCache
-	tempMu    sync.Mutex
-	tempVars  map[string]map[string]string
+	policy       Policy
+	timeout      time.Duration
+	vmSem        chan struct{}
+	cache        *NamespacedCache
+	fileCache    *FileCache
+	cookie       *MemoryCookieStore
+	variables    domain.VariableRepository
+	fileQuota    *FileQuota
+	programs     *ProgramCache
+	callSites    *ProgramCache
+	rewriteCache *RewriteCache
+	budget       *MemoryBudget
+	logs         *logBuffer
+	ttfCache     *ttfCache
+	tempMu       sync.Mutex
+	tempVars     map[string]map[string]string
 }
 
 type evalContext struct {
-	ctx        context.Context
-	stage      string
-	sourceKey  string
-	sourceID   string
-	src        *domain.BookSource
-	subreqs    *atomic.Int32
-	refreshLib func() error
+	ctx           context.Context
+	stage         string
+	sourceKey     string
+	sourceID      string
+	src           *domain.BookSource
+	subreqs       *atomic.Int32
+	refreshLib    func() error
+	budget        *MemoryBudget
+	budgetCharged *atomic.Int64
+	httpBytes     *atomic.Int64
+}
+
+func (c evalContext) acquireBytes(n int64) error {
+	if n <= 0 || c.budget == nil {
+		return nil
+	}
+	if err := c.budget.Acquire(n); err != nil {
+		return err
+	}
+	if c.budgetCharged != nil {
+		c.budgetCharged.Add(n)
+	}
+	return nil
+}
+
+func (c evalContext) releaseBytes(n int64) {
+	if n <= 0 || c.budget == nil {
+		return
+	}
+	if c.budgetCharged != nil {
+		c.budgetCharged.Add(-n)
+	}
+	c.budget.Release(n)
+}
+
+func (c evalContext) releaseBudget() {
+	if c.budget == nil || c.budgetCharged == nil {
+		return
+	}
+	if n := c.budgetCharged.Swap(0); n > 0 {
+		c.budget.Release(n)
+	}
+}
+
+func (c evalContext) chargeHTTPResponse(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	if c.budget != nil {
+		if err := c.acquireBytes(n); err != nil {
+			return err
+		}
+	}
+	if c.httpBytes != nil {
+		for {
+			cur := c.httpBytes.Load()
+			if cur+n > maxEvalHTTPResponseBytes {
+				if c.budget != nil {
+					c.releaseBytes(n)
+				}
+				return fmt.Errorf("%w: %w: per-evaluation HTTP response bytes exceeded (%d > %d)",
+					ErrScriptFailed, ErrMemoryBudget, cur+n, maxEvalHTTPResponseBytes)
+			}
+			if c.httpBytes.CompareAndSwap(cur, cur+n) {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (c evalContext) nextSubreq() error {
@@ -130,20 +197,34 @@ func NewRuntime(policy Policy) *Runtime {
 	if policy.Source != nil && strings.TrimSpace(policy.Source.BookSourceURL) != "" {
 		allowedCookieURLs = append(allowedCookieURLs, policy.Source.BookSourceURL)
 	}
+	rewrite := policy.RewriteCache
+	if rewrite == nil {
+		rewrite = defaultRewriteCache
+	}
+	programs := policy.ProgramCache
+	if programs == nil {
+		programs = NewProgramCacheWithRewrite(defaultProgramCacheSize, rewrite)
+	}
+	callSites := policy.ProgramCache
+	if callSites == nil {
+		callSites = NewProgramCacheWithRewrite(defaultProgramCacheSize, rewrite)
+	}
 	return &Runtime{
-		policy:    policy,
-		timeout:   timeout,
-		vmSem:     make(chan struct{}, maxVMs),
-		cache:     cache,
-		fileCache: fc,
-		cookie:    NewScopedMemoryCookieStore(policy.Cookie, allowedCookieURLs...),
-		variables: vars,
-		fileQuota: quota,
-		programs:  newProgramCache(defaultProgramCacheSize),
-		callSites: newProgramCache(defaultProgramCacheSize),
-		logs:      newLogBuffer(defaultLogMaxEntries, defaultLogMaxBytes),
-		ttfCache:  newTTFCache(defaultTTFCacheSize),
-		tempVars:  make(map[string]map[string]string),
+		policy:       policy,
+		timeout:      timeout,
+		vmSem:        make(chan struct{}, maxVMs),
+		cache:        cache,
+		fileCache:    fc,
+		cookie:       NewScopedMemoryCookieStore(policy.Cookie, allowedCookieURLs...),
+		variables:    vars,
+		fileQuota:    quota,
+		programs:     programs,
+		callSites:    callSites,
+		rewriteCache: rewrite,
+		budget:       policy.MemoryBudget,
+		logs:         newLogBuffer(defaultLogMaxEntries, defaultLogMaxBytes),
+		ttfCache:     newTTFCache(defaultTTFCacheSize),
+		tempVars:     make(map[string]map[string]string),
 	}
 }
 
@@ -177,40 +258,36 @@ func withIncrementedReGetDepth(ctx context.Context) context.Context {
 	return context.WithValue(ctx, reGetDepthKey{}, reGetDepthFromContext(ctx)+1)
 }
 
-// PageSession reuses a single Goja VM (with jsLib compiled/executed once) across rules on one source page.
+// PageSession reuses a single Goja VM (with jsLib compiled/executed once) across rules
+// on one source page. The VM is created lazily on the first Eval so pure CSS/JSONPath/
+// XPath/Regex sources never instantiate goja or harden a sandbox.
 type PageSession struct {
-	r       *Runtime
-	src     *domain.BookSource
-	vm      *goja.Runtime
-	mu      sync.Mutex
-	closed  bool
-	tainted bool
+	r        *Runtime
+	src      *domain.BookSource
+	vm       *goja.Runtime
+	mu       sync.Mutex
+	closed   bool
+	tainted  bool
+	slotHeld bool
 }
 
-// NewPageSession initializes a reusable VM for a single source page, running jsLib once.
-func (r *Runtime) NewPageSession(ctx context.Context, src *domain.BookSource) (*PageSession, error) {
+// NewPageSession creates a lazily initialized reusable page session for one source page.
+func (r *Runtime) NewPageSession(_ context.Context, src *domain.BookSource) (*PageSession, error) {
 	if src != nil {
 		if feat, ok := domain.DetectBrowserFeatureInText(src.JSLib); ok {
 			return nil, domain.NewUnsupportedBrowserError(feat)
 		}
 	}
-	select {
-	case r.vmSem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	vm, err := r.initPageSessionVM(ctx, src)
-	if err != nil {
-		<-r.vmSem
-		return nil, err
-	}
-	return &PageSession{r: r, src: src, vm: vm}, nil
+	return &PageSession{r: r, src: src}, nil
 }
 
 func (r *Runtime) initPageSessionVM(ctx context.Context, src *domain.BookSource) (*goja.Runtime, error) {
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxJSCallStackSize)
 	initCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	if r.budget != nil {
+		initCtx = WithMemoryBudget(initCtx, r.budget)
+	}
 	defer cancel()
 	endExec := BeginVMExecution(vm, initCtx)
 	defer endExec()
@@ -233,6 +310,7 @@ func (r *Runtime) initPageSessionVM(ctx context.Context, src *domain.BookSource)
 	}()
 
 	runCtx := r.newEvalContext(initCtx, src, nil)
+	defer runCtx.releaseBudget()
 	if err := r.installSafeGlobals(vm, runCtx); err != nil {
 		return nil, runCtx.wrapRunError(err)
 	}
@@ -242,7 +320,34 @@ func (r *Runtime) initPageSessionVM(ctx context.Context, src *domain.BookSource)
 	return vm, nil
 }
 
-// Close releases the VM concurrency slot and discards the per-page VM.
+func (ps *PageSession) ensureVMLocked(ctx context.Context) (*goja.Runtime, error) {
+	if ps.vm != nil && !ps.tainted {
+		return ps.vm, nil
+	}
+	if !ps.slotHeld {
+		select {
+		case ps.r.vmSem <- struct{}{}:
+			ps.slotHeld = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	fresh, err := ps.r.initPageSessionVM(ctx, ps.src)
+	if err != nil {
+		ps.vm = nil
+		ps.tainted = true
+		if ps.slotHeld {
+			<-ps.r.vmSem
+			ps.slotHeld = false
+		}
+		return nil, err
+	}
+	ps.vm = fresh
+	ps.tainted = false
+	return ps.vm, nil
+}
+
+// Close releases the VM concurrency slot (if acquired) and discards the per-page VM.
 func (ps *PageSession) Close() {
 	if ps == nil {
 		return
@@ -252,7 +357,10 @@ func (ps *PageSession) Close() {
 	if !ps.closed {
 		ps.closed = true
 		ps.vm = nil
-		<-ps.r.vmSem
+		if ps.slotHeld {
+			<-ps.r.vmSem
+			ps.slotHeld = false
+		}
 	}
 }
 
@@ -296,13 +404,9 @@ func (ps *PageSession) evalRawWithBindings(ctx context.Context, script string, b
 	if ps.closed {
 		return nil, ErrScriptFailed
 	}
-	if ps.tainted || ps.vm == nil {
-		fresh, err := ps.r.initPageSessionVM(ctx, ps.src)
-		if err != nil {
-			return nil, err
-		}
-		ps.vm = fresh
-		ps.tainted = false
+	vm, err := ps.ensureVMLocked(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if bindings == nil {
 		bindings = Bindings{}
@@ -312,7 +416,7 @@ func (ps *PageSession) evalRawWithBindings(ctx context.Context, script string, b
 			bindings["source"] = ps.src
 		}
 	}
-	val, err := ps.r.evalRawInVM(ctx, ps.vm, ps.src, script, bindings, false)
+	val, err := ps.r.evalRawInVM(ctx, vm, ps.src, script, bindings, false)
 	if err != nil {
 		// Discard tainted VM after unhandled script error/timeout so mutated state cannot leak across calls.
 		ps.tainted = true
@@ -346,6 +450,9 @@ func (r *Runtime) evalRawInVM(ctx context.Context, vm *goja.Runtime, src *domain
 		return nil, domain.NewUnsupportedBrowserError(feat)
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	if r.budget != nil {
+		ctx = WithMemoryBudget(ctx, r.budget)
+	}
 	defer cancel()
 	endExec := BeginVMExecution(vm, ctx)
 	defer endExec()
@@ -368,6 +475,7 @@ func (r *Runtime) evalRawInVM(ctx context.Context, vm *goja.Runtime, src *domain
 	}()
 
 	runCtx := r.newEvalContext(ctx, src, bindings)
+	defer runCtx.releaseBudget()
 	runCtx.refreshLib = func() error {
 		return r.loadSourceJSLib(vm, runCtx)
 	}
@@ -391,7 +499,7 @@ func (r *Runtime) evalRawInVM(ctx context.Context, vm *goja.Runtime, src *domain
 	} else {
 		// Refresh ctx-bound java/cache/cookie bindings for this eval inside a reused PageSession.
 		_ = vm.Set("java", r.javaBindings(vm, runCtx))
-		_ = vm.Set("cache", r.cacheBindings(runCtx))
+		_ = vm.Set("cache", r.cacheBindings(vm, runCtx))
 		if r.policy.InfoMap != nil {
 			_ = vm.Set("infoMap", NewInfoMapJSObject(vm, runCtx.ctx, r.policy.InfoMap))
 		}
@@ -442,11 +550,14 @@ func (r *Runtime) evalRawInVM(ctx context.Context, vm *goja.Runtime, src *domain
 
 func (r *Runtime) newEvalContext(ctx context.Context, src *domain.BookSource, bindings Bindings) evalContext {
 	runCtx := evalContext{
-		ctx:       ctx,
-		stage:     StageFromContext(ctx),
-		sourceKey: r.sourceKeyForBindings(src, bindings),
-		src:       src,
-		subreqs:   &atomic.Int32{},
+		ctx:           ctx,
+		stage:         StageFromContext(ctx),
+		sourceKey:     r.sourceKeyForBindings(src, bindings),
+		src:           src,
+		subreqs:       &atomic.Int32{},
+		budget:        r.budget,
+		budgetCharged: &atomic.Int64{},
+		httpBytes:     &atomic.Int64{},
 	}
 	if src != nil {
 		runCtx.sourceID = src.SourceID

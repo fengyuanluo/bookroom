@@ -34,48 +34,69 @@ type vmGuardEntry struct {
 }
 
 type vmGuardState struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	deadline   time.Time
-	allocBytes int64
-	maxAlloc   int64
+	mu            sync.Mutex
+	ctx           context.Context
+	deadline      time.Time
+	allocBytes    int64
+	maxAlloc      int64
+	budget        *MemoryBudget
+	budgetCharged int64
+}
+
+const vmGuardShardCount = 32
+
+type vmGuardShard struct {
+	mu      sync.Mutex
+	entries map[uintptr]vmGuardEntry
 }
 
 var (
-	vmGuardsMu  sync.Mutex
-	vmGuards    = make(map[uintptr]vmGuardEntry)
-	nextGuardID atomic.Uint64
+	vmGuardShards [vmGuardShardCount]vmGuardShard
+	nextGuardID   atomic.Uint64
 )
+
+func vmGuardShardFor(addr uintptr) *vmGuardShard {
+	// Mix the pointer bits so sequential allocations spread across shards.
+	h := uint64(addr)
+	h ^= h >> 17
+	h *= 0x9e3779b97f4a7c15
+	return &vmGuardShards[h&(vmGuardShardCount-1)]
+}
 
 func getOrCreateVMGuardState(vm *goja.Runtime) *vmGuardState {
 	if vm == nil {
 		return &vmGuardState{maxAlloc: maxJSCumulativeAllocBytes}
 	}
 	addr := reflect.ValueOf(vm).Pointer()
-	vmGuardsMu.Lock()
-	if entry, ok := vmGuards[addr]; ok && entry.ptr.Value() == vm {
+	shard := vmGuardShardFor(addr)
+	shard.mu.Lock()
+	if entry, ok := shard.entries[addr]; ok && entry.ptr.Value() == vm {
 		st := entry.state
-		vmGuardsMu.Unlock()
+		shard.mu.Unlock()
 		return st
+	}
+	if shard.entries == nil {
+		shard.entries = make(map[uintptr]vmGuardEntry)
 	}
 	id := nextGuardID.Add(1)
 	st := &vmGuardState{maxAlloc: maxJSCumulativeAllocBytes}
-	vmGuards[addr] = vmGuardEntry{
+	shard.entries[addr] = vmGuardEntry{
 		id:    id,
 		ptr:   weak.Make(vm),
 		state: st,
 	}
-	vmGuardsMu.Unlock()
+	shard.mu.Unlock()
 
 	runtime.AddCleanup(vm, func(k struct {
 		addr uintptr
 		id   uint64
 	}) {
-		vmGuardsMu.Lock()
-		if entry, ok := vmGuards[k.addr]; ok && entry.id == k.id {
-			delete(vmGuards, k.addr)
+		sh := vmGuardShardFor(k.addr)
+		sh.mu.Lock()
+		if entry, ok := sh.entries[k.addr]; ok && entry.id == k.id {
+			delete(sh.entries, k.addr)
 		}
-		vmGuardsMu.Unlock()
+		sh.mu.Unlock()
 	}, struct {
 		addr uintptr
 		id   uint64
@@ -89,9 +110,10 @@ func getVMGuardState(vm *goja.Runtime) *vmGuardState {
 		return nil
 	}
 	addr := reflect.ValueOf(vm).Pointer()
-	vmGuardsMu.Lock()
-	entry, ok := vmGuards[addr]
-	vmGuardsMu.Unlock()
+	shard := vmGuardShardFor(addr)
+	shard.mu.Lock()
+	entry, ok := shard.entries[addr]
+	shard.mu.Unlock()
 	if ok && entry.ptr.Value() == vm {
 		return entry.state
 	}
@@ -108,24 +130,38 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 			deadline = d
 		}
 	}
+	budget := memoryBudgetFromContext(ctx)
 	st.mu.Lock()
 	prevCtx := st.ctx
 	prevDeadline := st.deadline
+	prevBudget := st.budget
+	prevCharged := st.budgetCharged
 	st.ctx = ctx
 	st.deadline = deadline
+	st.budget = budget
 	if prevCtx == nil {
 		st.allocBytes = 0
+		st.budgetCharged = 0
 	}
 	st.mu.Unlock()
 
 	return func() {
 		st.mu.Lock()
+		var release int64
+		if prevCtx == nil {
+			release = st.budgetCharged
+			st.budgetCharged = prevCharged
+		}
 		st.ctx = prevCtx
 		st.deadline = prevDeadline
+		st.budget = prevBudget
 		if prevCtx == nil {
 			st.allocBytes = 0
 		}
 		st.mu.Unlock()
+		if budget != nil && release > 0 {
+			budget.Release(release)
+		}
 	}
 }
 
@@ -189,6 +225,7 @@ func (s *vmGuardState) chargeAlloc(vm *goja.Runtime, bytes int64) {
 	s.allocBytes += bytes
 	over := s.maxAlloc > 0 && s.allocBytes > s.maxAlloc
 	maxAlloc := s.maxAlloc
+	budget := s.budget
 	s.mu.Unlock()
 
 	if over {
@@ -197,6 +234,17 @@ func (s *vmGuardState) chargeAlloc(vm *goja.Runtime, bytes int64) {
 			vm.Interrupt(err)
 		}
 		panic(err)
+	}
+	if budget != nil {
+		if err := budget.Acquire(bytes); err != nil {
+			if vm != nil {
+				vm.Interrupt(err)
+			}
+			panic(err)
+		}
+		s.mu.Lock()
+		s.budgetCharged += bytes
+		s.mu.Unlock()
 	}
 }
 

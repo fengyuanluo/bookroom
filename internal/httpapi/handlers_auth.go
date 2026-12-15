@@ -66,7 +66,10 @@ func (s *Server) isSecureCookieRequest(c *gin.Context) bool {
 	if s.Cfg != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Cfg.PublicURL)), "https://") {
 		return true
 	}
-	return c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	if c.Request.TLS != nil {
+		return true
+	}
+	return s.fromTrustedProxy(c.Request.RemoteAddr) && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
 }
 
 func (s *Server) setAccessCookie(ctx context.Context, token string, maxAgeSec int) {
@@ -289,7 +292,9 @@ func (s *Server) GotrueLogout(ctx context.Context, r api.GotrueLogoutRequestObje
 	}
 	if scope == api.Local {
 		if accessToken != "" {
-			s.Auth.RevokeAccessToken(accessToken)
+			if rerr := s.Auth.RevokeAccessToken(accessToken); rerr != nil && s.Log != nil {
+				s.Log.Warn("revoke access token failed", "err", rerr)
+			}
 		}
 		if err := s.Store.WQ.DeleteUserRefreshTokens(rc(ctx), currentUser(ctx).ID); err != nil {
 			return nil, err

@@ -33,6 +33,9 @@ var (
 	metaCharsetPattern = regexp.MustCompile(`(?is)<meta[^>]*?charset\s*=\s*["']?\s*([a-z0-9_.:\-]+)`)
 )
 
+// errResponseTooLarge is a typed sentinel for bounded body/decoding overflows.
+var errResponseTooLarge = errors.New("response body too large")
+
 type errRequestSent struct {
 	underlying error
 }
@@ -63,11 +66,7 @@ func retryable(req domain.FetchRequest, err error) bool {
 	if errors.Is(err, domain.ErrFetchBlocked) || errors.Is(err, ssrfnet.ErrBlocked) || errors.Is(err, ssrfnet.ErrCredentialedDowngrade) {
 		return false
 	}
-	msg := err.Error()
-	if requestSent {
-		msg = ""
-	}
-	if strings.Contains(msg, "response body too large") || strings.Contains(msg, "too many redirects") {
+	if errors.Is(err, errResponseTooLarge) || errors.Is(err, ssrfnet.ErrTooManyRedirects) {
 		return false
 	}
 	// A truncated/reset response body is a transient upstream keep-alive or proxy blip.
@@ -182,7 +181,7 @@ func decodeTextResponseBody(body []byte, contentType string, maxBodyBytes int64)
 	if strings.EqualFold(label, "utf-8") || strings.EqualFold(label, "utf8") {
 		trimmed := bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
 		if int64(len(trimmed)) > maxBodyBytes {
-			return nil, errors.New("response body too large")
+			return nil, errResponseTooLarge
 		}
 		if utf8.Valid(trimmed) {
 			return trimmed, nil
@@ -194,7 +193,7 @@ func decodeTextResponseBody(body []byte, contentType string, maxBodyBytes int64)
 		return body, err
 	}
 	if int64(len(decoded)) > maxBodyBytes {
-		return nil, errors.New("response body too large")
+		return nil, errResponseTooLarge
 	}
 	return decoded, nil
 }

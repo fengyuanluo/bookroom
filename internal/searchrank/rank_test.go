@@ -60,3 +60,10 @@ func TestMergeAndRankDeduplicatesAndOrdersInLibraryFirst(t *testing.T) {
 	require.Equal(t, searchrank.TierExact, merged[0].Tier)
 	require.Equal(t, "三体深度解读", merged[1].Name)
 }
+
+func TestClassifyEmptyQueryPrecision(t *testing.T) {
+	require.Equal(t, searchrank.TierNone, searchrank.Classify("   ", "三体", "刘慈欣", "科幻", true))
+	require.Equal(t, searchrank.TierOther, searchrank.Classify("   ", "三体", "刘慈欣", "科幻", false))
+	require.Empty(t, searchrank.MergeAndRank("   ", true, []searchrank.Candidate{{Name: "三体", Author: "刘慈欣"}}))
+	require.Len(t, searchrank.MergeAndRank("   ", false, []searchrank.Candidate{{Name: "三体", Author: "刘慈欣"}}), 1)
+}

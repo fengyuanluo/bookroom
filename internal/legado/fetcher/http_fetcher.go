@@ -87,18 +87,6 @@ func WithTimeout(timeout time.Duration) Option {
 	return func(f *HTTPFetcher) { f.timeout = timeout }
 }
 
-func WithMaxRedirects(max int) Option {
-	return func(f *HTTPFetcher) { f.maxRedirects = max }
-}
-
-func WithCookieManager(manager *CookieManager) Option {
-	return func(f *HTTPFetcher) { f.cookies = manager }
-}
-
-func WithDefaultUserAgent(userAgent string) Option {
-	return func(f *HTTPFetcher) { f.defaultUserAgent = userAgent }
-}
-
 func WithMaxBodyBytes(max int64) Option {
 	return func(f *HTTPFetcher) { f.maxBodyBytes = max }
 }
@@ -113,18 +101,6 @@ func WithAllowLoopbackForTest(allow bool) Option {
 
 func WithTrustedHosts(hosts []string) Option {
 	return func(f *HTTPFetcher) { f.trustedHosts = append([]string(nil), hosts...) }
-}
-
-func WithDefaultProxyURL(proxyURL string) Option {
-	return func(f *HTTPFetcher) { f.defaultProxyURL = strings.TrimSpace(proxyURL) }
-}
-
-func WithAllowSourceProxy(allow bool) Option {
-	return func(f *HTTPFetcher) { f.allowSourceProxy = allow }
-}
-
-func WithAllowSourceDNSIP(allow bool) Option {
-	return func(f *HTTPFetcher) { f.allowSourceDNSIP = allow }
 }
 
 // Fetch performs a complete HTTP or data: URI request and returns the decoded response.
@@ -160,22 +136,44 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 	if err != nil {
 		return nil, err
 	}
-	attempts := max(1, req.Retry+1)
+	retryCount := min(max(req.Retry, 0), maxRequestRetries)
+	attempts := retryCount + 1
+	totalTimeout := req.Timeout
+	if totalTimeout <= 0 {
+		totalTimeout = f.timeout
+	}
+	if totalTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, totalTimeout)
+		defer cancel()
+	}
 	var lastResp *domain.FetchResponse
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
-		if attempt > 0 && req.Retry > 0 {
+		if attempt > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !req.SkipRateLimit && f.rateLimiter != nil {
+				if err := f.rateLimiter.wait(ctx, req.SourceKey, req.ConcurrentRate); err != nil {
+					return nil, err
+				}
+			}
 			base := min(time.Duration(100)*time.Millisecond<<(attempt-1), 2*time.Second)
 			backoff := base/2 + rand.N(base/2+1)
 			// An upstream Retry-After wins over jittered backoff, but never stalls an import.
-			var statusErr *domain.UpstreamStatusError
-			if errors.As(lastErr, &statusErr) && statusErr.RetryAfter > 0 {
-				backoff = min(time.Duration(statusErr.RetryAfter)*time.Second, maxRetryAfterBackoff)
+			if ra := retryAfterDelay(lastErr); ra > backoff {
+				backoff = min(ra, maxRetryAfter)
 			}
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
 				return nil, ctx.Err()
 			case <-timer.C:
 			}
@@ -209,25 +207,28 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 	return nil, lastErr
 }
 
+const (
+	maxRequestRetries = 5
+	maxRetryAfter     = 10 * time.Second
+)
+
+func retryAfterDelay(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	var statusErr *domain.UpstreamStatusError
+	if errors.As(err, &statusErr) && statusErr.RetryAfter > 0 {
+		delay := time.Duration(statusErr.RetryAfter) * time.Second
+		if delay > maxRetryAfter {
+			delay = maxRetryAfter
+		}
+		return delay
+	}
+	return 0
+}
+
 func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req domain.FetchRequest) (*domain.FetchResponse, error) {
 	started := time.Now()
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.URL)), "data:") {
-		body, err := decodeDataURI(req.URL)
-		if err != nil {
-			return nil, err
-		}
-		if req.EncodeBodyAsHex {
-			body = []byte(hex.EncodeToString(body))
-		}
-		return &domain.FetchResponse{
-			StatusCode: 200,
-			Headers:    domain.Headers{},
-			Body:       body,
-			URL:        req.URL,
-			CallTimeMS: max(1, time.Since(started).Milliseconds()),
-		}, nil
-	}
-
 	effectiveTimeout := f.timeout
 	if req.Timeout > 0 {
 		effectiveTimeout = req.Timeout
@@ -260,7 +261,7 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 		return nil, err
 	}
 	if int64(len(rawBody)) > bodyLimit {
-		return nil, errors.New("response body too large")
+		return nil, errResponseTooLarge
 	}
 
 	respBody := rawBody
@@ -274,7 +275,7 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 
 	if !req.EncodeBodyAsHex {
 		if decoded, err := decodeTextResponseBody(respBody, resp.Header.Get("Content-Type"), bodyLimit); err != nil {
-			if strings.Contains(err.Error(), "response body too large") {
+			if errors.Is(err, errResponseTooLarge) {
 				return nil, err
 			}
 			slog.WarnContext(ctx, "charset decode failed, falling back to raw body", "error", err)
@@ -391,7 +392,7 @@ func decodeGzipBounded(data []byte, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(out)) > maxBytes {
-		return nil, errors.New("response body too large")
+		return nil, errResponseTooLarge
 	}
 	return out, nil
 }

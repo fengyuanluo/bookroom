@@ -38,8 +38,10 @@
 
 - `POST /api/v1/books/{hash}/metadata/search`, `POST /api/v1/books/{hash}/metadata/apply` (`admin`), `POST /api/v1/books/{hash}/metadata/refresh`.
 - `GET /api/v1/metadata/providers`, `PATCH /api/v1/metadata/providers/{providerId}` (`admin`, non-secret settings only; secrets return `400`, missing credentials return `409`), `PUT /api/v1/metadata/providers/order` (`admin`), `POST /api/v1/metadata/providers/{providerId}/test` (`admin`, isolated diagnostic probe), `DELETE /api/v1/metadata/providers/{providerId}/pause` (`admin`).
-- `GET /api/v1/sources` (always returns local `"library"`), `GET /api/v1/search-sources/recommendations`, `POST /api/v1/search-sources/{sourceId}/token` (mints delegated search JWT).
-- `GET /api/v1/explore/catalog`, `GET /api/v1/explore/sources/{sourceId}/kinds`, `POST /api/v1/explore/sources/{sourceId}/action`, `GET /api/v1/explore/books`.
+- `GET /api/v1/sources` (always returns local `"library"`); old recommended/external search-source routes were retired by ADR 0021 and return `410 Gone`.
+- `GET /api/v1/explore/catalog`, `GET /api/v1/explore/sources/{sourceId}/kinds`, `POST /api/v1/explore/sources/{sourceId}/action`, `GET /api/v1/explore/books` (local library explore).
+- **Legado Discovery (`/api/v1/discover/*`)**: `GET /api/v1/discover/catalog`, `GET /api/v1/discover/sources/{sourceId}/kinds`, `GET /api/v1/discover/books`, `GET /api/v1/discover/book`, `GET /api/v1/discover/search` (SSE multi-source search), `GET /api/v1/discover/cover`, `POST /api/v1/discover/import` (EPUB3 serial / TXT snapshot / file download; optional SSE progress).
+- **Legado Admin (`/api/v1/legado/*`, admin token)**: source CRUD/summary/groups/batch/export, two-stage import preview/commit, `POST /api/v1/legado/sources/check` (SSE validation; `deep`/`quick`/`search_only`), RuleSub subscriptions and replace-rule management.
 
 ## Reading Stats
 

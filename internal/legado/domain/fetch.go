@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"errors"
-	"io"
 	"net/textproto"
 	"time"
 )
@@ -65,11 +64,6 @@ type FetchResponse struct {
 // Fetcher executes HTTP fetches with SSRF, rate limiting, and charset decoding.
 type Fetcher interface {
 	Fetch(ctx context.Context, req FetchRequest) (*FetchResponse, error)
-}
-
-// StreamFetcher optionally opens a raw bounded HTTP body stream for large file downloads.
-type StreamFetcher interface {
-	FetchStream(ctx context.Context, req FetchRequest) (int, Headers, string, io.ReadCloser, error)
 }
 
 // ImageCacheEntry represents a cached image payload.

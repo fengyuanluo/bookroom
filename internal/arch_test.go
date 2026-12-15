@@ -60,6 +60,54 @@ func TestArchitectureBoundaries(t *testing.T) {
 		"internal/hash",
 	}
 
+	// serviceDAGForbidden lists the higher layers each domain/service package must never import.
+	// It keeps the package graph acyclic: transport -> services -> store/model/utilities.
+	serviceDAGForbidden := map[string][]string{
+		"internal/readest": {
+			"bookroom/internal/kosync", "bookroom/internal/opds", "bookroom/internal/stats",
+			"bookroom/internal/scrape", "bookroom/internal/legado", "bookroom/internal/legadoworker",
+			"bookroom/internal/serial", "bookroom/internal/packager", "bookroom/internal/config",
+			"bookroom/internal/httpapi",
+		},
+		"internal/scrape": {
+			"bookroom/internal/readest", "bookroom/internal/kosync", "bookroom/internal/opds",
+			"bookroom/internal/stats", "bookroom/internal/auth", "bookroom/internal/legado",
+			"bookroom/internal/legadoworker", "bookroom/internal/serial", "bookroom/internal/packager",
+			"bookroom/internal/httpapi",
+		},
+		"internal/kosync": {
+			"bookroom/internal/readest", "bookroom/internal/scrape", "bookroom/internal/opds",
+			"bookroom/internal/stats", "bookroom/internal/auth", "bookroom/internal/legado",
+			"bookroom/internal/legadoworker", "bookroom/internal/serial", "bookroom/internal/packager",
+			"bookroom/internal/config", "bookroom/internal/httpapi",
+		},
+		"internal/opds": {
+			"bookroom/internal/readest", "bookroom/internal/scrape", "bookroom/internal/kosync",
+			"bookroom/internal/stats", "bookroom/internal/auth", "bookroom/internal/legado",
+			"bookroom/internal/legadoworker", "bookroom/internal/serial", "bookroom/internal/packager",
+			"bookroom/internal/config", "bookroom/internal/httpapi",
+		},
+		"internal/stats": {
+			"bookroom/internal/library", "bookroom/internal/readest", "bookroom/internal/scrape",
+			"bookroom/internal/kosync", "bookroom/internal/opds", "bookroom/internal/auth",
+			"bookroom/internal/legado", "bookroom/internal/legadoworker", "bookroom/internal/serial",
+			"bookroom/internal/packager", "bookroom/internal/config", "bookroom/internal/httpapi",
+		},
+		"internal/auth": {
+			"bookroom/internal/library", "bookroom/internal/readest", "bookroom/internal/scrape",
+			"bookroom/internal/kosync", "bookroom/internal/opds", "bookroom/internal/stats",
+			"bookroom/internal/legado", "bookroom/internal/legadoworker", "bookroom/internal/serial",
+			"bookroom/internal/packager", "bookroom/internal/config", "bookroom/internal/httpapi",
+		},
+		"internal/packager": {
+			"bookroom/internal/store", "bookroom/internal/httpapi", "bookroom/internal/library",
+			"bookroom/internal/legado", "bookroom/internal/legadoworker", "bookroom/internal/serial",
+			"bookroom/internal/readest", "bookroom/internal/kosync", "bookroom/internal/opds",
+			"bookroom/internal/stats", "bookroom/internal/auth", "bookroom/internal/scrape",
+			"bookroom/internal/config", "bookroom/internal/searchrank",
+		},
+	}
+
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -103,8 +151,11 @@ func TestArchitectureBoundaries(t *testing.T) {
 				t.Errorf("%s: forbidden import %q outside transport/entry layers (ARCH-001/015)", rel, impPath)
 			}
 
-			// 2. Metadata providers must be pure plugins: no internal/library dependency (ARCH-010/011).
-			if isProvider && impPath == "bookroom/internal/library" {
+			// 2. Metadata providers must be pure plugins: no store, transport, Legado, or library dependency (ARCH-010/011).
+			if isProvider && (impPath == "bookroom/internal/library" ||
+				strings.HasPrefix(impPath, "bookroom/internal/store") ||
+				strings.HasPrefix(impPath, "bookroom/internal/httpapi") ||
+				strings.HasPrefix(impPath, "bookroom/internal/legado")) {
 				t.Errorf("%s: metadata provider must not import %q (ARCH-011)", rel, impPath)
 			}
 
@@ -133,6 +184,19 @@ func TestArchitectureBoundaries(t *testing.T) {
 				t.Errorf("%s: DAG violation — leaf package %s must not import %q", rel, pkgDir, impPath)
 			}
 
+			// 5b. Strict service DAG: no reverse dependencies between sibling services or on HTTP transport.
+			if pkgDir == "internal/config" && strings.HasPrefix(impPath, "bookroom/internal/") {
+				t.Errorf("%s: DAG violation — internal/config must be a leaf with no internal imports (%q)", rel, impPath)
+			}
+			if targets, ok := serviceDAGForbidden[pkgDir]; ok {
+				for _, target := range targets {
+					if impPath == target || strings.HasPrefix(impPath, target+"/") {
+						t.Errorf("%s: DAG violation — %s must not import %q", rel, pkgDir, impPath)
+						break
+					}
+				}
+			}
+
 			// 6. Legado engine / worker packages must stay decoupled from HTTP transport and library/serial services.
 			if (pkgDir == "internal/legado" || strings.HasPrefix(pkgDir, "internal/legado/") || pkgDir == "internal/legadoworker") &&
 				(strings.HasPrefix(impPath, "bookroom/internal/httpapi") ||
@@ -142,11 +206,68 @@ func TestArchitectureBoundaries(t *testing.T) {
 				t.Errorf("%s: DAG violation — %s must not import %q", rel, pkgDir, impPath)
 			}
 
-			// 5. Retired bookroom-sdk and internal/proxy must never be re-introduced.
+			// 7. Retired cross-repo SDK and internal/proxy package must never be re-introduced (ADR 0021).
 			if strings.HasPrefix(impPath, "github.com/fengyuanluo/bookroom-sdk") ||
-				strings.HasPrefix(impPath, "bookroom/internal/proxy") {
+				strings.HasPrefix(impPath, "bookroom/internal/proxy") ||
+				strings.HasPrefix(impPath, "code.dny.dev/ssrf") {
 				t.Errorf("%s: forbidden retired dependency %q", rel, impPath)
 			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestArchADR0021RetiredDepsAndGinCtx mechanically enforces the ADR 0021 retirement boundaries.
+func TestArchADR0021RetiredDepsAndGinCtx(t *testing.T) {
+	root := moduleRoot(t)
+
+	if _, err := os.Stat(filepath.Join(root, "internal", "proxy")); !os.IsNotExist(err) {
+		t.Errorf("internal/proxy directory must not exist (ADR 0021); stat err=%v", err)
+	}
+
+	modRaw, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	mod := string(modRaw)
+	for _, banned := range []string{"bookroom-sdk", "code.dny.dev/ssrf"} {
+		if strings.Contains(mod, banned) {
+			t.Errorf("go.mod must not contain retired dependency %q (ADR 0021)", banned)
+		}
+	}
+
+	ginCtxCall := "ginCtx" + "("
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "testdata", "bin":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, "internal/httpapi/") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(src), ginCtxCall) {
+			t.Errorf("%s: ginCtx call only allowed inside internal/httpapi (handler must pass rc(ctx))", rel)
 		}
 		return nil
 	})

@@ -2,9 +2,9 @@ package script
 
 import (
 	"container/list"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +23,8 @@ const (
 	defaultLogMaxEntries    = 1000
 	defaultLogMaxBytes      = 256 << 10
 	defaultProgramCacheSize = 1024
+	defaultRewriteCacheSize = 1024
+	cacheShardCount         = 16 // power of two
 
 	fileCacheMaxEntryBytes  = 2 << 20   // 2 MiB per entry
 	fileCacheMaxSourceBytes = 16 << 20  // 16 MiB per source
@@ -35,8 +37,7 @@ type cacheEntry struct {
 	expiresAt time.Time
 }
 
-// NamespacedCache is an in-memory bounded LRU+TTL cache scoped by source namespace.
-type NamespacedCache struct {
+type cacheShard struct {
 	mu         sync.Mutex
 	maxEntries int
 	maxBytes   int
@@ -47,18 +48,41 @@ type NamespacedCache struct {
 	now        func() time.Time
 }
 
+// NamespacedCache is an in-memory bounded LRU+TTL cache scoped by source namespace.
+// Namespaces are distributed across cacheShardCount independent shards so concurrent
+// source lookups do not contend on one global lock; eviction pops the LRU head in O(1)
+// without scanning the whole list for expired entries.
+type NamespacedCache struct {
+	shards [cacheShardCount]*cacheShard
+	now    func() time.Time
+}
+
 func NewNamespacedCache() *NamespacedCache {
-	return &NamespacedCache{
-		maxEntries: defaultCacheMaxEntries,
-		maxBytes:   defaultCacheMaxBytes,
-		maxValue:   defaultCacheMaxValue,
-		order:      list.New(),
-		entries:    make(map[string]*list.Element),
-		now:        time.Now,
+	now := time.Now
+	c := &NamespacedCache{now: now}
+	maxEntries := max(1, defaultCacheMaxEntries/cacheShardCount)
+	maxBytes := max(1, defaultCacheMaxBytes/cacheShardCount)
+	for i := range c.shards {
+		c.shards[i] = &cacheShard{
+			maxEntries: maxEntries,
+			maxBytes:   maxBytes,
+			maxValue:   defaultCacheMaxValue,
+			order:      list.New(),
+			entries:    make(map[string]*list.Element),
+			now:        now,
+		}
 	}
+	return c
 }
 
 func namespacedKey(ns, key string) string { return ns + "\x00" + key }
+
+func (c *NamespacedCache) shard(ns string) *cacheShard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns))
+	idx := int(h.Sum32()) & (cacheShardCount - 1)
+	return c.shards[idx]
+}
 
 func (c *NamespacedCache) Put(ns, key, value string) bool {
 	return c.PutTTL(ns, key, value, 0)
@@ -67,60 +91,55 @@ func (c *NamespacedCache) Put(ns, key, value string) bool {
 func (c *NamespacedCache) PutTTL(ns, key, value string, ttl time.Duration) bool {
 	full := namespacedKey(ns, key)
 	size := len(full) + len(value)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if size > c.maxValue || size > c.maxBytes {
+	sh := c.shard(ns)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if size > sh.maxValue || size > sh.maxBytes {
 		return false
 	}
-	c.removeLocked(full)
+	sh.removeLocked(full)
 	entry := &cacheEntry{key: full, value: value}
 	if ttl > 0 {
-		entry.expiresAt = c.now().Add(ttl)
+		entry.expiresAt = sh.now().Add(ttl)
 	}
-	c.entries[full] = c.order.PushBack(entry)
-	c.bytes += size
-	for c.order.Len() > c.maxEntries || c.bytes > c.maxBytes {
-		evicted := false
-		for elem := c.order.Front(); elem != nil; elem = elem.Next() {
-			candidate := elem.Value.(*cacheEntry)
-			if !candidate.expiresAt.IsZero() && !c.now().Before(candidate.expiresAt) {
-				c.removeLocked(candidate.key)
-				evicted = true
-				break
-			}
+	sh.entries[full] = sh.order.PushBack(entry)
+	sh.bytes += size
+	for sh.order.Len() > sh.maxEntries || sh.bytes > sh.maxBytes {
+		front := sh.order.Front()
+		if front == nil {
+			break
 		}
-		if evicted {
-			continue
-		}
-		c.removeLocked(c.order.Front().Value.(*cacheEntry).key)
+		sh.removeLocked(front.Value.(*cacheEntry).key)
 	}
 	return true
 }
 
 func (c *NamespacedCache) Get(ns, key string) (string, bool) {
 	full := namespacedKey(ns, key)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	elem, ok := c.entries[full]
+	sh := c.shard(ns)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	elem, ok := sh.entries[full]
 	if !ok {
 		return "", false
 	}
 	entry := elem.Value.(*cacheEntry)
-	if !entry.expiresAt.IsZero() && !c.now().Before(entry.expiresAt) {
-		c.removeLocked(full)
+	if !entry.expiresAt.IsZero() && !sh.now().Before(entry.expiresAt) {
+		sh.removeLocked(full)
 		return "", false
 	}
-	c.order.MoveToBack(elem)
+	sh.order.MoveToBack(elem)
 	return entry.value, true
 }
 
 func (c *NamespacedCache) Delete(ns, key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.removeLocked(namespacedKey(ns, key))
+	sh := c.shard(ns)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	sh.removeLocked(namespacedKey(ns, key))
 }
 
-func (c *NamespacedCache) removeLocked(full string) {
+func (c *cacheShard) removeLocked(full string) {
 	elem, ok := c.entries[full]
 	if !ok {
 		return
@@ -131,7 +150,7 @@ func (c *NamespacedCache) removeLocked(full string) {
 	delete(c.entries, full)
 }
 
-func (r *Runtime) cacheBindings(runCtx evalContext) map[string]any {
+func (r *Runtime) cacheBindings(vm *goja.Runtime, runCtx evalContext) map[string]any {
 	put := func(key string, value any, saveTime ...int64) {
 		var ttl time.Duration
 		if len(saveTime) > 0 && saveTime[0] > 0 {
@@ -215,7 +234,13 @@ func (r *Runtime) cacheBindings(runCtx evalContext) map[string]any {
 			if len(saveTime) > 0 && saveTime[0] > 0 {
 				ttl = time.Duration(saveTime[0]) * time.Second
 			}
-			return r.fileCache.PutFile(runCtx.sourceID, key, bytesFromJSVMCtx(runCtx.ctx, nil, value), ttl)
+			data := bytesFromJSVMCtx(runCtx.ctx, vm, value)
+			n := int64(len(data))
+			if err := runCtx.acquireBytes(n); err != nil {
+				return false
+			}
+			defer runCtx.releaseBytes(n)
+			return r.fileCache.PutFile(runCtx.sourceID, key, data, ttl)
 		},
 		"getFile": func(key string) any {
 			b, ok := r.fileCache.GetFile(runCtx.sourceID, key)
@@ -283,94 +308,134 @@ func (b *logBuffer) Snapshot() []string {
 	return append([]string(nil), b.entries...)
 }
 
-type programCache struct {
+// RewriteCache is the Engine-scoped LRU cache for compatibility/RegExpLiteral
+// script rewrites. Keys are the raw source strings, checked before any rewrite
+// or hashing work.
+type RewriteCache struct {
 	mu       sync.Mutex
 	capacity int
 	order    *list.List
-	entries  map[[sha256.Size]byte]*list.Element
-}
-
-type programEntry struct {
-	key     [sha256.Size]byte
-	program *goja.Program
-}
-
-func newProgramCache(capacity int) *programCache {
-	return &programCache{capacity: capacity, order: list.New(), entries: make(map[[sha256.Size]byte]*list.Element)}
-}
-
-type rewriteCache struct {
-	mu       sync.Mutex
-	capacity int
-	order    *list.List
-	entries  map[[sha256.Size]byte]*list.Element
+	entries  map[string]*list.Element
 }
 
 type rewriteEntry struct {
-	key       [sha256.Size]byte
+	key       string
 	rewritten string
 }
 
-var defaultRewriteCache = &rewriteCache{
-	capacity: 1024,
-	order:    list.New(),
-	entries:  make(map[[sha256.Size]byte]*list.Element),
+func NewRewriteCache(capacity int) *RewriteCache {
+	if capacity <= 0 {
+		capacity = defaultRewriteCacheSize
+	}
+	return &RewriteCache{
+		capacity: capacity,
+		order:    list.New(),
+		entries:  make(map[string]*list.Element),
+	}
 }
 
-func rewriteDefault(source string) string {
-	key := sha256.Sum256([]byte(source))
-	defaultRewriteCache.mu.Lock()
-	if elem, ok := defaultRewriteCache.entries[key]; ok {
-		defaultRewriteCache.order.MoveToBack(elem)
+func (c *RewriteCache) Rewrite(source string) string {
+	if c == nil {
+		return rewriteJavaCompatScript(source)
+	}
+	c.mu.Lock()
+	if elem, ok := c.entries[source]; ok {
+		c.order.MoveToBack(elem)
 		res := elem.Value.(*rewriteEntry).rewritten
-		defaultRewriteCache.mu.Unlock()
+		c.mu.Unlock()
 		return res
 	}
-	defaultRewriteCache.mu.Unlock()
+	c.mu.Unlock()
 
 	rewritten := rewriteJavaCompatScript(source)
 
-	defaultRewriteCache.mu.Lock()
-	defer defaultRewriteCache.mu.Unlock()
-	if elem, ok := defaultRewriteCache.entries[key]; ok {
-		defaultRewriteCache.order.MoveToBack(elem)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[source]; ok {
+		c.order.MoveToBack(elem)
 		return elem.Value.(*rewriteEntry).rewritten
 	}
-	defaultRewriteCache.entries[key] = defaultRewriteCache.order.PushBack(&rewriteEntry{key: key, rewritten: rewritten})
-	for defaultRewriteCache.order.Len() > defaultRewriteCache.capacity {
-		oldest := defaultRewriteCache.order.Front()
-		delete(defaultRewriteCache.entries, oldest.Value.(*rewriteEntry).key)
-		defaultRewriteCache.order.Remove(oldest)
+	c.entries[source] = c.order.PushBack(&rewriteEntry{key: source, rewritten: rewritten})
+	for c.order.Len() > c.capacity {
+		oldest := c.order.Front()
+		delete(c.entries, oldest.Value.(*rewriteEntry).key)
+		c.order.Remove(oldest)
 	}
 	return rewritten
 }
 
-func (c *programCache) compile(source string) (*goja.Program, error) {
+var defaultRewriteCache = NewRewriteCache(defaultRewriteCacheSize)
+
+func rewriteDefault(source string) string {
+	return defaultRewriteCache.Rewrite(source)
+}
+
+// ProgramCache is the Engine-scoped compiled goja.Program LRU cache. It checks
+// the raw program key before rewriting or hashing, and shares one RewriteCache.
+type ProgramCache struct {
+	mu       sync.Mutex
+	capacity int
+	order    *list.List
+	entries  map[string]*list.Element
+	rewrite  *RewriteCache
+}
+
+type programEntry struct {
+	key     string
+	program *goja.Program
+}
+
+func NewProgramCache(capacity int) *ProgramCache {
+	return NewProgramCacheWithRewrite(capacity, nil)
+}
+
+func NewProgramCacheWithRewrite(capacity int, rewrite *RewriteCache) *ProgramCache {
+	if capacity <= 0 {
+		capacity = defaultProgramCacheSize
+	}
+	if rewrite == nil {
+		rewrite = defaultRewriteCache
+	}
+	return &ProgramCache{
+		capacity: capacity,
+		order:    list.New(),
+		entries:  make(map[string]*list.Element),
+		rewrite:  rewrite,
+	}
+}
+
+func (c *ProgramCache) compile(source string) (*goja.Program, error) {
 	return c.compileScript("jsLib", source)
 }
 
-func (c *programCache) compileScript(site, source string) (*goja.Program, error) {
-	rewritten := rewriteDefault(source)
-	key := sha256.Sum256([]byte(site + "\x00" + rewritten))
+func (c *ProgramCache) compileScript(site, source string) (*goja.Program, error) {
+	rawKey := site + "\x00" + source
 	c.mu.Lock()
-	if elem, ok := c.entries[key]; ok {
+	if elem, ok := c.entries[rawKey]; ok {
 		c.order.MoveToBack(elem)
 		prog := elem.Value.(*programEntry).program
 		c.mu.Unlock()
 		return prog, nil
 	}
 	c.mu.Unlock()
+
+	rewritten := source
+	if c.rewrite != nil {
+		rewritten = c.rewrite.Rewrite(source)
+	} else {
+		rewritten = rewriteDefault(source)
+	}
 	program, err := goja.Compile(site, rewritten, false)
 	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
+	if elem, ok := c.entries[rawKey]; ok {
 		c.order.MoveToBack(elem)
 		return elem.Value.(*programEntry).program, nil
 	}
-	c.entries[key] = c.order.PushBack(&programEntry{key: key, program: program})
+	c.entries[rawKey] = c.order.PushBack(&programEntry{key: rawKey, program: program})
 	for c.order.Len() > c.capacity {
 		oldest := c.order.Front()
 		delete(c.entries, oldest.Value.(*programEntry).key)

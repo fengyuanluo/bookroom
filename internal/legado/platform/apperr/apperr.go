@@ -126,11 +126,6 @@ func New(status int, code Code, detail string) *Error {
 	}
 }
 
-func (e *Error) WithTitle(title string) *Error {
-	e.Title = title
-	return e
-}
-
 func (e *Error) WithRemediation(hint string) *Error {
 	e.Remediation = hint
 	return e
@@ -155,31 +150,8 @@ func (e *Error) WithRetryable(retryable bool) *Error {
 	return e
 }
 
-func (e *Error) WithFieldErrors(errs ...FieldError) *Error {
-	e.FieldErrors = append(e.FieldErrors, errs...)
-	return e
-}
-
-func (e *Error) WithTraceID(traceID string) *Error {
-	e.TraceID = traceID
-	return e
-}
-
-func (e *Error) WithInstance(instance string) *Error {
-	e.Instance = instance
-	return e
-}
-
 func (e *Error) WithCause(err error) *Error {
 	e.Err = err
-	return e
-}
-
-func (e *Error) WithHeader(key, value string) *Error {
-	if e.Header == nil {
-		e.Header = http.Header{}
-	}
-	e.Header.Add(key, value)
 	return e
 }
 
@@ -241,10 +213,6 @@ func BadRequest(detail string) *Error {
 	return New(http.StatusBadRequest, CodeBadRequest, detail)
 }
 
-func ValidationFailed(detail string, fields ...FieldError) *Error {
-	return New(http.StatusBadRequest, CodeValidationFailed, detail).WithFieldErrors(fields...)
-}
-
 func Unauthorized(detail string) *Error {
 	return New(http.StatusUnauthorized, CodeUnauthorized, detail)
 }
@@ -259,11 +227,6 @@ func NotFound(detail string) *Error {
 
 func Conflict(detail string) *Error {
 	return New(http.StatusConflict, CodeConflict, detail)
-}
-
-func IdempotencyConflict(detail string) *Error {
-	return New(http.StatusConflict, CodeIdempotencyConflict, detail).
-		WithRemediation("Use a new Idempotency-Key for a modified request payload.")
 }
 
 func TooLarge(detail string) *Error {
@@ -284,58 +247,13 @@ func ChallengeRequired(kind ChallengeKind, detail, remediation string) *Error {
 		WithRemediation(remediation)
 }
 
-func SessionExpired(detail, remediation string) *Error {
-	return New(http.StatusUnprocessableEntity, CodeSessionExpired, detail).
-		WithChallenge(ChallengeLoginRequired).
-		WithRemediation(remediation)
-}
-
-func QuotaExhausted(detail string, retryAfter int) *Error {
-	return New(http.StatusTooManyRequests, CodeQuotaExhausted, detail).
-		WithRetryAfter(retryAfter).
-		WithRemediation("Add or reactivate credentials, or wait for daily quota reset.")
-}
-
 func RateLimited(detail string, retryAfter int) *Error {
 	return New(http.StatusTooManyRequests, CodeRateLimited, detail).
 		WithRetryAfter(retryAfter)
-}
-
-func FloodWait(detail string, retryAfter int) *Error {
-	return New(http.StatusTooManyRequests, CodeFloodWait, detail).
-		WithRetryAfter(retryAfter)
-}
-
-func Timeout(detail string, err error) *Error {
-	return New(http.StatusGatewayTimeout, CodeTimeout, detail).
-		WithRetryable(true).
-		WithCause(err)
 }
 
 func Upstream(detail string, err error) *Error {
 	return New(http.StatusBadGateway, CodeUpstreamError, detail).
 		WithRetryable(true).
 		WithCause(err)
-}
-
-func ArchiveEncrypted(detail string) *Error {
-	return New(http.StatusUnprocessableEntity, CodeArchiveEncrypted, detail).
-		WithRemediation("Password-protected archives cannot be unpacked automatically.")
-}
-
-func ArchiveNoBook(detail string) *Error {
-	return New(http.StatusUnprocessableEntity, CodeArchiveNoBook, detail)
-}
-
-func ArchiveBomb(detail string) *Error {
-	return New(http.StatusUnprocessableEntity, CodeArchiveBomb, detail)
-}
-
-func CheckTaskRunning(detail string) *Error {
-	return New(http.StatusConflict, CodeCheckTaskRunning, detail).
-		WithRemediation("Wait for or cancel the running check task before starting another.")
-}
-
-func Internal(detail string, err error) *Error {
-	return New(http.StatusInternalServerError, CodeInternalError, detail).WithCause(err)
 }

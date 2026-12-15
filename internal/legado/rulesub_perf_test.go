@@ -190,7 +190,7 @@ func TestRefreshRuleSubJS16MiBLimitAndFailureBackoff(t *testing.T) {
 	var failCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/over16.json":
+		case "/over16.json", "/over16-plain.json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(bigBody)
 		case "/flaky.json":
@@ -221,7 +221,7 @@ func TestRefreshRuleSubJS16MiBLimitAndFailureBackoff(t *testing.T) {
 	// 2. Sub WITHOUT sub.JS MUST still succeed for the exact same >16 MiB body.
 	plainSub, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
 		Name: "Plain Sub",
-		URL:  srv.URL + "/over16.json",
+		URL:  srv.URL + "/over16-plain.json",
 	})
 	require.NoError(t, err)
 	resPlain, err := repo.RefreshRuleSubConditional(ctx, plainSub.ID, eng.FetchRuleSubWithMeta)

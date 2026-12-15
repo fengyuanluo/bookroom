@@ -71,8 +71,7 @@ func NewInfoMapStore(repo domain.VariableRepository) *InfoMapStore {
 	}
 }
 
-// Get returns the InfoMap for sourceURL, hydrating persisted values on first access.
-func (s *InfoMapStore) Get(ctx context.Context, sourceURL string) *InfoMap {
+func (s *InfoMapStore) getOrCreate(ctx context.Context, sourceURL string) *InfoMap {
 	if s == nil {
 		return NewInfoMapStore(nil).Get(ctx, sourceURL)
 	}
@@ -111,12 +110,38 @@ func (s *InfoMapStore) Get(ctx context.Context, sourceURL string) *InfoMap {
 		}
 	}
 	s.mu.Unlock()
+	return im
+}
 
+// Get returns the InfoMap for sourceURL, hydrating persisted values on first access.
+func (s *InfoMapStore) Get(ctx context.Context, sourceURL string) *InfoMap {
+	if s == nil {
+		return NewInfoMapStore(nil).Get(ctx, sourceURL)
+	}
+	im := s.getOrCreate(ctx, sourceURL)
 	im.ensureLoaded(ctx)
 	return im
 }
 
+// GetFor returns the cached InfoMap for sourceURL and hydrates it from repo on
+// first access. Engine-level callers pass their per-request VariableRepository.
+func (s *InfoMapStore) GetFor(ctx context.Context, sourceURL string, repo domain.VariableRepository) *InfoMap {
+	if s == nil {
+		return NewInfoMapStore(repo).Get(ctx, sourceURL)
+	}
+	im := s.getOrCreate(ctx, sourceURL)
+	im.ensureLoadedFrom(ctx, repo)
+	return im
+}
+
 func (m *InfoMap) ensureLoaded(ctx context.Context) {
+	m.ensureLoadedFrom(ctx, nil)
+}
+
+func (m *InfoMap) ensureLoadedFrom(ctx context.Context, repo domain.VariableRepository) {
+	if repo == nil && m.store != nil {
+		repo = m.store.repo
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now().Unix()
@@ -128,17 +153,17 @@ func (m *InfoMap) ensureLoaded(ctx context.Context) {
 			m.expiresAt = 0
 			m.needSave = false
 			m.saveTimeSec = 0
-			if m.store != nil && m.store.repo != nil && m.sourceURL != "" {
-				_ = m.store.repo.DeleteVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
+			if repo != nil && m.sourceURL != "" {
+				_ = repo.DeleteVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
 			}
 		}
 		return
 	}
-	if m.store == nil || m.store.repo == nil || m.sourceURL == "" {
+	if repo == nil || m.sourceURL == "" {
 		m.loaded = true
 		return
 	}
-	raw, ok, err := m.store.repo.GetVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
+	raw, ok, err := repo.GetVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
 	if err != nil {
 		// Do not pin m.loaded = true on transient repository read error.
 		return
@@ -149,7 +174,7 @@ func (m *InfoMap) ensureLoaded(ctx context.Context) {
 	}
 	values, expiresAt, expired := decodePersistedInfoMap(raw, now)
 	if expired {
-		_ = m.store.repo.DeleteVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
+		_ = repo.DeleteVariable(ctxOrBackground(ctx), m.sourceURL, domain.VariableNameExploreInfoMap)
 		return
 	}
 	if values != nil {
@@ -448,6 +473,12 @@ func (m *InfoMap) NeedSave() bool {
 
 // SaveNow persists the current entries immediately to the backing repository.
 func (m *InfoMap) SaveNow(ctx context.Context) error {
+	return m.SaveNowTo(ctx, nil)
+}
+
+// SaveNowTo persists the current entries immediately to repo (or the store's
+// repository when repo is nil).
+func (m *InfoMap) SaveNowTo(ctx context.Context, repo domain.VariableRepository) error {
 	m.saveMu.Lock()
 	defer m.saveMu.Unlock()
 
@@ -461,8 +492,7 @@ func (m *InfoMap) SaveNow(ctx context.Context) error {
 	if m.saveTimeSec > 0 {
 		expiresAt = time.Now().Unix() + int64(m.saveTimeSec)
 	}
-	repo := domain.VariableRepository(nil)
-	if m.store != nil {
+	if repo == nil && m.store != nil {
 		repo = m.store.repo
 	}
 	sourceURL := m.sourceURL
@@ -493,10 +523,15 @@ func (m *InfoMap) SaveNow(ctx context.Context) error {
 
 // SaveIfNeeded persists entries only if Save(..., true) was requested without a subsequent SaveNow.
 func (m *InfoMap) SaveIfNeeded(ctx context.Context) error {
+	return m.SaveIfNeededTo(ctx, nil)
+}
+
+// SaveIfNeededTo persists deferred InfoMap state to repo when Save(..., true) was requested.
+func (m *InfoMap) SaveIfNeededTo(ctx context.Context, repo domain.VariableRepository) error {
 	if !m.NeedSave() {
 		return nil
 	}
-	return m.SaveNow(ctx)
+	return m.SaveNowTo(ctx, repo)
 }
 
 func ctxOrBackground(ctx context.Context) context.Context {

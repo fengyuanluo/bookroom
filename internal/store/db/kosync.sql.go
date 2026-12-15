@@ -172,7 +172,7 @@ func (q *Queries) LibraryHashesByFilenameMD5(ctx context.Context, filenameMd5 st
 
 const saveKosyncLink = `-- name: SaveKosyncLink :exec
 INSERT INTO kosync_links (user_id, document, book_hash) VALUES (?, ?, ?)
-ON CONFLICT (user_id, document) DO NOTHING
+ON CONFLICT (user_id, document) DO UPDATE SET book_hash = excluded.book_hash
 `
 
 type SaveKosyncLinkParams struct {

@@ -7,18 +7,16 @@ import (
 	"strings"
 
 	"bookroom/internal/model"
+	"bookroom/internal/packager"
 )
 
-// maxCoverBytes bounds embedded covers read into memory.
-const maxCoverBytes = 10 << 20
-
-// maxZIPEntries caps the central directory size of EPUB/CBZ archives to prevent entry bombs.
-const maxZIPEntries = 100000
-
-// maxRAREntries and maxRARDecompressedBytes bound CBR entry counts and solid-RAR decompression work.
+// Shared extraction/validation limits come from packager so library parsing and archive
+// extraction enforce identical budgets.
 const (
-	maxRAREntries           = 100000
-	maxRARDecompressedBytes = 128 << 20
+	maxCoverBytes           = packager.MaxCoverBytes
+	maxZIPEntries           = packager.MaxZipValidateEntries
+	maxRAREntries           = packager.MaxRAREntries
+	maxRARDecompressedBytes = packager.MaxRARDecompressedBytes
 )
 
 // Parse reads the embedded metadata of a book file. It never fails: unreadable files fall back to what the

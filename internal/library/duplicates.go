@@ -138,32 +138,46 @@ func (u *unionFind) union(a, b int, kind dupEdgeKind, bucketKey string) {
 	}
 }
 
-// ScanDuplicates previews candidate duplicate work clusters across the library in pure O(N) time using
-// volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
-// `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
-// ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
-func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (model.DuplicateWorkGroupPage, error) {
-	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
-	if err != nil {
-		return model.DuplicateWorkGroupPage{}, err
+// scanDuplicateNodes performs the two lightweight full-table scans (library_books + works)
+// behind ScanDuplicates, caching the normalized node slice against SQLite's data_version and TTL.
+func (s *Service) scanDuplicateNodes(ctx context.Context) ([]dupScanNode, error) {
+	version, ok := s.cacheVersion(ctx)
+	if !ok {
+		return s.loadDuplicateNodes(ctx)
 	}
-	if limit <= 0 || limit > 200 {
-		limit = 50
+	now := time.Now()
+	s.cache.mu.Lock()
+	if entry := s.cache.dupNodes; entry != nil && entry.version == version && now.Before(entry.expires) {
+		nodes := entry.nodes
+		s.cache.mu.Unlock()
+		return nodes, nil
 	}
+	s.cache.mu.Unlock()
 
+	nodes, err := s.loadDuplicateNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cache.mu.Lock()
+	s.cache.dupNodes = &dupNodesCacheEntry{version: version, expires: now.Add(cacheTTL), nodes: nodes}
+	s.cache.mu.Unlock()
+	return nodes, nil
+}
+
+func (s *Service) loadDuplicateNodes(ctx context.Context) ([]dupScanNode, error) {
 	// 1. Single sequential pass over `library_books` collecting best format rank AND unique non-conflicting
 	//    filename volume markers per work so multi-volume sets (e.g. `OnePiece_v01..v100.cbz` with identical
 	//    `<Title>One Piece</Title>` and missing numeric `series_index`) partition into O(1) per-volume buckets.
 	fileScanByWork := make(map[string]*workFileScan, 1024)
 	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books WHERE superseded_at IS NULL`)
 	if err != nil {
-		return model.DuplicateWorkGroupPage{}, err
+		return nil, err
 	}
 	for fmtRows.Next() {
 		var f, wid, origName string
 		if err := fmtRows.Scan(&f, &wid, &origName); err != nil {
 			_ = fmtRows.Close()
-			return model.DuplicateWorkGroupPage{}, err
+			return nil, err
 		}
 		wf := fileScanByWork[wid]
 		if wf == nil {
@@ -197,7 +211,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	}
 	if err := fmtRows.Err(); err != nil {
 		_ = fmtRows.Close()
-		return model.DuplicateWorkGroupPage{}, err
+		return nil, err
 	}
 	_ = fmtRows.Close()
 
@@ -206,7 +220,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		isbn, work_type, cover_file, locked_fields, authors, description, publisher, published, language, tags, created_at
 		FROM works ORDER BY id ASC`)
 	if err != nil {
-		return model.DuplicateWorkGroupPage{}, err
+		return nil, err
 	}
 	nodes := make([]dupScanNode, 0, len(fileScanByWork))
 	for wRows.Next() {
@@ -219,7 +233,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 			&n.isbn, &n.workType, &coverFile, &lockedFields, &authors, &desc, &pub, &pubd, &lang, &t, &n.createdAt,
 		); err != nil {
 			_ = wRows.Close()
-			return model.DuplicateWorkGroupPage{}, err
+			return nil, err
 		}
 		n.hasCover = coverFile != ""
 		if lockedFields != "" && lockedFields != "[]" {
@@ -257,7 +271,7 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		} else {
 			n.bestFmtRank = 100
 		}
-		n.volBucket = ExtractVolumeBucketKey(n.title, n.normTitle, n.series, n.seriesIndex)
+		n.volBucket = ExtractVolumeBucketKey(n.title, n.normTitle, n.seriesIndex)
 		if wf != nil {
 			if !wf.explicitConflict && !wf.numConflict {
 				n.repFilename = wf.repFilename
@@ -281,9 +295,30 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 	}
 	if err := wRows.Err(); err != nil {
 		_ = wRows.Close()
-		return model.DuplicateWorkGroupPage{}, err
+		return nil, err
 	}
 	_ = wRows.Close()
+	return nodes, nil
+}
+
+// ScanDuplicates previews candidate duplicate work clusters across the library in pure O(N) time using
+// volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
+// `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
+// ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
+func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (model.DuplicateWorkGroupPage, error) {
+	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
+	if err != nil {
+		return model.DuplicateWorkGroupPage{}, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	// 1+2. Load lightweight work/file scan nodes through the short-lived version-invalidated cache.
+	nodes, err := s.scanDuplicateNodes(ctx)
+	if err != nil {
+		return model.DuplicateWorkGroupPage{}, err
+	}
 
 	if len(nodes) < 2 {
 		return model.DuplicateWorkGroupPage{Items: []model.DuplicateGroup{}, Total: 0}, nil
@@ -670,15 +705,19 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 		syncTargetsByUser := make(map[string][]string)
 
 		now := time.Now().UnixMilli()
+		targetWorks := make(map[string]db.Work, len(merges))
+		targetPins := make(map[string]*string, len(merges))
+		sourceIDsAll := make([]string, 0, totalMerged)
 		for _, item := range merges {
 			tID := strings.TrimSpace(item.TargetWorkId)
 			target := workMap[tID]
-			origTargetPin := target.PinnedHash
+			targetPins[tID] = target.PinnedHash
 
 			for _, u := range usersByWork[tID] {
 				syncTargetsByUser[u] = append(syncTargetsByUser[u], tID)
 			}
 
+			srcIDs := make([]string, 0, len(item.SourceWorkIds))
 			for _, rawSrc := range item.SourceWorkIds {
 				sID := strings.TrimSpace(rawSrc)
 				for _, u := range usersByWork[sID] {
@@ -689,25 +728,39 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 				if src.CoverFile != "" && !adoptedCover && src.CoverFile != target.CoverFile {
 					coversToDelete = append(coversToDelete, s.workCoverPath(src.CoverFile))
 				}
-				if err := q.MoveAllLibraryBooksWork(ctx, db.MoveAllLibraryBooksWorkParams{
-					WorkID:    tID,
-					UpdatedAt: now,
-					WorkID_2:  sID,
-				}); err != nil {
-					return err
-				}
-				// Delete source work (cascades source scrape_jobs & source user_work_states).
-				if _, err := q.DeleteWork(ctx, sID); err != nil {
-					return err
-				}
+				srcIDs = append(srcIDs, sID)
+				sourceIDsAll = append(sourceIDsAll, sID)
 			}
-
-			targetFiles, err := q.ListLibraryBooksByWork(ctx, tID)
-			if err != nil {
+			if err := q.MoveLibraryBooksWorkIDs(ctx, db.MoveLibraryBooksWorkIDsParams{
+				WorkID:    tID,
+				UpdatedAt: now,
+				WorkIds:   srcIDs,
+			}); err != nil {
 				return err
 			}
+			targetWorks[tID] = target
+		}
+		if len(sourceIDsAll) > 0 {
+			// Delete source works (cascades source scrape_jobs & source user_work_states).
+			if _, err := q.DeleteWorksByIDs(ctx, sourceIDsAll); err != nil {
+				return err
+			}
+		}
+
+		// Batch-load target files once after every source's library_books row moved.
+		targetList := make([]db.Work, 0, len(targetOrder))
+		for _, tID := range targetOrder {
+			targetList = append(targetList, targetWorks[tID])
+		}
+		filesByWork, err := loadLibraryFilesByWorksTx(ctx, q, targetList)
+		if err != nil {
+			return err
+		}
+		for _, item := range merges {
+			tID := strings.TrimSpace(item.TargetWorkId)
+			target := targetWorks[tID]
 			// Retain ONLY target's original pinned_hash ([R2-3]), updating metadata + primary_hash in one UPDATE.
-			target.PrimaryHash, target.PinnedHash = PickBestWorkFile(targetFiles, origTargetPin)
+			target.PrimaryHash, target.PinnedHash = PickBestWorkFile(filesByWork[tID], targetPins[tID])
 			target.UpdatedAt = now
 			if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&target)); err != nil {
 				return err

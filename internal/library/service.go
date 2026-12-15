@@ -37,6 +37,7 @@ type Service struct {
 
 	thumbs thumbCache
 	locks  [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
+	cache  libCache
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
 	OnScrapeQueued func()
@@ -245,7 +246,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		return model.Book{}, false, false, err
 	}
 
-	if err := ValidateBookFile(src, format); err != nil {
+	if err := ValidateBookFileContext(ctx, src, format); err != nil {
 		return model.Book{}, false, false, err
 	}
 
@@ -300,9 +301,16 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		coverData, coverExt = opts.SeedCover, opts.SeedCoverExt
 	}
 
-	newWorkID := NewWorkID()
+	newWorkID, err := NewWorkID()
+	if err != nil {
+		return model.Book{}, false, false, err
+	}
+	precollectIDs, err := s.precollectAutoGroupWorkIDs(ctx, &candWork)
+	if err != nil {
+		return model.Book{}, false, false, err
+	}
 	lockKeys := []string{hash, newWorkID, opts.WorkID}
-	lockKeys = append(lockKeys, s.precollectAutoGroupWorkIDs(ctx, &candWork)...)
+	lockKeys = append(lockKeys, precollectIDs...)
 	lockedWorkIDs := make(map[string]bool, len(lockKeys))
 	for _, k := range lockKeys {
 		if IsWorkID(k) {
@@ -333,12 +341,30 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	}
 
 	dest := s.bookPath(&lb)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-		return model.Book{}, false, false, err
-	}
-	if err := placeFile(src, dest, owned); err != nil {
-		os.RemoveAll(filepath.Dir(dest))
-		return model.Book{}, false, false, err
+	placedNewFile := false
+	if info, statErr := os.Lstat(dest); statErr == nil {
+		if info.IsDir() {
+			return model.Book{}, false, false, apperr.Conflict("library file path is a directory")
+		}
+		diskSHA, herr := sha256File(dest)
+		if herr != nil {
+			return model.Book{}, false, false, herr
+		}
+		if diskSHA != incomingSHA256 {
+			return model.Book{}, false, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+		}
+		// Reuse the identical pre-existing file; never overwrite or delete it.
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
+			return model.Book{}, false, false, err
+		}
+		if err := placeFile(src, dest, owned); err != nil {
+			removeFileAndEmptyDir(dest)
+			return model.Book{}, false, false, err
+		}
+		placedNewFile = true
+	} else {
+		return model.Book{}, false, false, statErr
 	}
 
 	var staged *stagedCover
@@ -521,8 +547,8 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	}
 	if err != nil {
 		staged.abort()
-		if !alreadyExisted {
-			os.RemoveAll(filepath.Dir(dest))
+		if !alreadyExisted && placedNewFile {
+			removeFileAndEmptyDir(dest)
 		}
 		return model.Book{}, false, false, err
 	}
@@ -541,26 +567,30 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	return b, true, createdNewWork, err
 }
 
-func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.Work) []string {
+func (s *Service) precollectAutoGroupWorkIDs(ctx context.Context, candWork *db.Work) ([]string, error) {
 	var ids []string
 	if candWork.Isbn != "" && candWork.WorkType != string(model.WorkTypeWebnovel) {
-		if ws, err := s.st.Q.GetWorksByISBN(ctx, candWork.Isbn); err == nil {
-			for i := range ws {
-				ids = append(ids, ws[i].ID)
-			}
+		ws, err := s.st.Q.GetWorksByISBN(ctx, candWork.Isbn)
+		if err != nil {
+			return nil, err
+		}
+		for i := range ws {
+			ids = append(ids, ws[i].ID)
 		}
 	}
 	if candWork.NormTitle != "" && candWork.NormAuthor != "" {
-		if ws, err := s.st.Q.GetWorksByNormTitleAuthor(ctx, db.GetWorksByNormTitleAuthorParams{
+		ws, err := s.st.Q.GetWorksByNormTitleAuthor(ctx, db.GetWorksByNormTitleAuthorParams{
 			NormTitle:  candWork.NormTitle,
 			NormAuthor: candWork.NormAuthor,
-		}); err == nil {
-			for i := range ws {
-				ids = append(ids, ws[i].ID)
-			}
+		})
+		if err != nil {
+			return nil, err
+		}
+		for i := range ws {
+			ids = append(ids, ws[i].ID)
 		}
 	}
-	return ids
+	return ids, nil
 }
 
 func (s *Service) completeExistingIngest(ctx context.Context, hash string, incomingSize int64, incomingSHA256 string, opts IngestOptions) (model.Book, bool, bool, error) {
@@ -643,18 +673,16 @@ func ingestShelfProjectionTx(ctx context.Context, q *db.Queries, w *db.Work, lb 
 	}
 	if len(liveRows) > 0 {
 		clock := maxGroupClock(now, liveRows)
-		for i := range liveRows {
-			b := &liveRows[i].Book
-			if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
-				GroupID:   new(GroupID(wantShelf)),
-				GroupName: new(wantShelf),
-				Clock:     &clock,
-				SyncedAt:  now,
-				UserID:    userID,
-				BookHash:  b.BookHash,
-			}); err != nil {
-				return err
-			}
+		gid, gname := new(GroupID(wantShelf)), new(wantShelf)
+		if _, err := q.SetWorkLiveBooksGroup(ctx, db.SetWorkLiveBooksGroupParams{
+			GroupID:   gid,
+			GroupName: gname,
+			Clock:     &clock,
+			SyncedAt:  now,
+			UserID:    userID,
+			WorkID:    w.ID,
+		}); err != nil {
+			return err
 		}
 		return SyncWorkStateTx(ctx, q, userID, w.ID, now)
 	}
@@ -794,6 +822,14 @@ func copyFile(src, dest string) error {
 		return err
 	}
 	return nil
+}
+
+func removeFileAndEmptyDir(path string) {
+	if path == "" {
+		return
+	}
+	_ = os.Remove(path)
+	_ = os.Remove(filepath.Dir(path))
 }
 
 func insertWorkParams(w *db.Work) db.InsertWorkParams {
@@ -1284,7 +1320,10 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 	newWorkID := ""
 	if destID == "" {
 		reparsed = Parse(ctx, s.bookPath(&pair0.LibraryBook), Format(pair0.LibraryBook.Format), pair0.LibraryBook.OriginalFilename)
-		newWorkID = NewWorkID()
+		newWorkID, err = NewWorkID()
+		if err != nil {
+			return model.Book{}, err
+		}
 	}
 
 	for {

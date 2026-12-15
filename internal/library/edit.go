@@ -490,8 +490,11 @@ func isNullRawJSON(raw json.RawMessage) bool {
 // canonicalized so an admin's formats never split.
 func ApplyReadestEdit(ctx context.Context, q *db.Queries, hash, userID string, e ReadestEdit, now int64) error {
 	pair, err := q.GetLibraryBookWithWork(ctx, hash)
-	if err != nil {
+	if store.IsNotFound(err) {
 		return nil // not a library book: nothing to write back
+	}
+	if err != nil {
+		return err
 	}
 	w := pair.Work
 	var rawMD map[string]json.RawMessage

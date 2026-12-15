@@ -103,6 +103,10 @@ func NewFromData(data any) *Adapter {
 }
 
 func (a *Adapter) Object(rule string) (any, error) {
+	return a.ObjectCtx(context.Background(), rule)
+}
+
+func (a *Adapter) ObjectCtx(ctx context.Context, rule string) (any, error) {
 	rule = trimJSONPrefix(rule)
 	rule = normalizeRule(rule)
 	if rule == "" {
@@ -115,7 +119,10 @@ func (a *Adapter) Object(rule string) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w: %v", ErrRuleParse, errJSONSyntax, err)
 	}
-	value, err := eval(context.Background(), a.data)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	value, err := eval(ctx, a.data)
 	if err != nil {
 		if isEmptyTraversalMsg(err.Error()) {
 			return nil, fmt.Errorf("%w: %w: %v", ErrRuleParse, errEmptyTraversal, err)
@@ -228,11 +235,19 @@ func normalizeSingleQuotedStrings(rule string) string {
 }
 
 func (a *Adapter) List(rule string) ([]any, error) {
-	return a.values(rule)
+	return a.ListCtx(context.Background(), rule)
+}
+
+func (a *Adapter) ListCtx(ctx context.Context, rule string) ([]any, error) {
+	return a.valuesCtx(ctx, rule)
 }
 
 func (a *Adapter) Strings(rule string) ([]string, error) {
-	values, err := a.values(rule)
+	return a.StringsCtx(context.Background(), rule)
+}
+
+func (a *Adapter) StringsCtx(ctx context.Context, rule string) ([]string, error) {
+	values, err := a.valuesCtx(ctx, rule)
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +259,11 @@ func (a *Adapter) Strings(rule string) ([]string, error) {
 }
 
 func (a *Adapter) String(rule string) (string, error) {
-	values, err := a.Strings(rule)
+	return a.StringCtx(context.Background(), rule)
+}
+
+func (a *Adapter) StringCtx(ctx context.Context, rule string) (string, error) {
+	values, err := a.StringsCtx(ctx, rule)
 	if err != nil {
 		return "", err
 	}
@@ -252,13 +271,22 @@ func (a *Adapter) String(rule string) (string, error) {
 }
 
 func (a *Adapter) values(rule string) ([]any, error) {
+	return a.valuesCtx(context.Background(), rule)
+}
+
+func (a *Adapter) valuesCtx(ctx context.Context, rule string) ([]any, error) {
 	chain, err := parser.Split(strings.TrimSpace(rule), "&&", "||", "%%")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
 	}
 	var results [][]any
 	for _, step := range chain.Steps {
-		value, err := a.Object(step.Raw)
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
+		value, err := a.ObjectCtx(ctx, step.Raw)
 		if err != nil {
 			if errors.Is(err, errEmptyTraversal) {
 				continue

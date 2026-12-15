@@ -25,18 +25,25 @@ import (
 )
 
 const (
+	// The HTTP contract accepts requested widths 1..2048, but every request is clamped to the
+	// largest cache bucket (640) so an arbitrary ?w= can never cause larger renders.
 	maxRequestedThumbWidth = 2048
+	maxThumbBucketWidth    = 640
 	maxThumbSrcDim         = 8192
-	maxThumbSrcPixels      = 25_000_000
+	maxThumbSrcPixels      = 16_000_000
 	maxThumbCacheBytes     = 32 << 20
 	maxThumbCacheEntries   = 1024
 	maxHashCacheEntries    = 4096
+	maxThumbDecodeSlots    = 4
 )
 
-var thumbWidthBuckets = [...]int{160, 320, 640}
+var thumbWidthBuckets = [...]int{160, 320, maxThumbBucketWidth}
 
-// BucketThumbWidth validates and snaps a requested thumbnail width onto one of the
-// bounded cache buckets (160, 320, 640) so arbitrary ?w= values cannot cause CPU/cache DoS.
+// thumbDecodeSem bounds concurrent full-resolution image decodes/scales across all requests.
+var thumbDecodeSem = make(chan struct{}, maxThumbDecodeSlots)
+
+// BucketThumbWidth validates a requested thumbnail width (1..2048) and snaps it onto one of
+// the bounded cache buckets (160, 320, 640); the effective output upper bound is 640.
 func BucketThumbWidth(w int) (int, error) {
 	if w < 1 || w > maxRequestedThumbWidth {
 		return 0, apperr.BadRequest("thumbnail width w must be between 1 and 2048")
@@ -46,7 +53,19 @@ func BucketThumbWidth(w int) (int, error) {
 			return bw, nil
 		}
 	}
-	return thumbWidthBuckets[len(thumbWidthBuckets)-1], nil
+	return maxThumbBucketWidth, nil
+}
+
+func acquireThumbDecodeSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case thumbDecodeSem <- struct{}{}:
+		return func() { <-thumbDecodeSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // CoverResult describes the resolved cover image (original file on disk or resized in-memory thumbnail)
@@ -168,29 +187,34 @@ func (c *thumbCache) putHash(path, hash string) {
 	}
 }
 
-func (s *Service) resolveCoverHash(storedHash, coverPath string) (string, error) {
+type coverHashData struct {
+	hash string
+	raw  []byte // non-nil when this call (or its singleflight leader) already read the file
+}
+
+func (s *Service) resolveCoverHashData(storedHash, coverPath string) (coverHashData, error) {
 	if storedHash != "" {
-		return storedHash, nil
+		return coverHashData{hash: storedHash}, nil
 	}
 	if h, ok := s.thumbs.getHash(coverPath); ok {
-		return h, nil
+		return coverHashData{hash: h}, nil
 	}
 	v, err, _ := s.thumbs.sf.Do("hash:"+coverPath, func() (any, error) {
 		if h, ok := s.thumbs.getHash(coverPath); ok {
-			return h, nil
+			return coverHashData{hash: h}, nil
 		}
 		raw, err := readBoundedCoverFile(coverPath)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		h := shortCoverDigest(raw)
 		s.thumbs.putHash(coverPath, h)
-		return h, nil
+		return coverHashData{hash: h, raw: raw}, nil
 	})
 	if err != nil {
-		return "", err
+		return coverHashData{}, err
 	}
-	return v.(string), nil
+	return v.(coverHashData), nil
 }
 
 func shortCoverDigest(data []byte) string {
@@ -217,10 +241,17 @@ func readBoundedCoverFile(coverPath string) ([]byte, error) {
 	return raw, nil
 }
 
-func renderCoverThumbnail(key, coverPath string, bucket int) (thumbEntry, error) {
-	raw, err := readBoundedCoverFile(coverPath)
-	if err != nil {
+func renderCoverThumbnail(ctx context.Context, key, coverPath string, preloadedRaw []byte, bucket int) (thumbEntry, error) {
+	if err := ctx.Err(); err != nil {
 		return thumbEntry{}, err
+	}
+	raw := preloadedRaw
+	if raw == nil {
+		var err error
+		raw, err = readBoundedCoverFile(coverPath)
+		if err != nil {
+			return thumbEntry{}, err
+		}
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
@@ -228,23 +259,40 @@ func renderCoverThumbnail(key, coverPath string, bucket int) (thumbEntry, error)
 		return thumbEntry{key: key, useOriginal: true}, nil
 	}
 	if cfg.Width > maxThumbSrcDim || cfg.Height > maxThumbSrcDim ||
-		int64(cfg.Width) > maxThumbSrcPixels/int64(cfg.Height) {
+		int64(cfg.Width)*int64(cfg.Height) > maxThumbSrcPixels {
 		return thumbEntry{}, apperr.New(http.StatusUnprocessableEntity, "image-too-large", "cover image dimensions exceed thumbnail safety limit")
 	}
 	if cfg.Width <= bucket {
 		// Never upscale small covers; reuse the stored original directly.
 		return thumbEntry{key: key, useOriginal: true}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return thumbEntry{}, err
+	}
+	release, err := acquireThumbDecodeSlot(ctx)
+	if err != nil {
+		return thumbEntry{}, err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return thumbEntry{}, err
+	}
 
 	srcImg, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return thumbEntry{key: key, useOriginal: true}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return thumbEntry{}, err
 	}
 
 	dstW := bucket
 	dstH := max(1, int((int64(cfg.Height)*int64(dstW)+int64(cfg.Width)/2)/int64(cfg.Width)))
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
 	xdraw.BiLinear.Scale(dst, dst.Bounds(), srcImg, srcImg.Bounds(), xdraw.Src, nil)
+	if err := ctx.Err(); err != nil {
+		return thumbEntry{}, err
+	}
 
 	var buf bytes.Buffer
 	var outMIME, outName string
@@ -296,10 +344,11 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 		return CoverResult{}, err
 	}
 
-	coverHash, err := s.resolveCoverHash(storedHash, origFile.Path)
+	coverData, err := s.resolveCoverHashData(storedHash, origFile.Path)
 	if err != nil {
 		return CoverResult{}, err
 	}
+	coverHash := coverData.hash
 	if bucket == 0 {
 		return CoverResult{
 			File:      origFile,
@@ -312,12 +361,15 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 	if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 		return thumbResult(origFile, coverHash, bucket, ent), nil
 	}
+	if err := ctx.Err(); err != nil {
+		return CoverResult{}, err
+	}
 
 	v, err, _ := s.thumbs.sf.Do(thumbKey, func() (any, error) {
 		if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 			return ent, nil
 		}
-		ent, err := renderCoverThumbnail(thumbKey, origFile.Path, bucket)
+		ent, err := renderCoverThumbnail(ctx, thumbKey, origFile.Path, coverData.raw, bucket)
 		if err != nil {
 			return nil, err
 		}

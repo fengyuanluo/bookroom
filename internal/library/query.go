@@ -62,6 +62,9 @@ func (s *Service) GetByHash(ctx context.Context, userID, hash string) (model.Boo
 	if err != nil {
 		return model.Book{}, err
 	}
+	if pair.LibraryBook.SupersededAt != nil {
+		return model.Book{}, apperr.NotFound("no such book")
+	}
 	u, err := s.loadWorkUserRow(ctx, userID, pair.Work.ID)
 	if err != nil {
 		return model.Book{}, err
@@ -190,15 +193,18 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 
 		var rep db.LibraryBook
 		addedAt := time.UnixMilli(w.CreatedAt).UTC()
+		fixedFound := false
 		if fixedFileHash != "" {
 			for j := range sortedFiles {
 				if sortedFiles[j].Hash == fixedFileHash {
 					rep = sortedFiles[j]
 					addedAt = time.UnixMilli(rep.CreatedAt).UTC()
+					fixedFound = true
 					break
 				}
 			}
-		} else {
+		}
+		if !fixedFound {
 			rep = PickRepresentativeFile(sortedFiles, w.PrimaryHash, formatFilter)
 		}
 
@@ -338,15 +344,18 @@ type sortKey struct {
 	orderExpr string
 	keyCol    string
 	argExpr   string
-	value     func(w *db.Work) any // nil: offset paging only (the value lives on user_work_states)
+	value     func(w *db.Work, u workUserRow) any
 }
 
 var sortKeys = map[string]sortKey{
-	"added":    {"w.created_at", "w.created_at", "?", func(w *db.Work) any { return w.CreatedAt }},
-	"updated":  {"w.updated_at", "w.updated_at", "?", func(w *db.Work) any { return w.UpdatedAt }},
-	"title":    {"w.title COLLATE NOCASE", "w.title", "? COLLATE NOCASE", func(w *db.Work) any { return w.Title }},
-	"author":   {"w.authors COLLATE NOCASE", "w.authors", "? COLLATE NOCASE", func(w *db.Work) any { return w.Authors }},
-	"lastRead": {"COALESCE(u.last_read_at, 0)", "", "", nil},
+	"added":   {"w.created_at", "w.created_at", "?", func(w *db.Work, _ workUserRow) any { return w.CreatedAt }},
+	"updated": {"w.updated_at", "w.updated_at", "?", func(w *db.Work, _ workUserRow) any { return w.UpdatedAt }},
+	"title":   {"w.title COLLATE NOCASE", "w.title", "? COLLATE NOCASE", func(w *db.Work, _ workUserRow) any { return w.Title }},
+	"author":  {"w.authors COLLATE NOCASE", "w.authors", "? COLLATE NOCASE", func(w *db.Work, _ workUserRow) any { return w.Authors }},
+	"lastRead": {
+		"COALESCE(u.last_read_at, 0)", "COALESCE(u.last_read_at, 0)", "?",
+		func(_ *db.Work, u workUserRow) any { return msPtr(u.lastReadAt) },
+	},
 }
 
 // cursor is the decoded list cursor: an offset, or the sort value and work id (`w`) of the last work returned.
@@ -431,9 +440,6 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (model.
 	if cur.Sort != "" && (cur.Sort != lq.Sort || cur.Desc != lq.Desc) {
 		return model.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
 	}
-	if keyset && key.value == nil {
-		return model.BookPage{}, apperr.BadRequest("cursor belongs to another sort order")
-	}
 	if lq.Impossible {
 		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
 	}
@@ -489,6 +495,7 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 	pageWorks := make([]db.Work, 0, lq.Limit)
 	pageStates := make([]workUserRow, 0, lq.Limit)
 	var last db.Work
+	var lastState workUserRow
 	more := false
 	for rows.Next() {
 		if len(pageWorks) == lq.Limit {
@@ -502,6 +509,7 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 		pageWorks = append(pageWorks, w)
 		pageStates = append(pageStates, u)
 		last = w
+		lastState = u
 	}
 	if err := rows.Err(); err != nil {
 		return model.BookPage{}, err
@@ -520,14 +528,12 @@ func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, c
 	out := model.BookPage{Items: items, Total: total}
 	if more {
 		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
-		if key.value != nil {
-			next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
-			switch v := key.value(&last).(type) {
-			case int64:
-				next.Num = &v
-			case string:
-				next.Str = v
-			}
+		next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
+		switch v := key.value(&last, lastState).(type) {
+		case int64:
+			next.Num = &v
+		case string:
+			next.Str = v
 		}
 		out.NextCursor = new(next.encode())
 	}
@@ -594,7 +600,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		if keyset {
 			start = filteredTotal
 			for i := range matched {
-				if workAfterKeysetCursor(&matched[i].work, lq.Sort, lq.Desc, cur) {
+				if workAfterKeysetCursor(&matched[i].work, matched[i].state, lq.Sort, lq.Desc, cur) {
 					start = i
 					break
 				}
@@ -621,15 +627,13 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		out := model.BookPage{Items: items, Total: filteredTotal}
 		if more && len(pageWorks) > 0 {
 			last := pageWorks[len(pageWorks)-1]
-			next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
-			if key.value != nil {
-				next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
-				switch v := key.value(&last).(type) {
-				case int64:
-					next.Num = &v
-				case string:
-					next.Str = v
-				}
+			lastState := pageStates[len(pageStates)-1]
+			next := cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
+			switch v := key.value(&last, lastState).(type) {
+			case int64:
+				next.Num = &v
+			case string:
+				next.Str = v
 			}
 			out.NextCursor = new(next.encode())
 		}
@@ -684,6 +688,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 
 		fetched := 0
 		var lastRaw db.Work
+		var lastRawState workUserRow
 		for rows.Next() {
 			fetched++
 			w, u, err := scanWorkWithState(rows)
@@ -692,6 +697,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 				return model.BookPage{}, err
 			}
 			lastRaw = w
+			lastRawState = u
 			if len(collected) < lq.Limit+1 {
 				cand := relevanceCandFromFields(w.Title, w.Authors, w.Series, w.Description, w.Isbn, w.Tags, w.CoverFile != "", listCache)
 				detail := searchrank.ScorePrepared(pq, cand)
@@ -713,7 +719,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		if key.value != nil {
 			useKeyset = true
 			curBatch = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: lastRaw.ID}
-			switch v := key.value(&lastRaw).(type) {
+			switch v := key.value(&lastRaw, lastRawState).(type) {
 			case int64:
 				curBatch.Num = &v
 			case string:
@@ -748,22 +754,20 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 	out := model.BookPage{Items: items, Total: outTotal}
 	if more && len(pageWorks) > 0 {
 		last := pageWorks[len(pageWorks)-1]
-		next := cursor{Offset: cur.Offset + lq.Limit, Sort: lq.Sort, Desc: lq.Desc}
-		if key.value != nil {
-			next = cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
-			switch v := key.value(&last).(type) {
-			case int64:
-				next.Num = &v
-			case string:
-				next.Str = v
-			}
+		lastState := pageStates[len(pageStates)-1]
+		next := cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
+		switch v := key.value(&last, lastState).(type) {
+		case int64:
+			next.Num = &v
+		case string:
+			next.Str = v
 		}
 		out.NextCursor = new(next.encode())
 	}
 	return out, nil
 }
 
-func workAfterKeysetCursor(w *db.Work, sort string, desc bool, cur cursor) bool {
+func workAfterKeysetCursor(w *db.Work, u workUserRow, sort string, desc bool, cur cursor) bool {
 	var cmpVal int
 	switch sort {
 	case "added":
@@ -784,6 +788,17 @@ func workAfterKeysetCursor(w *db.Work, sort string, desc bool, cur cursor) bool 
 		if w.UpdatedAt < num {
 			cmpVal = -1
 		} else if w.UpdatedAt > num {
+			cmpVal = 1
+		}
+	case "lastRead":
+		var num int64
+		if cur.Num != nil {
+			num = *cur.Num
+		}
+		lr := msPtr(u.lastReadAt)
+		if lr < num {
+			cmpVal = -1
+		} else if lr > num {
 			cmpVal = 1
 		}
 	case "title":
@@ -925,23 +940,28 @@ func (s *Service) SetState(ctx context.Context, userID, hash string, shelf *stri
 			}
 			gClock := maxGroupClock(now, liveRows)
 			sClock := maxStatusClock(now, liveRows)
-			for i := range liveRows {
-				b := &liveRows[i].Book
-				if shelfSet {
-					if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
-						GroupID: nil, GroupName: nil, Clock: &gClock, SyncedAt: now,
-						UserID: userID, BookHash: b.BookHash,
-					}); err != nil {
-						return err
-					}
+			if shelfSet {
+				items := make([]bookGroupBatchItem, 0, len(liveRows))
+				for i := range liveRows {
+					items = append(items, bookGroupBatchItem{
+						BookHash: liveRows[i].Book.BookHash,
+						Clock:    gClock,
+					})
 				}
-				if statusSet {
-					if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
-						ReadingStatus: nil, Clock: &sClock, SyncedAt: now,
-						UserID: userID, BookHash: b.BookHash,
-					}); err != nil {
-						return err
-					}
+				if err := batchSetBookGroup(ctx, q, userID, items, now); err != nil {
+					return err
+				}
+			}
+			if statusSet {
+				items := make([]bookStatusBatchItem, 0, len(liveRows))
+				for i := range liveRows {
+					items = append(items, bookStatusBatchItem{
+						BookHash: liveRows[i].Book.BookHash,
+						Clock:    sClock,
+					})
+				}
+				if err := batchSetBookReadingStatus(ctx, q, userID, items, now); err != nil {
+					return err
 				}
 			}
 			return SyncWorkStateTx(ctx, q, userID, w.ID, now)
@@ -1160,6 +1180,7 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 			}
 		}
 		var touchedWorkOrder []string
+		groupItems := make([]bookGroupBatchItem, 0, len(matched))
 		const batch = 500
 		for start := 0; start < len(matched); start += batch {
 			rows, err := q.BooksByGroupNames(ctx, db.BooksByGroupNamesParams{
@@ -1175,33 +1196,52 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 					target = to + strings.TrimPrefix(NormalizeShelf(*r.GroupName), from)
 				}
 				clock := max(now, msPtr(r.GroupUpdatedAt)+1)
-				var gid, gname *string
+				item := bookGroupBatchItem{BookHash: r.BookHash, Clock: clock}
 				if target != "" {
-					gid, gname = new(GroupID(target)), new(target)
+					item.GroupID, item.GroupName = new(GroupID(target)), new(target)
 				}
-				if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
-					GroupID:   gid,
-					GroupName: gname,
-					Clock:     &clock,
-					SyncedAt:  now,
-					UserID:    userID,
-					BookHash:  r.BookHash,
-				}); err != nil {
-					return err
-				}
+				groupItems = append(groupItems, item)
 				if r.WorkID != "" && !movedWorks[r.WorkID] {
 					movedWorks[r.WorkID] = true
 					touchedWorkOrder = append(touchedWorkOrder, r.WorkID)
 				}
 			}
 		}
+		if err := batchSetBookGroup(ctx, q, userID, groupItems, now); err != nil {
+			return err
+		}
 		return SyncWorkStatesTx(ctx, q, userID, touchedWorkOrder, now)
 	})
 	return len(movedWorks), err
 }
 
-// Tags counts works per library tag.
+// Tags counts works per library tag, cached briefly and invalidated by SQLite data_version.
 func (s *Service) Tags(ctx context.Context) ([]model.TagCount, error) {
+	version, ok := s.cacheVersion(ctx)
+	if !ok {
+		return s.loadTags(ctx)
+	}
+	now := time.Now()
+	s.cache.mu.Lock()
+	if entry := s.cache.tags; entry != nil && entry.version == version && now.Before(entry.expires) {
+		tags := cloneTags(entry.tags)
+		s.cache.mu.Unlock()
+		return tags, nil
+	}
+	s.cache.mu.Unlock()
+
+	tags, err := s.loadTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stored := cloneTags(tags)
+	s.cache.mu.Lock()
+	s.cache.tags = &tagsCacheEntry{version: version, expires: now.Add(cacheTTL), tags: stored}
+	s.cache.mu.Unlock()
+	return tags, nil
+}
+
+func (s *Service) loadTags(ctx context.Context) ([]model.TagCount, error) {
 	rows, err := s.st.R.QueryContext(ctx, `SELECT j.value, COUNT(*) FROM works w, json_each(w.tags) j
 		WHERE j.type = 'text' AND j.value IS NOT NULL AND TRIM(j.value) <> ''
 		GROUP BY j.value ORDER BY j.value`)

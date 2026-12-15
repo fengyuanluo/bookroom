@@ -1,6 +1,6 @@
 // Package netutil provides zero-dependency stdlib SSRF IP/host validation,
 // dial-time network control, URL sanitization, origin checks, and safe redirect policies
-// shared across bookroom-sdk, BookRoom, and bookroom-search.
+// shared across BookRoom and bookroom-search.
 package netutil
 
 import (
@@ -257,18 +257,6 @@ func SanitizeURL(raw string) string {
 	u.Fragment = ""
 	u.ForceQuery = false
 	return u.String()
-}
-
-// SanitizeErr scrubs query parameters and userinfo inside wrapped *url.Error values.
-func SanitizeErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		return &url.Error{Op: ue.Op, URL: SanitizeURL(ue.URL), Err: ue.Err}
-	}
-	return err
 }
 
 // IsTrustedURL reports whether u matches a configured TrustedHosts entry

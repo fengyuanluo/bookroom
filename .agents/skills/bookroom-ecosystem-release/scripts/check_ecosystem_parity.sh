@@ -2,31 +2,28 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_ROOT="$(cd "${SCRIPT_DIR}/../../../../.." && pwd)"
+DEFAULT_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 ROOT_DIR="${BOOKROOM_ECOSYSTEM_ROOT:-$DEFAULT_ROOT}"
 
 usage() {
-  cat <<'EOF'
-Verify BookRoom 4-repo ecosystem contract & golden-vector parity.
+  cat <<'USAGE'
+Verify BookRoom single-repo OpenAPI SSoT and external BookRoom-Reader contract parity.
 
 Usage:
-  check_ecosystem_parity.sh [--root <apps_dir>] [--help]
+  check_ecosystem_parity.sh [--root <BookRoom_or_apps_dir>] [--help]
 
 Options:
-  --root <dir>   Parent directory containing bookroom-sdk, BookRoom,
-                 bookroom-search, and BookRoom-Reader
-                 (default: $BOOKROOM_ECOSYSTEM_ROOT or auto-detected parent dir)
+  --root <dir>   BookRoom repository, or parent directory containing BookRoom
+                 and BookRoom-Reader (default: repo root, or
+                 $BOOKROOM_ECOSYSTEM_ROOT)
   --help, -h     Show this help message
 
 Checks performed:
-  1. Byte parity: bookroom-sdk/testdata/golden_vectors.json ==
-     BookRoom-Reader/apps/readest-app/src/__tests__/services/search/golden_vectors.json
-     (plus JSON validity of BookRoom/internal/library/testdata/golden_vectors.json)
-  2. OpenAPI schema sync (-check): BookRoom/api/openapi.yaml (-exclude StreamFrame)
-  3. OpenAPI schema sync (-check): bookroom-search/api/openapi.yaml
-  4. Reader TS contract drift (--check):
+  1. BookRoom/api/openapi.yaml exists and is readable; operation count is printed
+  2. JSON validity of BookRoom/internal/library/testdata/golden_vectors.json
+  3. BookRoom-Reader TS contract drift (--check):
      BookRoom-Reader/apps/readest-app/scripts/generate-bookroom-contract.mjs --check
-EOF
+USAGE
 }
 
 while [[ $# -gt 0 ]]; do
@@ -34,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     --root)
       if [[ $# -lt 2 || -z "$2" ]]; then
         echo "error: --root requires a directory argument" >&2
+        usage >&2
         exit 1
       fi
       ROOT_DIR="$2"
@@ -51,54 +49,67 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-GO_BIN="${GO:-$(command -v go || true)}"
-if [[ -z "$GO_BIN" && -x /opt/go/bin/go ]]; then
-  GO_BIN="/opt/go/bin/go"
-fi
-if [[ -z "$GO_BIN" ]]; then
-  echo "error: 'go' binary not found in PATH or /opt/go/bin/go" >&2
+if [[ -f "$ROOT_DIR/api/openapi.yaml" ]]; then
+  SRV_DIR="$ROOT_DIR"
+  APPS_DIR="$(dirname "$ROOT_DIR")"
+elif [[ -f "$ROOT_DIR/BookRoom/api/openapi.yaml" ]]; then
+  SRV_DIR="$ROOT_DIR/BookRoom"
+  APPS_DIR="$ROOT_DIR"
+else
+  echo "error: cannot find BookRoom/api/openapi.yaml under $ROOT_DIR" >&2
   exit 1
+fi
+
+CLI_DIR="$APPS_DIR/BookRoom-Reader"
+SPEC_FILE="$SRV_DIR/api/openapi.yaml"
+SRV_GOLDEN="$SRV_DIR/internal/library/testdata/golden_vectors.json"
+
+echo "==> BookRoom repo: $SRV_DIR"
+
+echo "[1/3] Checking OpenAPI SSoT exists and reporting operation count..."
+test -s "$SPEC_FILE" || { echo "FAIL: missing $SPEC_FILE" >&2; exit 1; }
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$SPEC_FILE" <<'PY'
+import sys
+try:
+    import yaml
+except ImportError:
+    print("PASS: api/openapi.yaml present (PyYAML not installed; skipped parse)")
+    sys.exit(0)
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh)
+paths = doc.get("paths", {})
+ops = sum(
+    1
+    for item in paths.values()
+    for method in item
+    if method.lower() in {"get", "post", "put", "patch", "delete", "head", "options"}
+)
+print(f"PASS: api/openapi.yaml parsed ({len(paths)} paths / {ops} operations)")
+PY
+else
+  echo "PASS: api/openapi.yaml present (python3 not installed; skipped parse)"
+fi
+
+echo "[2/3] Checking internal/library/testdata/golden_vectors.json validity..."
+test -f "$SRV_GOLDEN" || { echo "FAIL: missing $SRV_GOLDEN" >&2; exit 1; }
+if command -v python3 >/dev/null 2>&1; then
+  python3 -m json.tool "$SRV_GOLDEN" >/dev/null
+fi
+echo "PASS: golden_vectors.json is valid JSON"
+
+echo "[3/3] Checking BookRoom-Reader contract.gen.ts against BookRoom api/openapi.yaml..."
+if [[ ! -d "$CLI_DIR" ]]; then
+  echo "SKIP: BookRoom-Reader not found at $CLI_DIR (pass --root <apps_dir> to check Reader parity)"
+  echo "ALL AVAILABLE PARITY CHECKS PASSED."
+  exit 0
 fi
 if ! command -v node >/dev/null 2>&1; then
   echo "error: 'node' is required for BookRoom-Reader contract check" >&2
   exit 1
 fi
-
-SDK_DIR="$ROOT_DIR/bookroom-sdk"
-SRV_DIR="$ROOT_DIR/BookRoom"
-BRS_DIR="$ROOT_DIR/bookroom-search"
-CLI_DIR="$ROOT_DIR/BookRoom-Reader"
-
-for d in "$SDK_DIR" "$SRV_DIR" "$BRS_DIR" "$CLI_DIR"; do
-  if [[ ! -d "$d" ]]; then
-    echo "error: missing repo directory: $d" >&2
-    exit 1
-  fi
-done
-
-echo "==> Root workspace: $ROOT_DIR"
-
-SDK_GOLDEN="$SDK_DIR/testdata/golden_vectors.json"
-CLI_GOLDEN="$CLI_DIR/apps/readest-app/src/__tests__/services/search/golden_vectors.json"
-SRV_GOLDEN="$SRV_DIR/internal/library/testdata/golden_vectors.json"
-
-echo "[1/4] Checking cross-language golden_vectors.json byte parity..."
-if ! cmp -s "$SDK_GOLDEN" "$CLI_GOLDEN"; then
-  echo "FAIL: golden_vectors.json differs between bookroom-sdk and BookRoom-Reader" >&2
-  exit 1
-fi
-if command -v python3 >/dev/null 2>&1; then
-  python3 -m json.tool "$SRV_GOLDEN" >/dev/null
-fi
-echo "PASS: SDK <-> Reader golden_vectors.json identical; BookRoom golden_vectors.json valid JSON"
-
-echo "[2/4] Checking BookRoom OpenAPI sync against bookroom-sdk/schema/common.openapi.yaml..."
-(cd "$SDK_DIR" && "$GO_BIN" run ./cmd/sync-openapi -check -target "$SRV_DIR/api/openapi.yaml" -exclude StreamFrame)
-
-echo "[3/4] Checking bookroom-search OpenAPI sync against bookroom-sdk/schema/common.openapi.yaml..."
-(cd "$SDK_DIR" && "$GO_BIN" run ./cmd/sync-openapi -check -target "$BRS_DIR/api/openapi.yaml")
-
-echo "[4/4] Checking BookRoom-Reader contract.gen.ts against SRV + BRS OpenAPI specs..."
+CONTRACT_CHECK="$CLI_DIR/apps/readest-app/scripts/generate-bookroom-contract.mjs"
+test -f "$CONTRACT_CHECK" || { echo "FAIL: missing $CONTRACT_CHECK" >&2; exit 1; }
 (cd "$CLI_DIR/apps/readest-app" && node scripts/generate-bookroom-contract.mjs --check)
 
-echo "ALL 4 ECOSYSTEM PARITY CHECKS PASSED."
+echo "ALL AVAILABLE PARITY CHECKS PASSED."

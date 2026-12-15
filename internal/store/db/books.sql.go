@@ -10,6 +10,71 @@ import (
 	"strings"
 )
 
+const batchSetBookGroup = `-- name: BatchSetBookGroup :exec
+UPDATE books SET
+  group_id = json_extract(?1, '$."' || books.book_hash || '".group_id'),
+  group_name = json_extract(?1, '$."' || books.book_hash || '".group_name'),
+  group_updated_at = json_extract(?1, '$."' || books.book_hash || '".clock'),
+  synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = ?3
+  AND json_type(?1, '$."' || books.book_hash || '"') IS NOT NULL
+`
+
+type BatchSetBookGroupParams struct {
+	Items    interface{}
+	SyncedAt int64
+	UserID   string
+}
+
+func (q *Queries) BatchSetBookGroup(ctx context.Context, arg BatchSetBookGroupParams) error {
+	_, err := q.db.ExecContext(ctx, batchSetBookGroup, arg.Items, arg.SyncedAt, arg.UserID)
+	return err
+}
+
+const batchSetBookReadingStatus = `-- name: BatchSetBookReadingStatus :exec
+UPDATE books SET
+  reading_status = json_extract(?1, '$."' || books.book_hash || '".reading_status'),
+  reading_status_updated_at = json_extract(?1, '$."' || books.book_hash || '".clock'),
+  synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = ?3
+  AND json_type(?1, '$."' || books.book_hash || '"') IS NOT NULL
+`
+
+type BatchSetBookReadingStatusParams struct {
+	Items    interface{}
+	SyncedAt int64
+	UserID   string
+}
+
+func (q *Queries) BatchSetBookReadingStatus(ctx context.Context, arg BatchSetBookReadingStatusParams) error {
+	_, err := q.db.ExecContext(ctx, batchSetBookReadingStatus, arg.Items, arg.SyncedAt, arg.UserID)
+	return err
+}
+
+const batchSyncSiblingBookStates = `-- name: BatchSyncSiblingBookStates :exec
+UPDATE books SET
+  group_id = json_extract(?1, '$."' || books.book_hash || '".group_id'),
+  group_name = json_extract(?1, '$."' || books.book_hash || '".group_name'),
+  group_updated_at = json_extract(?1, '$."' || books.book_hash || '".group_updated_at'),
+  reading_status = json_extract(?1, '$."' || books.book_hash || '".reading_status'),
+  reading_status_updated_at = json_extract(?1, '$."' || books.book_hash || '".reading_status_updated_at'),
+  synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = ?3
+  AND json_type(?1, '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.deleted_at IS NULL
+`
+
+type BatchSyncSiblingBookStatesParams struct {
+	Items    interface{}
+	SyncedAt int64
+	UserID   string
+}
+
+func (q *Queries) BatchSyncSiblingBookStates(ctx context.Context, arg BatchSyncSiblingBookStatesParams) error {
+	_, err := q.db.ExecContext(ctx, batchSyncSiblingBookStates, arg.Items, arg.SyncedAt, arg.UserID)
+	return err
+}
+
 const booksAtSyncedAt = `-- name: BooksAtSyncedAt :many
 SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM books
 WHERE user_id = ?1 AND synced_at = ?2
@@ -924,6 +989,43 @@ func (q *Queries) SetBookReadingStatus(ctx context.Context, arg SetBookReadingSt
 		arg.SyncedAt,
 		arg.UserID,
 		arg.BookHash,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkLiveBooksGroup = `-- name: SetWorkLiveBooksGroup :execrows
+UPDATE books SET
+  group_id = ?1,
+  group_name = ?2,
+  group_updated_at = ?3,
+  synced_at = MAX(CAST(?4 AS INTEGER), books.synced_at + 1)
+WHERE user_id = ?5 AND deleted_at IS NULL
+  AND book_hash IN (
+    SELECT l.hash FROM library_books l
+    WHERE l.work_id = ?6 AND l.superseded_at IS NULL AND l.format != 'CBR'
+  )
+`
+
+type SetWorkLiveBooksGroupParams struct {
+	GroupID   *string
+	GroupName *string
+	Clock     *int64
+	SyncedAt  int64
+	UserID    string
+	WorkID    string
+}
+
+func (q *Queries) SetWorkLiveBooksGroup(ctx context.Context, arg SetWorkLiveBooksGroupParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkLiveBooksGroup,
+		arg.GroupID,
+		arg.GroupName,
+		arg.Clock,
+		arg.SyncedAt,
+		arg.UserID,
+		arg.WorkID,
 	)
 	if err != nil {
 		return 0, err

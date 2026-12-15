@@ -1,6 +1,7 @@
 package regex
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -14,12 +15,15 @@ import (
 var ErrInvalidPattern = errors.New("invalid regex pattern")
 
 const (
-	patternCacheSize     = 512
-	defaultRegexp2Timout = 50 * time.Millisecond
+	patternCacheSize       = 512
+	defaultRegexp2Timout   = 50 * time.Millisecond
+	defaultMaxRegexMatches = 50_000
 )
 
 type Adapter struct {
 	maxInputBytes int
+	maxMatches    int
+	ctx           context.Context
 }
 
 type compiledPattern struct {
@@ -35,7 +39,11 @@ type compileResult struct {
 var patternCache = lru.New[string, compileResult](patternCacheSize)
 
 func New(maxInputBytes int) *Adapter {
-	return &Adapter{maxInputBytes: maxInputBytes}
+	return &Adapter{maxInputBytes: maxInputBytes, maxMatches: defaultMaxRegexMatches}
+}
+
+func NewWithContext(ctx context.Context, maxInputBytes int) *Adapter {
+	return &Adapter{maxInputBytes: maxInputBytes, maxMatches: defaultMaxRegexMatches, ctx: ctx}
 }
 
 func (a *Adapter) Element(input string, patterns ...string) ([]string, error) {
@@ -51,7 +59,7 @@ func (a *Adapter) Element(input string, patterns ...string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		matches, err := re.FindAllStringSubmatch(current)
+		matches, err := a.findAllStringSubmatch(re, current)
 		if err != nil {
 			return nil, err
 		}
@@ -83,7 +91,7 @@ func (a *Adapter) Elements(input string, patterns ...string) ([][]string, error)
 		if err != nil {
 			return nil, err
 		}
-		matches, err := re.FindAllStringSubmatch(current)
+		matches, err := a.findAllStringSubmatch(re, current)
 		if err != nil {
 			return nil, err
 		}
@@ -106,12 +114,66 @@ func (a *Adapter) Elements(input string, patterns ...string) ([][]string, error)
 	return [][]string{}, nil
 }
 
+func (a *Adapter) findAllStringSubmatch(re compiledPattern, input string) ([][]string, error) {
+	ctx := a.ctx
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	maxMatches := a.maxMatches
+	if maxMatches <= 0 {
+		maxMatches = defaultMaxRegexMatches
+	}
+	if re.std != nil {
+		locs := re.std.FindAllStringSubmatchIndex(input, maxMatches)
+		out := make([][]string, 0, len(locs))
+		for i, loc := range locs {
+			if i&255 == 0 && ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			groups := make([]string, len(loc)/2)
+			for g := range groups {
+				start, end := loc[2*g], loc[2*g+1]
+				if start >= 0 && end >= 0 && start <= end && end <= len(input) {
+					groups[g] = input[start:end]
+				}
+			}
+			out = append(out, groups)
+		}
+		return out, nil
+	}
+	match, err := re.re2.FindStringMatch(input)
+	if err != nil {
+		return nil, err
+	}
+	var out [][]string
+	for match != nil {
+		if len(out) >= maxMatches {
+			break
+		}
+		if len(out)&255 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, regexp2Groups(match))
+		match, err = re.re2.FindNextMatch(match)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // Replace applies regex replacement using Legado ##regex##replacement### semantics.
 func Replace(input, pattern, replacement string, firstOnly bool) (string, error) {
 	re, err := compilePattern(pattern)
 	if err != nil {
 		if firstOnly {
-			return replacement, nil
+			return input, nil
 		}
 		return strings.ReplaceAll(input, pattern, replacement), nil
 	}
@@ -150,47 +212,28 @@ func compilePattern(pattern string) (compiledPattern, error) {
 	return result.pattern, result.err
 }
 
-func (p compiledPattern) FindAllStringSubmatch(input string) ([][]string, error) {
-	if p.std != nil {
-		return p.std.FindAllStringSubmatch(input, -1), nil
-	}
-	match, err := p.re2.FindStringMatch(input)
-	if err != nil {
-		return nil, err
-	}
-	var out [][]string
-	for match != nil {
-		out = append(out, regexp2Groups(match))
-		match, err = p.re2.FindNextMatch(match)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
 func (p compiledPattern) Replace(input, replacement string, firstOnly bool) (string, error) {
 	if p.std != nil {
 		if !firstOnly {
 			return p.std.ReplaceAllString(input, escapeLiteralDollar(replacement)), nil
 		}
-		loc := p.std.FindStringIndex(input)
-		if loc == nil {
-			return "", nil
+		if p.std.FindStringIndex(input) == nil {
+			return input, nil
 		}
-		return p.replaceFirstStd(input[loc[0]:loc[1]], replacement), nil
+		return p.replaceFirstStd(input, replacement), nil
 	}
 	if !firstOnly {
-		return p.re2.Replace(input, replacement, 0, -1)
+		out, err := p.re2.Replace(input, replacement, 0, -1)
+		if err != nil {
+			return input, err
+		}
+		return out, nil
 	}
-	match, err := p.re2.FindStringMatch(input)
+	out, err := p.re2.Replace(input, replacement, 0, 1)
 	if err != nil {
-		return "", err
+		return input, err
 	}
-	if match == nil {
-		return "", nil
-	}
-	return p.re2.Replace(match.String(), replacement, 0, 1)
+	return out, nil
 }
 
 func (p compiledPattern) replaceFirstStd(text, replacement string) string {

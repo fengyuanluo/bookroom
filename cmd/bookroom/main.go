@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -179,16 +180,14 @@ func (a *app) serve(ctx context.Context) error {
 		a.log.Warn("no accounts yet: run `bookroom user add -admin NAME` or set BOOKROOM_ADMIN_USER/BOOKROOM_ADMIN_PASSWORD")
 	}
 	legadoRepo := legado.NewRepo(a.store, a.cfg.TrustedSourceHosts)
+	stateQueue := newSourceStateQueue(legadoRepo, a.log)
+	defer stateQueue.Close()
 	workerSup := legadoworker.NewSupervisor(legadoworker.Options{
 		TrustedHosts:   a.cfg.TrustedSourceHosts,
 		MemLimitMiB:    a.cfg.LegadoMemLimitMiB,
 		HardRSSMiB:     a.cfg.LegadoHardRSSMiB,
 		MaxConcurrency: a.cfg.LegadoMaxConcurrency,
-		OnStateChange: func(ctx context.Context, sourceID string, state legado.SourceState) {
-			if err := legadoRepo.UpdateSourceState(ctx, sourceID, state); err != nil {
-				a.log.Warn("persist legado source state failed", "sourceId", sourceID, "err", err)
-			}
-		},
+		OnStateChange:  stateQueue.Enqueue,
 	})
 	defer workerSup.Close()
 	serialSvc := serial.New(a.store, a.cfg.DataDir)
@@ -200,7 +199,11 @@ func (a *app) serve(ctx context.Context) error {
 		Stats: stats.New(a.store), Scrape: a.scrape,
 		Legado: legadoRepo, Worker: workerSup, Serial: serialSvc,
 		Log: a.log, Version: version,
-		DiscoverImportConcurrency: a.cfg.DiscoverImportConcurrency,
+		DiscoverImportConcurrency:      a.cfg.DiscoverImportConcurrency,
+		DiscoverSearchMaxSources:       a.cfg.DiscoverSearchMaxSources,
+		DiscoverSearchTimeout:          a.cfg.DiscoverSearchTimeout,
+		DiscoverSearchPerSourceTimeout: a.cfg.DiscoverSearchPerSourceTimeout,
+		DiscoverSearchConcurrency:      a.cfg.DiscoverSearchConcurrency,
 	})
 	if err != nil {
 		return err
@@ -290,6 +293,8 @@ func (a *app) ruleSubScheduler(ctx context.Context, repo *legado.Repo, worker *l
 	}
 }
 
+const ruleSubRefreshConcurrency = 3
+
 func (a *app) runDueRuleSubTick(
 	ctx context.Context,
 	now int64,
@@ -301,22 +306,48 @@ func (a *app) runDueRuleSubTick(
 	if err != nil {
 		return
 	}
+	var due []legado.RuleSub
 	for _, sub := range subs {
-		if !sub.IsDueAutoUpdate(now) {
-			continue
+		if sub.IsDueAutoUpdate(now) {
+			due = append(due, sub)
 		}
-		rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		res, rerr := repo.RefreshRuleSubConditional(rctx, sub.ID, fetchSub)
-		cancel()
-		if rerr != nil {
-			a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "failCount", sub.FailCount+1, "err", rerr)
-			continue
+	}
+	if len(due) == 0 {
+		return
+	}
+	sem := make(chan struct{}, ruleSubRefreshConcurrency)
+	var wg sync.WaitGroup
+	var refreshedCount atomic.Int32
+	for _, sub := range due {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return
 		}
-		if !res.NotModified && onRefreshed != nil {
+		wg.Add(1)
+		go func(sub legado.RuleSub) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			res, rerr := repo.RefreshRuleSubConditional(rctx, sub.ID, fetchSub)
+			cancel()
+			if rerr != nil {
+				a.log.Warn("rule sub auto-update failed", "sub", sub.Name, "failCount", sub.FailCount+1, "err", rerr)
+				return
+			}
+			if !res.NotModified {
+				refreshedCount.Add(1)
+			}
+			if !sub.SilentUpdate {
+				a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", res.Imported, "skipped", res.Skipped, "notModified", res.NotModified, "failed", res.Failed)
+			}
+		}(sub)
+	}
+	wg.Wait()
+	if onRefreshed != nil {
+		for range int(refreshedCount.Load()) {
 			onRefreshed()
-		}
-		if !sub.SilentUpdate {
-			a.log.Info("rule sub auto-updated", "sub", sub.Name, "imported", res.Imported, "skipped", res.Skipped, "notModified", res.NotModified, "failed", res.Failed)
 		}
 	}
 }

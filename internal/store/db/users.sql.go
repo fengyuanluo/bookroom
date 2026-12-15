@@ -97,15 +97,6 @@ func (q *Queries) DeleteExpiredRefreshTokens(ctx context.Context, expiresAt int6
 	return err
 }
 
-const deleteRefreshToken = `-- name: DeleteRefreshToken :exec
-DELETE FROM refresh_tokens WHERE token_hash = ?
-`
-
-func (q *Queries) DeleteRefreshToken(ctx context.Context, tokenHash string) error {
-	_, err := q.db.ExecContext(ctx, deleteRefreshToken, tokenHash)
-	return err
-}
-
 const deleteUser = `-- name: DeleteUser :execrows
 DELETE FROM users WHERE id = ?
 `
@@ -202,27 +193,6 @@ func (q *Queries) GetUserByLogin(ctx context.Context, login string) (User, error
 	return i, err
 }
 
-const insertRefreshToken = `-- name: InsertRefreshToken :exec
-INSERT INTO refresh_tokens (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)
-`
-
-type InsertRefreshTokenParams struct {
-	TokenHash string
-	UserID    string
-	ExpiresAt int64
-	CreatedAt int64
-}
-
-func (q *Queries) InsertRefreshToken(ctx context.Context, arg InsertRefreshTokenParams) error {
-	_, err := q.db.ExecContext(ctx, insertRefreshToken,
-		arg.TokenHash,
-		arg.UserID,
-		arg.ExpiresAt,
-		arg.CreatedAt,
-	)
-	return err
-}
-
 const listDevices = `-- name: ListDevices :many
 SELECT id, user_id, name, key_hash, created_at, last_used_at FROM devices WHERE user_id = ? ORDER BY created_at
 `
@@ -291,24 +261,6 @@ func (q *Queries) ListUsers(ctx context.Context) ([]User, error) {
 		return nil, err
 	}
 	return items, nil
-}
-
-const setUserPassword = `-- name: SetUserPassword :execrows
-UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?
-`
-
-type SetUserPasswordParams struct {
-	PasswordHash string
-	UpdatedAt    int64
-	ID           string
-}
-
-func (q *Queries) SetUserPassword(ctx context.Context, arg SetUserPasswordParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setUserPassword, arg.PasswordHash, arg.UpdatedAt, arg.ID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
 }
 
 const takeRefreshToken = `-- name: TakeRefreshToken :one

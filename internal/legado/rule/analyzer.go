@@ -2,7 +2,6 @@ package rule
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"html"
 	"regexp"
@@ -45,110 +44,40 @@ type Context struct {
 const maxEvalDepth = 16
 
 type Analyzer struct {
-	ctx       Context
-	vars      map[string]string
-	shared    bool
-	baseline  map[string]string
-	evalDepth int
+	ctx         Context
+	vars        map[string]string
+	evalDepth   int
+	parsedCache *parsedInput
 }
 
 func NewAnalyzer(ctx Context) *Analyzer {
 	return &Analyzer{ctx: ctx, vars: map[string]string{}}
 }
 
-func (a *Analyzer) SetBook(book any, script ScriptRuntime) {
-	a.ctx.Book = book
-	if script != nil {
-		a.ctx.Script = script
-	}
-}
-
-func (a *Analyzer) SetChapter(chapter any, script ScriptRuntime) {
-	a.ctx.Chapter = chapter
-	a.ctx.Script = script
-	a.resetVarsToBaseline()
-}
-
-func (a *Analyzer) resetVarsToBaseline() {
-	if a.baseline == nil {
-		a.vars = map[string]string{}
-		a.shared = false
-		return
-	}
-	vars := make(map[string]string, len(a.baseline))
-	for key, value := range a.baseline {
-		vars[key] = value
-	}
-	a.vars = vars
-	a.shared = false
-}
-
-func (a *Analyzer) ShareVariables(vars map[string]string) {
-	a.vars = vars
-	a.shared = true
-	if len(vars) == 0 {
-		a.baseline = nil
-		return
-	}
-	baseline := make(map[string]string, len(vars))
-	for key, value := range vars {
-		baseline[key] = value
-	}
-	a.baseline = baseline
-}
-
 func (a *Analyzer) writeVar(key, value string) {
-	if a.shared {
-		vars := make(map[string]string, len(a.vars)+1)
-		for k, v := range a.vars {
-			vars[k] = v
-		}
-		a.vars = vars
-		a.shared = false
+	if a.vars == nil {
+		a.vars = map[string]string{}
 	}
 	a.vars[key] = value
 }
 
-func (a *Analyzer) LoadVariables(raw string) {
-	for key, value := range decodeVariables(raw) {
-		a.vars[key] = value
+// prepareInput parses HTML/JSON/XPath text once per unique input string so
+// BookInfo's 8-10 field rules and NextTocURL/NextContentURL reuse the same DOM.
+func (a *Analyzer) prepareInput(input any) any {
+	input = unwrapNativeObject(input)
+	switch v := input.(type) {
+	case string:
+		if a.parsedCache != nil && a.parsedCache.raw == v {
+			return a.parsedCache
+		}
+		p := newParsedInput(v)
+		a.parsedCache = p
+		return p
+	case []byte:
+		return a.prepareInput(string(v))
+	default:
+		return input
 	}
-}
-
-func (a *Analyzer) Variables() map[string]string {
-	out := make(map[string]string, len(a.vars))
-	for key, value := range a.vars {
-		out[key] = value
-	}
-	return out
-}
-
-func (a *Analyzer) SetVariables(vars map[string]string) {
-	a.vars = make(map[string]string, len(vars))
-	for key, value := range vars {
-		a.vars[key] = value
-	}
-	a.shared = false
-	if len(vars) == 0 {
-		a.baseline = nil
-		return
-	}
-	baseline := make(map[string]string, len(vars))
-	for key, value := range vars {
-		baseline[key] = value
-	}
-	a.baseline = baseline
-}
-
-func (a *Analyzer) VariablesJSON() string {
-	if len(a.vars) == 0 {
-		return ""
-	}
-	raw, err := json.Marshal(a.vars)
-	if err != nil {
-		return ""
-	}
-	return string(raw)
 }
 
 func (a *Analyzer) GetString(ctx context.Context, rule string, input any) (string, error) {
@@ -180,6 +109,16 @@ func (a *Analyzer) GetStringRaw(ctx context.Context, rule string, input any) (st
 }
 
 func (a *Analyzer) GetURL(ctx context.Context, rule string, input any) (string, error) {
+	return a.getURL(ctx, rule, input, true)
+}
+
+// GetURLStrict resolves a URL rule without falling back to the page URL when
+// the selector matches nothing. Used for optional fields like BookInfo.CoverURL.
+func (a *Analyzer) GetURLStrict(ctx context.Context, rule string, input any) (string, error) {
+	return a.getURL(ctx, rule, input, false)
+}
+
+func (a *Analyzer) getURL(ctx context.Context, rule string, input any, allowPageFallback bool) (string, error) {
 	values, err := a.GetStringList(ctx, rule, input)
 	if err != nil {
 		return "", err
@@ -190,7 +129,7 @@ func (a *Analyzer) GetURL(ctx context.Context, rule string, input any) (string, 
 			return strings.TrimSpace(urlrule.Absolute(a.ctx.RedirectURL, value)), nil
 		}
 	}
-	if strings.TrimSpace(rule) != "" && a.ctx.BaseURL != "" && !isExplicitJSONPathRule(rule) && !isJSONInput(input) {
+	if allowPageFallback && strings.TrimSpace(rule) != "" && a.ctx.BaseURL != "" && !isExplicitJSONPathRule(rule) && !isJSONInput(input) {
 		// Legado's getUrl falls back to the page URL only for HTML-relative selectors.
 		// JSONPath / @json rules must stay empty when the field is absent.
 		return strings.TrimSpace(urlrule.Absolute(a.ctx.RedirectURL, a.ctx.BaseURL)), nil
@@ -239,13 +178,8 @@ func (a *Analyzer) GetElements(ctx context.Context, rule string, input any) ([]a
 	if feat, ok := domain.DetectBrowserFeatureInText(cleanedRule); ok {
 		return nil, domain.NewUnsupportedBrowserError(feat)
 	}
-	steps := splitSourceRules(cleanedRule, true)
-	current := unwrapNativeObject(input)
-	if text, ok := current.(string); ok {
-		current = newParsedInput(text)
-	} else if raw, ok := current.([]byte); ok {
-		current = newParsedInput(string(raw))
-	}
+	steps := splitSourceRules(cleanedRule)
+	current := a.prepareInput(input)
 	for _, step := range steps {
 		value, err := a.evalStep(ctx, step, current, true)
 		if err != nil {

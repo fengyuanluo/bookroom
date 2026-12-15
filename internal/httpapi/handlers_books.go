@@ -16,6 +16,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -291,10 +292,15 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		importSeedMetaDigest(seedMeta),
 	}, "\x00")
 	baseCtx := rc(ctx)
+	waitCtx, releaseWaiter := s.acquireImportWaiter(baseCtx, sfKey)
+	defer releaseWaiter()
+	if err := baseCtx.Err(); err != nil {
+		return nil, err
+	}
 	isLeader := false
-	v, err, shared := s.importGroup.Do(sfKey, func() (any, error) {
+	ch := s.importGroup.DoChan(sfKey, func() (any, error) {
 		isLeader = true
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
+		sfCtx, cancel := context.WithTimeout(waitCtx, 30*time.Minute)
 		defer cancel()
 
 		resp, err := s.importFetcher().FetchBookStream(sfCtx, importFetchRequest{
@@ -364,6 +370,16 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		}
 		return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
 	})
+	var (
+		v      any
+		shared bool
+	)
+	select {
+	case res := <-ch:
+		v, err, shared = res.Val, res.Err, res.Shared
+	case <-baseCtx.Done():
+		return nil, baseCtx.Err()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +397,43 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		return api.ImportBook201JSONResponse(modelBookToAPI(book)), nil
 	}
 	return api.ImportBook200JSONResponse(modelBookToAPI(book)), nil
+}
+
+type importCallWaiter struct {
+	waiters int
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+// acquireImportWaiter registers one waiter for a singleflight import key. The shared leader
+// context is canceled once the last waiter disconnects, stopping orphaned upstream fetches.
+func (s *Server) acquireImportWaiter(baseCtx context.Context, key string) (context.Context, func()) {
+	s.importMu.Lock()
+	w := s.importWaiters[key]
+	if w == nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
+		w = &importCallWaiter{ctx: ctx, cancel: cancel}
+		s.importWaiters[key] = w
+	}
+	w.waiters++
+	s.importMu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.importMu.Lock()
+			w.waiters--
+			if w.waiters <= 0 {
+				w.cancel()
+				if s.importWaiters[key] == w {
+					delete(s.importWaiters, key)
+				}
+				s.importGroup.Forget(key)
+			}
+			s.importMu.Unlock()
+		})
+	}
+	return w.ctx, release
 }
 
 func importAuthScope(hdrs map[string]string) string {

@@ -70,6 +70,8 @@ func setupPerfAPIServer(
 		PollInterval: 30 * time.Millisecond,
 	})
 	t.Cleanup(sup.Close)
+	_, pingErr := sup.Ping(ctx)
+	require.NoError(t, pingErr)
 
 	deps := httpapi.Deps{
 		Cfg: &config.Config{

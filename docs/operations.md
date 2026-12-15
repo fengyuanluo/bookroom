@@ -39,7 +39,6 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `DATA_DIR` | `./data` | 数据目录，自动创建 |
 | `PUBLIC_URL` | 空 | 外部访问地址，用于签名下载链接和 OPDS 绝对链接；为空时取请求的 Host（仅当配置 `TRUSTED_PROXIES` 且来源 IP 命中时采信 `X-Forwarded-Proto/Host`） |
 | `TRUSTED_PROXIES` | 空 | 逗号分隔的可信反向代理 IP 或 CIDR（如 `127.0.0.1,10.0.0.0/8`）；未配置时不采信 `X-Forwarded-Proto/Host` |
-| `WEB_DIR` | 空 | BookRoom Reader（Readest 分叉）Web 静态导出目录（`pnpm build-web` 产出的 `out/`）；设置后在 `/` 提供，无扩展名的未知路径回退到 `index.html`，带扩展名的缺失文件返回 404。`/_next/static/*`（非 HTML）带 `Cache-Control: public, max-age=31536000, immutable`，HTML 入口、`sw.js`、`manifest.json` 等非哈希路径带 `no-cache`。所有文件带 `Cross-Origin-Opener-Policy: same-origin` 与 `Cross-Origin-Embedder-Policy: require-corp`（书内与书库搜索依赖 SharedArrayBuffer），反向代理不能去掉这两个头 |
 | `JWT_SECRET` | 自动生成 | ≥32 字符；为空时生成并保存到 `DATA_DIR/jwt.key`。更换会让所有访问令牌失效 |
 | `STORAGE_SECRET` | 自动生成 | ≥32 字符，必须与 `JWT_SECRET` 不同；为空时生成并保存到 `DATA_DIR/storage.key`，专门签发 `/api/storage` 下载/上传能力令牌 |
 | `ACCESS_TTL` | `1h` | 访问令牌有效期 |
@@ -49,16 +48,18 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `MAX_UPLOAD_BYTES` | `2147483648` | 单个上传上限 |
 | `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 | `LOG_FORMAT` | `text` | `text` 或 `json` |
-| `PROXY_ALLOW_PRIVATE` | `false` | 仅允许代理访问 RFC 1918 / ULA 私网地址（局域网里的 Komga、Calibre 等）；回环、链路本地与 CGNAT（`100.64.0.0/10`）始终禁止 |
-| `PROXY_ALLOW_INTERNAL_NAMES` | `false` | 允许代理解析单标签主机名或 `.local`/`.lan`/`.internal` 等内网后缀（`localhost` 仍始终禁止） |
-| `PROXY_TRUSTED_HOSTS` | 空 | 逗号分隔的 `host` 或 `host:port`（启动校验禁止回环、链路本地、CGNAT、私网 IP 及 `localhost`；未写端口时默认仅放行 `80`/`443`），代理访问命中项时跳过私网与端口限制，但仍阻止回环/链路本地 |
-| `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
-| `DISCOVER_IMPORT_CONCURRENCY` | `16` | `POST /api/v1/discover/import` 每本书并行抓取章节的协程上限，钳制 `1..64`；与 `LEGADO_MAX_CONCURRENCY` 配合可保证导入期间仍有余量响应搜索/发现 |
+| `TRUSTED_SOURCE_HOSTS` | 空 | 逗号分隔的受信书源主机或 `host:port` 白名单（如 `bookroom-search:8080`）；仅对 `isTrusted` 书源/订阅精确放行内网或回环目标，其余源继续受 `internal/netutil` SSRF 守卫限制 |
+| `LEGADO_MEM_LIMIT_MIB` | `384` | `legado-worker` 子进程软 `GOMEMLIMIT`（MiB），钳制 `64..4096` |
+| `LEGADO_HARD_RSS_MIB` | `512` | 父进程 50ms `/proc/<pid>/statm` RSS 硬看门狗上限（MiB），钳制 `128..8192` 且需大于 `LEGADO_MEM_LIMIT_MIB`；超限 `SIGKILL` 并自动重启 worker |
 | `LEGADO_MAX_CONCURRENCY` | `32` | `legado-worker` 子进程同时在途 RPC 上限，钳制 `16..64`；默认 16 路导入时仍保留 16 个槽位处理并发搜索、分类浏览与书籍详情 |
-| `DELEGATED_SEARCH_SECRET` | 空 | ≥16 字符，必须与 `JWT_SECRET` 和 `STORAGE_SECRET` 不同；用于为推荐外部搜索源（如 `bookroom-search`）签发专用 HS256 搜索 JWT（`iss="bookroom"`, `aud="bookroom-search"`, `scope="search"`） |
-| `DELEGATED_SEARCH_TTL` | `15m` | 代签搜索 JWT 有效期 |
-| `PAIR_SEARCH_URL` | 空 | 方案 A+ 一键推荐挂载的配对外部搜索服务 URL（如 `https://bs.example.com`）；配合 `PAIR_SEARCH_ID`（默认 `bookroom-search`）、`PAIR_SEARCH_NAME`（默认 `BookRoom Search`）、`PAIR_SEARCH_AUTH_MODE`（`public`/`token`/`account`/`delegated`）、`PAIR_SEARCH_ENABLED_BY_DEFAULT`（默认 `true`）使用 |
-| `RECOMMENDED_SEARCH_SOURCES` | 空 | JSON 数组形式的自定义推荐外部搜索源列表，会与 `PAIR_SEARCH_*` 合并由 `GET /api/v1/search-sources/recommendations` 下发 |
+| `LEGADO_CHECK_CONCURRENCY` | `16` | `POST /api/v1/legado/sources/check` 书源级并发上限，钳制 `1..32`；实际还受 worker 可用槽位约束，为搜索/导入预留槽位 |
+| `LEGADO_CHECK_HOST_CONCURRENCY` | `3` | 书源校验按上游宿主（origin host）限流的并发上限，钳制 `1..16`，防止镜像站被并发探活触发 429 |
+| `IMPORT_HEADER_TIMEOUT` | `120s` | `POST /api/v1/books/import` 等待外部源返回响应头的单跳超时 |
+| `DISCOVER_SEARCH_MAX_SOURCES` | `0` | `GET /api/v1/discover/search` 每次最多搜索的外部书源数；`0` 表示不设上限（按启用源与 `scope` 全量搜索） |
+| `DISCOVER_SEARCH_TIMEOUT` | `10m` | 单次发现搜索 SSE 总预算 |
+| `DISCOVER_SEARCH_PER_SOURCE_TIMEOUT` | `30s` | 单源搜索超时；超时按 `source_error` `code=timeout` 流式上报 |
+| `DISCOVER_SEARCH_CONCURRENCY` | `16` | 发现搜索固定 worker 池并发上限，钳制 `1..16`（默认低于 `LEGADO_MAX_CONCURRENCY` 槽位池） |
+| `DISCOVER_IMPORT_CONCURRENCY` | `16` | `POST /api/v1/discover/import` 每本书并行抓取章节的协程上限，钳制 `1..64`；与 `LEGADO_MAX_CONCURRENCY` 配合可保证导入期间仍有余量响应搜索/发现 |
 | `SCRAPE_AUTO` | `true` | 入库后自动补缺元数据 |
 | `SCRAPE_INTERVAL` | `2s` | 两个刮削任务之间的间隔 |
 
@@ -85,7 +86,7 @@ DATA_DIR/
 
 ## 反向代理
 
-签名链接、OPDS 链接需要知道外部地址：推荐直接设置 `BOOKROOM_PUBLIC_URL`，或同时配置 `BOOKROOM_TRUSTED_PROXIES`（例如 `127.0.0.1`）并让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传与大文件下载的单个长操作（`POST /api/v1/books`、`/api/storage/objects/{token}`、`POST /api/v1/books/import`、`GET /api/v1/books/{hash}/file`、`GET /opds/books/{hash}/file` 与跨域代理）的读写超时固定延展至 **30 分钟（30m）**（其余路由默认 `WriteTimeout` 为 `60s`）；单次完整传输若超过 30 分钟，客户端可利用下载端点原生支持的 HTTP `Range` 续传。反代侧需同步放开请求体与超时上限，例如 nginx：
+签名链接、OPDS 链接需要知道外部地址：推荐直接设置 `BOOKROOM_PUBLIC_URL`，或同时配置 `BOOKROOM_TRUSTED_PROXIES`（例如 `127.0.0.1`）并让代理传 `X-Forwarded-Proto`/`X-Forwarded-Host`。上传、大文件下载与长任务（`POST /api/v1/books`、`/api/storage/objects/{token}`、`POST /api/v1/books/import`、`GET /api/v1/books/{hash}/file`、`GET /opds/books/{hash}/file`、`POST /api/v1/discover/import`、`GET /api/v1/discover/search`、`POST /api/v1/legado/sources/check`、`POST /api/v1/works/{workId}/{check-update,rescrape}`、`POST /api/v1/legado/rule-subs/{subId}/refresh`）的读写超时固定延展至 **30 分钟（30m）**（其余路由默认 `WriteTimeout` 为 `60s`）；单次完整传输若超过 30 分钟，客户端可利用下载端点原生支持的 HTTP `Range` 续传。SSE 路径（发现搜索、书源校验与流式导入）必须关闭反代缓冲并允许长连接（Caddy `flush_interval -1`，nginx `proxy_buffering off`）；书源校验/发现搜索 SSE 每 12 秒发送心跳，搜索在客户端断连或写失败时立即取消上游请求。服务端是纯 API 服务（ADR 0021），不托管 Web 静态资源；BookRoom Reader Web 由独立的 Next.js `standalone` 容器运行，并由同域反向代理把 `/api/v1/*`、`/api/sync*`、`/api/storage/*`、`/auth/v1/*`、`/kosync/*`、`/opds/*`、`/healthz`、`/openapi.json` 分流到本服务。反代侧需同步放开请求体与超时上限，例如 nginx：
 
 ```nginx
 server {

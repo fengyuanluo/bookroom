@@ -20,10 +20,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 
+	"bookroom/internal/apperr"
 	"bookroom/internal/hash"
 	"bookroom/internal/legado"
 	"bookroom/internal/packager"
@@ -71,21 +73,61 @@ type IngestResult struct {
 	FilePath     string `json:"-"`
 }
 
+// keyedMutex serializes in-process mutations per workID while releasing idle entries.
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyedMutexEntry
+}
+
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (k *keyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*keyedMutexEntry)
+	}
+	entry := k.locks[key]
+	if entry == nil {
+		entry = &keyedMutexEntry{}
+		k.locks[key] = entry
+	}
+	entry.refs++
+	k.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
 // Service orchestrates crash-safe EPUB3 serial ingest, incremental updates, and static TXT snapshots.
 type Service struct {
-	st     *store.Store
-	libDir string
+	st       *store.Store
+	libDir   string
+	coverDir string
 
 	// TestHookFailBeforeCommit lets tests inject a simulated SQLite TX failure AFTER the
 	// new EPUB3 has been fsync'd to FUSE/disk, verifying orphan-file cleanup.
 	TestHookFailBeforeCommit func() error
+
+	workLocks keyedMutex
 }
 
 // New creates a serial Service writing physical books under filepath.Join(dataDir, "library").
 func New(st *store.Store, dataDir string) *Service {
 	return &Service{
-		st:     st,
-		libDir: filepath.Join(dataDir, "library"),
+		st:       st,
+		libDir:   filepath.Join(dataDir, "library"),
+		coverDir: filepath.Join(dataDir, "covers"),
 	}
 }
 
@@ -102,6 +144,13 @@ func ComputeMetaHash(title, author, identifier string) string {
 
 func (s *Service) libraryFilePath(bookHash, ext string) string {
 	return filepath.Join(s.libDir, bookHash[:2], bookHash, bookHash+"."+strings.ToLower(ext))
+}
+
+func (s *Service) coverPath(coverFile string) string {
+	if len(coverFile) < 2 {
+		return filepath.Join(s.coverDir, coverFile)
+	}
+	return filepath.Join(s.coverDir, coverFile[:2], coverFile)
 }
 
 // IngestBook ingests a chapter-source book as either:
@@ -187,12 +236,31 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		fileBytes = buf.Bytes()
 	}
 
-	bookHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, ext)
+	bookHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, "", fileBytes, ext)
 	if err != nil {
 		return IngestResult{}, err
 	}
+	cleanupNewFiles := func() {
+		if createdFile {
+			_ = removeFileAndEmptyDir(dstPath)
+		}
+	}
 
-	now := time.Now().Unix()
+	coverFile, coverHash, createdCover, err := s.prepareCoverFile(workID, in.CoverBytes, in.CoverMIME)
+	if err != nil {
+		cleanupNewFiles()
+		return IngestResult{}, err
+	}
+	if createdCover {
+		prevCleanup := cleanupNewFiles
+		coverPath := s.coverPath(coverFile)
+		cleanupNewFiles = func() {
+			prevCleanup()
+			_ = removeFileAndEmptyDir(coverPath)
+		}
+	}
+
+	now := time.Now().UnixMilli()
 	authorsJSON, _ := json.Marshal(nonEmptySlice(in.Author))
 	tagsJSON, _ := json.Marshal(in.Tags)
 	origName := sanitizeFileName(in.Title) + "." + ext
@@ -201,18 +269,14 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		if !preExisting {
-			_ = removeFileAndEmptyDir(dstPath)
-		}
+		cleanupNewFiles()
 		return IngestResult{}, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			if !preExisting {
-				_ = removeFileAndEmptyDir(dstPath)
-			}
+			cleanupNewFiles()
 		}
 	}()
 
@@ -226,6 +290,9 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	case lookupErr == nil:
 		reuseWork = true
 		workID = existingWorkID
+		if createdCover {
+			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		}
 		var workTitle, workAuthorsJSON string
 		if werr := tx.QueryRowContext(ctx, `SELECT title, authors FROM works WHERE id = ?`, workID).Scan(&workTitle, &workAuthorsJSON); werr != nil {
 			return IngestResult{}, fmt.Errorf("serial: load reused work: %w", werr)
@@ -248,13 +315,17 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	}
 
 	if !reuseWork {
+		if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+			return IngestResult{}, err
+		}
+
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO works (
   id, primary_hash, title, authors, norm_title, norm_author, description, language, tags,
-  work_type, metadata_source, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, 'zh-CN', ?, 'webnovel', ?, ?, ?)`,
+  work_type, metadata_source, cover_file, cover_hash, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, 'zh-CN', ?, 'webnovel', ?, ?, ?, ?, ?)`,
 			workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
-			in.Description, string(tagsJSON), in.SourceID, now, now)
+			in.Description, string(tagsJSON), in.SourceID, coverFile, coverHash, now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
 		}
@@ -272,18 +343,20 @@ INSERT INTO library_books (
 	}
 
 	if in.UserID != "" {
-		shelf := strings.TrimSpace(in.Shelf)
+		shelf := store.NormalizeShelf(in.Shelf)
 		var groupID, groupName any
+		var groupUpdatedAt any
 		if shelf != "" {
 			gsum := md5.Sum([]byte(shelf))
 			groupID = hex.EncodeToString(gsum[:])[:7]
 			groupName = shelf
+			groupUpdatedAt = now
 		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, original_filename, author,
-  group_id, group_name, created_at, updated_at, synced_at, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+  group_id, group_name, group_updated_at, created_at, updated_at, synced_at, deleted_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 ON CONFLICT(user_id, book_hash) DO UPDATE SET
   meta_hash = excluded.meta_hash,
   format = excluded.format,
@@ -292,13 +365,27 @@ ON CONFLICT(user_id, book_hash) DO UPDATE SET
   author = excluded.author,
   group_id = COALESCE(excluded.group_id, books.group_id),
   group_name = COALESCE(excluded.group_name, books.group_name),
+  group_updated_at = COALESCE(excluded.group_updated_at, books.group_updated_at),
   updated_at = excluded.updated_at,
   synced_at = excluded.synced_at,
   deleted_at = NULL`,
 			in.UserID, bookHash, metaHash, format, in.Title, origName, in.Author,
-			groupID, groupName, now, now, now)
+			groupID, groupName, groupUpdatedAt, now, now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: upsert user book: %w", err)
+		}
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO user_work_states (
+  user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at,
+  progress, progress_book_hash, last_read_at, updated_at
+) VALUES (?, ?, ?, ?, '', 0, NULL, NULL, NULL, ?)
+ON CONFLICT (user_id, work_id) DO UPDATE SET
+  group_name = excluded.group_name,
+  group_updated_at = excluded.group_updated_at,
+  updated_at = excluded.updated_at`,
+			in.UserID, workID, shelf, groupUpdatedAtValue(shelf, now), now)
+		if err != nil {
+			return IngestResult{}, fmt.Errorf("serial: upsert user work state: %w", err)
 		}
 	}
 
@@ -344,13 +431,13 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 }
 
 // AppendChapters incrementally updates an existing EPUB3 serial work:
-//  1. Reuses verbatim cached clean_xhtml bytes from serial_chapters for indices 0..existingCount-1
+//  1. Reuses verbatim cached clean_xhtml bytes from serial_chapters for existing chapters
 //     (unaffected by later ReplaceRule changes so existing EPUB CFI annotations never drift).
 //  2. Applies replaceRules ONLY to newly appended chapters.
 //  3. Writes & fsyncs the new EPUB3 to FUSE/library BEFORE starting the SQLite transaction.
-//  4. Atomically migrates books, book_configs, and book_notes from old_hash -> new_hash,
-//     tombstones old_hash rows, records book_versions, and updates works.primary_hash.
-//  5. On TX failure, immediately deletes the newly written orphan EPUB file.
+//  4. Atomically migrates books, book_configs, book_notes, work states, KO sync links and stats
+//     from old_hash -> new_hash, tombstones old_hash rows, records book_versions, and updates works.primary_hash.
+//  5. On TX failure, immediately deletes only a newly created orphan EPUB file.
 func (s *Service) AppendChapters(
 	ctx context.Context,
 	workID string,
@@ -361,15 +448,16 @@ func (s *Service) AppendChapters(
 	if len(newChapters) == 0 {
 		return IngestResult{}, errors.New("serial: no new chapters to append")
 	}
+	unlock := s.workLocks.lock(workID)
+	defer unlock()
 
 	// Load existing work metadata & immutable cached chapters from local SQLite.
-	var oldHash, title, authorsJSON, desc, tagsJSON, sourceID string
-	var existingCount int
+	var title, authorsJSON, desc, tagsJSON string
 	err := s.st.R.QueryRowContext(ctx, `
-SELECT w.primary_hash, w.title, w.authors, w.description, w.tags, s.source_id, s.chapter_count
+SELECT w.title, w.authors, w.description, w.tags
 FROM works w
 JOIN serial_sources s ON s.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON, &sourceID, &existingCount)
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IngestResult{}, errors.New("serial: work is not an EPUB3 serial")
 	}
@@ -388,12 +476,11 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	if err != nil {
 		return IngestResult{}, err
 	}
-	defer rows.Close()
-
 	var allEPUBChapters []packager.EPUBChapter
 	for rows.Next() {
 		var r cachedChapterRow
 		if err := rows.Scan(&r.idx, &r.title, &r.url, &r.cleanXHTML, &r.contentHash); err != nil {
+			rows.Close()
 			return IngestResult{}, err
 		}
 		// Reuse verbatim cached clean_xhtml bytes for old chapters!
@@ -404,9 +491,12 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 		})
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return IngestResult{}, err
 	}
-	_ = rows.Close()
+	if err := rows.Close(); err != nil {
+		return IngestResult{}, err
+	}
 
 	baseIdx := len(allEPUBChapters)
 	addedRows := make([]cachedChapterRow, 0, len(newChapters))
@@ -445,20 +535,20 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	fileBytes := buf.Bytes()
 
 	// Step 1: Write & fsync new EPUB file to FUSE/library BEFORE opening SQLite transaction.
-	newHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
+	newHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, workID, fileBytes, "epub")
 	if err != nil {
 		return IngestResult{}, err
 	}
 
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	origName := sanitizeFileName(title) + ".epub"
 	fnMD5Sum := md5.Sum([]byte(origName))
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
 
-	// Step 2: Single SQLite transaction migrating library_books, book_versions, books, book_configs, book_notes.
+	// Step 2: Single SQLite transaction migrating active version and all user-facing references.
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		if !preExisting {
+		if createdFile {
 			_ = removeFileAndEmptyDir(dstPath)
 		}
 		return IngestResult{}, err
@@ -467,11 +557,33 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			if !preExisting {
+			if createdFile {
 				_ = removeFileAndEmptyDir(dstPath)
 			}
 		}
 	}()
+
+	// Read the version baseline inside BEGIN IMMEDIATE so the migration cannot act on a stale old_hash.
+	var oldHash string
+	var chapterCount int
+	err = tx.QueryRowContext(ctx, `
+SELECT w.primary_hash, s.chapter_count
+FROM works w
+JOIN serial_sources s ON s.work_id = w.id
+WHERE w.id = ?`, workID).Scan(&oldHash, &chapterCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IngestResult{}, errors.New("serial: work is not an EPUB3 serial")
+	}
+	if err != nil {
+		return IngestResult{}, err
+	}
+	if chapterCount != baseIdx {
+		return IngestResult{}, apperr.Conflict("serial: concurrent chapter update detected")
+	}
+
+	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+		return IngestResult{}, err
+	}
 
 	for _, ch := range addedRows {
 		_, err = tx.ExecContext(ctx, `
@@ -483,31 +595,15 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 		}
 	}
 
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO library_books (
-  hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
-  created_at, updated_at
-) VALUES (?, ?, 'EPUB', ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(hash) DO UPDATE SET size=excluded.size, full_sha256=excluded.full_sha256, updated_at=excluded.updated_at`,
-		newHash, workID, int64(len(fileBytes)), newHash+".epub", origName, fnMD5, fullSHA, now, now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert new library_book: %w", err)
+	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, int64(len(fileBytes)), fullSHA, dstPath, now); err != nil {
+		return IngestResult{}, err
 	}
 
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO book_versions (id, work_id, old_hash, new_hash, chapter_count, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-		uuid.NewString(), workID, oldHash, newHash, len(allEPUBChapters), now)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: insert book_versions: %w", err)
-	}
-
-	if _, err = tx.ExecContext(ctx, `UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND superseded_at IS NULL`, now, now, oldHash); err != nil {
-		return IngestResult{}, fmt.Errorf("serial: tombstone old library_book: %w", err)
-	}
-
-	_, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID)
-	if err != nil {
+	if newHash != oldHash {
+		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, len(allEPUBChapters), now); err != nil {
+			return IngestResult{}, err
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
 		return IngestResult{}, fmt.Errorf("serial: update work primary_hash: %w", err)
 	}
 
@@ -516,70 +612,6 @@ UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_a
 		len(allEPUBChapters), now, now, workID)
 	if err != nil {
 		return IngestResult{}, fmt.Errorf("serial: update serial_sources: %w", err)
-	}
-
-	// Migrate books rows from old_hash -> new_hash for all live user bookshelves, tombstoning old_hash.
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO books (
-  user_id, book_hash, meta_hash, format, title, source_title, original_filename, author,
-  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
-  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
-  created_at, updated_at, deleted_at, uploaded_at, synced_at
-)
-SELECT
-  user_id, ?, COALESCE(meta_hash, ?), 'EPUB', title, source_title, original_filename, author,
-  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
-  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
-  created_at, ?, NULL, uploaded_at, ?
-FROM books WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash) DO UPDATE SET updated_at=excluded.updated_at, deleted_at=NULL, synced_at=excluded.synced_at`,
-		newHash, metaHash, now, now, oldHash)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: migrate books: %w", err)
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, now, oldHash); err != nil {
-		return IngestResult{}, fmt.Errorf("serial: tombstone old books: %w", err)
-	}
-
-	// Migrate book_configs (reading progress / location / xpointer / view_settings) -> new_hash.
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO book_configs (
-  user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position,
-  search_config, view_settings, tts_packs, created_at, updated_at, deleted_at
-)
-SELECT
-  user_id, ?, COALESCE(meta_hash, ?), location, xpointer, progress, rsvp_position,
-  search_config, view_settings, tts_packs, created_at, ?, NULL
-FROM book_configs WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash) DO UPDATE SET
-  location=excluded.location, xpointer=excluded.xpointer, progress=excluded.progress,
-  updated_at=excluded.updated_at, deleted_at=NULL`,
-		newHash, metaHash, now, oldHash)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: migrate book_configs: %w", err)
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
-		return IngestResult{}, fmt.Errorf("serial: tombstone old book_configs: %w", err)
-	}
-
-	// Migrate book_notes (highlights / annotations with stable EPUB CFI) -> new_hash.
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO book_notes (
-  user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page,
-  text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at
-)
-SELECT
-  user_id, ?, id, COALESCE(meta_hash, ?), type, cfi, xpointer0, xpointer1, page,
-  text, style, color, note, global, ink, crosspoint, created_at, ?, NULL
-FROM book_notes WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
-  cfi=excluded.cfi, text=excluded.text, note=excluded.note, updated_at=excluded.updated_at, deleted_at=NULL`,
-		newHash, metaHash, now, oldHash)
-	if err != nil {
-		return IngestResult{}, fmt.Errorf("serial: migrate book_notes: %w", err)
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE book_notes SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
-		return IngestResult{}, fmt.Errorf("serial: tombstone old book_notes: %w", err)
 	}
 
 	if s.TestHookFailBeforeCommit != nil {
@@ -612,12 +644,15 @@ func (s *Service) RebuildAllChapters(ctx context.Context, workID string, allChap
 	if len(allChapters) == 0 {
 		return IngestResult{}, errors.New("serial: at least one chapter is required for rebuild")
 	}
-	var oldHash, title, authorsJSON, desc, tagsJSON string
+	unlock := s.workLocks.lock(workID)
+	defer unlock()
+
+	var title, authorsJSON, desc, tagsJSON string
 	if err := s.st.R.QueryRowContext(ctx, `
-SELECT w.primary_hash, w.title, w.authors, w.description, w.tags
+SELECT w.title, w.authors, w.description, w.tags
 FROM works w
 JOIN serial_sources ss ON ss.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON); err != nil {
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON); err != nil {
 		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
 	}
 	var authors, tags []string
@@ -650,18 +685,18 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON);
 	}
 	fileBytes := buf.Bytes()
 
-	newHash, fullSHA, dstPath, preExisting, err := s.writeAndSyncLibraryFile(fileBytes, "epub")
+	newHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, workID, fileBytes, "epub")
 	if err != nil {
 		return IngestResult{}, err
 	}
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	origName := sanitizeFileName(title) + ".epub"
 	fnMD5Sum := md5.Sum([]byte(origName))
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
 
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
-		if !preExisting {
+		if createdFile {
 			_ = removeFileAndEmptyDir(dstPath)
 		}
 		return IngestResult{}, err
@@ -670,11 +705,28 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &title, &authorsJSON, &desc, &tagsJSON);
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
-			if !preExisting {
+			if createdFile {
 				_ = removeFileAndEmptyDir(dstPath)
 			}
 		}
 	}()
+
+	var oldHash string
+	err = tx.QueryRowContext(ctx, `
+SELECT w.primary_hash
+FROM works w
+JOIN serial_sources ss ON ss.work_id = w.id
+WHERE w.id = ?`, workID).Scan(&oldHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IngestResult{}, fmt.Errorf("serial: load serial work %s: work is not an EPUB3 serial", workID)
+	}
+	if err != nil {
+		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
+	}
+
+	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+		return IngestResult{}, err
+	}
 
 	if _, err = tx.ExecContext(ctx, `DELETE FROM serial_chapters WHERE work_id = ?`, workID); err != nil {
 		return IngestResult{}, err
@@ -686,83 +738,24 @@ VALUES (?, ?, ?, ?, ?, ?)`, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.
 			return IngestResult{}, err
 		}
 	}
-	if _, err = tx.ExecContext(ctx, `
-INSERT INTO library_books (
-  hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256, created_at, updated_at
-) VALUES (?, ?, 'EPUB', ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(hash) DO UPDATE SET size=excluded.size, full_sha256=excluded.full_sha256, updated_at=excluded.updated_at`,
-		newHash, workID, int64(len(fileBytes)), newHash+".epub", origName, fnMD5, fullSHA, now, now); err != nil {
+
+	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, int64(len(fileBytes)), fullSHA, dstPath, now); err != nil {
 		return IngestResult{}, err
 	}
 	if newHash != oldHash {
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO book_versions (id, work_id, old_hash, new_hash, chapter_count, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`, uuid.NewString(), workID, oldHash, newHash, len(allEPUB), now); err != nil {
+		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, len(allEPUB), now); err != nil {
 			return IngestResult{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND superseded_at IS NULL`, now, now, oldHash); err != nil {
-			return IngestResult{}, fmt.Errorf("serial: tombstone old library_book: %w", err)
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
-			return IngestResult{}, err
-		}
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO books (
-  user_id, book_hash, meta_hash, format, title, source_title, original_filename, author,
-  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
-  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
-  created_at, updated_at, deleted_at, uploaded_at, synced_at
-)
-SELECT
-  user_id, ?, COALESCE(meta_hash, ?), 'EPUB', title, source_title, original_filename, author,
-  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
-  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
-  created_at, ?, NULL, uploaded_at, ?
-FROM books WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash) DO UPDATE SET updated_at=excluded.updated_at, deleted_at=NULL, synced_at=excluded.synced_at`,
-			newHash, metaHash, now, now, oldHash); err != nil {
-			return IngestResult{}, err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, now, oldHash); err != nil {
-			return IngestResult{}, err
-		}
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO book_configs (
-  user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position,
-  search_config, view_settings, tts_packs, created_at, updated_at, deleted_at
-)
-SELECT
-  user_id, ?, COALESCE(meta_hash, ?), location, xpointer, progress, rsvp_position,
-  search_config, view_settings, tts_packs, created_at, ?, NULL
-FROM book_configs WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash) DO UPDATE SET location=excluded.location, xpointer=excluded.xpointer, progress=excluded.progress, updated_at=excluded.updated_at, deleted_at=NULL`,
-			newHash, metaHash, now, oldHash); err != nil {
-			return IngestResult{}, err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
-			return IngestResult{}, err
-		}
-		// Migrate book_notes (highlights / annotations) -> new_hash and tombstone old_hash rows.
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO book_notes (
-  user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page,
-  text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at
-)
-SELECT
-  user_id, ?, id, COALESCE(meta_hash, ?), type, cfi, xpointer0, xpointer1, page,
-  text, style, color, note, global, ink, crosspoint, created_at, ?, NULL
-FROM book_notes WHERE book_hash = ? AND deleted_at IS NULL
-ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
-  cfi=excluded.cfi, text=excluded.text, note=excluded.note, updated_at=excluded.updated_at, deleted_at=NULL`,
-			newHash, metaHash, now, oldHash); err != nil {
-			return IngestResult{}, fmt.Errorf("serial: migrate book_notes on rebuild: %w", err)
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE book_notes SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
-			return IngestResult{}, fmt.Errorf("serial: tombstone old book_notes on rebuild: %w", err)
-		}
+	} else if _, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
+		return IngestResult{}, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`, len(allEPUB), now, now, workID); err != nil {
 		return IngestResult{}, err
+	}
+	if s.TestHookFailBeforeCommit != nil {
+		if herr := s.TestHookFailBeforeCommit(); herr != nil {
+			return IngestResult{}, herr
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return IngestResult{}, err
@@ -774,10 +767,23 @@ ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
 	}, nil
 }
 
+// IsSerialWorkErr reports whether workID has an active EPUB3 serial_sources binding.
+func (s *Service) IsSerialWorkErr(ctx context.Context, workID string) (bool, error) {
+	var one int
+	err := s.st.R.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ?`, workID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // IsSerialWork reports whether workID has an active EPUB3 serial_sources binding.
 func (s *Service) IsSerialWork(ctx context.Context, workID string) bool {
-	var one int
-	return s.st.R.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ?`, workID).Scan(&one) == nil
+	ok, err := s.IsSerialWorkErr(ctx, workID)
+	return err == nil && ok
 }
 
 type cachedChapterRow struct {
@@ -788,7 +794,10 @@ type cachedChapterRow struct {
 	contentHash string
 }
 
-func (s *Service) writeAndSyncLibraryFile(data []byte, ext string) (bookHash, fullSHA, dstPath string, preExisting bool, err error) {
+// writeAndSyncLibraryFile writes data to its content-addressed path atomically without ever
+// clobbering an existing file. created reports whether this call actually created dstPath
+// (the only case callers may delete on TX rollback).
+func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, data []byte, ext string) (bookHash, fullSHA, dstPath string, created bool, err error) {
 	bookHash, err = hash.PartialMD5(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return "", "", "", false, err
@@ -796,26 +805,46 @@ func (s *Service) writeAndSyncLibraryFile(data []byte, ext string) (bookHash, fu
 	sum256 := sha256.Sum256(data)
 	fullSHA = hex.EncodeToString(sum256[:])
 	dstPath = s.libraryFilePath(bookHash, ext)
-	// Content-addressed file already on disk: keep it verbatim (never overwrite or delete it).
-	// Its bytes may differ from this pack even under the same partialMD5 (sampled hash), so the
-	// recorded full_sha256 must describe what is actually served.
-	if f, statErr := os.Open(dstPath); statErr == nil {
-		h := sha256.New()
-		_, copyErr := io.Copy(h, f)
-		closeErr := f.Close()
-		if copyErr != nil {
-			return "", "", "", false, copyErr
+
+	reusableWork := false
+	if existing, qerr := s.st.Q.GetLibraryBook(ctx, bookHash); qerr == nil {
+		if workID == "" {
+			reusableWork = true
+		} else {
+			if existing.WorkID != workID {
+				return "", "", "", false, apperr.Conflict("file hash already belongs to another work")
+			}
+			if existing.Size != int64(len(data)) {
+				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
+			}
+			if existing.FullSha256 != "" && existing.FullSha256 != fullSHA {
+				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different content")
+			}
 		}
-		if closeErr != nil {
-			return "", "", "", false, closeErr
+	} else if !store.IsNotFound(qerr) {
+		return "", "", "", false, qerr
+	}
+
+	if info, statErr := os.Stat(dstPath); statErr == nil {
+		if info.IsDir() {
+			return "", "", "", false, apperr.Conflict("library file path is a directory")
 		}
-		return bookHash, hex.EncodeToString(h.Sum(nil)), dstPath, true, nil
+		diskSHA, herr := fileSHA256(dstPath)
+		if herr != nil {
+			return "", "", "", false, herr
+		}
+		if !reusableWork && diskSHA != fullSHA {
+			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+		}
+		return bookHash, diskSHA, dstPath, false, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", "", "", false, statErr
 	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
 		return "", "", "", false, err
 	}
 	tmpPath := dstPath + ".tmp-" + uuid.NewString()[:8]
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return "", "", "", false, err
 	}
@@ -833,11 +862,358 @@ func (s *Service) writeAndSyncLibraryFile(data []byte, ext string) (bookHash, fu
 		_ = os.Remove(tmpPath)
 		return "", "", "", false, err
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	published, err := publishFileNoClobber(tmpPath, dstPath)
+	if err != nil {
 		_ = os.Remove(tmpPath)
 		return "", "", "", false, err
 	}
-	return bookHash, fullSHA, dstPath, preExisting, nil
+	if !published {
+		diskSHA, herr := fileSHA256(dstPath)
+		if herr != nil {
+			return "", "", "", false, herr
+		}
+		if !reusableWork && diskSHA != fullSHA {
+			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+		}
+		fullSHA = diskSHA
+	}
+	return bookHash, fullSHA, dstPath, published, nil
+}
+
+// publishFileNoClobber atomically moves tmp to dst only if dst does not already exist.
+func publishFileNoClobber(tmp, dst string) (bool, error) {
+	if err := os.Link(tmp, dst); err == nil {
+		_ = os.Remove(tmp)
+		return true, nil
+	} else if errors.Is(err, os.ErrExist) {
+		_ = os.Remove(tmp)
+		return false, nil
+	}
+	// Hard links may be unsupported on some FUSE backends; publish via O_EXCL copy fallback.
+	src, err := os.Open(tmp)
+	if err != nil {
+		return false, err
+	}
+	defer src.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	if errors.Is(err, os.ErrExist) {
+		_ = os.Remove(tmp)
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	_ = os.Remove(tmp)
+	return true, nil
+}
+
+// prepareCoverFile persists an optional cover image using the same work-sharded, content-addressed
+// layout as library.Service so CoverFile lookups/ETags stay consistent across both ingests.
+func (s *Service) prepareCoverFile(workID string, data []byte, mime string) (coverFile, coverHash string, created bool, err error) {
+	if len(data) == 0 {
+		return "", "", false, nil
+	}
+	sum := sha256.Sum256(data)
+	coverHash = hex.EncodeToString(sum[:8])
+	ext := coverFileExt(mime, data)
+	workHex := strings.TrimPrefix(workID, "wk_")
+	coverFile = workHex + "-" + coverHash + "." + ext
+	dst := s.coverPath(coverFile)
+	if _, statErr := os.Stat(dst); statErr == nil {
+		return coverFile, coverHash, false, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", "", false, statErr
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return "", "", false, err
+	}
+	tmp := dst + ".tmp-" + uuid.NewString()[:8]
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	if err != nil {
+		return "", "", false, err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", "", false, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return "", "", false, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return "", "", false, err
+	}
+	published, err := publishFileNoClobber(tmp, dst)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", "", false, err
+	}
+	return coverFile, coverHash, published, nil
+}
+
+func coverFileExt(mime string, data []byte) string {
+	switch {
+	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+		return "png"
+	case bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}):
+		return "jpg"
+	case bytes.HasPrefix(data, []byte("GIF8")):
+		return "gif"
+	case len(data) > 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+		return "webp"
+	}
+	m := strings.ToLower(mime)
+	switch {
+	case strings.Contains(m, "png"):
+		return "png"
+	case strings.Contains(m, "webp"):
+		return "webp"
+	case strings.Contains(m, "gif"):
+		return "gif"
+	default:
+		return "jpg"
+	}
+}
+
+func groupUpdatedAtValue(shelf string, now int64) int64 {
+	if shelf == "" {
+		return 0
+	}
+	return now
+}
+
+// verifyExistingLibraryHashTx applies the same partialMD5 + size + full_sha256 409 conflict
+// policy as library.Service inside the caller's write transaction.
+func verifyExistingLibraryHashTx(ctx context.Context, tx *sql.Tx, workID, hash string, size int64, fullSHA, diskPath string) error {
+	var existingWorkID, existingSHA string
+	var existingSize int64
+	err := tx.QueryRowContext(ctx, `SELECT work_id, size, full_sha256 FROM library_books WHERE hash = ?`, hash).
+		Scan(&existingWorkID, &existingSize, &existingSHA)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if workID != "" && existingWorkID != workID {
+		return apperr.Conflict("file hash already belongs to another work")
+	}
+	if existingSize != size {
+		return apperr.Conflict("partial MD5 collision: existing book has different file size")
+	}
+	if existingSHA == "" {
+		if _, statErr := os.Stat(diskPath); statErr == nil {
+			diskSHA, herr := fileSHA256(diskPath)
+			if herr != nil {
+				return herr
+			}
+			if diskSHA != fullSHA {
+				return apperr.Conflict("partial MD5 collision: existing book has different content")
+			}
+			if _, uerr := tx.ExecContext(ctx, `UPDATE library_books SET full_sha256 = ? WHERE hash = ? AND full_sha256 = ''`, fullSHA, hash); uerr != nil {
+				return uerr
+			}
+		}
+		return nil
+	}
+	if existingSHA != fullSHA {
+		return apperr.Conflict("partial MD5 collision: existing book has different content")
+	}
+	return nil
+}
+
+func upsertSerialLibraryBookTx(ctx context.Context, tx *sql.Tx, workID, hash, origName, fnMD5 string, size int64, fullSHA, dstPath string, now int64) error {
+	if err := verifyExistingLibraryHashTx(ctx, tx, workID, hash, size, fullSHA, dstPath); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+INSERT INTO library_books (
+  hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
+  created_at, updated_at
+) VALUES (?, ?, 'EPUB', ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(hash) DO UPDATE SET
+  size = excluded.size,
+  full_sha256 = excluded.full_sha256,
+  updated_at = excluded.updated_at,
+  superseded_at = NULL
+WHERE library_books.work_id = excluded.work_id`,
+		hash, workID, size, hash+".epub", origName, fnMD5, fullSHA, now, now)
+	if err != nil {
+		return fmt.Errorf("serial: upsert library_book: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return apperr.Conflict("file hash already belongs to another work")
+	}
+	return nil
+}
+
+// migrateSerialVersionTx atomically switches a serial work's content-addressed hash and
+// migrates every user-facing reference, recording the version and tombstoning old rows.
+func migrateSerialVersionTx(ctx context.Context, tx *sql.Tx, workID, oldHash, newHash, metaHash string, chapterCount int, now int64) error {
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_versions (id, work_id, old_hash, new_hash, chapter_count, created_at)
+VALUES (?, ?, ?, ?, ?, ?)`,
+		uuid.NewString(), workID, oldHash, newHash, chapterCount, now); err != nil {
+		return fmt.Errorf("serial: insert book_versions: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND superseded_at IS NULL`,
+		now, now, oldHash)
+	if err != nil {
+		return fmt.Errorf("serial: tombstone old library_book: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return fmt.Errorf("serial: expected to tombstone exactly one old library_book %s, got %d", oldHash, n)
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
+		return fmt.Errorf("serial: update work primary_hash: %w", err)
+	}
+
+	// Migrate books rows from old_hash -> new_hash for all live user bookshelves, tombstoning old_hash.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO books (
+  user_id, book_hash, meta_hash, format, title, source_title, original_filename, author,
+  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
+  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
+  created_at, updated_at, deleted_at, uploaded_at, synced_at
+)
+SELECT
+  user_id, ?, ?, 'EPUB', title, source_title, original_filename, author,
+  group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
+  cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
+  created_at, ?, NULL, uploaded_at, ?
+FROM books WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash) DO UPDATE SET
+  meta_hash=excluded.meta_hash, updated_at=excluded.updated_at, deleted_at=NULL, synced_at=excluded.synced_at`,
+		newHash, metaHash, now, now, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate books: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ?, meta_hash = ? WHERE book_hash = ? AND deleted_at IS NULL`,
+		now, now, now, metaHash, oldHash); err != nil {
+		return fmt.Errorf("serial: tombstone old books: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE books SET meta_hash = ? WHERE book_hash IN (?, ?)`, metaHash, oldHash, newHash); err != nil {
+		return fmt.Errorf("serial: update books meta_hash: %w", err)
+	}
+
+	// Migrate book_configs (reading progress / location / xpointer / view_settings) -> new_hash.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_configs (
+  user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position,
+  search_config, view_settings, tts_packs, created_at, updated_at, deleted_at
+)
+SELECT
+  user_id, ?, ?, location, xpointer, progress, rsvp_position,
+  search_config, view_settings, tts_packs, created_at, ?, NULL
+FROM book_configs WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash) DO UPDATE SET
+  meta_hash=excluded.meta_hash, location=excluded.location, xpointer=excluded.xpointer,
+  progress=excluded.progress, updated_at=excluded.updated_at, deleted_at=NULL`,
+		newHash, metaHash, now, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate book_configs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
+		return fmt.Errorf("serial: tombstone old book_configs: %w", err)
+	}
+
+	// Migrate book_notes (highlights / annotations with stable EPUB CFI) -> new_hash.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO book_notes (
+  user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page,
+  text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at
+)
+SELECT
+  user_id, ?, id, ?, type, cfi, xpointer0, xpointer1, page,
+  text, style, color, note, global, ink, crosspoint, created_at, ?, NULL
+FROM book_notes WHERE book_hash = ? AND deleted_at IS NULL
+ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
+  meta_hash=excluded.meta_hash, cfi=excluded.cfi, text=excluded.text, note=excluded.note, updated_at=excluded.updated_at, deleted_at=NULL`,
+		newHash, metaHash, now, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate book_notes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE book_notes SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
+		return fmt.Errorf("serial: tombstone old book_notes: %w", err)
+	}
+
+	// Work-level reading progress hash, KO sync links, and reading statistics references.
+	if _, err := tx.ExecContext(ctx, `UPDATE user_work_states SET progress_book_hash = ? WHERE progress_book_hash = ?`, newHash, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate user_work_states progress_book_hash: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE kosync_links SET book_hash = ? WHERE book_hash = ?`, newHash, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate kosync_links: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
+SELECT user_id, ?, title, authors, updated_at, deleted_at
+FROM stat_books WHERE book_hash = ?
+ON CONFLICT(user_id, book_hash) DO UPDATE SET
+  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE stat_books.title END,
+  authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE stat_books.authors END,
+  updated_at = MAX(stat_books.updated_at, excluded.updated_at),
+  deleted_at = CASE WHEN stat_books.deleted_at IS NULL OR excluded.deleted_at IS NULL THEN NULL ELSE MIN(stat_books.deleted_at, excluded.deleted_at) END`,
+		newHash, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate stat_books: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stat_books WHERE book_hash = ?`, oldHash); err != nil {
+		return fmt.Errorf("serial: cleanup old stat_books: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at)
+SELECT user_id, ?, page, start_time, duration, total_pages, ext, updated_at, deleted_at
+FROM stat_pages WHERE book_hash = ?
+ON CONFLICT(user_id, book_hash, page, start_time) DO UPDATE SET
+  duration = MAX(stat_pages.duration, excluded.duration),
+  total_pages = MAX(stat_pages.total_pages, excluded.total_pages),
+  ext = COALESCE(excluded.ext, stat_pages.ext),
+  updated_at = MAX(stat_pages.updated_at, excluded.updated_at),
+  deleted_at = CASE WHEN stat_pages.deleted_at IS NULL OR excluded.deleted_at IS NULL THEN NULL ELSE MIN(stat_pages.deleted_at, excluded.deleted_at) END`,
+		newHash, oldHash); err != nil {
+		return fmt.Errorf("serial: migrate stat_pages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM stat_pages WHERE book_hash = ?`, oldHash); err != nil {
+		return fmt.Errorf("serial: cleanup old stat_pages: %w", err)
+	}
+	return nil
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func removeFileAndEmptyDir(path string) error {

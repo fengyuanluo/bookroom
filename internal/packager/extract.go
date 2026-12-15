@@ -3,6 +3,7 @@ package packager
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ const (
 	MaxArchiveEntries   int   = 4096
 	MaxCompressionRatio int64 = 100
 )
+
+var errRARBudgetExceeded = errors.New("rar decompression budget exceeded")
 
 // ExtractOptions configures single-book extraction from ZIP, RAR, or 7z archives.
 type ExtractOptions struct {
@@ -74,6 +77,14 @@ func errArchiveNoBook(msg string) error {
 // ExtractSingleBook extracts the highest-priority single book from a ZIP, RAR, or 7z archive
 // to destPath while enforcing archive-bomb, symlink, path-traversal, and encryption guards.
 func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOptions) (ExtractResult, error) {
+	return ExtractSingleBookContext(context.Background(), archivePath, archiveExt, destPath, opts)
+}
+
+// ExtractSingleBookContext is ExtractSingleBook with cancellation and deadline support.
+func ExtractSingleBookContext(ctx context.Context, archivePath, archiveExt, destPath string, opts ExtractOptions) (ExtractResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ExtractResult{}, err
+	}
 	opts = normalizeExtractOptions(opts)
 
 	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(archiveExt)), ".")
@@ -81,12 +92,12 @@ func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOpt
 		ext = strings.TrimPrefix(strings.ToLower(filepath.Ext(archivePath)), ".")
 	}
 	fileSink := func(r io.Reader, best archiveCandidate, maxRead int64) (int64, []byte, error) {
-		n, copyErr := copyBoundedToFile(r, destPath, maxRead, best.format == TXT && opts.TranscodeTXTToUTF8)
+		n, copyErr := copyBoundedToFile(ctx, r, destPath, maxRead, best.format == TXT && opts.TranscodeTXTToUTF8)
 		if copyErr != nil {
 			_ = os.Remove(destPath)
 			return 0, nil, copyErr
 		}
-		if valErr := ValidateBookFile(destPath, best.format); valErr != nil {
+		if valErr := ValidateBookFileContext(ctx, destPath, best.format); valErr != nil {
 			_ = os.Remove(destPath)
 			return 0, nil, valErr
 		}
@@ -100,17 +111,17 @@ func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOpt
 			return ExtractResult{}, apperr.Unsupported("corrupted or invalid ZIP archive")
 		}
 		defer zr.Close()
-		res, _, err := extractZIPWithSink(&zr.Reader, opts, fileSink)
+		res, _, err := extractZIPWithSink(ctx, &zr.Reader, opts, fileSink)
 		return res, err
 	case "rar":
 		openRAR := func() (*rardecode.Reader, func() error, error) {
-			rc, err := rardecode.OpenReader(archivePath)
+			rc, err := rardecode.OpenReader(archivePath, rardecode.MaxDictionarySize(MaxRARDictionaryBytes))
 			if err != nil {
 				return nil, nil, err
 			}
 			return &rc.Reader, rc.Close, nil
 		}
-		res, _, err := extractRARWithSink(openRAR, opts, fileSink)
+		res, _, err := extractRARWithSink(ctx, openRAR, opts, fileSink)
 		return res, err
 	case "7z":
 		fi, err := os.Stat(archivePath)
@@ -122,7 +133,7 @@ func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOpt
 			return ExtractResult{}, mapSevenZipError(err)
 		}
 		defer zr.Close()
-		res, _, err := extractSevenZipWithSink(&zr.Reader, fi.Size(), opts, fileSink)
+		res, _, err := extractSevenZipWithSink(ctx, &zr.Reader, fi.Size(), opts, fileSink)
 		return res, err
 	default:
 		return ExtractResult{}, apperr.Unsupported("unsupported archive format: " + ext)
@@ -131,11 +142,22 @@ func ExtractSingleBook(archivePath, archiveExt, destPath string, opts ExtractOpt
 
 // ExtractSingleBookBytes extracts the highest-priority single book from an in-memory ZIP, RAR, or 7z archive.
 func ExtractSingleBookBytes(data []byte, archiveExt string, opts ExtractOptions) (ExtractResult, []byte, error) {
+	return ExtractSingleBookBytesContext(context.Background(), data, archiveExt, opts)
+}
+
+// ExtractSingleBookBytesContext is ExtractSingleBookBytes with cancellation support.
+func ExtractSingleBookBytesContext(ctx context.Context, data []byte, archiveExt string, opts ExtractOptions) (ExtractResult, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return ExtractResult{}, nil, err
+	}
 	opts = normalizeExtractOptions(opts)
 	memSink := func(r io.Reader, best archiveCandidate, maxRead int64) (int64, []byte, error) {
 		var buf bytes.Buffer
-		n, err := copyBoundedToWriter(r, &buf, maxRead, best.format == TXT && opts.TranscodeTXTToUTF8)
+		n, err := copyBoundedToWriter(ctx, r, &buf, maxRead, best.format == TXT && opts.TranscodeTXTToUTF8)
 		if err != nil {
+			return 0, nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
 		payload := buf.Bytes()
@@ -152,22 +174,22 @@ func ExtractSingleBookBytes(data []byte, archiveExt string, opts ExtractOptions)
 		if err != nil {
 			return ExtractResult{}, nil, apperr.Unsupported("corrupted or invalid ZIP archive")
 		}
-		return extractZIPWithSink(zr, opts, memSink)
+		return extractZIPWithSink(ctx, zr, opts, memSink)
 	case "rar":
 		openRAR := func() (*rardecode.Reader, func() error, error) {
-			rr, err := rardecode.NewReader(bytes.NewReader(data))
+			rr, err := rardecode.NewReader(bytes.NewReader(data), rardecode.MaxDictionarySize(MaxRARDictionaryBytes))
 			if err != nil {
 				return nil, nil, err
 			}
 			return rr, func() error { return nil }, nil
 		}
-		return extractRARWithSink(openRAR, opts, memSink)
+		return extractRARWithSink(ctx, openRAR, opts, memSink)
 	case "7z":
 		zr, err := sevenzip.NewReader(bytes.NewReader(data), int64(len(data)))
 		if err != nil {
 			return ExtractResult{}, nil, mapSevenZipError(err)
 		}
-		return extractSevenZipWithSink(zr, int64(len(data)), opts, memSink)
+		return extractSevenZipWithSink(ctx, zr, int64(len(data)), opts, memSink)
 	default:
 		return ExtractResult{}, nil, apperr.Unsupported("unsupported archive format: " + ext)
 	}
@@ -175,7 +197,10 @@ func ExtractSingleBookBytes(data []byte, archiveExt string, opts ExtractOptions)
 
 type archiveWriteFunc func(r io.Reader, best archiveCandidate, maxRead int64) (int64, []byte, error)
 
-func extractZIPWithSink(zr *zip.Reader, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return ExtractResult{}, nil, err
+	}
 	if len(zr.File) > opts.MaxEntries {
 		return ExtractResult{}, nil, errArchiveBomb(fmt.Sprintf("archive exceeds %d entries", opts.MaxEntries))
 	}
@@ -184,6 +209,9 @@ func extractZIPWithSink(zr *zip.Reader, opts ExtractOptions, writeFn archiveWrit
 		candidates        []archiveCandidate
 	)
 	for idx, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return ExtractResult{}, nil, err
+		}
 		if err := validateArchivePath(f.Name); err != nil {
 			return ExtractResult{}, nil, err
 		}
@@ -235,7 +263,10 @@ func extractZIPWithSink(zr *zip.Reader, opts ExtractOptions, writeFn archiveWrit
 	}, payload, nil
 }
 
-func extractSevenZipWithSink(zr *sevenzip.Reader, archiveSize int64, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSize int64, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return ExtractResult{}, nil, err
+	}
 	if len(zr.File) > opts.MaxEntries {
 		return ExtractResult{}, nil, errArchiveBomb(fmt.Sprintf("7z archive exceeds %d entries", opts.MaxEntries))
 	}
@@ -244,6 +275,9 @@ func extractSevenZipWithSink(zr *sevenzip.Reader, archiveSize int64, opts Extrac
 		candidates        []archiveCandidate
 	)
 	for idx, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return ExtractResult{}, nil, err
+		}
 		if err := validateArchivePath(f.Name); err != nil {
 			return ExtractResult{}, nil, err
 		}
@@ -281,13 +315,21 @@ func extractSevenZipWithSink(zr *sevenzip.Reader, archiveSize int64, opts Extrac
 	f := zr.File[best.index]
 	rc, err := f.Open()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ExtractResult{}, nil, ctx.Err()
+		}
 		return ExtractResult{}, nil, mapSevenZipError(err)
 	}
 	defer rc.Close()
 
 	maxRead := boundedEntryMaxRead(opts.MaxBytes, archiveSize, opts.MaxRatio)
-	size, payload, err := writeFn(rc, best, maxRead)
+	budget := maxRead
+	bounded := &budgetContextReader{ctx: ctx, r: rc, remaining: &budget}
+	size, payload, err := writeFn(bounded, best, maxRead)
 	if err != nil {
+		return ExtractResult{}, nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return ExtractResult{}, nil, err
 	}
 	return ExtractResult{
@@ -305,12 +347,15 @@ func mapSevenZipError(err error) error {
 	return apperr.Unsupported("invalid or corrupted 7z archive")
 }
 
-func extractRARWithSink(openRAR func() (*rardecode.Reader, func() error, error), opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+func extractRARWithSink(ctx context.Context, openRAR func() (*rardecode.Reader, func() error, error), opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return ExtractResult{}, nil, err
+	}
 	rrScan, closeScan, err := openRAR()
 	if err != nil {
 		return ExtractResult{}, nil, mapRARError(err)
 	}
-	candidates, scanErr := scanRARCandidatesReader(rrScan, opts)
+	candidates, scanErr := scanRARCandidatesReader(ctx, rrScan, opts)
 	_ = closeScan()
 	if scanErr != nil {
 		return ExtractResult{}, nil, scanErr
@@ -326,27 +371,65 @@ func extractRARWithSink(openRAR func() (*rardecode.Reader, func() error, error),
 	}
 	defer closeExtract()
 
+	budget := MaxRARDecompressedBytes
+	var firstEntryUnread int64
 	for idx := 0; ; idx++ {
+		if err := ctx.Err(); err != nil {
+			return ExtractResult{}, nil, err
+		}
 		hdr, err := rr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ExtractResult{}, nil, ctx.Err()
+			}
 			return ExtractResult{}, nil, mapRARError(err)
 		}
-		if idx != best.index {
+		if idx == 1 && hdr.Solid && firstEntryUnread > 0 {
+			budget -= firstEntryUnread
+			firstEntryUnread = 0
+			if budget < 0 {
+				return ExtractResult{}, nil, errArchiveBomb("RAR decompression budget exceeded")
+			}
+		}
+		if idx == best.index {
+			maxRead := boundedEntryMaxRead(opts.MaxBytes, hdr.PackedSize, opts.MaxRatio)
+			br := &rarBudgetReader{r: rr, remaining: &budget, ctx: ctx}
+			size, payload, err := writeFn(br, best, maxRead)
+			if err != nil {
+				if errors.Is(err, errRARBudgetExceeded) {
+					return ExtractResult{}, nil, errArchiveBomb("RAR decompression budget exceeded")
+				}
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					return ExtractResult{}, nil, ctx.Err()
+				}
+				return ExtractResult{}, nil, err
+			}
+			return ExtractResult{
+				OriginalEntryName: path.Base(strings.ReplaceAll(best.name, "\\", "/")),
+				Format:            best.format,
+				SizeBytes:         size,
+			}, payload, nil
+		}
+		if hdr.IsDir {
 			continue
 		}
-		maxRead := boundedEntryMaxRead(opts.MaxBytes, hdr.PackedSize, opts.MaxRatio)
-		size, payload, err := writeFn(rr, best, maxRead)
-		if err != nil {
-			return ExtractResult{}, nil, err
+		if hdr.Solid {
+			br := &rarBudgetReader{r: rr, remaining: &budget, ctx: ctx}
+			if _, derr := io.Copy(io.Discard, br); derr != nil {
+				if errors.Is(derr, errRARBudgetExceeded) {
+					return ExtractResult{}, nil, errArchiveBomb("RAR decompression budget exceeded")
+				}
+				if ctx.Err() != nil {
+					return ExtractResult{}, nil, ctx.Err()
+				}
+				return ExtractResult{}, nil, mapRARError(derr)
+			}
+		} else if idx == 0 {
+			firstEntryUnread = hdr.UnPackedSize
 		}
-		return ExtractResult{
-			OriginalEntryName: path.Base(strings.ReplaceAll(best.name, "\\", "/")),
-			Format:            best.format,
-			SizeBytes:         size,
-		}, payload, nil
 	}
 	return ExtractResult{}, nil, errArchiveNoBook("selected RAR entry missing on second pass")
 }
@@ -362,17 +445,25 @@ func boundedEntryMaxRead(maxBytes, packedSize, maxRatio int64) int64 {
 	return maxRead
 }
 
-func scanRARCandidatesReader(rr *rardecode.Reader, opts ExtractOptions) ([]archiveCandidate, error) {
+func scanRARCandidatesReader(ctx context.Context, rr *rardecode.Reader, opts ExtractOptions) ([]archiveCandidate, error) {
 	var (
 		candidates        []archiveCandidate
 		totalUncompressed int64
+		budget            = MaxRARDecompressedBytes
+		firstEntryUnread  int64
 	)
 	for idx := 0; ; idx++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		hdr, err := rr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, mapRARError(err)
 		}
 		if idx+1 > opts.MaxEntries {
@@ -384,24 +475,119 @@ func scanRARCandidatesReader(rr *rardecode.Reader, opts ExtractOptions) ([]archi
 		if hdr.Mode()&os.ModeSymlink != 0 {
 			return nil, errArchiveBomb("archive contains symlink entry")
 		}
-		if hdr.IsDir {
-			continue
+		if idx == 1 && hdr.Solid && firstEntryUnread > 0 {
+			budget -= firstEntryUnread
+			firstEntryUnread = 0
+			if budget < 0 {
+				return nil, errArchiveBomb("RAR decompression budget exceeded")
+			}
 		}
-		if hdr.UnPackedSize > opts.MaxBytes {
-			return nil, errArchiveBomb("archive entry exceeds max allowed size")
-		}
-		totalUncompressed += hdr.UnPackedSize
-		if totalUncompressed > opts.MaxBytes*4 {
-			return nil, errArchiveBomb("archive total declared size exceeds safety limit")
-		}
-		if hdr.PackedSize > 0 && hdr.UnPackedSize/hdr.PackedSize > opts.MaxRatio {
-			return nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
-		}
-		if c, ok := scoreBookCandidate(idx, hdr.Name, hdr.UnPackedSize); ok {
-			candidates = append(candidates, c)
+		if !hdr.IsDir {
+			if hdr.UnPackedSize > opts.MaxBytes {
+				return nil, errArchiveBomb("archive entry exceeds max allowed size")
+			}
+			totalUncompressed += hdr.UnPackedSize
+			if totalUncompressed > opts.MaxBytes*4 {
+				return nil, errArchiveBomb("archive total declared size exceeds safety limit")
+			}
+			if hdr.PackedSize > 0 && hdr.UnPackedSize/hdr.PackedSize > opts.MaxRatio {
+				return nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
+			}
+			if hdr.Solid {
+				br := &rarBudgetReader{r: rr, remaining: &budget, ctx: ctx}
+				if _, derr := io.Copy(io.Discard, br); derr != nil {
+					if errors.Is(derr, errRARBudgetExceeded) {
+						return nil, errArchiveBomb("RAR decompression budget exceeded")
+					}
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, mapRARError(derr)
+				}
+			} else if idx == 0 {
+				firstEntryUnread = hdr.UnPackedSize
+			}
+			if c, ok := scoreBookCandidate(idx, hdr.Name, hdr.UnPackedSize); ok {
+				candidates = append(candidates, c)
+			}
 		}
 	}
 	return candidates, nil
+}
+
+type rarBudgetReader struct {
+	r         io.Reader
+	remaining *int64
+	read      int64
+	ctx       context.Context
+}
+
+func (b *rarBudgetReader) Read(p []byte) (int, error) {
+	if b.ctx != nil {
+		if err := b.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if *b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errRARBudgetExceeded
+		}
+		return 0, err
+	}
+	if int64(len(p)) > *b.remaining {
+		p = p[:*b.remaining]
+	}
+	n, err := b.r.Read(p)
+	*b.remaining -= int64(n)
+	b.read += int64(n)
+	return n, err
+}
+
+type budgetContextReader struct {
+	ctx       context.Context
+	r         io.Reader
+	remaining *int64
+}
+
+func (b *budgetContextReader) Read(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if *b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errArchiveBomb("extracted entry exceeded safety limit")
+		}
+		return 0, err
+	}
+	if int64(len(p)) > *b.remaining {
+		p = p[:*b.remaining]
+	}
+	n, err := b.r.Read(p)
+	*b.remaining -= int64(n)
+	return n, err
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	if err != nil {
+		return n, err
+	}
+	if cerr := c.ctx.Err(); cerr != nil {
+		return n, cerr
+	}
+	return n, nil
 }
 
 func mapRARError(err error) error {
@@ -410,6 +596,10 @@ func mapRARError(err error) error {
 		return errArchiveEncrypted("RAR archive is password-protected")
 	}
 	return apperr.Unsupported("invalid or corrupted RAR archive")
+}
+
+func ValidateArchiveEntryPath(raw string) error {
+	return validateArchivePath(raw)
 }
 
 func validateArchivePath(raw string) error {
@@ -479,7 +669,10 @@ func pickBestCandidate(candidates []archiveCandidate) (archiveCandidate, bool) {
 	return best, true
 }
 
-func copyBoundedToFile(r io.Reader, destPath string, maxBytes int64, transcodeTXT bool) (int64, error) {
+func copyBoundedToFile(ctx context.Context, r io.Reader, destPath string, maxBytes int64, transcodeTXT bool) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return 0, err
 	}
@@ -489,7 +682,7 @@ func copyBoundedToFile(r io.Reader, destPath string, maxBytes int64, transcodeTX
 	}
 	defer out.Close()
 
-	n, err := copyBoundedToWriter(r, out, maxBytes, transcodeTXT)
+	n, err := copyBoundedToWriter(ctx, r, out, maxBytes, transcodeTXT)
 	if err != nil {
 		return 0, err
 	}
@@ -499,11 +692,15 @@ func copyBoundedToFile(r io.Reader, destPath string, maxBytes int64, transcodeTX
 	return n, nil
 }
 
-func copyBoundedToWriter(r io.Reader, out io.Writer, maxBytes int64, transcodeTXT bool) (int64, error) {
-	if transcodeTXT {
-		return StreamDecodeTextToUTF8(r, out, maxBytes)
+func copyBoundedToWriter(ctx context.Context, r io.Reader, out io.Writer, maxBytes int64, transcodeTXT bool) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	limited := io.LimitReader(r, maxBytes+1)
+	reader := io.Reader(&contextReader{ctx: ctx, r: r})
+	if transcodeTXT {
+		return StreamDecodeTextToUTF8(reader, out, maxBytes)
+	}
+	limited := io.LimitReader(reader, maxBytes+1)
 	n, err := io.Copy(out, limited)
 	if err != nil {
 		return 0, err
