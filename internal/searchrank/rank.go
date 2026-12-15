@@ -13,6 +13,8 @@ import (
 	"unicode"
 
 	"golang.org/x/text/unicode/norm"
+
+	"bookroom/internal/model"
 )
 
 // Bucket ranks search relevance uniformly across both BookRoom's local library
@@ -137,20 +139,28 @@ func Fold(s string) string {
 
 // WorkKey returns the canonical deduplication key for a (name, author) pair.
 func WorkKey(name, author string) string {
-	n := Fold(name)
-	a := Fold(author)
-	if a == "" {
-		return n
+	return workKeyFromFolded(Fold(name), Fold(author))
+}
+
+func workKeyFromFolded(foldedName, foldedAuthor string) string {
+	if foldedAuthor == "" {
+		return foldedName
 	}
-	return n + "|" + a
+	return foldedName + "|" + foldedAuthor
 }
 
 // Classify assigns a unified 4-bucket relevance Tier (higher = stronger match:
 // 4=Exact, 3=PrefixOrTag, 2=Contains, 1=Other, 0=None) by delegating directly to
 // ScorePrepared shared by both BookRoom's local library and SSE discovery search.
 func Classify(query, name, author, kind string, precision bool) Tier {
-	pq := PrepareQuery(query)
+	return classifyPrepared(PrepareQuery(query), name, author, kind, precision)
+}
+
+func classifyPrepared(pq PreparedQuery, name, author, kind string, precision bool) Tier {
 	if pq.Folded == "" && !pq.HasISBN {
+		if precision {
+			return TierNone
+		}
 		return TierOther
 	}
 	var authors []string
@@ -186,16 +196,17 @@ func Classify(query, name, author, kind string, precision bool) Tier {
 func MergeAndRank(query string, precision bool, candidates []Candidate) []MergedWork {
 	byKey := make(map[string]*MergedWork, len(candidates))
 	order := make([]string, 0, len(candidates))
+	pq := PrepareQuery(query)
 
 	for _, c := range candidates {
 		if strings.TrimSpace(c.Name) == "" {
 			continue
 		}
-		tier := Classify(query, c.Name, c.Author, c.Kind, precision)
+		tier := classifyPrepared(pq, c.Name, c.Author, c.Kind, precision)
 		if tier == TierNone {
 			continue
 		}
-		key := WorkKey(c.Name, c.Author)
+		key := workKeyFromFolded(Fold(c.Name), Fold(c.Author))
 		origin := OriginHit{
 			SourceID:    c.SourceID,
 			SourceName:  c.SourceName,
@@ -334,65 +345,7 @@ func NormalizeAuthorForMatch(authors []string) string {
 
 // NormalizeISBN strips separators and validates 10- or 13-digit ISBNs (converting ISBN-10 to ISBN-13).
 func NormalizeISBN(raw string) (string, bool) {
-	var buf strings.Builder
-	buf.Grow(13)
-	for _, r := range strings.TrimSpace(raw) {
-		switch {
-		case r >= '0' && r <= '9':
-			buf.WriteRune(r)
-		case (r == 'x' || r == 'X') && buf.Len() == 9:
-			buf.WriteByte('X')
-		case r == '-' || r == ' ' || r == '\t':
-			continue
-		default:
-			return "", false
-		}
-	}
-	s := buf.String()
-	if len(s) == 13 && (strings.HasPrefix(s, "978") || strings.HasPrefix(s, "979")) {
-		sum := 0
-		for i := range 12 {
-			d := int(s[i] - '0')
-			if i%2 == 1 {
-				sum += d * 3
-			} else {
-				sum += d
-			}
-		}
-		check := (10 - (sum % 10)) % 10
-		if int(s[12]-'0') == check {
-			return s, true
-		}
-		return "", false
-	}
-	if len(s) == 10 {
-		sum := 0
-		for i := range 10 {
-			var d int
-			if s[i] == 'X' {
-				d = 10
-			} else {
-				d = int(s[i] - '0')
-			}
-			sum += d * (10 - i)
-		}
-		if sum%11 != 0 {
-			return "", false
-		}
-		core12 := "978" + s[:9]
-		s13 := 0
-		for i := range 12 {
-			d := int(core12[i] - '0')
-			if i%2 == 1 {
-				s13 += d * 3
-			} else {
-				s13 += d
-			}
-		}
-		check := (10 - (s13 % 10)) % 10
-		return core12 + string(rune('0'+check)), true
-	}
-	return "", false
+	return model.NormalizeISBN(strings.TrimSpace(raw))
 }
 
 // PrepareQuery normalizes raw once before scoring candidate works.

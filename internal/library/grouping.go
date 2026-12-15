@@ -167,7 +167,7 @@ func filenameStem(name string) string {
 
 // ExtractVolumeBucketKey produces the canonical `|<vol>` discriminator used by `ScanDuplicates` ([R2-2])
 // so multi-volume sets sharing an ISBN or series title land in per-volume O(N) hash buckets without truncation.
-func ExtractVolumeBucketKey(title, normTitle, series string, seriesIndex *float64) string {
+func ExtractVolumeBucketKey(title, normTitle string, seriesIndex *float64) string {
 	if v := ExtractExplicitVolumeMarker(title); v != "" {
 		return v
 	}
@@ -181,7 +181,6 @@ func ExtractVolumeBucketKey(title, normTitle, series string, seriesIndex *float6
 	if stem, n, ok := splitFoldedTrailingNumber(folded); ok && stem != "" {
 		return "t:" + strconv.Itoa(n)
 	}
-	_ = series
 	return ""
 }
 
@@ -331,6 +330,10 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 		if err != nil {
 			return nil, nil, err
 		}
+		filesByWork, err := loadLibraryFilesByWorksTx(ctx, q, byISBN)
+		if err != nil {
+			return nil, nil, err
+		}
 		var matched []db.Work
 		var matchedFiles []db.LibraryBook
 		for i := range byISBN {
@@ -338,10 +341,7 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 			if w.WorkType == string(model.WorkTypeWebnovel) {
 				continue
 			}
-			wFiles, err := q.ListLibraryBooksByWork(ctx, w.ID)
-			if err != nil {
-				return nil, nil, err
-			}
+			wFiles := filesByWork[w.ID]
 			if !seriesCompatible(cand.format, cand.title, cand.series, cand.seriesIndex, w, wFiles) {
 				continue
 			}
@@ -374,6 +374,10 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 	if err != nil {
 		return nil, nil, err
 	}
+	filesByWork, err := loadLibraryFilesByWorksTx(ctx, q, byNorm)
+	if err != nil {
+		return nil, nil, err
+	}
 	var matched []db.Work
 	var matchedFiles []db.LibraryBook
 	for i := range byNorm {
@@ -385,10 +389,7 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 		if !workTypesCompatible(cand.workType, cand.isbn, w.WorkType, w.Isbn) {
 			continue
 		}
-		wFiles, err := q.ListLibraryBooksByWork(ctx, w.ID)
-		if err != nil {
-			return nil, nil, err
-		}
+		wFiles := filesByWork[w.ID]
 		if !seriesCompatible(cand.format, cand.title, cand.series, cand.seriesIndex, w, wFiles) {
 			continue
 		}
@@ -404,6 +405,28 @@ func findAutoGroupWorkTx(ctx context.Context, q *db.Queries, cand ingestCandidat
 		return &matched[0], matchedFiles, nil
 	}
 	return nil, nil, nil
+}
+
+func loadLibraryFilesByWorksTx(ctx context.Context, q *db.Queries, works []db.Work) (map[string][]db.LibraryBook, error) {
+	out := make(map[string][]db.LibraryBook, len(works))
+	if len(works) == 0 {
+		return out, nil
+	}
+	ids := make([]string, 0, len(works))
+	for i := range works {
+		ids = append(ids, works[i].ID)
+	}
+	const batch = 500
+	for start := 0; start < len(ids); start += batch {
+		rows, err := q.ListLibraryBooksByWorks(ctx, ids[start:min(start+batch, len(ids))])
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			out[rows[i].WorkID] = append(out[rows[i].WorkID], rows[i])
+		}
+	}
+	return out, nil
 }
 
 func parseRomanOrInt(s string) (int, bool) {

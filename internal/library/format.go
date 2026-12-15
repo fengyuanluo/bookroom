@@ -21,6 +21,7 @@ import (
 	"bookroom/internal/apperr"
 	"bookroom/internal/hash"
 	"bookroom/internal/model"
+	"bookroom/internal/packager"
 	"bookroom/internal/store/db"
 )
 
@@ -222,13 +223,30 @@ func (f Format) MIME() string {
 // ValidateBookFile verifies basic magic bytes and archive structure before ingesting a file so that
 // HTML error pages or malformed archives are rejected with 415 Unsupported Media Type.
 func ValidateBookFile(path string, format Format) error {
+	return ValidateBookFileContext(context.Background(), path, format)
+}
+
+// ValidateBookFileContext is ValidateBookFile with cancellation support. Basic magic/archive
+// checks are delegated to packager so every entry point shares one validation baseline, followed
+// by library-specific deep inspection (EPUB OPF/scripts, FB2 active content, RAR budget walk).
+func ValidateBookFileContext(ctx context.Context, path string, format Format) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if err := packager.ValidateBookReaderAtContext(ctx, f, st.Size(), packager.BookFormat(format)); err != nil {
+		return err
+	}
 	var buf [4096]byte
-	n, err := io.ReadFull(f, buf[:])
+	n, err := io.ReadFull(io.NewSectionReader(f, 0, st.Size()), buf[:])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return err
 	}
@@ -245,6 +263,9 @@ func ValidateBookFile(path string, format Format) error {
 			return apperr.Unsupported("TXT file is empty or whitespace-only")
 		}
 	case EPUB:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		zr, err := zip.OpenReader(path)
 		if err != nil {
 			return apperr.Unsupported("invalid EPUB archive")
@@ -254,6 +275,9 @@ func ValidateBookFile(path string, format Format) error {
 			return err
 		}
 	case CBZ, FBZ:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		zr, err := zip.OpenReader(path)
 		if err != nil {
 			return apperr.Unsupported("invalid ZIP archive")
@@ -263,6 +287,9 @@ func ValidateBookFile(path string, format Format) error {
 			return apperr.Unsupported("archive has too many entries")
 		}
 		for _, entry := range zr.File {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !validateZipEntryPath(entry.Name) {
 				return apperr.Unsupported("invalid archive entry path")
 			}
@@ -279,12 +306,15 @@ func ValidateBookFile(path string, format Format) error {
 		if !bytes.HasPrefix(head, []byte("Rar!\x1a\x07")) {
 			return apperr.Unsupported("invalid CBR: missing RAR header")
 		}
-		if err := walkRAR(context.Background(), path, func(*rardecode.FileHeader, io.Reader) error { return nil }); err != nil {
+		if err := walkRAR(ctx, path, func(*rardecode.FileHeader, io.Reader) error { return nil }); err != nil {
 			if errors.Is(err, errTooManyRAREntries) {
 				return apperr.Unsupported("CBR archive has too many entries")
 			}
 			if errors.Is(err, errRARBudgetExceeded) {
 				return apperr.Unsupported("CBR archive exceeds decompression limit")
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
 			}
 		}
 	}
@@ -422,15 +452,10 @@ func containsActiveHTMLScript(b []byte) bool {
 }
 
 func validateZipEntryPath(name string) bool {
-	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsRune(name, '\\') || strings.ContainsRune(name, '\x00') {
+	if strings.ContainsRune(name, '\\') {
 		return false
 	}
-	for _, seg := range strings.Split(strings.TrimSuffix(name, "/"), "/") {
-		if seg == ".." {
-			return false
-		}
-	}
-	return true
+	return packager.ValidateArchiveEntryPath(name) == nil
 }
 
 func validateEPUBArchive(zr *zip.ReadCloser) error {

@@ -456,7 +456,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(21), ver)
+	assert.Equal(t, int64(22), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
@@ -554,7 +554,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(21), ver)
+	assert.Equal(t, int64(22), ver)
 
 	// DownTo(18) cleanly restores idx_legado_sources_order and drops 00019 column/indexes, then Up restores 19.
 	_, err = prov2.DownTo(ctx, 18)
@@ -571,7 +571,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(21), ver)
+	assert.Equal(t, int64(22), ver)
 }
 
 func TestStoreQueryReadCacheAndClose(t *testing.T) {
@@ -609,4 +609,53 @@ func TestStoreQueryReadCacheAndClose(t *testing.T) {
 	require.NoError(t, st.Close())
 	_, err = st.QueryRead(ctx, `SELECT 1`)
 	require.Error(t, err, "QueryRead after Close must return error")
+}
+
+func TestStoreDataVersionAdvancesOnCommit(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "dv.db"))
+	require.NoError(t, err)
+	defer st.Close()
+
+	v1, err := st.DataVersion(ctx)
+	require.NoError(t, err)
+	if _, err := st.W.ExecContext(ctx, `INSERT INTO provider_state (provider, paused_until, updated_at) VALUES ('x', 0, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	v2, err := st.DataVersion(ctx)
+	require.NoError(t, err)
+	assert.NotEqual(t, v1, v2, "commit through write pool must advance the version handle's data_version")
+
+	v3, err := st.DataVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, v2, v3, "read-only version queries must not advance data_version")
+}
+
+func TestQueryReadConcurrentCloseNoRace(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "race-close.db"))
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 40 {
+				rows, err := st.QueryRead(ctx, `SELECT `+strconv.Itoa(id*40+i)+` + ?`, 1)
+				if err == nil {
+					if rows.Next() {
+						var v int
+						_ = rows.Scan(&v)
+					}
+					_ = rows.Close()
+				}
+			}
+		}(g)
+	}
+	time.Sleep(2 * time.Millisecond)
+	require.NoError(t, st.Close())
+	wg.Wait()
+	_, err = st.QueryRead(ctx, `SELECT 1`)
+	require.Error(t, err)
 }

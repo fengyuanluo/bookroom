@@ -86,6 +86,12 @@ UPDATE library_books SET work_id = ?, updated_at = ? WHERE hash = ?;
 -- name: MoveAllLibraryBooksWork :exec
 UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id = ?;
 
+-- name: MoveLibraryBooksWorkIDs :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id IN (sqlc.slice(work_ids));
+
+-- name: DeleteWorksByIDs :execrows
+DELETE FROM works WHERE id IN (sqlc.slice(ids));
+
 -- name: DeleteLibraryBook :execrows
 DELETE FROM library_books WHERE hash = ?;
 
@@ -128,6 +134,37 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
 
 -- name: DeleteUserWorkState :exec
 DELETE FROM user_work_states WHERE user_id = ? AND work_id = ?;
+
+-- name: DeleteUserWorkStatesByWorks :exec
+DELETE FROM user_work_states WHERE user_id = ? AND work_id IN (sqlc.slice(work_ids));
+
+-- name: BatchUpsertUserWorkStates :exec
+INSERT INTO user_work_states (
+  user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at,
+  progress, progress_book_hash, last_read_at, updated_at
+)
+SELECT
+  sqlc.arg(user_id),
+  json_extract(j.value, '$.work_id'),
+  COALESCE(json_extract(j.value, '$.group_name'), ''),
+  COALESCE(json_extract(j.value, '$.group_updated_at'), 0),
+  COALESCE(json_extract(j.value, '$.reading_status'), ''),
+  COALESCE(json_extract(j.value, '$.reading_status_updated_at'), 0),
+  json_extract(j.value, '$.progress'),
+  json_extract(j.value, '$.progress_book_hash'),
+  json_extract(j.value, '$.last_read_at'),
+  json_extract(j.value, '$.updated_at')
+FROM json_each(sqlc.arg(items)) AS j
+WHERE true
+ON CONFLICT (user_id, work_id) DO UPDATE SET
+  group_name = excluded.group_name,
+  group_updated_at = excluded.group_updated_at,
+  reading_status = excluded.reading_status,
+  reading_status_updated_at = excluded.reading_status_updated_at,
+  progress = excluded.progress,
+  progress_book_hash = excluded.progress_book_hash,
+  last_read_at = excluded.last_read_at,
+  updated_at = excluded.updated_at;
 
 -- name: EnqueueScrapeJob :exec
 INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)

@@ -2,7 +2,9 @@ package packager
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,7 +38,13 @@ const (
 	MD   BookFormat = "MD"
 )
 
-const maxZipValidateEntries = 100000
+const (
+	MaxZipValidateEntries         = 100000
+	MaxRAREntries                 = 100000
+	MaxRARDecompressedBytes int64 = 128 << 20
+	MaxRARDictionaryBytes   int64 = 64 << 20
+	MaxCoverBytes                 = 10 << 20
+)
 
 var formatByExt = map[string]BookFormat{
 	"epub": EPUB,
@@ -67,6 +75,14 @@ func (f BookFormat) Ext() string { return strings.ToLower(string(f)) }
 
 // ValidateBookFile verifies file magic bytes, non-empty content, and archive integrity.
 func ValidateBookFile(path string, format BookFormat) error {
+	return ValidateBookFileContext(context.Background(), path, format)
+}
+
+// ValidateBookFileContext is ValidateBookFile with cancellation support.
+func ValidateBookFileContext(ctx context.Context, path string, format BookFormat) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -76,7 +92,7 @@ func ValidateBookFile(path string, format BookFormat) error {
 	if err != nil {
 		return err
 	}
-	return ValidateBookReaderAt(f, st.Size(), format)
+	return ValidateBookReaderAtContext(ctx, f, st.Size(), format)
 }
 
 // ValidateBookBytes verifies an in-memory book payload's magic bytes, non-empty content, and archive integrity.
@@ -86,6 +102,15 @@ func ValidateBookBytes(data []byte, format BookFormat) error {
 
 // ValidateBookReaderAt verifies book magic bytes, non-empty content, and archive integrity from r.
 func ValidateBookReaderAt(r io.ReaderAt, size int64, format BookFormat) error {
+	return ValidateBookReaderAtContext(context.Background(), r, size, format)
+}
+
+// ValidateBookReaderAtContext is ValidateBookReaderAt with cancellation support and strict archive
+// path-traversal validation for ZIP-backed formats (EPUB/CBZ/FBZ).
+func ValidateBookReaderAtContext(ctx context.Context, r io.ReaderAt, size int64, format BookFormat) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if size <= 0 {
 		return apperr.Unsupported("book file is empty")
 	}
@@ -124,13 +149,19 @@ func ValidateBookReaderAt(r io.ReaderAt, size int64, format BookFormat) error {
 		if err != nil {
 			return apperr.Unsupported("invalid EPUB archive")
 		}
-		if len(zr.File) > maxZipValidateEntries {
+		if len(zr.File) > MaxZipValidateEntries {
 			return apperr.Unsupported("EPUB archive has too many entries")
 		}
 		hasContainer := false
 		for _, entry := range zr.File {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.Flags&0x1 != 0 {
 				return apperr.New(422, "archive_encrypted", "EPUB archive contains encrypted entries")
+			}
+			if err := validateArchivePath(entry.Name); err != nil {
+				return apperr.Unsupported("invalid EPUB archive entry path")
 			}
 			if entry.Name == "META-INF/container.xml" && !entry.FileInfo().IsDir() {
 				hasContainer = true
@@ -141,12 +172,18 @@ func ValidateBookReaderAt(r io.ReaderAt, size int64, format BookFormat) error {
 		}
 	case CBZ, FBZ:
 		zr, err := zip.NewReader(r, size)
-		if err != nil || len(zr.File) == 0 || len(zr.File) > maxZipValidateEntries {
+		if err != nil || len(zr.File) == 0 || len(zr.File) > MaxZipValidateEntries {
 			return apperr.Unsupported("invalid ZIP ebook archive")
 		}
 		for _, entry := range zr.File {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if entry.Flags&0x1 != 0 {
 				return apperr.New(422, "archive_encrypted", "ZIP archive contains encrypted entries")
+			}
+			if err := validateArchivePath(entry.Name); err != nil {
+				return apperr.Unsupported("invalid ZIP archive entry path")
 			}
 		}
 	case PDF:
@@ -269,21 +306,110 @@ func hasHTMLPrefix(lower string) bool {
 }
 
 // StreamDecodeTextToUTF8 decodes UTF-8, UTF-16LE/BE, GB18030, or Big5 text streams into UTF-8
-// bounded to maxBytes of output.
+// in bounded streaming fashion (no whole-file buffering), enforcing maxBytes on both raw input
+// and decoded output.
 func StreamDecodeTextToUTF8(r io.Reader, out io.Writer, maxBytes int64) (int64, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
+	raw := &limitedRawReader{r: r, remaining: maxBytes}
+	br := bufio.NewReaderSize(raw, 32*1024)
+	var reader io.Reader = br
+	if tr := detectStreamTextTransformer(br); tr != nil {
+		reader = transform.NewReader(br, tr)
+	}
+	return copyBoundedStream(reader, out, maxBytes)
+}
+
+// limitedRawReader hard-fails once more than remaining raw bytes are read, while allowing an
+// exact-length stream followed by EOF.
+type limitedRawReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (l *limitedRawReader) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			return 0, apperr.New(422, "archive_bomb", "extracted entry exceeded safety limit")
+		}
 		return 0, err
 	}
-	if int64(len(raw)) > maxBytes {
-		return 0, apperr.New(422, "archive_bomb", "extracted entry exceeded safety limit")
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
 	}
-	decoded := DecodeTextBytesToUTF8(raw)
-	if int64(len(decoded)) > maxBytes {
-		return 0, apperr.New(422, "archive_bomb", "decoded text exceeded safety limit")
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	if n > 0 && err == nil && l.remaining == 0 {
+		// Peek one byte on the next Read (or return data now); no over-read here.
 	}
-	n, err := out.Write(decoded)
-	return int64(n), err
+	return n, err
+}
+
+func copyBoundedStream(r io.Reader, out io.Writer, maxBytes int64) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var total int64
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if total+int64(n) > maxBytes {
+				return total, apperr.New(422, "archive_bomb", "decoded text exceeded safety limit")
+			}
+			written, werr := out.Write(buf[:n])
+			total += int64(written)
+			if werr != nil {
+				return total, werr
+			}
+			if written != n {
+				return total, io.ErrShortWrite
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+func detectStreamTextTransformer(br *bufio.Reader) transform.Transformer {
+	head, _ := br.Peek(4096)
+	if len(head) == 0 {
+		return nil
+	}
+	if bytes.HasPrefix(head, []byte{0xEF, 0xBB, 0xBF}) {
+		_, _ = br.Discard(3)
+		return nil
+	}
+	if bytes.HasPrefix(head, []byte{0xFF, 0xFE}) {
+		return unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder()
+	}
+	if bytes.HasPrefix(head, []byte{0xFE, 0xFF}) {
+		return unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder()
+	}
+	if prefixLooksUTF8(head) {
+		return nil
+	}
+	if dec, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), head); err == nil && utf8.Valid(dec) {
+		return simplifiedchinese.GB18030.NewDecoder()
+	}
+	if dec, _, err := transform.Bytes(traditionalchinese.Big5.NewDecoder(), head); err == nil && utf8.Valid(dec) {
+		return traditionalchinese.Big5.NewDecoder()
+	}
+	return simplifiedchinese.GB18030.NewDecoder()
+}
+
+func prefixLooksUTF8(head []byte) bool {
+	for range utf8.UTFMax {
+		if utf8.Valid(head) {
+			return true
+		}
+		if len(head) == 0 {
+			return false
+		}
+		head = head[:len(head)-1]
+	}
+	return false
 }
 
 // DecodeTextBytesToUTF8 converts raw TXT bytes (UTF-8, UTF-16, GB18030, Big5) to UTF-8.

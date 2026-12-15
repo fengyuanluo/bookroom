@@ -46,8 +46,10 @@ func IsWorkID(s string) bool {
 }
 
 // NewWorkID generates a fresh runtime work identifier (`wk_` + 32 lowercase random hex chars).
-func NewWorkID() string {
+func NewWorkID() (string, error) {
 	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return "wk_" + hex.EncodeToString(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "wk_" + hex.EncodeToString(b[:]), nil
 }

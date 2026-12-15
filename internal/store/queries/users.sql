@@ -17,17 +17,8 @@ SELECT COUNT(*) FROM users;
 -- name: DeleteUser :execrows
 DELETE FROM users WHERE id = ?;
 
--- name: SetUserPassword :execrows
-UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?;
-
--- name: InsertRefreshToken :exec
-INSERT INTO refresh_tokens (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?);
-
 -- name: TakeRefreshToken :one
 DELETE FROM refresh_tokens WHERE token_hash = ? RETURNING user_id, expires_at;
-
--- name: DeleteRefreshToken :exec
-DELETE FROM refresh_tokens WHERE token_hash = ?;
 
 -- name: DeleteUserRefreshTokens :exec
 DELETE FROM refresh_tokens WHERE user_id = ?;

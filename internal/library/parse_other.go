@@ -12,10 +12,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/nwaples/rardecode/v2"
 	pdfapi "github.com/pdfcpu/pdfcpu/pkg/api"
+)
+
+const (
+	pdfParseTimeout  = 10 * time.Second
+	maxPDFParseBytes = 512 << 20
 )
 
 func init() {
@@ -24,12 +30,24 @@ func init() {
 }
 
 func parsePDF(ctx context.Context, filePath string) (Metadata, error) {
+	if err := ctx.Err(); err != nil {
+		return Metadata{}, err
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return Metadata{}, err
 	}
 	defer f.Close()
-	info, err := pdfapi.PDFInfo(ctx, f, path.Base(filePath), nil, false, nil)
+	st, err := f.Stat()
+	if err != nil {
+		return Metadata{}, err
+	}
+	if st.Size() > maxPDFParseBytes {
+		return Metadata{}, errors.New("pdf exceeds maximum parse size")
+	}
+	pctx, cancel := context.WithTimeout(ctx, pdfParseTimeout)
+	defer cancel()
+	info, err := pdfapi.PDFInfo(pctx, f, path.Base(filePath), nil, false, nil)
 	if err != nil {
 		return Metadata{}, err
 	}
@@ -173,17 +191,16 @@ func parseCBZ(filePath string) (Metadata, error) {
 	return m, nil
 }
 
-// parseCBR walks the archive twice: RAR is a sequential format, and the cover is the first page by name, not
-// by position.
+// parseCBR walks the archive once: it tracks the natural-order first page and reads its cover bytes
+// whenever a new smallest page name is observed, so the sequential RAR stream is never reopened.
 func parseCBR(ctx context.Context, filePath string) (Metadata, error) {
 	var m Metadata
 	parsedComicInfo := false
 	comicInfoIsRoot := false
-	type rarPage struct {
-		name string
-		key  string
-	}
-	var pages []rarPage
+	pageCount := 0
+	bestKey := ""
+	var coverData []byte
+	coverExt := ""
 	err := walkRAR(ctx, filePath, func(h *rardecode.FileHeader, r io.Reader) error {
 		if h.IsDir || hiddenEntry(h.Name) {
 			return nil
@@ -199,32 +216,33 @@ func parseCBR(ctx context.Context, filePath string) (Metadata, error) {
 				}
 			}
 		case imageExt(h.Name) != "":
-			pages = append(pages, rarPage{name: h.Name, key: naturalKey(h.Name)})
+			pageCount++
+			key := naturalKey(h.Name)
+			if bestKey == "" || cmpNaturalClean(key, bestKey) < 0 {
+				bestKey = key
+				coverData = nil
+				coverExt = ""
+				if h.UnPackedSize <= maxCoverBytes {
+					if b, err := io.ReadAll(io.LimitReader(r, maxCoverBytes)); err == nil {
+						coverData = b
+						coverExt = SniffImage(b)
+					}
+				}
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return m, err
 	}
-	if len(pages) == 0 {
+	if pageCount == 0 {
 		return m, nil
 	}
-	slices.SortFunc(pages, func(a, b rarPage) int { return cmpNaturalClean(a.key, b.key) })
 	if m.PageCount == nil {
-		m.PageCount = new(len(pages))
+		m.PageCount = new(pageCount)
 	}
-	errDone := errors.New("done")
-	err = walkRAR(ctx, filePath, func(h *rardecode.FileHeader, r io.Reader) error {
-		if h.IsDir || h.Name != pages[0].name || h.UnPackedSize > maxCoverBytes {
-			return nil
-		}
-		if b, err := io.ReadAll(io.LimitReader(r, maxCoverBytes)); err == nil {
-			m.Cover, m.CoverExt = b, SniffImage(b)
-		}
-		return errDone
-	})
-	if err != nil && !errors.Is(err, errDone) {
-		return m, err
+	if len(coverData) > 0 {
+		m.Cover, m.CoverExt = coverData, coverExt
 	}
 	return m, nil
 }

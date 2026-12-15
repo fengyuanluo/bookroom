@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"time"
 
 	"bookroom/internal/apperr"
 	"bookroom/internal/model"
@@ -466,17 +467,6 @@ func relevanceCandFromFields(title, authorsJSON, series, description, isbn, tags
 	}
 }
 
-func workRelevanceCandidate(w *db.Work) searchrank.ScoreCandidate {
-	return searchrank.ScoreCandidate{
-		Title:       w.Title,
-		Authors:     decodeList(w.Authors),
-		ISBN:        w.Isbn,
-		Description: candidateDesc(w.Series, w.Description),
-		Tags:        decodeList(w.Tags),
-		HasCover:    w.CoverFile != "",
-	}
-}
-
 func bookRelevanceCandidate(b model.Book) searchrank.ScoreCandidate {
 	var desc string
 	if b.Series != nil && *b.Series != "" {
@@ -563,7 +553,46 @@ type ExploreFacets struct {
 }
 
 // ExploreFacets loads work-scoped shelves, tags, formats, reading statuses, and work types for userID.
+// Results are cached briefly and invalidated immediately by SQLite's cross-connection data_version.
 func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFacets, error) {
+	version, ok := s.cacheVersion(ctx)
+	if !ok {
+		return s.loadExploreFacets(ctx, userID)
+	}
+	now := time.Now()
+	s.cache.mu.Lock()
+	if entry, ok := s.cache.facets[userID]; ok && entry.version == version && now.Before(entry.expires) {
+		facets := cloneExploreFacets(entry.facets)
+		s.cache.mu.Unlock()
+		return facets, nil
+	}
+	s.cache.mu.Unlock()
+
+	facets, err := s.loadExploreFacets(ctx, userID)
+	if err != nil {
+		return ExploreFacets{}, err
+	}
+	stored := cloneExploreFacets(facets)
+	s.cache.mu.Lock()
+	if s.cache.facets == nil {
+		s.cache.facets = make(map[string]facetsCacheEntry)
+	}
+	if len(s.cache.facets) >= 256 {
+		for k, entry := range s.cache.facets {
+			if !now.Before(entry.expires) {
+				delete(s.cache.facets, k)
+			}
+		}
+		if len(s.cache.facets) >= 256 {
+			clear(s.cache.facets)
+		}
+	}
+	s.cache.facets[userID] = facetsCacheEntry{version: version, expires: now.Add(cacheTTL), facets: stored}
+	s.cache.mu.Unlock()
+	return facets, nil
+}
+
+func (s *Service) loadExploreFacets(ctx context.Context, userID string) (ExploreFacets, error) {
 	shelves, err := s.Shelves(ctx, userID)
 	if err != nil {
 		return ExploreFacets{}, err
