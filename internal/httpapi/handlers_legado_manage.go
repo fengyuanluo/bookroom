@@ -712,9 +712,22 @@ func (s *Server) flushSourceCheckResults(results []singleCheckResult) int {
 	if len(results) == 0 {
 		return 0
 	}
-	failed := 0
+	updates := make([]legado.SourceCheckUpdate, 0, len(results))
+	for _, res := range results {
+		updates = append(updates, legado.SourceCheckUpdate{
+			SourceID:    res.SourceID,
+			Group:       res.Group,
+			RespondTime: res.RespondTime,
+		})
+	}
 	pctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if err := s.Legado.UpdateSourceCheckResults(pctx, updates); err == nil {
+		return 0
+	} else if s.Log != nil {
+		s.Log.Warn("batch persist legado source check results failed, falling back per-source", "count", len(updates), "err", err)
+	}
+	failed := 0
 	for _, res := range results {
 		rctx, rcancel := context.WithTimeout(pctx, 5*time.Second)
 		err := s.Legado.UpdateSourceCheckResult(rctx, res.SourceID, res.Group, res.RespondTime)

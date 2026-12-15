@@ -1359,7 +1359,7 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 		_ = fh.Close()
 		if kind := packager.SniffArchiveKind(head[:n]); kind != "" {
 			extractedPath := tmp + ".extracted"
-			exRes, exErr := packager.ExtractSingleBook(tmp, kind, extractedPath, packager.ExtractOptions{
+			exRes, exErr := packager.ExtractSingleBookContext(ctx, tmp, kind, extractedPath, packager.ExtractOptions{
 				MaxBytes:           s.Cfg.MaxUpload,
 				TranscodeTXTToUTF8: true,
 			})
