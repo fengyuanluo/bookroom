@@ -17,10 +17,10 @@ import (
 
 func (r *Runtime) prepareBindingValue(vm *goja.Runtime, runCtx evalContext, key string, value any) any {
 	if check, ok := value.(HTTPCheckInput); ok && key == "result" {
-		return newScriptHTTPResponse(vm, check.Resp, check.Err)
+		return r.newScriptHTTPResponse(vm, check.Resp, check.Err)
 	}
 	if resp, ok := value.(*domain.FetchResponse); ok && resp != nil && key == "result" {
-		return newScriptHTTPResponse(vm, resp, nil)
+		return r.newScriptHTTPResponse(vm, resp, nil)
 	}
 	if im, ok := value.(*InfoMap); ok && im != nil {
 		return NewInfoMapJSObject(vm, runCtx.ctx, im)
@@ -180,6 +180,7 @@ func (r *Runtime) scriptGetStringAt(ctx context.Context, vm *goja.Runtime, input
 		RedirectURL: baseURL,
 		SourceURL:   scriptAnalyzerSourceURL(vm),
 		Script:      vmAnalyzerScript{r: r, vm: vm},
+		MaxRegexIn:  4 << 20,
 	})
 	if value, err := a.GetStringRaw(ctx, ruleText, input); err == nil && value != "" {
 		return value
@@ -202,6 +203,7 @@ func (r *Runtime) scriptGetStringListAt(ctx context.Context, vm *goja.Runtime, i
 		RedirectURL: baseURL,
 		SourceURL:   scriptAnalyzerSourceURL(vm),
 		Script:      vmAnalyzerScript{r: r, vm: vm},
+		MaxRegexIn:  4 << 20,
 	})
 	values, err := a.GetStringList(ctx, ruleText, input)
 	if err != nil {
@@ -220,6 +222,7 @@ func (r *Runtime) scriptGetElementsAt(ctx context.Context, vm *goja.Runtime, inp
 		RedirectURL: baseURL,
 		SourceURL:   scriptAnalyzerSourceURL(vm),
 		Script:      vmAnalyzerScript{r: r, vm: vm},
+		MaxRegexIn:  4 << 20,
 	})
 	elements, err := a.GetElements(ctx, ruleText, input)
 	if err != nil {

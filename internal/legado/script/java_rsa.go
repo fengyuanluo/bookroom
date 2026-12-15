@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"hash"
 	"strings"
+
+	"github.com/dop251/goja"
 )
 
 // ---- Pure-Go Asymmetric RSA & Sign ----
@@ -161,7 +163,7 @@ type rsaSignCompat struct {
 	data []byte
 }
 
-func newSignCompat(alg string) map[string]any {
+func newSignCompat(alg string, runCtx evalContext, vm *goja.Runtime) map[string]any {
 	st := &rsaSignCompat{alg: strings.ToUpper(strings.TrimSpace(alg))}
 	return map[string]any{
 		"setPrivateKey": func(key any) {
@@ -176,7 +178,19 @@ func newSignCompat(alg string) map[string]any {
 			st.pub, _ = parseRSAPublicKey(key)
 		},
 		"update": func(v any) {
-			st.data = append(st.data, bytesFromJS(v)...)
+			if runCtx.ctx != nil {
+				if err := runCtx.ctx.Err(); err != nil {
+					throwJS(vm, err)
+				}
+			}
+			data := bytesFromJSVMCtx(runCtx.ctx, vm, v)
+			if len(st.data)+len(data) > maxJSAllocBytes {
+				throwJS(vm, fmt.Errorf("%w: sign update exceeds %d bytes", ErrScriptFailed, maxJSAllocBytes))
+			}
+			if err := runCtx.acquireBytes(int64(len(data))); err != nil {
+				throwJS(vm, err)
+			}
+			st.data = append(st.data, data...)
 		},
 		"sign": func() []byte {
 			sig, _ := st.sign()

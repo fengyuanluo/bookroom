@@ -75,7 +75,14 @@ func (r *Runtime) fetchScriptCall(runCtx evalContext, vm *goja.Runtime, method s
 	}
 	callCtx, cancel := scriptCallContext(runCtx.ctx, call, timeoutIndex)
 	defer cancel()
-	return urlrule.Fetch(callCtx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
+	resp, err := urlrule.Fetch(callCtx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
+	if err != nil {
+		return nil, err
+	}
+	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
+		return nil, berr
+	}
+	return resp, nil
 }
 
 func (r *Runtime) fetchScriptURL(runCtx evalContext, vm *goja.Runtime, raw string, extraHeaders map[string]string, callTimeoutMS int64) (*domain.FetchResponse, error) {
@@ -96,7 +103,14 @@ func (r *Runtime) fetchScriptURL(runCtx evalContext, vm *goja.Runtime, raw strin
 		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
 		defer cancel()
 	}
-	return urlrule.Fetch(ctx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
+	resp, err := urlrule.Fetch(ctx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
+	if err != nil {
+		return nil, err
+	}
+	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
+		return nil, berr
+	}
+	return resp, nil
 }
 
 func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []string, timeoutMS int64, skipRate bool) goja.Value {
@@ -106,7 +120,7 @@ func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []st
 	responses := make([]goja.Value, len(urls))
 	if r.policy.Fetcher == nil {
 		for i := range urls {
-			responses[i] = newScriptHTTPResponse(vm, nil, ErrScriptFailed)
+			responses[i] = r.newScriptHTTPResponse(vm, nil, ErrScriptFailed)
 		}
 		return vm.ToValue(responses)
 	}
@@ -165,12 +179,17 @@ func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []st
 	wg.Wait()
 
 	for i := range results {
-		responses[i] = newScriptHTTPResponse(vm, results[i].resp, results[i].err)
+		if results[i].err == nil && results[i].resp != nil {
+			if berr := runCtx.chargeHTTPResponse(int64(len(results[i].resp.Body))); berr != nil {
+				throwJS(vm, berr)
+			}
+		}
+		responses[i] = r.newScriptHTTPResponse(vm, results[i].resp, results[i].err)
 	}
 	return vm.ToValue(responses)
 }
 
-func newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResponse, err error) goja.Value {
+func (r *Runtime) newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResponse, err error) goja.Value {
 	errorText := ""
 	if err != nil {
 		errorText = err.Error()
@@ -184,14 +203,17 @@ func newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResponse, err err
 			callTimeMS = 1
 		}
 	}
+	bodyText := ""
 	if resp == nil {
 		code := 0
 		if err != nil {
 			code = http.StatusInternalServerError
 		}
-		resp = &domain.FetchResponse{StatusCode: code, Headers: domain.Headers{}, Body: []byte(errorText)}
+		resp = &domain.FetchResponse{StatusCode: code, Headers: domain.Headers{}}
+		bodyText = errorText
+	} else if len(resp.Body) > 0 {
+		bodyText = string(resp.Body)
 	}
-	bodyText := string(resp.Body)
 	requestURL := resp.URL
 	errBody := ""
 	if err != nil {
@@ -204,9 +226,9 @@ func newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResponse, err err
 	}
 
 	obj := vm.NewObject()
-	bodyValue := callableString(vm, bodyText)
-	urlValue := callableString(vm, requestURL)
-	headersValue := callableHeaders(vm, resp.Headers)
+	bodyValue := r.callableString(vm, bodyText)
+	urlValue := r.callableString(vm, requestURL)
+	headersValue := r.callableHeaders(vm, resp.Headers)
 	_ = obj.Set("body", bodyValue)
 	_ = obj.Set("url", urlValue)
 	_ = obj.Set("statusCode", resp.StatusCode)
@@ -245,7 +267,7 @@ func newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResponse, err err
 		return map[string]any{
 			"request": func() map[string]any {
 				return map[string]any{
-					"url": callableString(vm, requestURL),
+					"url": urlValue,
 				}
 			},
 		}
@@ -362,8 +384,8 @@ func classifyCallTimeError(err error) int64 {
 	}
 }
 
-func callableString(vm *goja.Runtime, value string) *goja.Object {
-	fn, err := vm.RunString(`(function(v){
+const (
+	callableStringTemplate = `(function(v){
   var f = function(){ return v; };
   Object.defineProperty(f, "toString", { value: function(){ return v; }, writable: true, configurable: true, enumerable: true });
   Object.defineProperty(f, "valueOf", { value: function(){ return v; }, writable: true, configurable: true, enumerable: true });
@@ -377,11 +399,28 @@ func callableString(vm *goja.Runtime, value string) *goja.Object {
     });
   });
   return f;
-})`)
+})`
+	callableHeadersTemplate = `(function(h){
+  var f = function(){ return f; };
+  f.get = function(name){ return (h && h[name] && h[name][0]) || (h && h[String(name).toLowerCase()] && h[String(name).toLowerCase()][0]) || ""; };
+  Object.defineProperty(f, "toString", { value: function(){ return "[headers]"; }, writable: true, configurable: true, enumerable: true });
+  return f;
+})`
+)
+
+func (r *Runtime) callableString(vm *goja.Runtime, value string) *goja.Object {
+	program, err := r.callSites.compileScript("callable.string", callableStringTemplate)
 	if err != nil {
 		throwJS(vm, err)
 	}
-	callable, _ := goja.AssertFunction(fn)
+	fnVal, err := vm.RunProgram(program)
+	if err != nil {
+		throwJS(vm, err)
+	}
+	callable, ok := goja.AssertFunction(fnVal)
+	if !ok {
+		throwJS(vm, fmt.Errorf("%w: callableString template did not compile to a function", ErrScriptFailed))
+	}
 	out, err := callable(goja.Undefined(), vm.ToValue(value))
 	if err != nil {
 		throwJS(vm, err)
@@ -389,17 +428,19 @@ func callableString(vm *goja.Runtime, value string) *goja.Object {
 	return out.(*goja.Object)
 }
 
-func callableHeaders(vm *goja.Runtime, headers domain.Headers) *goja.Object {
-	fn, err := vm.RunString(`(function(h){
-  var f = function(){ return f; };
-  f.get = function(name){ return (h && h[name] && h[name][0]) || (h && h[String(name).toLowerCase()] && h[String(name).toLowerCase()][0]) || ""; };
-  Object.defineProperty(f, "toString", { value: function(){ return "[headers]"; }, writable: true, configurable: true, enumerable: true });
-  return f;
-})`)
+func (r *Runtime) callableHeaders(vm *goja.Runtime, headers domain.Headers) *goja.Object {
+	program, err := r.callSites.compileScript("callable.headers", callableHeadersTemplate)
 	if err != nil {
 		throwJS(vm, err)
 	}
-	callable, _ := goja.AssertFunction(fn)
+	fnVal, err := vm.RunProgram(program)
+	if err != nil {
+		throwJS(vm, err)
+	}
+	callable, ok := goja.AssertFunction(fnVal)
+	if !ok {
+		throwJS(vm, fmt.Errorf("%w: callableHeaders template did not compile to a function", ErrScriptFailed))
+	}
 	headerMap := map[string][]string{}
 	for key, values := range headers {
 		headerMap[key] = values

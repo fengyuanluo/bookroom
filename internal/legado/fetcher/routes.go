@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,41 +15,73 @@ import (
 	"bookroom/internal/legado/platform/ssrfnet"
 )
 
-// FetchStream opens a bounded upstream HTTP body stream for file downloads (type=3).
-func (f *HTTPFetcher) FetchStream(ctx context.Context, req domain.FetchRequest) (int, domain.Headers, string, io.ReadCloser, error) {
+// Probe sends a HEAD request through the SSRF guard and immediately closes the
+// response body. When HEAD is rejected (405/501/403) or fails, it retries once
+// with GET Range: bytes=0-0. It returns the final HTTP status and URL.
+func (f *HTTPFetcher) Probe(ctx context.Context, req domain.FetchRequest) (int, string, error) {
 	if !req.SkipRateLimit && f.rateLimiter != nil {
 		if err := f.rateLimiter.wait(ctx, req.SourceKey, req.ConcurrentRate); err != nil {
-			return 0, nil, "", nil, err
+			return 0, "", err
 		}
 	}
 	route, err := f.routeFor(req)
 	if err != nil {
-		return 0, nil, "", nil, err
+		return 0, "", err
 	}
-	httpReq, err := f.buildHTTPRequest(ctx, route.guard, req)
-	if err != nil {
-		return 0, nil, "", nil, err
-	}
-	resp, err := route.client.Do(httpReq)
-	if err != nil {
-		return 0, nil, "", nil, err
-	}
-	if !req.AllowNonSuccess && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		head, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	do := func(method string, extraHeaders map[string]string) (int, string, error) {
+		attempt := req
+		attempt.Method = method
+		if len(extraHeaders) > 0 {
+			headers := make(map[string]string, len(req.Headers)+len(extraHeaders))
+			for k, v := range req.Headers {
+				headers[k] = v
+			}
+			for k, v := range extraHeaders {
+				headers[k] = v
+			}
+			attempt.Headers = headers
+		}
+		timeout := attempt.Timeout
+		if timeout <= 0 {
+			timeout = f.timeout
+		}
+		callCtx := ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			callCtx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		httpReq, err := f.buildHTTPRequest(callCtx, route.guard, attempt)
+		if err != nil {
+			return 0, "", err
+		}
+		resp, err := route.client.Do(httpReq)
+		if err != nil {
+			if errors.Is(err, ssrfnet.ErrBlocked) || errors.Is(err, ssrfnet.ErrCredentialedDowngrade) {
+				return 0, "", fmt.Errorf("%w: %v", domain.ErrFetchBlocked, err)
+			}
+			return 0, "", err
+		}
+		status := resp.StatusCode
+		finalURL := req.URL
+		if resp.Request != nil && resp.Request.URL != nil {
+			finalURL = resp.Request.URL.String()
+		}
 		_ = resp.Body.Close()
-		if kind, detail, ok := domain.DetectChallengeResponse(resp.StatusCode, head); ok {
-			return 0, nil, "", nil, domain.NewChallengeError(kind, detail)
-		}
-		return 0, nil, "", nil, &domain.UpstreamStatusError{
-			StatusCode: resp.StatusCode,
-			RetryAfter: parseRetryAfterSeconds(resp.Header.Get("Retry-After")),
-		}
+		return status, finalURL, nil
 	}
-	finalURL := req.URL
-	if resp.Request != nil && resp.Request.URL != nil {
-		finalURL = resp.Request.URL.String()
+	status, finalURL, headErr := do(http.MethodHead, nil)
+	if headErr == nil && status != http.StatusMethodNotAllowed && status != http.StatusNotImplemented && status != http.StatusForbidden {
+		return status, finalURL, nil
 	}
-	return resp.StatusCode, domain.Headers(resp.Header), finalURL, resp.Body, nil
+	getStatus, getURL, getErr := do(http.MethodGet, map[string]string{"Range": "bytes=0-0"})
+	if getErr != nil {
+		if headErr != nil {
+			return 0, "", getErr
+		}
+		return 0, "", getErr
+	}
+	return getStatus, getURL, nil
 }
 
 // CloseIdleConnections closes idle connections on all cached transports.
@@ -167,7 +198,7 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 		}
 	}
 	client := &http.Client{
-		Transport:     tr,
+		Transport:     guard.WrapRoundTripper(tr),
 		Timeout:       0,
 		CheckRedirect: guard.CheckRedirect,
 	}

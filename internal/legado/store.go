@@ -23,6 +23,11 @@ import (
 	"bookroom/internal/store"
 )
 
+type ruleSubLock struct {
+	ch   chan struct{}
+	refs int
+}
+
 // Repo persists Legado book sources, RuleSub subscriptions, and ReplaceRules in BookRoom's SQLite.
 type Repo struct {
 	st           *store.Store
@@ -30,7 +35,7 @@ type Repo struct {
 	trustedGuard *netutil.Guard
 
 	subMu    sync.Mutex
-	subLocks map[string]chan struct{}
+	subLocks map[string]*ruleSubLock
 
 	// Monotonic counters exposed via DebugRefreshCounts for batch transaction / prepare tests.
 	refreshTxCount      atomic.Int64
@@ -47,7 +52,7 @@ func NewRepo(st *store.Store, trustedHosts []string) *Repo {
 			AllowTrustedInternal: true,
 			TrustedHosts:         trustedHosts,
 		}),
-		subLocks: make(map[string]chan struct{}),
+		subLocks: make(map[string]*ruleSubLock),
 	}
 }
 
@@ -70,19 +75,35 @@ func (r *Repo) IsURLTrusted(rawURL string) bool {
 func (r *Repo) lockRuleSub(ctx context.Context, subID string) (func(), error) {
 	r.subMu.Lock()
 	if r.subLocks == nil {
-		r.subLocks = make(map[string]chan struct{})
+		r.subLocks = make(map[string]*ruleSubLock)
 	}
-	ch, ok := r.subLocks[subID]
+	entry, ok := r.subLocks[subID]
 	if !ok {
-		ch = make(chan struct{}, 1)
-		r.subLocks[subID] = ch
+		entry = &ruleSubLock{ch: make(chan struct{}, 1)}
+		r.subLocks[subID] = entry
 	}
+	entry.refs++
 	r.subMu.Unlock()
 
+	releaseRef := func() {
+		r.subMu.Lock()
+		if cur, exists := r.subLocks[subID]; exists && cur == entry {
+			cur.refs--
+			if cur.refs <= 0 {
+				delete(r.subLocks, subID)
+			}
+		}
+		r.subMu.Unlock()
+	}
+
 	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			releaseRef()
+		}, nil
 	case <-ctx.Done():
+		releaseRef()
 		return nil, ctx.Err()
 	}
 }
@@ -890,13 +911,20 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	}
 	sub.DefaultEnabled = &defaultEnabled
 	sub.IsTrusted = sub.IsTrusted && r.IsURLTrusted(sub.URL)
+	existingByURL, err := r.getRuleSubByURL(ctx, sub.URL)
+	if err != nil {
+		return RuleSub{}, err
+	}
 	if sub.ID != "" {
 		existing, err := r.getRuleSub(ctx, sub.ID)
 		if err != nil {
 			return RuleSub{}, err
 		}
 		if existing != nil {
-			invalidateETag := sub.URL != existing.URL || sub.JS != existing.JS || sub.IsTrusted != existing.IsTrusted
+			if existingByURL != nil && existingByURL.ID != existing.ID {
+				return RuleSub{}, fmt.Errorf("legado: rule sub url %q already exists (id=%s): %w", sub.URL, existingByURL.ID, domain.ErrConflict)
+			}
+			invalidateETag := sub.URL != existing.URL || sub.Type != existing.Type || sub.JS != existing.JS || sub.IsTrusted != existing.IsTrusted
 			etag := existing.ETag
 			bodySHA := existing.BodySHA256
 			lastErr := existing.LastError
@@ -925,33 +953,45 @@ WHERE id = ?`,
 			return *saved, nil
 		}
 	}
+	if existingByURL != nil {
+		return RuleSub{}, fmt.Errorf("legado: rule sub url %q already exists (id=%s): %w", sub.URL, existingByURL.ID, domain.ErrConflict)
+	}
 	now := time.Now().Unix()
-	err := r.st.W.QueryRowContext(ctx, `
+	err = r.st.W.QueryRowContext(ctx, `
 INSERT INTO legado_rule_subs (
   id, name, url, type, custom_order, auto_update, update_ts, update_interval, silent_update,
   js, show_rule, source_url, is_trusted, default_enabled, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(url) DO UPDATE SET
-  name=excluded.name, type=excluded.type, custom_order=excluded.custom_order,
-  auto_update=excluded.auto_update, update_interval=excluded.update_interval,
-  silent_update=excluded.silent_update, js=excluded.js, show_rule=excluded.show_rule,
-  source_url=excluded.source_url, is_trusted=excluded.is_trusted,
-  default_enabled=excluded.default_enabled,
-  etag=CASE WHEN legado_rule_subs.js=excluded.js AND legado_rule_subs.is_trusted=excluded.is_trusted THEN legado_rule_subs.etag ELSE '' END,
-  body_sha256=CASE WHEN legado_rule_subs.js=excluded.js AND legado_rule_subs.is_trusted=excluded.is_trusted THEN legado_rule_subs.body_sha256 ELSE '' END,
-  last_error='', fail_count=0, next_retry_at=0,
-  updated_at=excluded.updated_at
 RETURNING id`,
 		sub.ID, sub.Name, sub.URL, sub.Type, sub.CustomOrder, boolToInt(sub.AutoUpdate),
 		sub.Update, sub.UpdateInterval, boolToInt(sub.SilentUpdate), sub.JS, sub.ShowRule,
 		sub.SourceURL, boolToInt(sub.IsTrusted), boolToInt(defaultEnabled), now).Scan(&sub.ID)
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "unique constraint") {
+			return RuleSub{}, fmt.Errorf("legado: rule sub url %q already exists: %w", sub.URL, domain.ErrConflict)
+		}
 		return RuleSub{}, err
 	}
 	if saved, err := r.getRuleSub(ctx, sub.ID); err == nil && saved != nil {
 		return *saved, nil
 	}
 	return sub, nil
+}
+
+func (r *Repo) getRuleSubByURL(ctx context.Context, rawURL string) (*RuleSub, error) {
+	row := r.st.R.QueryRowContext(ctx, `
+SELECT id, name, url, type, custom_order, auto_update, update_ts, update_interval, silent_update,
+       js, show_rule, source_url, is_trusted, default_enabled,
+       etag, body_sha256, last_error, fail_count, next_retry_at
+FROM legado_rule_subs WHERE url = ?`, rawURL)
+	s, err := scanRuleSub(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
 }
 
 // ListRuleSubs returns all configured RuleSub records.
@@ -1442,7 +1482,7 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 		if len(prepared) == 0 {
 			if err := r.applyRuleSubSourceChunk(ctx, sub.ID, nil, true, opts.PruneRemoved, keptURLs, now, finalETag, bodySHA, &out); err != nil {
 				r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
-				return RuleSubRefreshResult{}, err
+				return out, err
 			}
 		} else {
 			for start := 0; start < len(prepared); start += ruleSubChunkSize {
@@ -1450,7 +1490,7 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 				isLast := end == len(prepared)
 				if err := r.applyRuleSubSourceChunk(ctx, sub.ID, prepared[start:end], isLast, opts.PruneRemoved, keptURLs, now, finalETag, bodySHA, &out); err != nil {
 					r.recordRuleSubFailure(ctx, sub.ID, sub.FailCount, err)
-					return RuleSubRefreshResult{}, err
+					return out, fmt.Errorf("legado: rule sub %s chunk starting at %d: %w", sub.ID, start/ruleSubChunkSize, err)
 				}
 			}
 		}
@@ -1474,6 +1514,12 @@ func (r *Repo) applyRuleSubSourceChunk(
 	bodySHA string,
 	out *RuleSubRefreshResult,
 ) error {
+	var stats struct {
+		imported, updated, unchanged, skipped, conflicts, pruned int
+		rowsAffected                                             int64
+		errors                                                   []BatchImportError
+		orphaned                                                 []string
+	}
 	tx, err := r.st.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1498,8 +1544,8 @@ func (r *Repo) applyRuleSubSourceChunk(
 		for _, item := range chunk {
 			existingSub, exists := owners[item.src.BookSourceURL]
 			if exists && existingSub != "" && existingSub != subID {
-				out.Conflicts++
-				out.Skipped++
+				stats.conflicts++
+				stats.skipped++
 				conflictURLs = append(conflictURLs, item.src.BookSourceURL)
 				continue
 			}
@@ -1510,23 +1556,23 @@ func (r *Repo) applyRuleSubSourceChunk(
 				item.src.SubID, item.src.SubID, item.hasLoginInt, item.hasLoginURLInt, item.src.Weight,
 				item.rawJSON, item.src.RespondTime, item.src.LastUpdateTime, now)
 			if uerr != nil {
-				out.Errors = append(out.Errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
+				stats.errors = append(stats.errors, BatchImportError{Index: item.src.OrigIndex, Name: item.src.BookSourceName, Error: uerr.Error()})
 				continue
 			}
 			nonConflictURLs = append(nonConflictURLs, item.src.BookSourceURL)
 			ra, _ := res.RowsAffected()
 			if !exists {
 				if ra > 0 {
-					out.Imported++
-					r.refreshRowsAffected.Add(ra)
+					stats.imported++
+					stats.rowsAffected += ra
 				}
 				owners[item.src.BookSourceURL] = subID
 			} else if ra > 0 {
-				out.Updated++
-				r.refreshRowsAffected.Add(ra)
+				stats.updated++
+				stats.rowsAffected += ra
 			} else {
-				out.Unchanged++
-				out.Skipped++
+				stats.unchanged++
+				stats.skipped++
 			}
 		}
 		if err := recordSubConflictURLs(ctx, tx, subID, conflictURLs); err != nil {
@@ -1546,16 +1592,15 @@ func (r *Repo) applyRuleSubSourceChunk(
 		if oerr != nil {
 			return oerr
 		}
-		out.OrphanedEnabled = orphaned
-		out.OrphanedEnabledCount = len(orphaned)
+		stats.orphaned = orphaned
 		if pruneRemoved {
 			pruned, perr := pruneRemovedSubSources(ctx, tx, subID, keptURLs)
 			if perr != nil {
 				return perr
 			}
 			if pruned > 0 {
-				out.Pruned += pruned
-				r.refreshRowsAffected.Add(int64(pruned))
+				stats.pruned += pruned
+				stats.rowsAffected += int64(pruned)
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -1565,7 +1610,24 @@ WHERE id = ?`, now, finalETag, bodySHA, now, subID); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("legado: rule sub chunk commit failed: %w", err)
+	}
+	out.Imported += stats.imported
+	out.Updated += stats.updated
+	out.Unchanged += stats.unchanged
+	out.Conflicts += stats.conflicts
+	out.Skipped += stats.skipped
+	out.Pruned += stats.pruned
+	out.Errors = append(out.Errors, stats.errors...)
+	if stats.rowsAffected > 0 {
+		r.refreshRowsAffected.Add(stats.rowsAffected)
+	}
+	if isLast {
+		out.OrphanedEnabled = stats.orphaned
+		out.OrphanedEnabledCount = len(stats.orphaned)
+	}
+	return nil
 }
 
 func querySubChunkOwners(ctx context.Context, tx *sql.Tx, chunk []preparedSubSourceRow) (map[string]string, error) {

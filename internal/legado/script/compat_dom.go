@@ -28,6 +28,7 @@ func vmRequestEvaluator(r *Runtime, vm *goja.Runtime) urlrule.Evaluator {
 			prev = goja.Undefined()
 		}
 		runCtx := r.newEvalContext(ctx, nil, nil)
+		defer runCtx.releaseBudget()
 		if err := vm.Set("result", r.prepareBindingValue(vm, runCtx, "result", input)); err != nil {
 			return nil, err
 		}

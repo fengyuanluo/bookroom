@@ -70,10 +70,6 @@ func scriptCallContext(parent context.Context, call goja.FunctionCall, timeoutIn
 	return context.WithCancel(parent)
 }
 
-func jsStringArray(vm *goja.Runtime, value goja.Value) []string {
-	return jsStringArrayCtx(context.Background(), vm, value)
-}
-
 func jsStringArrayCtx(ctx context.Context, vm *goja.Runtime, value goja.Value) []string {
 	if value == nil || goja.IsUndefined(value) || goja.IsNull(value) {
 		return nil
@@ -306,11 +302,11 @@ func installJavaImporterCompat(vm *goja.Runtime) error {
 		return map[string]any{"data": bytesFromJSVMCtx(context.Background(), vm, v), "close": func() {}}
 	})
 	_ = vm.Set("ByteArrayOutputStream", func() map[string]any {
-		s := &javaByteArrayOutputStream{}
+		s := &javaByteArrayOutputStream{vm: vm}
 		return map[string]any{"write": s.write, "close": s.close, "toString": s.String}
 	})
 	_ = vm.Set("GZIPInputStream", func(in any) map[string]any {
-		s := newJavaGZIPInputStream(in)
+		s := newJavaGZIPInputStream(vm, in)
 		return map[string]any{"read": s.read, "close": s.close}
 	})
 	_, err := vm.RunProgram(precompiledPrograms.byteArrayPkg)

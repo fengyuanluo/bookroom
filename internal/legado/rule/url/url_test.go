@@ -35,3 +35,22 @@ func TestNormalizeLooseAttributeJSONPreservesStrings(t *testing.T) {
 		t.Fatalf("loose headers = %#v, want Referer=https://a.test", parsedLoose.Attribute["headers"])
 	}
 }
+
+func TestReplacePagePlaceholdersMultiPageList(t *testing.T) {
+	t.Parallel()
+	template := "https://example.com/list/<1,2,3>?p={{page}}"
+	cases := map[int]string{
+		1: "https://example.com/list/1?p={{page}}",
+		2: "https://example.com/list/2?p={{page}}",
+		3: "https://example.com/list/3?p={{page}}",
+		9: "https://example.com/list/3?p={{page}}",
+	}
+	for page, want := range cases {
+		if got := urlrule.ReplacePagePlaceholders(template, page); got != want {
+			t.Fatalf("page %d: got %q, want %q", page, got, want)
+		}
+	}
+	if got := urlrule.ReplacePagePlaceholders("https://example.com/<js>", 2); got != "https://example.com/<js>" {
+		t.Fatalf("non page-list token changed: %q", got)
+	}
+}

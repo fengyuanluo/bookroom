@@ -2,13 +2,11 @@ package rule
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"bookroom/internal/legado/domain"
-	"bookroom/internal/legado/rule/jsonpath"
 	"bookroom/internal/legado/rule/regex"
 )
 
@@ -90,13 +88,8 @@ func (a *Analyzer) evalStringSteps(ctx context.Context, rule string, input any, 
 			}
 		}
 	}
-	steps := splitSourceRules(rule, false)
-	current := unwrapNativeObject(input)
-	if text, ok := current.(string); ok {
-		current = newParsedInput(text)
-	} else if raw, ok := current.([]byte); ok {
-		current = newParsedInput(string(raw))
-	}
+	steps := splitSourceRules(rule)
+	current := a.prepareInput(input)
 	for _, step := range steps {
 		wantElems := step.secondarySource &&
 			step.mode != ModeJS &&
@@ -155,7 +148,7 @@ func (a *Analyzer) evalStep(ctx context.Context, step sourceRule, input any, wan
 		result, err = a.ctx.Script.Eval(ctx, step.rule, unwrapParsedInput(input))
 		result = unwrapNativeObject(result)
 	case ModeJSON:
-		result, err = evalJSONStep(input, step.rule, wantElements)
+		result, err = evalJSONStep(ctx, input, step.rule, wantElements)
 	case ModeXPath:
 		adapter, e := parsedXPathAdapter(input)
 		if e != nil {
@@ -171,10 +164,10 @@ func (a *Analyzer) evalStep(ctx context.Context, step sourceRule, input any, wan
 			result, err = adapter.Strings(step.rule)
 		}
 	case ModeRegex:
-		result, err = evalRegexStep(input, step.rule, a.ctx.MaxRegexIn, wantElements)
+		result, err = evalRegexStep(ctx, input, step.rule, a.ctx.MaxRegexIn, wantElements)
 	default:
 		if isJSONInput(input) {
-			result, err = evalJSONStep(input, step.rule, wantElements)
+			result, err = evalJSONStep(ctx, input, step.rule, wantElements)
 			if err == nil {
 				break
 			}
@@ -218,20 +211,20 @@ func (a *Analyzer) evalStep(ctx context.Context, step sourceRule, input any, wan
 	return result, nil
 }
 
-func evalJSONStep(input any, rule string, wantElements bool) (any, error) {
+func evalJSONStep(ctx context.Context, input any, rule string, wantElements bool) (any, error) {
 	adapter, err := parsedJSONAdapter(input)
 	if err != nil {
 		return nil, err
 	}
 	jsonRule := normalizeJSONRule(rule)
 	if wantElements {
-		return adapter.List(jsonRule)
+		return adapter.ListCtx(ctx, jsonRule)
 	}
-	return adapter.Strings(jsonRule)
+	return adapter.StringsCtx(ctx, jsonRule)
 }
 
-func evalRegexStep(input any, rule string, maxIn int, wantElements bool) (any, error) {
-	adapter := regex.New(maxIn)
+func evalRegexStep(ctx context.Context, input any, rule string, maxIn int, wantElements bool) (any, error) {
+	adapter := regex.NewWithContext(ctx, maxIn)
 	patterns := splitRegexChain(rule)
 	regexInput := asString(input)
 	if items, ok := input.([]any); ok {
@@ -443,7 +436,7 @@ func (a *Analyzer) evalSecondaryJSONStep(ctx context.Context, step sourceRule, i
 	if err != nil {
 		return nil, err
 	}
-	val, err := adapter.Object(normalizeJSONRule(step.rule))
+	val, err := adapter.ObjectCtx(ctx, normalizeJSONRule(step.rule))
 	if err != nil {
 		return nil, err
 	}
@@ -465,6 +458,3 @@ func isScalarXPathPrefix(rule string) bool {
 	}
 	return false
 }
-
-var _ = jsonpath.ErrInvalidJSON
-var _ = fmt.Sprint

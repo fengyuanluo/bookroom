@@ -27,6 +27,9 @@ func (r *Runtime) fetchBytes(runCtx evalContext, vm *goja.Runtime, raw string) (
 	if err != nil {
 		return nil, "", err
 	}
+	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
+		return nil, "", berr
+	}
 	fileType, _ := parseCustomURL(raw).Attribute["type"].(string)
 	return resp.Body, strings.TrimSpace(fileType), nil
 }

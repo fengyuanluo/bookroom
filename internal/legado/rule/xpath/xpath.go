@@ -10,10 +10,33 @@ import (
 	antxpath "github.com/antchfx/xpath"
 	"golang.org/x/net/html"
 
+	"bookroom/internal/legado/rule/lru"
 	"bookroom/internal/legado/rule/parser"
 )
 
 var ErrRuleParse = errors.New("rule_parse_failed")
+
+const xpathCompileCacheSize = 512
+
+type compiledXPath struct {
+	eval func(*html.Node) any
+	err  error
+}
+
+var xpathCompileCache = lru.New[string, compiledXPath](xpathCompileCacheSize)
+
+func compileXPath(rule string) (func(*html.Node) any, error) {
+	res := xpathCompileCache.GetOrCompute(rule, func() compiledXPath {
+		expr, err := antxpath.Compile(rule)
+		if err != nil {
+			return compiledXPath{err: fmt.Errorf("%w: %v", ErrRuleParse, err)}
+		}
+		return compiledXPath{eval: func(root *html.Node) any {
+			return expr.Evaluate(htmlquery.CreateXPathNavigator(root))
+		}}
+	})
+	return res.eval, res.err
+}
 
 type Adapter struct {
 	doc *html.Node
@@ -76,14 +99,14 @@ func (a *Adapter) stringStep(rule string) ([]string, error) {
 	if rule == "" {
 		return nil, fmt.Errorf("%w: empty xpath", ErrRuleParse)
 	}
-	expr, err := antxpath.Compile(rule)
+	eval, err := compileXPath(rule)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+		return nil, err
 	}
 	if a.doc == nil {
 		return nil, nil
 	}
-	val := expr.Evaluate(htmlquery.CreateXPathNavigator(a.doc))
+	val := eval(a.doc)
 	switch typed := val.(type) {
 	case *antxpath.NodeIterator:
 		var out []string
@@ -151,11 +174,14 @@ func selectNodes(root *html.Node, rule string) ([]*html.Node, error) {
 	}
 	var out []*html.Node
 	for _, step := range chain.Steps {
-		expr, err := antxpath.Compile(step.Raw)
+		eval, err := compileXPath(trimXPathPrefix(step.Raw))
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+			return nil, err
 		}
-		val := expr.Evaluate(htmlquery.CreateXPathNavigator(root))
+		if eval == nil {
+			continue
+		}
+		val := eval(root)
 		iter, ok := val.(*antxpath.NodeIterator)
 		if !ok {
 			return nil, fmt.Errorf("%w: xpath %q did not evaluate to a node-set", ErrRuleParse, step.Raw)

@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
-	"reflect"
 	"strconv"
 	"strings"
 
@@ -434,6 +432,12 @@ func stripSourceSuffix(raw string) string {
 	return raw
 }
 
+// NormalizeSourceKey strips Legado #/##/＃ URL suffixes for stable cache,
+// rate-limit, and script source keys across engine and bindings.
+func NormalizeSourceKey(raw string) string {
+	return stripSourceSuffix(strings.TrimSpace(raw))
+}
+
 func firstInt(values []int) int {
 	if len(values) == 0 {
 		return 0
@@ -452,6 +456,3 @@ var reservedBindings = map[string]bool{
 func isForbiddenBinding(key string) bool {
 	return reservedBindings[key]
 }
-
-var _ = url.Parse
-var _ = reflect.ValueOf

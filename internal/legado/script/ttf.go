@@ -48,10 +48,14 @@ func (r *ttfReader) u32(offset int) int {
 }
 
 const (
-	maxTTFTables         = 128
-	maxTTFGlyphs         = 65536
-	maxTTFMapEntries     = 131072
-	maxTTFPointsPerGlyph = 65536
+	maxTTFTables              = 128
+	maxTTFGlyphs              = 65536
+	maxTTFMapEntries          = 131072
+	maxTTFPointsPerGlyph      = 65536
+	maxTTFCompositeDepth      = 8
+	maxTTFCompositeComponents = 64
+	maxTTFTotalGlyphBytes     = 8 << 20
+	maxTTFFingerprintBytes    = 4 << 20
 )
 
 func parseTTF(ctx context.Context, data []byte) (*ttfFont, error) {
@@ -116,19 +120,35 @@ func parseTTF(ctx context.Context, data []byte) (*ttfFont, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
+	budget := memoryBudgetFromContext(ctx)
+	var budgetCharged, totalGlyphBytes int64
+	chargeGlyph := func(n int64) error {
+		if n <= 0 {
+			return nil
+		}
+		if totalGlyphBytes+n > maxTTFTotalGlyphBytes {
+			return fmt.Errorf("%w: ttf glyph data exceeds %d bytes", errInvalidTTF, maxTTFTotalGlyphBytes)
+		}
+		totalGlyphBytes += n
+		if budget != nil {
+			if err := budget.Acquire(n); err != nil {
+				return err
+			}
+			budgetCharged += n
+		}
+		return nil
+	}
+	defer func() {
+		if budget != nil && budgetCharged > 0 {
+			budget.Release(budgetCharged)
+		}
+	}()
 	font.glyphs = make([]string, numGlyphs)
 	for i := 0; i < numGlyphs; i++ {
 		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		start, end := offsets[i], offsets[i+1]
-		if start < 0 || start >= end {
-			continue
-		}
-		if end > glyfLen {
-			return nil, fmt.Errorf("%w: glyph %d out of range", errInvalidTTF, i)
-		}
-		glyph, err := glyphFingerprint(data[glyfBase+start : glyfBase+end])
+		glyph, err := glyphFingerprintAt(ctx, data, glyfBase, glyfLen, offsets, i, nil, 0, chargeGlyph)
 		if err != nil {
 			return nil, err
 		}
@@ -278,6 +298,129 @@ func (f *ttfFont) readCmap(ctx context.Context, r *ttfReader, base, cmapLen int)
 	}
 }
 
+func glyphFingerprintAt(
+	ctx context.Context,
+	data []byte,
+	glyfBase, glyfLen int,
+	offsets []int,
+	index int,
+	active map[int]bool,
+	depth int,
+	charge func(int64) error,
+) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if index < 0 || index+1 >= len(offsets) {
+		return "", errInvalidTTF
+	}
+	start, end := offsets[index], offsets[index+1]
+	if start < 0 || start >= end {
+		return "", nil
+	}
+	if start > glyfLen || end > glyfLen {
+		return "", fmt.Errorf("%w: glyph %d out of range", errInvalidTTF, index)
+	}
+	glyfStart := glyfBase + start
+	glyfEnd := glyfBase + end
+	if glyfStart < 0 || glyfEnd > len(data) || glyfStart > glyfEnd {
+		return "", errInvalidTTF
+	}
+	glyph := data[glyfStart:glyfEnd]
+	if len(glyph) < 2 {
+		return "", errInvalidTTF
+	}
+	contours := int(int16(binary.BigEndian.Uint16(glyph[0:2])))
+	if contours >= 0 {
+		fp, err := glyphFingerprint(glyph)
+		if err != nil {
+			return "", err
+		}
+		if charge != nil {
+			if err := charge(int64(len(fp))); err != nil {
+				return "", err
+			}
+		}
+		return fp, nil
+	}
+	if len(glyph) < 10 {
+		return "", errInvalidTTF
+	}
+	if depth >= maxTTFCompositeDepth {
+		return "", fmt.Errorf("%w: composite glyph depth exceeded", errInvalidTTF)
+	}
+	if active == nil {
+		active = map[int]bool{}
+	}
+	if active[index] {
+		return "", fmt.Errorf("%w: composite glyph cycle", errInvalidTTF)
+	}
+	active[index] = true
+	defer delete(active, index)
+
+	var b strings.Builder
+	b.WriteString("c:")
+	pos := 10
+	components := 0
+	for {
+		if pos+4 > len(glyph) {
+			return "", errInvalidTTF
+		}
+		flags := binary.BigEndian.Uint16(glyph[pos : pos+2])
+		childIdx := int(binary.BigEndian.Uint16(glyph[pos+2 : pos+4]))
+		recordStart := pos
+		pos += 4
+		argLen := 2
+		if flags&0x0001 != 0 {
+			argLen = 4
+		}
+		if pos+argLen > len(glyph) {
+			return "", errInvalidTTF
+		}
+		pos += argLen
+		transformLen := 0
+		switch {
+		case flags&0x0008 != 0:
+			transformLen = 2
+		case flags&0x0040 != 0:
+			transformLen = 4
+		case flags&0x0080 != 0:
+			transformLen = 8
+		}
+		if pos+transformLen > len(glyph) {
+			return "", errInvalidTTF
+		}
+		pos += transformLen
+		childFP, err := glyphFingerprintAt(ctx, data, glyfBase, glyfLen, offsets, childIdx, active, depth+1, charge)
+		if err != nil {
+			return "", err
+		}
+		if components > 0 {
+			b.WriteByte(';')
+		}
+		b.WriteString(hex.EncodeToString(glyph[recordStart:pos]))
+		b.WriteByte('=')
+		b.WriteString(childFP)
+		if b.Len() > maxTTFFingerprintBytes {
+			return "", fmt.Errorf("%w: composite glyph expansion exceeds %d bytes", errInvalidTTF, maxTTFFingerprintBytes)
+		}
+		components++
+		if components > maxTTFCompositeComponents {
+			return "", fmt.Errorf("%w: too many composite glyph components", errInvalidTTF)
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	fp := b.String()
+	if charge != nil {
+		if err := charge(int64(len(fp))); err != nil {
+			return "", err
+		}
+	}
+	return fp, nil
+}
+
 func glyphFingerprint(glyph []byte) (string, error) {
 	r := &ttfReader{data: glyph}
 	contours := r.i16(0)
@@ -285,10 +428,7 @@ func glyphFingerprint(glyph []byte) (string, error) {
 		return "", r.err
 	}
 	if contours < 0 {
-		if len(glyph) <= 10 {
-			return "", errInvalidTTF
-		}
-		return "c:" + hex.EncodeToString(glyph[10:]), nil
+		return "", errInvalidTTF
 	}
 	points := 0
 	if contours > 0 {

@@ -40,17 +40,16 @@ const sourceRuleCacheSize = 1024
 var sourceRuleCache = lru.New[sourceRuleCacheKey, []sourceRule](sourceRuleCacheSize)
 
 type sourceRuleCacheKey struct {
-	rule     string
-	allInOne bool
+	rule string
 }
 
-func splitSourceRules(rule string, allInOne bool) []sourceRule {
-	return sourceRuleCache.GetOrCompute(sourceRuleCacheKey{rule: rule, allInOne: allInOne}, func() []sourceRule {
-		return parseSourceRules(rule, allInOne)
+func splitSourceRules(rule string) []sourceRule {
+	return sourceRuleCache.GetOrCompute(sourceRuleCacheKey{rule: rule}, func() []sourceRule {
+		return parseSourceRules(rule)
 	})
 }
 
-func parseSourceRules(rule string, _ bool) []sourceRule {
+func parseSourceRules(rule string) []sourceRule {
 	rule = strings.TrimSpace(rule)
 	if rule == "" {
 		return nil

@@ -75,7 +75,7 @@ func BuildRequest(ctx context.Context, rawURL, baseURL string, base domain.Fetch
 		charsetName = strings.TrimSpace(fmt.Sprint(value))
 	}
 	if value, ok := optionValue(custom.Attribute, "retry"); ok {
-		base.Retry = positiveInt(value)
+		base.Retry = min(5, max(0, positiveInt(value)))
 	}
 	if value, ok := optionValue(custom.Attribute, "bodyjs"); ok {
 		base.BodyJS = strings.TrimSpace(fmt.Sprint(value))
@@ -141,15 +141,6 @@ func ValidateOptions(opts map[string]any) error {
 			continue
 		}
 		return fmt.Errorf("%w: %s", ErrUnsupportedURLOption, key)
-	}
-	return nil
-}
-
-func SanitizeSourceHeaders(headers map[string]string) error {
-	for key, value := range headers {
-		if strings.EqualFold(strings.TrimSpace(key), "proxy") && zeroLike(value) {
-			delete(headers, key)
-		}
 	}
 	return nil
 }

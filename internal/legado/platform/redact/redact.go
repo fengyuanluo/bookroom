@@ -2,25 +2,12 @@
 package redact
 
 import (
-	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 )
 
 const Placeholder = "[REDACTED]"
-
-var sensitiveHeaders = map[string]bool{
-	"Authorization":            true,
-	"Proxy-Authorization":      true,
-	"X-Admin-Key":              true,
-	"X-Api-Key":                true,
-	"X-Auth-Key":               true,
-	"X-Auth-Token":             true,
-	"X-Upstream-Authorization": true,
-	"Cookie":                   true,
-	"Set-Cookie":               true,
-}
 
 var (
 	bearerRe      = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+`)
@@ -32,32 +19,6 @@ var (
 	userInfoRe    = regexp.MustCompile(`(https?|socks5h?)://([^/\s:@]+):([^/\s@]+)@`)
 	queryParamRe  = regexp.MustCompile(`(?i)([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|password|passwd|cookie|session|auth|remix_userkey|session_b64|gotd_session_b64)=)([^&\s]+)`)
 )
-
-// Headers returns a shallow copy of h with sensitive credential/cookie headers masked.
-func Headers(h http.Header) map[string]string {
-	if len(h) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(h))
-	for k, vals := range h {
-		ck := http.CanonicalHeaderKey(k)
-		if sensitiveHeaders[ck] || isSensitiveHeaderName(ck) {
-			out[ck] = Placeholder
-			continue
-		}
-		out[ck] = String(strings.Join(vals, ", "))
-	}
-	return out
-}
-
-func isSensitiveHeaderName(canonical string) bool {
-	lower := strings.ToLower(canonical)
-	return strings.Contains(lower, "token") ||
-		strings.Contains(lower, "secret") ||
-		strings.Contains(lower, "cookie") ||
-		strings.Contains(lower, "password") ||
-		strings.Contains(lower, "authorization")
-}
 
 // String masks tokens, sealed secrets, proxy credentials, inline headers, and sensitive query parameters in free text.
 func String(s string) string {
@@ -86,12 +47,4 @@ func URL(raw string) string {
 	u.Fragment = ""
 	u.ForceQuery = false
 	return u.String()
-}
-
-// MaskSecret returns an empty string for empty secrets or a uniform placeholder for non-empty secrets.
-func MaskSecret(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return ""
-	}
-	return Placeholder
 }
