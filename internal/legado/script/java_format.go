@@ -3,6 +3,7 @@ package script
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/dop251/goja"
-	"golang.org/x/text/transform"
 )
 
 var (
@@ -249,17 +249,44 @@ func decodeBase64Bytes(value string) []byte {
 	return nil
 }
 
-type javaByteArrayOutputStream struct{ buf bytes.Buffer }
+type javaByteArrayOutputStream struct {
+	buf bytes.Buffer
+	vm  *goja.Runtime
+}
 
-func (s *javaByteArrayOutputStream) write(value goja.Value, off, length int) {
-	data := bytesFromJS(value)
-	off = max(0, off)
-	length = max(0, length)
-	if off > len(data) {
-		return
+func (s *javaByteArrayOutputStream) write(call goja.FunctionCall) goja.Value {
+	if len(call.Arguments) == 0 {
+		return goja.Undefined()
 	}
-	end := min(off+length, len(data))
+	data := bytesFromJSVMCtx(context.Background(), s.vm, call.Argument(0))
+	off := 0
+	length := len(data)
+	if len(call.Arguments) >= 3 {
+		off = max(0, int(call.Argument(1).ToInteger()))
+		length = max(0, int(call.Argument(2).ToInteger()))
+	} else if len(call.Arguments) == 2 {
+		off = max(0, int(call.Argument(1).ToInteger()))
+		length = len(data) - off
+	}
+	if off > len(data) {
+		return goja.Undefined()
+	}
+	end := min(off+max(0, length), len(data))
+	written := end - off
+	if written <= 0 {
+		return goja.Undefined()
+	}
+	if s.buf.Len()+written > maxJSAllocBytes {
+		if s.vm != nil {
+			throwRangeError(s.vm, "ByteArrayOutputStream allocation limit exceeded")
+		}
+		return goja.Undefined()
+	}
+	if s.vm != nil {
+		chargeVMAlloc(s.vm, int64(written))
+	}
 	_, _ = s.buf.Write(data[off:end])
+	return goja.Undefined()
 }
 
 func (s *javaByteArrayOutputStream) close()           {}
@@ -271,21 +298,28 @@ type javaGZIPInputStream struct {
 	pos  int
 }
 
-func newJavaGZIPInputStream(input any) *javaGZIPInputStream {
+func newJavaGZIPInputStream(vm *goja.Runtime, input any) *javaGZIPInputStream {
 	var data []byte
 	if m, ok := input.(map[string]any); ok {
-		data = bytesFromJS(m["data"])
+		data = bytesFromJSVMCtx(context.Background(), vm, m["data"])
 	} else {
-		data = bytesFromJS(input)
+		data = bytesFromJSVMCtx(context.Background(), vm, input)
 	}
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return &javaGZIPInputStream{}
 	}
 	defer reader.Close()
-	decoded, err := io.ReadAll(io.LimitReader(reader, maxArchiveBytes+1))
-	if err != nil || int64(len(decoded)) > maxArchiveBytes {
+	limit := int64(maxJSAllocBytes)
+	decoded, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil || int64(len(decoded)) > limit {
+		if vm != nil {
+			throwRangeError(vm, "GZIPInputStream decompressed size exceeds allocation limit")
+		}
 		return &javaGZIPInputStream{}
+	}
+	if vm != nil && len(decoded) > 0 {
+		chargeVMAlloc(vm, int64(len(decoded)))
 	}
 	return &javaGZIPInputStream{data: decoded}
 }
@@ -302,5 +336,3 @@ func (s *javaGZIPInputStream) read(target goja.Value) int {
 }
 
 func (s *javaGZIPInputStream) close() {}
-
-var _ = transform.Nop

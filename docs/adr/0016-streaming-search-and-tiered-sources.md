@@ -10,7 +10,7 @@ Check: retired (replaced by SSE `GET /api/v1/discover/search` + `internal/search
 ### 1. NDJSON 流式搜索协议与代理零缓冲透传
 
 - **向后兼容协商**：客户端在 `GET /api/v1/books` 上发送 `Accept: application/x-ndjson, application/json;q=0.9` 与 `?stream=1`。未实现流式的标准 BookRoom 实例忽略该参数并继续返回 `application/json`；支持流式的聚合端返回 `application/x-ndjson; charset=utf-8`（逐行发送 `start`、`batch`、`progress`、`warning`、`<30s` 心跳 `ping`、终止 `done` 或 `error` 帧）。
-- **代理流式转发**：`internal/proxy.Proxy.SearchSource` 识别 `application/x-ndjson`、`application/ndjson` 与 `text/event-stream` 响应，标记 `Response.Stream = true`，设置 `X-Accel-Buffering: no` 与 `Cache-Control: no-store, no-transform`，并移除 `Content-Length`。`httpapi` 的 `passthrough.write` 在 `WriteHeader` 后立即执行 `http.ResponseController.Flush()`，并在每个 8 KiB 分块写入后刷新，避免反向代理或 Go 缓冲导致首包卡顿。
+- **代理流式转发（已退役）**：旧服务端搜索代理（ADR 0021 移除，相关路由返回 `410 Gone (Retired per ADR 0021)`）曾识别 `application/x-ndjson`、`application/ndjson` 与 `text/event-stream` 响应，标记 `Response.Stream = true`，设置 `X-Accel-Buffering: no` 与 `Cache-Control: no-store, no-transform`，并移除 `Content-Length`。`httpapi` 的 `passthrough.write` 在 `WriteHeader` 后立即执行 `http.ResponseController.Flush()`，并在每个 8 KiB 分块写入后刷新，避免反向代理或 Go 缓冲导致首包卡顿。
 - **MIME 白名单扩展**：`safeMIME` 补充放行 `application/x-ndjson`、`application/ndjson`、`text/event-stream`、`application/vnd.comicbook+zip`、`application/x-cbz`、`text/markdown`、`application/x-mobipocket-ebook`、`application/vnd.amazon.ebook`、`application/vnd.amazon.mobi8-ebook`、`application/x-fictionbook+xml` 与 `application/x-zip-compressed-fb2`；`allowedHeaders` 放行 `X-Accel-Buffering`。
 
 ### 2. 流式截断保护

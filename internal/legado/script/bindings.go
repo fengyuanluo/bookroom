@@ -68,7 +68,7 @@ GZIPInputStream = function(value){ return __ReaderGZIPInputStream(value); };
 }
 
 func (r *Runtime) installSafeGlobals(vm *goja.Runtime, runCtx evalContext) error {
-	if err := HardenSandboxVM(vm); err != nil {
+	if err := hardenSandboxVM(vm, r.rewriteCache.Rewrite); err != nil {
 		return err
 	}
 	for _, name := range []string{"require", "process", "global", "globalThis", "window", "document", "XMLHttpRequest", "fetch"} {
@@ -81,7 +81,7 @@ func (r *Runtime) installSafeGlobals(vm *goja.Runtime, runCtx evalContext) error
 			return err
 		}
 	}
-	if err := vm.Set("cache", r.cacheBindings(runCtx)); err != nil {
+	if err := vm.Set("cache", r.cacheBindings(vm, runCtx)); err != nil {
 		return err
 	}
 	if err := vm.Set("java", r.javaBindings(vm, runCtx)); err != nil {
@@ -216,7 +216,7 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 			return newAsymmetricCryptoCompat(fmt.Sprint(transformation))
 		},
 		"createSign": func(alg any) map[string]any {
-			return newSignCompat(fmt.Sprint(alg))
+			return newSignCompat(fmt.Sprint(alg), runCtx, vm)
 		},
 		"aesBase64DecodeToString": func(data, key, transformation, iv any) string {
 			s, _ := aesBase64DecodeToString(fmt.Sprint(data), fmt.Sprint(key), fmt.Sprint(transformation), fmt.Sprint(iv))
@@ -290,19 +290,19 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 				return vm.ToValue("")
 			}
 			resp, err := r.fetchScriptCall(runCtx, vm, "GET", call, true)
-			return newScriptHTTPResponse(vm, resp, err)
+			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"head": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "HEAD", call, true)
-			return newScriptHTTPResponse(vm, resp, err)
+			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"post": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "POST", call, true)
-			return newScriptHTTPResponse(vm, resp, err)
+			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"connect": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "GET", call, false)
-			return newScriptHTTPResponse(vm, resp, err)
+			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"ajax": func(call goja.FunctionCall) goja.Value {
 			if len(call.Arguments) == 0 {
@@ -410,8 +410,8 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 		"getElement": func(ruleText any) goja.Value {
 			return r.scriptGetElementAt(runCtx.ctx, vm, currentAnalyzerContent(), fmt.Sprint(ruleText), currentAnalyzerBaseURL())
 		},
-		"getResponse":    func() goja.Value { return newScriptHTTPResponse(vm, currentBoundResponse(vm), nil) },
-		"getStrResponse": func(_ ...any) goja.Value { return newScriptHTTPResponse(vm, currentBoundResponse(vm), nil) },
+		"getResponse":    func() goja.Value { return r.newScriptHTTPResponse(vm, currentBoundResponse(vm), nil) },
+		"getStrResponse": func(_ ...any) goja.Value { return r.newScriptHTTPResponse(vm, currentBoundResponse(vm), nil) },
 		"getCookie": func(call goja.FunctionCall) goja.Value {
 			if key := optionalString(call, 1); key != "" {
 				return vm.ToValue(r.cookie.GetKey(call.Argument(0).String(), key))

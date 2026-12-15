@@ -3,9 +3,13 @@ package packager
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"hash/crc32"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -152,4 +156,131 @@ func TestExtractPureGo7zArchive(t *testing.T) {
 	assert.Equal(t, EPUB, res.Format)
 	assert.Equal(t, "sevenzip-book.epub", res.OriginalEntryName)
 	assert.Equal(t, epubBuf.Bytes(), extracted)
+}
+
+type releaseAfterFirstRead struct {
+	data        []byte
+	done        chan struct{}
+	reads       int
+	releaseOnce bool
+}
+
+func (r *releaseAfterFirstRead) Read(p []byte) (int, error) {
+	r.reads++
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	if !r.releaseOnce {
+		r.releaseOnce = true
+		<-r.done
+	}
+	return 0, io.EOF
+}
+
+type notifyWriter struct {
+	out   bytes.Buffer
+	first chan struct{}
+}
+
+func (w *notifyWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	if n > 0 {
+		select {
+		case w.first <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+func TestStreamDecodeTextToUTF8IsStreamingAndBounded(t *testing.T) {
+	chunk := bytes.Repeat([]byte("hello streaming "), 4096) // ~64 KiB
+	rel := make(chan struct{})
+	r := &releaseAfterFirstRead{data: chunk, done: rel}
+	w := &notifyWriter{first: make(chan struct{}, 1)}
+
+	done := make(chan error, 1)
+	var n int64
+	go func() {
+		var err error
+		n, err = StreamDecodeTextToUTF8(r, w, 1<<20)
+		done <- err
+	}()
+
+	select {
+	case <-w.first:
+		// First output arrived while the reader is still open: no whole-input buffering.
+		close(rel)
+	case <-time.After(2 * time.Second):
+		close(rel)
+		t.Fatal("StreamDecodeTextToUTF8 buffered the whole input before writing output")
+	}
+	require.NoError(t, <-done)
+	assert.Equal(t, int64(len(chunk)), n)
+	assert.Equal(t, chunk, w.out.Bytes())
+
+	// Decoded output exceeding maxBytes returns an archive_bomb error.
+	var out bytes.Buffer
+	_, err := StreamDecodeTextToUTF8(bytes.NewReader(chunk), &out, 32)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "archive_bomb")
+
+	// Invalid UTF-8 GBK stream still transcodes in streaming mode.
+	gbk, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte("你好世界"))
+	require.NoError(t, err)
+	out.Reset()
+	nGBK, err := StreamDecodeTextToUTF8(bytes.NewReader(gbk), &out, 1024)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("你好世界")), nGBK)
+	assert.Equal(t, "你好世界", out.String())
+}
+
+func TestBuildChapterXHTMLStripsIllegalXMLControls(t *testing.T) {
+	title := "标题\x00\x01"
+	text := "第一段\x00\x0b正文\ufffe\n第二段\x1f内容\x0c"
+	xhtml, sum := BuildChapterXHTML(title, text)
+	require.NotEmpty(t, sum)
+	assert.NotContains(t, string(xhtml), "\x00")
+	assert.NotContains(t, string(xhtml), "\x0b")
+	assert.NotContains(t, string(xhtml), "\x1f")
+	assert.NotContains(t, string(xhtml), "\ufffe")
+	dec := xml.NewDecoder(bytes.NewReader(xhtml))
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err, "generated XHTML must be valid XML 1.0")
+	}
+	assert.Contains(t, string(xhtml), "第一段正文")
+	assert.Contains(t, string(xhtml), "第二段内容")
+}
+
+func TestValidateBookReaderAtRejectsArchivePathTraversalAndContextCancel(t *testing.T) {
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	w1, _ := zw.Create("nested/ok.txt")
+	_, _ = w1.Write([]byte("safe"))
+	w2, _ := zw.Create("../escape.txt")
+	_, _ = w2.Write([]byte("evil"))
+	require.NoError(t, zw.Close())
+	err := ValidateBookBytes(zbuf.Bytes(), CBZ)
+	require.Error(t, err)
+
+	// EPUB with traversal entry also rejected.
+	var ebuf bytes.Buffer
+	ezw := zip.NewWriter(&ebuf)
+	c1, _ := ezw.Create("META-INF/container.xml")
+	_, _ = c1.Write([]byte(`<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`))
+	c2, _ := ezw.Create("../evil.xhtml")
+	_, _ = c2.Write([]byte("x"))
+	require.NoError(t, ezw.Close())
+	require.Error(t, ValidateBookBytes(ebuf.Bytes(), EPUB))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err = ExtractSingleBookBytesContext(ctx, zbuf.Bytes(), "zip", ExtractOptions{})
+	require.ErrorIs(t, err, context.Canceled)
 }

@@ -10,6 +10,45 @@ import (
 	"strings"
 )
 
+const batchUpsertUserWorkStates = `-- name: BatchUpsertUserWorkStates :exec
+INSERT INTO user_work_states (
+  user_id, work_id, group_name, group_updated_at, reading_status, reading_status_updated_at,
+  progress, progress_book_hash, last_read_at, updated_at
+)
+SELECT
+  ?1,
+  json_extract(j.value, '$.work_id'),
+  COALESCE(json_extract(j.value, '$.group_name'), ''),
+  COALESCE(json_extract(j.value, '$.group_updated_at'), 0),
+  COALESCE(json_extract(j.value, '$.reading_status'), ''),
+  COALESCE(json_extract(j.value, '$.reading_status_updated_at'), 0),
+  json_extract(j.value, '$.progress'),
+  json_extract(j.value, '$.progress_book_hash'),
+  json_extract(j.value, '$.last_read_at'),
+  json_extract(j.value, '$.updated_at')
+FROM json_each(?2) AS j
+WHERE true
+ON CONFLICT (user_id, work_id) DO UPDATE SET
+  group_name = excluded.group_name,
+  group_updated_at = excluded.group_updated_at,
+  reading_status = excluded.reading_status,
+  reading_status_updated_at = excluded.reading_status_updated_at,
+  progress = excluded.progress,
+  progress_book_hash = excluded.progress_book_hash,
+  last_read_at = excluded.last_read_at,
+  updated_at = excluded.updated_at
+`
+
+type BatchUpsertUserWorkStatesParams struct {
+	UserID string
+	Items  interface{}
+}
+
+func (q *Queries) BatchUpsertUserWorkStates(ctx context.Context, arg BatchUpsertUserWorkStatesParams) error {
+	_, err := q.db.ExecContext(ctx, batchUpsertUserWorkStates, arg.UserID, arg.Items)
+	return err
+}
+
 const deleteLibraryBook = `-- name: DeleteLibraryBook :execrows
 DELETE FROM library_books WHERE hash = ?
 `
@@ -48,12 +87,59 @@ func (q *Queries) DeleteUserWorkState(ctx context.Context, arg DeleteUserWorkSta
 	return err
 }
 
+const deleteUserWorkStatesByWorks = `-- name: DeleteUserWorkStatesByWorks :exec
+DELETE FROM user_work_states WHERE user_id = ? AND work_id IN (/*SLICE:work_ids*/?)
+`
+
+type DeleteUserWorkStatesByWorksParams struct {
+	UserID  string
+	WorkIds []string
+}
+
+func (q *Queries) DeleteUserWorkStatesByWorks(ctx context.Context, arg DeleteUserWorkStatesByWorksParams) error {
+	query := deleteUserWorkStatesByWorks
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.UserID)
+	if len(arg.WorkIds) > 0 {
+		for _, v := range arg.WorkIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(arg.WorkIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
+	return err
+}
+
 const deleteWork = `-- name: DeleteWork :execrows
 DELETE FROM works WHERE id = ?
 `
 
 func (q *Queries) DeleteWork(ctx context.Context, id string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteWork, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteWorksByIDs = `-- name: DeleteWorksByIDs :execrows
+DELETE FROM works WHERE id IN (/*SLICE:ids*/?)
+`
+
+func (q *Queries) DeleteWorksByIDs(ctx context.Context, ids []string) (int64, error) {
+	query := deleteWorksByIDs
+	var queryParams []interface{}
+	if len(ids) > 0 {
+		for _, v := range ids {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:ids*/?", strings.Repeat(",?", len(ids))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:ids*/?", "NULL", 1)
+	}
+	result, err := q.db.ExecContext(ctx, query, queryParams...)
 	if err != nil {
 		return 0, err
 	}
@@ -871,6 +957,33 @@ type MoveLibraryBookWorkParams struct {
 
 func (q *Queries) MoveLibraryBookWork(ctx context.Context, arg MoveLibraryBookWorkParams) error {
 	_, err := q.db.ExecContext(ctx, moveLibraryBookWork, arg.WorkID, arg.UpdatedAt, arg.Hash)
+	return err
+}
+
+const moveLibraryBooksWorkIDs = `-- name: MoveLibraryBooksWorkIDs :exec
+UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id IN (/*SLICE:work_ids*/?)
+`
+
+type MoveLibraryBooksWorkIDsParams struct {
+	WorkID    string
+	UpdatedAt int64
+	WorkIds   []string
+}
+
+func (q *Queries) MoveLibraryBooksWorkIDs(ctx context.Context, arg MoveLibraryBooksWorkIDsParams) error {
+	query := moveLibraryBooksWorkIDs
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.WorkID)
+	queryParams = append(queryParams, arg.UpdatedAt)
+	if len(arg.WorkIds) > 0 {
+		for _, v := range arg.WorkIds {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", strings.Repeat(",?", len(arg.WorkIds))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:work_ids*/?", "NULL", 1)
+	}
+	_, err := q.db.ExecContext(ctx, query, queryParams...)
 	return err
 }
 

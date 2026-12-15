@@ -26,9 +26,14 @@ const (
 	maxFieldCount    = 64
 	maxFieldsBytes   = 64 * 1024
 	maxFilenameLen   = 255
+	maxManifestBytes = 1 << 20
+	maxManifestFiles = 4096
+	maxReplicaIDLen  = 256
+	maxKindLen       = 64
 	hlcSkewTolerance = 60 * time.Second
 	pullPageSize     = 1000
 	replicaKeyAlg    = "pbkdf2-600k-sha256"
+	forgetKeysBatch  = 100
 )
 
 // replicaKinds is the server allowlist; every kind is at schema version 1 in Readest v0.12.20.
@@ -126,9 +131,8 @@ func (e envelope) str(k string) (string, bool) {
 // mandatory so every envelope participates safely in mergeFields and computeUpdatedAt; when v is an
 // encrypted cipher object (carries "alg"), it must carry all five non-empty string fields {c, i, s, alg, h},
 // matching ForgetKeys.
-func validEnvelope(raw json.RawMessage) bool {
-	var e envelope
-	if json.Unmarshal(raw, &e) != nil || e == nil {
+func envelopeValid(e envelope) bool {
+	if e == nil {
 		return false
 	}
 	if _, ok := e["v"]; !ok {
@@ -156,34 +160,61 @@ func validEnvelope(raw json.RawMessage) bool {
 	return true
 }
 
+func validEnvelope(raw json.RawMessage) bool {
+	var e envelope
+	if json.Unmarshal(raw, &e) != nil {
+		return false
+	}
+	return envelopeValid(e)
+}
+
 func validateRow(row *model.ReplicaRow) (string, string) {
+	code, msg, _, _ := validateRowParsed(row)
+	return code, msg
+}
+
+// validateRowParsed validates row and returns the parsed field raw map + envelope cache so callers can
+// reuse them for upper-skew checks and CRDT merging without re-parsing the same JSON.
+func validateRowParsed(row *model.ReplicaRow) (string, string, map[string]json.RawMessage, map[string]envelope) {
+	if len(row.Kind) > maxKindLen {
+		return "VALIDATION", fmt.Sprintf("kind length %d exceeds MAX_KIND_LEN=%d", len(row.Kind), maxKindLen), nil, nil
+	}
+	if len(row.ReplicaId) > maxReplicaIDLen {
+		return "VALIDATION", fmt.Sprintf("replica_id length %d exceeds MAX_REPLICA_ID_LEN=%d", len(row.ReplicaId), maxReplicaIDLen), nil, nil
+	}
 	if row.SchemaVersion < 1 || row.SchemaVersion > 1 {
-		return "SCHEMA_TOO_NEW", fmt.Sprintf("schemaVersion %d out of bounds [1, 1] for kind %s", row.SchemaVersion, row.Kind)
+		return "SCHEMA_TOO_NEW", fmt.Sprintf("schemaVersion %d out of bounds [1, 1] for kind %s", row.SchemaVersion, row.Kind), nil, nil
 	}
 	if _, ok := parseHLC(row.UpdatedAtTs); !ok {
-		return "VALIDATION", "malformed updated_at_ts HLC"
+		return "VALIDATION", "malformed updated_at_ts HLC", nil, nil
 	}
 	if row.DeletedAtTs != nil && *row.DeletedAtTs != "" {
 		if _, ok := parseHLC(*row.DeletedAtTs); !ok {
-			return "VALIDATION", "malformed deleted_at_ts HLC"
+			return "VALIDATION", "malformed deleted_at_ts HLC", nil, nil
 		}
+	}
+	if len(row.FieldsJsonb) > maxFieldsBytes {
+		return "VALIDATION", fmt.Sprintf("fields_jsonb size %dB exceeds MAX_JSON_BYTES=%d", len(row.FieldsJsonb), maxFieldsBytes), nil, nil
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(row.FieldsJsonb, &fields) != nil || fields == nil {
-		return "VALIDATION", "malformed field envelope"
+		return "VALIDATION", "malformed field envelope", nil, nil
 	}
 	if len(fields) > maxFieldCount {
-		return "VALIDATION", fmt.Sprintf("field count %d exceeds MAX_FIELD_COUNT=%d", len(fields), maxFieldCount)
+		return "VALIDATION", fmt.Sprintf("field count %d exceeds MAX_FIELD_COUNT=%d", len(fields), maxFieldCount), nil, nil
 	}
-	if len(row.FieldsJsonb) > maxFieldsBytes {
-		return "VALIDATION", fmt.Sprintf("fields_jsonb size %dB exceeds MAX_JSON_BYTES=%d", len(row.FieldsJsonb), maxFieldsBytes)
-	}
-	for _, raw := range fields {
-		if !validEnvelope(raw) {
-			return "VALIDATION", "malformed field envelope"
+	envs := make(map[string]envelope, len(fields))
+	for k, raw := range fields {
+		var e envelope
+		if json.Unmarshal(raw, &e) != nil || !envelopeValid(e) {
+			return "VALIDATION", "malformed field envelope", nil, nil
 		}
+		envs[k] = e
 	}
 	if !isAbsentOrNull(row.ManifestJsonb) {
+		if len(row.ManifestJsonb) > maxManifestBytes {
+			return "VALIDATION", fmt.Sprintf("manifest_jsonb size %dB exceeds MAX_MANIFEST_BYTES=%d", len(row.ManifestJsonb), maxManifestBytes), nil, nil
+		}
 		var m struct {
 			Files []struct {
 				Filename   *string  `json:"filename"`
@@ -193,18 +224,21 @@ func validateRow(row *model.ReplicaRow) (string, string) {
 			SchemaVersion *float64 `json:"schemaVersion"`
 		}
 		if json.Unmarshal(row.ManifestJsonb, &m) != nil || m.Files == nil || m.SchemaVersion == nil {
-			return "VALIDATION", "malformed manifest_jsonb"
+			return "VALIDATION", "malformed manifest_jsonb", nil, nil
+		}
+		if len(m.Files) > maxManifestFiles {
+			return "VALIDATION", fmt.Sprintf("manifest file count %d exceeds MAX_MANIFEST_FILES=%d", len(m.Files), maxManifestFiles), nil, nil
 		}
 		for _, f := range m.Files {
 			if f.Filename == nil || f.ByteSize == nil || f.PartialMd5 == nil {
-				return "VALIDATION", "malformed manifest_jsonb"
+				return "VALIDATION", "malformed manifest_jsonb", nil, nil
 			}
 			if reason := filenameProblem(*f.Filename); reason != "" {
-				return "VALIDATION", fmt.Sprintf("manifest filename invalid: %s (%s)", *f.Filename, reason)
+				return "VALIDATION", fmt.Sprintf("manifest filename invalid: %s (%s)", *f.Filename, reason), nil, nil
 			}
 		}
 	}
-	return "", ""
+	return "", "", fields, envs
 }
 
 func filenameProblem(name string) string {
@@ -229,11 +263,22 @@ func filenameProblem(name string) string {
 }
 
 func fieldsWithinUpperSkew(raw json.RawMessage, nowMs int64) (string, bool) {
-	var fields map[string]envelope
+	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return "", false
 	}
-	for k, e := range fields {
+	envs := make(map[string]envelope, len(fields))
+	for k, rawEnv := range fields {
+		var e envelope
+		if json.Unmarshal(rawEnv, &e) == nil && e != nil {
+			envs[k] = e
+		}
+	}
+	return fieldsUpperSkew(envs, nowMs)
+}
+
+func fieldsUpperSkew(envs map[string]envelope, nowMs int64) (string, bool) {
+	for k, e := range envs {
 		t, ok := e.str("t")
 		if !ok || !isTrustedHLC(t, nowMs) {
 			return k, false
@@ -252,6 +297,7 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []model.Replica
 		p, ok := hlcPhysicalMs(h)
 		return ok && p >= nowMs-hlcSkewTolerance.Milliseconds() && p <= nowMs+hlcSkewTolerance.Milliseconds()
 	}
+	prepared := make([]parsedFields, len(rows))
 	for i := range rows {
 		row := &rows[i]
 		idx := new(i)
@@ -261,7 +307,8 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []model.Replica
 		if !replicaKinds[row.Kind] {
 			return nil, replicaErr(http.StatusUnprocessableEntity, "UNKNOWN_KIND", fmt.Sprintf("row[%d].kind=%s is not in the server allowlist", i, row.Kind), idx)
 		}
-		if code, msg := validateRow(row); code != "" {
+		code, msg, rawFields, envs := validateRowParsed(row)
+		if code != "" {
 			return nil, replicaErr(http.StatusUnprocessableEntity, code, fmt.Sprintf("row[%d] %s", i, msg), idx)
 		}
 		if !skewOK(row.UpdatedAtTs) {
@@ -270,14 +317,15 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []model.Replica
 		if row.DeletedAtTs != nil && *row.DeletedAtTs != "" && !skewOK(*row.DeletedAtTs) {
 			return nil, replicaErr(http.StatusConflict, "CLOCK_SKEW", fmt.Sprintf("row[%d].deleted_at_ts physical time is outside ±%dms of server", i, hlcSkewTolerance.Milliseconds()), idx)
 		}
-		if badField, ok := fieldsWithinUpperSkew(row.FieldsJsonb, nowMs); !ok {
+		if badField, ok := fieldsUpperSkew(envs, nowMs); !ok {
 			return nil, replicaErr(http.StatusConflict, "CLOCK_SKEW", fmt.Sprintf("row[%d] field %q HLC exceeds +%dms server skew", i, badField, hlcSkewTolerance.Milliseconds()), idx)
 		}
+		prepared[i] = parsedFields{raw: rawFields, envs: envs}
 	}
 	out := make([]model.ReplicaRow, 0, len(rows))
 	err := r.st.Tx(ctx, func(q *db.Queries) error {
 		for i := range rows {
-			merged, err := mergeReplica(ctx, q, &rows[i], nowMs)
+			merged, err := mergeReplica(ctx, q, &rows[i], &prepared[i], nowMs)
 			if err != nil {
 				return err
 			}
@@ -288,7 +336,7 @@ func (r *Replicas) Push(ctx context.Context, userID string, rows []model.Replica
 	return out, err
 }
 
-func mergeReplica(ctx context.Context, q *db.Queries, in *model.ReplicaRow, nowMs int64) (*db.Replica, error) {
+func mergeReplica(ctx context.Context, q *db.Queries, in *model.ReplicaRow, inParsed *parsedFields, nowMs int64) (*db.Replica, error) {
 	incoming := db.Replica{
 		UserID: in.UserId, Kind: in.Kind, ReplicaID: in.ReplicaId, FieldsJsonb: "{}", ManifestJsonb: rawJSON(in.ManifestJsonb),
 		DeletedAtTs: nonEmptyPtr(in.DeletedAtTs), Reincarnation: in.Reincarnation, UpdatedAtTs: in.UpdatedAtTs,
@@ -300,7 +348,8 @@ func mergeReplica(ctx context.Context, q *db.Queries, in *model.ReplicaRow, nowM
 	stored, err := q.GetReplica(ctx, db.GetReplicaParams{UserID: in.UserId, Kind: in.Kind, ReplicaID: in.ReplicaId})
 	row := &incoming
 	if err == nil {
-		row = mergeReplicaRows(&stored, &incoming, nowMs)
+		storedParsed := parseFieldsString(stored.FieldsJsonb)
+		row = mergeReplicaRowsWithParsed(&stored, &incoming, &storedParsed, inParsed, nowMs)
 	} else if !store.IsNotFound(err) {
 		return nil, err
 	}
@@ -311,16 +360,41 @@ func mergeReplica(ctx context.Context, q *db.Queries, in *model.ReplicaRow, nowM
 	})
 }
 
-func sanitizeFieldsMap(rawJSONStr string, nowMs int64) (map[string]json.RawMessage, bool) {
+type parsedFields struct {
+	raw     map[string]json.RawMessage
+	envs    map[string]envelope
+	invalid bool
+}
+
+func parseFieldsString(rawJSONStr string) parsedFields {
 	var m map[string]json.RawMessage
 	if json.Unmarshal([]byte(rawJSONStr), &m) != nil || m == nil {
-		return map[string]json.RawMessage{}, true
+		return parsedFields{raw: map[string]json.RawMessage{}, envs: map[string]envelope{}, invalid: true}
 	}
-	changed := false
+	p := parsedFields{raw: m, envs: make(map[string]envelope, len(m))}
 	for k, raw := range m {
 		var e envelope
-		if json.Unmarshal(raw, &e) != nil || e == nil {
-			delete(m, k)
+		if json.Unmarshal(raw, &e) == nil && e != nil {
+			p.envs[k] = e
+		}
+	}
+	return p
+}
+
+// sanitizeParsedFields repairs legacy field envelopes in place; it returns true if any entry changed.
+func sanitizeParsedFields(p *parsedFields, nowMs int64) bool {
+	changed := false
+	if p.invalid {
+		p.raw = map[string]json.RawMessage{}
+		p.envs = map[string]envelope{}
+		p.invalid = false
+		changed = true
+	}
+	for k := range p.raw {
+		e := p.envs[k]
+		if e == nil {
+			delete(p.raw, k)
+			delete(p.envs, k)
 			changed = true
 			continue
 		}
@@ -332,24 +406,31 @@ func sanitizeFieldsMap(rawJSONStr string, nowMs int64) (map[string]json.RawMessa
 				e["s"], _ = json.Marshal("legacy")
 			}
 			b, _ := json.Marshal(e)
-			m[k] = b
+			p.raw[k] = b
+			p.envs[k] = e
 			changed = true
 		}
 	}
-	return m, changed
+	return changed
 }
 
-// sanitizeReplicaRow repairs legacy malformed or over-skew HLC values stored before HLC validation existed.
-func sanitizeReplicaRow(r *db.Replica, nowMs int64) *db.Replica {
+func sanitizeFieldsMap(rawJSONStr string, nowMs int64) (map[string]json.RawMessage, bool) {
+	p := parseFieldsString(rawJSONStr)
+	changed := sanitizeParsedFields(&p, nowMs)
+	return p.raw, changed
+}
+
+// sanitizeReplicaRowParsed repairs legacy malformed or over-skew HLC values using an already-parsed field map.
+func sanitizeReplicaRowParsed(r *db.Replica, p *parsedFields, nowMs int64) *db.Replica {
 	out := *r
-	if m, changed := sanitizeFieldsMap(out.FieldsJsonb, nowMs); changed {
-		out.FieldsJsonb = marshalFields(m)
+	if sanitizeParsedFields(p, nowMs) {
+		out.FieldsJsonb = marshalFields(p.raw)
 	}
 	if out.DeletedAtTs != nil && *out.DeletedAtTs != "" && !isTrustedHLC(*out.DeletedAtTs, nowMs) {
 		out.DeletedAtTs = new(legacySanitizedHLC)
 	}
 	if !isTrustedHLC(out.UpdatedAtTs, nowMs) {
-		recomputed := computeUpdatedAt(out.FieldsJsonb, out.DeletedAtTs, nowMs)
+		recomputed := computeUpdatedAtParsed(p, out.DeletedAtTs, nowMs)
 		if !isTrustedHLC(recomputed, nowMs) {
 			recomputed = legacySanitizedHLC
 		}
@@ -358,13 +439,25 @@ func sanitizeReplicaRow(r *db.Replica, nowMs int64) *db.Replica {
 	return &out
 }
 
+// sanitizeReplicaRow repairs legacy malformed or over-skew HLC values stored before HLC validation existed.
+func sanitizeReplicaRow(r *db.Replica, nowMs int64) *db.Replica {
+	p := parseFieldsString(r.FieldsJsonb)
+	return sanitizeReplicaRowParsed(r, &p, nowMs)
+}
+
 // mergeReplicaRows is the ON CONFLICT branch of crdt_merge_replica.
 func mergeReplicaRows(r, ex *db.Replica, nowMs int64) *db.Replica {
-	sr := sanitizeReplicaRow(r, nowMs)
-	sx := sanitizeReplicaRow(ex, nowMs)
+	rp := parseFieldsString(r.FieldsJsonb)
+	xp := parseFieldsString(ex.FieldsJsonb)
+	return mergeReplicaRowsWithParsed(r, ex, &rp, &xp, nowMs)
+}
+
+func mergeReplicaRowsWithParsed(r, ex *db.Replica, rp, xp *parsedFields, nowMs int64) *db.Replica {
+	sr := sanitizeReplicaRowParsed(r, rp, nowMs)
+	sx := sanitizeReplicaRowParsed(ex, xp, nowMs)
 	out := *sr
-	fields := mergeFields(sr.FieldsJsonb, sx.FieldsJsonb, nowMs)
-	out.FieldsJsonb = fields
+	rawFields, envFields := mergeParsedFields(rp, xp, nowMs)
+	out.FieldsJsonb = marshalFields(rawFields)
 	deleted := hlcMax(sr.DeletedAtTs, sx.DeletedAtTs)
 	out.DeletedAtTs = deleted
 	alive := func(updated string) bool { return deleted == nil || updated > *deleted }
@@ -387,7 +480,8 @@ func mergeReplicaRows(r, ex *db.Replica, nowMs int64) *db.Replica {
 	}
 	out.SchemaVersion = max(sr.SchemaVersion, sx.SchemaVersion)
 	updated := hlcMax(&sr.UpdatedAtTs, &sx.UpdatedAtTs)
-	out.UpdatedAtTs = *hlcMax(updated, new(computeUpdatedAt(fields, deleted, nowMs)))
+	mergedParsed := parsedFields{raw: rawFields, envs: envFields}
+	out.UpdatedAtTs = *hlcMax(updated, new(computeUpdatedAtParsed(&mergedParsed, deleted, nowMs)))
 	out.ModifiedAt = nowMs
 	return &out
 }
@@ -402,43 +496,67 @@ func keepIf(v *string, ok bool) *string {
 // mergeFields is crdt_merge_fields: per field the envelope with the greater canonical HLC `t` wins, ties
 // broken by the greater device id `s`; envelopes with invalid or out-of-skew `t` never overwrite valid ones.
 func mergeFields(local, remote string, nowMs int64) string {
-	l, _ := sanitizeFieldsMap(local, nowMs)
-	var r map[string]json.RawMessage
-	if json.Unmarshal([]byte(remote), &r) != nil {
-		return marshalFields(l)
+	lp := parseFieldsString(local)
+	sanitizeParsedFields(&lp, nowMs)
+	rp := parseFieldsString(remote)
+	raw, _ := mergeParsedFields(&lp, &rp, nowMs)
+	return marshalFields(raw)
+}
+
+func mergeParsedFields(local, remote *parsedFields, nowMs int64) (map[string]json.RawMessage, map[string]envelope) {
+	raw := make(map[string]json.RawMessage, len(local.raw)+len(remote.raw))
+	envs := make(map[string]envelope, len(local.raw)+len(remote.raw))
+	for k, v := range local.raw {
+		raw[k] = v
+		if e := local.envs[k]; e != nil {
+			envs[k] = e
+		}
 	}
-	for k, rEnv := range r {
-		var re envelope
-		if json.Unmarshal(rEnv, &re) != nil || re == nil {
+	for k, rEnv := range remote.raw {
+		re := remote.envs[k]
+		if re == nil {
 			continue
 		}
 		rt, rok := re.str("t")
 		if !rok || !isTrustedHLC(rt, nowMs) {
 			continue
 		}
-		lEnv, ok := l[k]
+		lRaw, ok := raw[k]
 		if !ok {
-			l[k] = rEnv
+			raw[k] = rEnv
+			envs[k] = re
 			continue
 		}
-		var le envelope
-		_ = json.Unmarshal(lEnv, &le)
-		lt, lok := le.str("t")
+		le := envs[k]
+		if le == nil {
+			var e envelope
+			if json.Unmarshal(lRaw, &e) == nil && e != nil {
+				le = e
+				envs[k] = e
+			}
+		}
+		lt, lok := "", false
+		if le != nil {
+			lt, lok = le.str("t")
+		}
 		if !lok || !isTrustedHLC(lt, nowMs) {
-			l[k] = rEnv
+			raw[k] = rEnv
+			envs[k] = re
 			continue
 		}
 		if rt > lt {
-			l[k] = rEnv
+			raw[k] = rEnv
+			envs[k] = re
 		} else if rt == lt {
 			ls, _ := le.str("s")
 			rs, _ := re.str("s")
 			if rs > ls {
-				l[k] = rEnv
+				raw[k] = rEnv
+				envs[k] = re
 			}
 		}
 	}
-	return marshalFields(l)
+	return raw, envs
 }
 
 func marshalFields(m map[string]json.RawMessage) string {
@@ -448,13 +566,16 @@ func marshalFields(m map[string]json.RawMessage) string {
 
 // computeUpdatedAt is crdt_compute_updated_at: the greatest valid, in-skew field HLC, at least the deletion HLC.
 func computeUpdatedAt(fields string, deleted *string, nowMs int64) string {
+	p := parseFieldsString(fields)
+	return computeUpdatedAtParsed(&p, deleted, nowMs)
+}
+
+func computeUpdatedAtParsed(p *parsedFields, deleted *string, nowMs int64) string {
 	result := "0000000000000-00000000-"
 	if deleted != nil && isTrustedHLC(*deleted, nowMs) && *deleted > result {
 		result = *deleted
 	}
-	var m map[string]envelope
-	_ = json.Unmarshal([]byte(fields), &m)
-	for _, e := range m {
+	for _, e := range p.envs {
 		if t, ok := e.str("t"); ok && isTrustedHLC(t, nowMs) && t > result {
 			result = t
 		}
@@ -577,38 +698,78 @@ func (r *Replicas) CreateKey(ctx context.Context, userID, alg string) (model.Rep
 }
 
 // ForgetKeys drops every salt and every field whose value is an encrypted envelope (replica_keys_forget).
+// Rows are paged in key order and field updates committed in bounded batches so large replica libraries
+// never hold one giant transaction or unbounded decoded map.
 func (r *Replicas) ForgetKeys(ctx context.Context, userID string) error {
 	now := r.now().UnixMilli()
-	return r.st.Tx(ctx, func(q *db.Queries) error {
-		rows, err := q.ListUserReplicas(ctx, userID)
+	const query = `SELECT kind, replica_id, fields_jsonb FROM replicas
+WHERE user_id = ? AND (kind > ? OR (kind = ? AND replica_id > ?))
+ORDER BY kind, replica_id LIMIT ?`
+	type fieldUpdate struct {
+		kind, replicaID, fieldsJSON string
+	}
+	lastKind, lastID := "", ""
+	for {
+		rows, err := r.st.R.QueryContext(ctx, query, userID, lastKind, lastKind, lastID, forgetKeysBatch)
 		if err != nil {
 			return err
 		}
-		for _, row := range rows {
-			var fields map[string]envelope
-			if json.Unmarshal([]byte(row.FieldsJsonb), &fields) != nil {
+		updates := make([]fieldUpdate, 0, forgetKeysBatch)
+		scanned := 0
+		for rows.Next() {
+			var kind, replicaID, fieldsJSON string
+			if err := rows.Scan(&kind, &replicaID, &fieldsJSON); err != nil {
+				rows.Close()
+				return err
+			}
+			scanned++
+			lastKind, lastID = kind, replicaID
+			var fields map[string]json.RawMessage
+			if json.Unmarshal([]byte(fieldsJSON), &fields) != nil {
 				continue
 			}
-			kept := map[string]json.RawMessage{}
+			kept := make(map[string]json.RawMessage, len(fields))
 			dropped := false
-			for k, e := range fields {
-				var v map[string]json.RawMessage
-				if json.Unmarshal(e["v"], &v) == nil && v != nil {
-					if _, enc := v["alg"]; enc {
-						dropped = true
-						continue
+			for k, raw := range fields {
+				var e envelope
+				if json.Unmarshal(raw, &e) == nil && e != nil {
+					var v map[string]json.RawMessage
+					if json.Unmarshal(e["v"], &v) == nil && v != nil {
+						if _, enc := v["alg"]; enc {
+							dropped = true
+							continue
+						}
 					}
 				}
-				b, _ := json.Marshal(e)
-				kept[k] = b
+				kept[k] = raw
 			}
 			if dropped {
-				if err := q.SetReplicaFields(ctx, db.SetReplicaFieldsParams{FieldsJsonb: marshalFields(kept), ModifiedAt: now,
-					UserID: userID, Kind: row.Kind, ReplicaID: row.ReplicaID}); err != nil {
-					return err
-				}
+				updates = append(updates, fieldUpdate{kind: kind, replicaID: replicaID, fieldsJSON: marshalFields(kept)})
 			}
 		}
-		return q.DeleteReplicaKeys(ctx, userID)
-	})
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(updates) > 0 {
+			if err := r.st.Tx(ctx, func(q *db.Queries) error {
+				for _, u := range updates {
+					if err := q.SetReplicaFields(ctx, db.SetReplicaFieldsParams{
+						FieldsJsonb: u.fieldsJSON, ModifiedAt: now, UserID: userID, Kind: u.kind, ReplicaID: u.replicaID,
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if scanned < forgetKeysBatch {
+			break
+		}
+	}
+	return r.st.WQ.DeleteReplicaKeys(ctx, userID)
 }

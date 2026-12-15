@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"bookroom/internal/model"
 	"bookroom/internal/scrape"
 )
@@ -89,6 +91,7 @@ type Provider struct {
 	mu      sync.Mutex
 	token   string
 	expires time.Time
+	sf      singleflight.Group
 }
 
 // New constructs a xiaoshuohub provider.
@@ -120,40 +123,58 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 	if x.Key == "" {
 		return h, nil
 	}
-	x.mu.Lock()
-	if x.token != "" && time.Now().Before(x.expires) {
-		tok := x.token
-		x.mu.Unlock()
+	if tok := x.currentTokenIfFresh(); tok != "" {
 		h.Set("Authorization", "Bearer "+tok)
 		return h, nil
 	}
-	x.mu.Unlock()
 
-	req, err := http.NewRequest(http.MethodPost, x.Base+"/authorization/token", strings.NewReader("grant_type=client_credentials"))
+	v, err, _ := x.sf.Do("oauth-token", func() (any, error) {
+		if tok := x.currentTokenIfFresh(); tok != "" {
+			return tok, nil
+		}
+		req, err := http.NewRequest(http.MethodPost, x.Base+"/authorization/token", strings.NewReader("grant_type=client_credentials"))
+		if err != nil {
+			return "", err
+		}
+		req.SetBasicAuth(x.Key, x.Secret)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		var tok struct {
+			AccessToken string `json:"access_token"`
+			ExpiresIn   int    `json:"expires_in"`
+		}
+		if err := x.c.DecodeJSON(ctx, req, &tok); err != nil {
+			return "", err
+		}
+		if tok.AccessToken == "" {
+			return "", fmt.Errorf("xiaoshuohub: empty access_token in response")
+		}
+		x.c.AddSecret(tok.AccessToken)
+		// Refresh an hour early (tokens live 48 h).
+		exp := time.Now().Add(time.Duration(max(tok.ExpiresIn-3600, 60)) * time.Second)
+		x.mu.Lock()
+		x.token = tok.AccessToken
+		x.expires = exp
+		x.mu.Unlock()
+		return tok.AccessToken, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	req.SetBasicAuth(x.Key, x.Secret)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	var tok struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
-	if err := x.c.DecodeJSON(ctx, req, &tok); err != nil {
-		return nil, err
-	}
-	if tok.AccessToken == "" {
+	tok, _ := v.(string)
+	if tok == "" {
 		return nil, fmt.Errorf("xiaoshuohub: empty access_token in response")
 	}
-	x.c.AddSecret(tok.AccessToken)
-	// Refresh an hour early (tokens live 48 h).
-	exp := time.Now().Add(time.Duration(max(tok.ExpiresIn-3600, 60)) * time.Second)
-	x.mu.Lock()
-	x.token = tok.AccessToken
-	x.expires = exp
-	x.mu.Unlock()
-	h.Set("Authorization", "Bearer "+tok.AccessToken)
+	h.Set("Authorization", "Bearer "+tok)
 	return h, nil
+}
+
+func (x *Provider) currentTokenIfFresh() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.token != "" && time.Now().Before(x.expires) {
+		return x.token
+	}
+	return ""
 }
 
 func (x *Provider) currentToken() string {

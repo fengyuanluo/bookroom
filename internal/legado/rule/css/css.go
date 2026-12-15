@@ -99,10 +99,6 @@ func NewFromSelection(selection *goquery.Selection) *Adapter {
 	return &Adapter{doc: &goquery.Document{Selection: selection}}
 }
 
-func NewFromDocument(doc *goquery.Document) *Adapter {
-	return &Adapter{doc: doc}
-}
-
 func (a *Adapter) Elements(rule string) (*goquery.Selection, error) {
 	return selectElements(a.doc.Selection, rule)
 }

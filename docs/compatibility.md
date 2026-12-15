@@ -2,6 +2,8 @@
 
 BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本为准、怎么接入、和原版有哪些有意的差异。
 
+> **已退役协议：`410 Gone (Retired per ADR 0021)`**。旧 v1 外部搜索源聚合协议（ADR 0015–0017）、推荐搜索/代签路由 `/api/v1/search-sources/*` 以及服务端跨域代理（`/api/opds/proxy`、`/api/kosync`、`/api/bookorbit`、`/api/grimmory`、`/api/hardcover/graphql`、`/api/notion*`、`/api/search-source/proxy`）均已退役并返回 RFC 9457 `410 Gone`。现行发现搜索与书源管理使用 `/api/v1/discover/*`、`/api/v1/legado/*`。
+
 ## Readest 云契约
 
 基准：Readest v0.12.26（`apps/readest-app/src/pages/api/sync.ts`、`pages/api/sync/replicas.ts`、`pages/api/sync/replica-keys.ts`、`pages/api/storage/*`、`libs/replicaSyncServer.ts`、`libs/crdt.ts` 与 Supabase 迁移 `004/005/008/010/019/036`，含 `#7664`、`#8023`、`#8095`）。合并逻辑逐函数移植到 `internal/readest/merge.go`，函数名保持一致以便对照。
@@ -34,11 +36,7 @@ BookRoom 实现了四个外部契约。本文写清每个契约以哪个版本�
 - API 基址：`NEXT_PUBLIC_API_BASE_URL=https://书库地址`（Readest 自动加 `/api`）。
 - 登录：把 Supabase 登录换成 `POST /api/v1/auth/login`（或沿用 GoTrue 形状的 `POST /auth/v1/token?grant_type=password`），令牌放进现有的 `getAccessToken()`；用户 ID 取响应里的 `user.id`，存储键前缀是它。
 - 签名 URL 由 `BOOKROOM_PUBLIC_URL`（未设置时取请求的 Host；仅在配置 `BOOKROOM_TRUSTED_PROXIES` 且来源 IP 命中时采信 `X-Forwarded-Proto`/`X-Forwarded-Host`）拼成，客户端必须能访问这个地址。
-- Web 版的跨域代理改为调用 BookRoom，并带上 `Authorization: Bearer`：
-  - OPDS：`/api/opds/proxy?url=…`，上游凭据放 `auth` 参数或 `X-Upstream-Authorization` 头；`<img>` 里用 `&access_token=`。
-  - KOSync / BookOrbit / Grimmory：请求体与 Readest 原路由相同。
-  - Hardcover：Hardcover 令牌改放 `X-Upstream-Authorization`（`Authorization` 已用于 BookRoom）。
-  - Notion：与原路由相同，`x-notion-token` 头。
+- **服务端跨域代理已退役（`410 Gone (Retired per ADR 0021)`）**：旧 `/api/opds/proxy`、`/api/kosync`、`/api/bookorbit`、`/api/grimmory`、`/api/hardcover/graphql`、`/api/notion*` 与 `/api/search-source/proxy` 均返回 `410 Gone`。Web 版由独立的 Next.js `standalone` 容器运行（`BUILD_STANDALONE=true`），第三方跨域代理在同源 Next.js 路由内完成，不再经由 BookRoom 服务端转发；Tauri 版继续使用 `@tauri-apps/plugin-http`。
 
 ## readest.koplugin
 

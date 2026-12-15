@@ -270,7 +270,7 @@ func ClassifyAppError(err error) *apperr.Error {
 	switch {
 	case errors.Is(err, ssrfnet.ErrBlocked), errors.Is(err, ssrfnet.ErrCredentialedDowngrade), errors.Is(err, ErrFetchBlocked):
 		return apperr.SSRFBlocked(err.Error())
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return apperr.New(http.StatusGatewayTimeout, apperr.CodeTimeout, "upstream request timed out").WithRetryable(true).WithCause(err)
 	case errors.Is(err, ErrNotFound), errors.Is(err, ErrBookNotFound):
 		return apperr.NotFound(err.Error())
@@ -278,15 +278,23 @@ func ClassifyAppError(err error) *apperr.Error {
 		return apperr.Conflict(err.Error())
 	case errors.Is(err, ErrCheckTaskRunning):
 		return apperr.New(http.StatusConflict, apperr.CodeCheckTaskRunning, err.Error())
+	case errors.Is(err, ErrUnsupportedBrowser):
+		return NewUnsupportedBrowserError(err.Error())
+	case errors.Is(err, ErrChallengeDetected):
+		if ae, ok := apperr.As(err); ok {
+			return ae
+		}
+		return NewChallengeError(apperr.ChallengeOther, err.Error())
 	}
 	var statusErr *UpstreamStatusError
 	if errors.As(err, &statusErr) {
 		return classifyUpstreamStatus(statusErr.StatusCode, statusErr.RetryAfter, err)
 	}
-	lower := strings.ToLower(err.Error())
-	if code, ok := parseUnexpectedStatusCode(lower); ok {
-		return classifyUpstreamStatus(code, 0, err)
+	var timeoutErr interface{ Timeout() bool }
+	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
+		return apperr.New(http.StatusGatewayTimeout, apperr.CodeTimeout, err.Error()).WithRetryable(true).WithCause(err)
 	}
+	lower := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(lower, "unsupported_browser_capability") || strings.Contains(lower, "webview") || strings.Contains(lower, "startbrowser") || strings.Contains(lower, "sourceregex") || strings.Contains(lower, "getverificationcode"):
 		return NewUnsupportedBrowserError(err.Error())

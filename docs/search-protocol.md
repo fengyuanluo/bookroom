@@ -1,4 +1,6 @@
-# BookRoom 外部搜索源开放协议规范
+# BookRoom 外部搜索源开放协议规范（已退役）
+
+> **状态：`410 Gone (Retired per ADR 0021)`**。本文档描述的 v1 外部搜索源接入、外源聚合搜索、NDJSON 流式代理与 Explore 透传协议已随 ADR 0015–0017 一并退役。旧服务端路由 `/api/search-source/proxy`、`/api/v1/search-sources/recommendations`、`/api/v1/search-sources/{sourceId}/token` 以及 `/api/opds/proxy`、`/api/kosync` 等跨域代理现统一返回 RFC 9457 `application/problem+json`（`status: 410`、`type: /problems/endpoint_retired`）。**现行方案**由服务端内置 Legado 3.x 书源引擎承担：`/api/v1/discover/*`（SSE 搜书、发现目录、详情、封面、入库）、`/api/v1/legado/*`（书源/订阅/替换规则管理与分阶段校验）与 `internal/searchrank` 4 桶排序（ADR 0021/0022）。下文仅保留作历史兼容参考，不再作为接入契约。
 
 本文档定义兼容 BookRoom 多源搜索的外部服务端（社区自建服务、公开书库或闭源聚合搜索端）所需实现的 HTTP 接口契约与建议实践。
 
@@ -141,7 +143,7 @@
 ## 4. 302 重定向、流式透传与 CORS 建议
 
 - **302 与流式下载**：
-  - 主 BookRoom 代拉（`POST /api/v1/books/import`）和 Web 代理（`POST /api/search-source/proxy`）均最多跟随 5 跳 `301/302/303/307/308`。
+  - 主 BookRoom 代拉（`POST /api/v1/books/import`）最多跟随 5 跳 `301/302/303/307/308`；旧 Web 搜索源代理（`POST /api/search-source/proxy`）已退役并返回 `410 Gone (Retired per ADR 0021)`。
   - **代拉超时与确定性状态透传**：`POST /api/v1/books/import` 默认响应头等待超时为 `120s`（可通过 `BOOKROOM_IMPORT_HEADER_TIMEOUT` 调整），以兼容需要现场打包章节或检索网盘的外部聚合端；上游返回的确定性错误 `404`、`409`、`410`、`415`、`422`、`429`、`503`（含 `Retry-After` 头与脱敏后的 `detail`）会按原状态码以 RFC 9457 `application/problem+json` 透传给客户端，而 `502`/`504` 仅保留给传输失败、超时或上游 5xx 网关错误。
   - **注意**：跨域重定向时，代理与代拉端会自动剥离 `Authorization`、`X-Upstream-Authorization`、`Cookie` 与自定义请求头，并**拒绝带凭据的 `https -> http` 降级重定向**；请确保 CDN/OSS 下载链接要么使用预签名 URL（不依赖 `Authorization`），要么同域使用 HTTPS。
   - 返回二进制电子书或文本时务必设置准确的 `Content-Type`（代理白名单放行 `application/epub+zip`、`application/pdf`、`application/vnd.comicbook+zip`、`application/x-cbz`、`application/x-mobipocket-ebook`、`application/vnd.amazon.ebook`、`application/vnd.amazon.mobi8-ebook`、`application/x-fictionbook+xml`、`application/x-zip-compressed-fb2`、`text/plain`、`text/markdown` 及流式 `application/x-ndjson`、`application/ndjson`、`text/event-stream`）与 `Content-Disposition`；返回空文件、纯空白 TXT 或 `text/html`（含 Cloudflare 质询页）会被主服务端拒绝入库（`415`）。
@@ -152,4 +154,4 @@
     - `Access-Control-Allow-Methods`: `GET, POST, OPTIONS`
     - `Access-Control-Allow-Headers`: `Authorization, Content-Type, Accept, Range`
     - `Access-Control-Expose-Headers`: `Content-Length, Content-Range, Content-Disposition, ETag`
-  - 若外部源未开启 CORS，BookRoom-Reader Web 端会自动通过主服务端的 `POST /api/search-source/proxy` 转发只读与发现请求（白名单放行 `/api/v1/auth/{login,refresh}`、`GET /api/v1/books*`、`GET /api/v1/works/{id}`、`GET /api/v1/sources` 与 `/api/v1/explore/*`），并在响应中通过 `X-Proxy-Upstream-Status` 保留上游状态码（含 `401` 与 `206`）。
+  - 旧方案中 BookRoom-Reader Web 端曾通过主服务端 `POST /api/search-source/proxy` 转发只读与发现请求；该路由及旧多源聚合协议已退役并返回 `410 Gone (Retired per ADR 0021)`。现行 Web 容器与 Legado 发现搜索（`/api/v1/discover/*`）不依赖此代理协议。

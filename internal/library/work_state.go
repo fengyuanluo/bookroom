@@ -151,25 +151,31 @@ func SyncWorkStatesTx(ctx context.Context, q *db.Queries, userID string, workIDs
 		}
 	}
 
+	var (
+		stateItems   []userWorkStateBatchItem
+		siblingItems []siblingStateBatchItem
+		missingWorks []string
+	)
 	for _, wid := range uniq {
 		rows := rowsByWork[wid]
 		if len(rows) == 0 {
-			if err := q.DeleteUserWorkState(ctx, db.DeleteUserWorkStateParams{
-				UserID: userID,
-				WorkID: wid,
-			}); err != nil {
-				return err
-			}
+			missingWorks = append(missingWorks, wid)
 			continue
 		}
-		if err := syncSingleWorkStateFromRowsTx(ctx, q, userID, wid, rows, now); err != nil {
-			return err
-		}
+		state, siblings := resolveWorkStateFromRows(wid, rows, now)
+		stateItems = append(stateItems, state)
+		siblingItems = append(siblingItems, siblings...)
 	}
-	return nil
+	if err := batchSyncSiblingStates(ctx, q, userID, siblingItems, now); err != nil {
+		return err
+	}
+	if err := batchUpsertUserWorkStates(ctx, q, userID, stateItems); err != nil {
+		return err
+	}
+	return batchDeleteUserWorkStates(ctx, q, userID, missingWorks)
 }
 
-func syncSingleWorkStateFromRowsTx(ctx context.Context, q *db.Queries, userID, workID string, rows []db.LiveUserWorkFilesRow, now int64) error {
+func resolveWorkStateFromRows(workID string, rows []db.LiveUserWorkFilesRow, now int64) (userWorkStateBatchItem, []siblingStateBatchItem) {
 	slices.SortFunc(rows, func(a, b db.LiveUserWorkFilesRow) int {
 		return cmp.Compare(a.Book.BookHash, b.Book.BookHash)
 	})
@@ -238,8 +244,9 @@ func syncSingleWorkStateFromRowsTx(ctx context.Context, q *db.Queries, userID, w
 		}
 	}
 
-	// 4. Write winning shelf & reading status back to sibling live `books` rows ONLY when changed.
+	// 4. Collect winning shelf & reading status updates for sibling live `books` rows ONLY when changed.
 	stateUpdatedAt := now
+	var siblings []siblingStateBatchItem
 	for i := range rows {
 		b := &rows[i].Book
 		if u := msPtr(b.UpdatedAt); u > stateUpdatedAt {
@@ -253,18 +260,14 @@ func syncSingleWorkStateFromRowsTx(ctx context.Context, q *db.Queries, userID, w
 		if sameGroup && sameStatus {
 			continue
 		}
-		if err := q.SyncSiblingBookState(ctx, db.SyncSiblingBookStateParams{
+		siblings = append(siblings, siblingStateBatchItem{
+			BookHash:               b.BookHash,
 			GroupID:                winGroupID,
 			GroupName:              winGroupName,
 			GroupUpdatedAt:         winGroupAt,
 			ReadingStatus:          winStatus,
 			ReadingStatusUpdatedAt: winStatusAt,
-			SyncedAt:               now,
-			UserID:                 userID,
-			BookHash:               b.BookHash,
-		}); err != nil {
-			return err
-		}
+		})
 	}
 
 	if g := msPtr(winGroupAt); g > stateUpdatedAt {
@@ -277,8 +280,7 @@ func syncSingleWorkStateFromRowsTx(ctx context.Context, q *db.Queries, userID, w
 		stateUpdatedAt = lr
 	}
 
-	return q.UpsertUserWorkState(ctx, db.UpsertUserWorkStateParams{
-		UserID:                 userID,
+	return userWorkStateBatchItem{
 		WorkID:                 workID,
 		GroupName:              normShelf,
 		GroupUpdatedAt:         msPtr(winGroupAt),
@@ -288,7 +290,7 @@ func syncSingleWorkStateFromRowsTx(ctx context.Context, q *db.Queries, userID, w
 		ProgressBookHash:       winProgHash,
 		LastReadAt:             winLastReadAt,
 		UpdatedAt:              stateUpdatedAt,
-	})
+	}, siblings
 }
 
 func groupBeats(cand, cur *db.Book) bool {
@@ -539,26 +541,30 @@ func materializeUserWorkBookTx(
 	// If shelfSet or statusSet explicitly cleared one field while activating the other, propagate the clear
 	// clock to existing live sibling rows before SyncWorkStateTx converges.
 	if (mut.shelfSet && mut.wantShelf == "") || (mut.statusSet && mut.wantStatus == "") {
-		for i := range liveRows {
-			b := &liveRows[i].Book
-			if b.BookHash == targetLB.Hash {
-				continue
-			}
-			if mut.shelfSet && mut.wantShelf == "" {
-				if _, err := q.SetBookGroup(ctx, db.SetBookGroupParams{
-					GroupID: nil, GroupName: nil, Clock: &gClock, SyncedAt: now,
-					UserID: userID, BookHash: b.BookHash,
-				}); err != nil {
-					return err
+		if mut.shelfSet && mut.wantShelf == "" {
+			items := make([]bookGroupBatchItem, 0, len(liveRows))
+			for i := range liveRows {
+				b := &liveRows[i].Book
+				if b.BookHash == targetLB.Hash {
+					continue
 				}
+				items = append(items, bookGroupBatchItem{BookHash: b.BookHash, Clock: gClock})
 			}
-			if mut.statusSet && mut.wantStatus == "" {
-				if _, err := q.SetBookReadingStatus(ctx, db.SetBookReadingStatusParams{
-					ReadingStatus: nil, Clock: &sClock, SyncedAt: now,
-					UserID: userID, BookHash: b.BookHash,
-				}); err != nil {
-					return err
+			if err := batchSetBookGroup(ctx, q, userID, items, now); err != nil {
+				return err
+			}
+		}
+		if mut.statusSet && mut.wantStatus == "" {
+			items := make([]bookStatusBatchItem, 0, len(liveRows))
+			for i := range liveRows {
+				b := &liveRows[i].Book
+				if b.BookHash == targetLB.Hash {
+					continue
 				}
+				items = append(items, bookStatusBatchItem{BookHash: b.BookHash, Clock: sClock})
+			}
+			if err := batchSetBookReadingStatus(ctx, q, userID, items, now); err != nil {
+				return err
 			}
 		}
 	}

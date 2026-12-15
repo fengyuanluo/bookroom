@@ -19,7 +19,7 @@ go test -count=1 -v ./internal/library -run '^TestListRelevanceAllocationBudget$
 Budget thresholds in `internal/library/relevance_alloc_test.go`:
 - `AllocsPerOp() <= 33000` (pre-opt baseline was `~80,000`)
 - `AllocedBytesPerOp() <= 3100000` (pre-opt baseline was `~8 MB`)
-- Keep `const relevanceCandSelectCols = w.id, w.title, w.authors, w.series, w.description, w.isbn, w.tags, (w.cover_file != ''), w.created_at` free of `norm_title`! `buildRelevancePreFilterArms` uses `store.NormWorkTitle(q)` against indexed `w.norm_title` (`00012_works_norm_indexes.sql`), while `ScorePrepared` ALWAYS scores raw `r.title`.
+- Keep `const relevanceCandSelectCols = w.id, w.title, w.authors, w.series, w.description, w.isbn, w.tags, (w.cover_file != ''), w.created_at` free of `norm_title`! `buildRelevancePreFilterArms` uses `store.NormWorkTitle(q)` against indexed `w.norm_title` (`00012_works_norm_indexes.sql`), while `ScorePrepared` ALWAYS scores raw `r.title` via `internal/searchrank`.
 
 ## 2. Five Pure Fuzz Targets
 
@@ -66,10 +66,12 @@ Rules when adding/updating a provider:
 - Keep `c *scrape.HTTPClient` on `Provider` so package tests (`p.c.SetHTTPClient(...)`, `p.c.SetRateLimit(...)`) compile cleanly, and keep `internal/scrape/registry.go:EnvLookupFunc(cfg)` working for legacy config fields.
 - Pass ALL secret values into `NewBase(..., secrets...)` so `HTTPClient` redacts them in `AuthError`/`UpstreamError`/`PauseError`. Blank-import new packages in `internal/scrape/all/`.
 
-## 4. `netutil` SSRF & Proxy Invariants
+## 4. `internal/netutil` SSRF & Redirect Invariants
 
-- `internal/proxy/proxy.go` uses `dialGuard` (`AllowLoopback: false`, `AllowPrivate` / `AllowInternalNames` from config, `AllowCGNAT: false`) + `trustGuard` (`TrustedHosts` checked cleanly via `netutil.ValidateTrustedHost`) and routes `OPDS`, `Kosync`, `FetchBookStream`, and `SearchSource` through `doWithRedirects` + `populateOutboundHeaders`.
-- `internal/scrape/client.go` uses `netutil.MustGuard(netutil.Policy{})` and `netutil.StripHeaders(req.Header, "X-Goog-Api-Key")` on cross-origin redirects.
+- `internal/netutil` is the single in-repo SSRF guard (zero third-party dependencies). Policies set `AllowLoopback: false`, `AllowPrivate: false`, `AllowCGNAT: false`; `AllowInternalNames` stays off by default; `TrustedHosts` are validated with `netutil.ValidateTrustedHost` (rejects loopback/link-local/private/CGNAT/`localhost`).
+- Redirect handling uses `netutil.RedirectPolicy{MaxRedirects: 5, BlockCredentialedDowngrade: true, StripHeadersOnCrossOrigin: ...}`. Consumers: `internal/scrape/client.go`, `internal/legado/fetcher`, `internal/httpapi/import_fetch.go`, and Legado cover/source fetch. Preserve cross-origin stripping of `X-Goog-Api-Key`, `Authorization`, `Cookie`, `Referer`, and `X-Upstream-Authorization`.
+- Only `BOOKROOM_TRUSTED_SOURCE_HOSTS` may pass `TrustedHosts` for `is_trusted` Legado sources; never globally enable private/loopback dialing.
+- The retired server proxy package and its routes must remain absent (`410 Gone`, ADR 0021); do not route new code through a proxy package.
 
 ## 5. Key Migration & Regression Test References
 
@@ -77,3 +79,4 @@ Rules when adding/updating a provider:
 - Integrity collision guard (`409` on `Storage.Put` & `ImportBook`): `00009_library_integrity.sql`, `internal/library/integrity_search_w1_test.go`, `internal/httpapi/integrity_upload_import_test.go`.
 - Readest CRDT & clock skew: `internal/readest/crdt_property_test.go`, `internal/readest/clock_clamp_test.go`, `internal/readest/sync_pull_pagination_test.go`.
 - KOSync anti-regression: `internal/kosync/progress_property_test.go`.
+- Legado/serial structure: `00013_legado_and_serials.sql`, `00015_legado_book_vars.sql`, `00020_legado_source_sort_columns.sql`, `internal/legado/corpus_test.go`, `internal/legadoworker/supervisor_test.go`.

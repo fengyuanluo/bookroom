@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/pressly/goose/v3"
@@ -35,6 +36,11 @@ type Store struct {
 	stmtMu    sync.RWMutex
 	readStmts map[string]*sql.Stmt
 	closed    bool
+
+	// versionDB is a dedicated single-connection handle used only for PRAGMA data_version.
+	// Because it never writes, SQLite advances its data_version whenever the write pool (or any
+	// other process) commits, giving every service a cheap global change counter.
+	versionDB *sql.DB
 }
 
 const maxReadStmtCache = 256
@@ -47,15 +53,24 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 		return nil, errors.New("store: read pool unavailable")
 	}
 	s.stmtMu.RLock()
-	closed := s.closed
+	if s.closed {
+		s.stmtMu.RUnlock()
+		return s.R.QueryContext(ctx, query, args...)
+	}
 	stmt := s.readStmts[query]
+	if stmt != nil {
+		// Keep the read lock across QueryContext so Close cannot close the statement between
+		// lookup and execution; fall back to the pool on any residual closed-statement race.
+		rows, err := stmt.QueryContext(ctx, args...)
+		s.stmtMu.RUnlock()
+		if err != nil && isClosedStmtError(err) {
+			return s.R.QueryContext(ctx, query, args...)
+		}
+		return rows, err
+	}
 	full := len(s.readStmts) >= maxReadStmtCache
 	s.stmtMu.RUnlock()
-
-	if stmt != nil {
-		return stmt.QueryContext(ctx, args...)
-	}
-	if closed || full {
+	if full {
 		return s.R.QueryContext(ctx, query, args...)
 	}
 
@@ -70,10 +85,10 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 		_ = prepared.Close()
 		return s.R.QueryContext(ctx, query, args...)
 	}
-	if existing := s.readStmts[query]; existing != nil {
+	if s.readStmts[query] != nil {
 		s.stmtMu.Unlock()
 		_ = prepared.Close()
-		return existing.QueryContext(ctx, args...)
+		return s.QueryRead(ctx, query, args...)
 	}
 	if len(s.readStmts) >= maxReadStmtCache {
 		s.stmtMu.Unlock()
@@ -85,13 +100,17 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 	}
 	s.readStmts[query] = prepared
 	s.stmtMu.Unlock()
-	return prepared.QueryContext(ctx, args...)
+	return s.QueryRead(ctx, query, args...)
+}
+
+func isClosedStmtError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "statement is closed")
 }
 
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
 func Open(ctx context.Context, path string) (*Store, error) {
 	pragmas := url.Values{}
-	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-32000)", "journal_size_limit(16777216)"} {
+	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-8000)", "journal_size_limit(16777216)"} {
 		pragmas.Add("_pragma", p)
 	}
 	w, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode()+"&_txlock=immediate")
@@ -105,7 +124,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = w.Close()
 		return nil, err
 	}
-	maxRead := max(4, runtime.NumCPU())
+	maxRead := min(16, max(4, runtime.NumCPU()))
 	r.SetMaxOpenConns(maxRead)
 	r.SetMaxIdleConns(maxRead)
 	s := &Store{R: r, W: w, Q: db.New(r), WQ: db.New(w)}
@@ -119,7 +138,33 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = s.Close()
 		return nil, fmt.Errorf("store: optimize: %w", err)
 	}
+	vp := url.Values{}
+	for _, p := range []string{"busy_timeout(10000)", "query_only(1)"} {
+		vp.Add("_pragma", p)
+	}
+	vdb, err := sql.Open("sqlite", "file:"+path+"?"+vp.Encode())
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	vdb.SetMaxOpenConns(1)
+	vdb.SetMaxIdleConns(1)
+	s.versionDB = vdb
 	return s, nil
+}
+
+// DataVersion returns SQLite's cross-connection commit counter (PRAGMA data_version).
+// It changes whenever another connection commits, so callers can use it as a cheap
+// cache-invalidation epoch without subscribing to individual write paths.
+func (s *Store) DataVersion(ctx context.Context) (int64, error) {
+	if s == nil || s.versionDB == nil {
+		return 0, errors.New("store: version handle unavailable")
+	}
+	var v int64
+	if err := s.versionDB.QueryRowContext(ctx, "PRAGMA data_version").Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
 }
 
 // Backup writes a consistent copy of the database to path (VACUUM INTO), safe while the server runs.
@@ -162,11 +207,14 @@ func (s *Store) Close() error {
 	s.readStmts = nil
 	s.stmtMu.Unlock()
 
-	errs := make([]error, 0, len(stmts)+2)
+	errs := make([]error, 0, len(stmts)+3)
 	for _, st := range stmts {
 		if st != nil {
 			errs = append(errs, st.Close())
 		}
+	}
+	if s.versionDB != nil {
+		errs = append(errs, s.versionDB.Close())
 	}
 	errs = append(errs, s.R.Close(), s.W.Close())
 	return errors.Join(errs...)

@@ -184,22 +184,6 @@ type SourceOrder struct {
 	CustomOrder int
 }
 
-// BookSourceRepository persists and queries Legado book sources.
-type BookSourceRepository interface {
-	Save(ctx context.Context, source *BookSource) error
-	SaveMany(ctx context.Context, sources []*BookSource) error
-	FindByID(ctx context.Context, id string) (*BookSource, error)
-	FindByURL(ctx context.Context, url string) (*BookSource, error)
-	List(ctx context.Context, filter BookSourceFilter) (Page[*BookSource], error)
-	StreamAll(ctx context.Context, filter BookSourceFilter, yield func(*BookSource) error) error
-	StreamSearchSources(ctx context.Context, yield func(*BookSource) error) error
-	Count(ctx context.Context, filter BookSourceFilter) (int, error)
-	Delete(ctx context.Context, id string) error
-	UpdateEnabled(ctx context.Context, id string, enabled bool) error
-	UpdateExploreEnabled(ctx context.Context, id string, enabled bool) error
-	Reorder(ctx context.Context, orders []SourceOrder) error
-}
-
 // VariableRepository persists encrypted per-source script variables.
 type VariableRepository interface {
 	GetVariable(ctx context.Context, sourceURL string, name string) (value string, ok bool, err error)

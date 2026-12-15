@@ -121,6 +121,47 @@ UPDATE books SET
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash);
 
+-- name: BatchSetBookGroup :exec
+UPDATE books SET
+  group_id = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_id'),
+  group_name = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_name'),
+  group_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".clock'),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = sqlc.arg(user_id)
+  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL;
+
+-- name: BatchSetBookReadingStatus :exec
+UPDATE books SET
+  reading_status = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status'),
+  reading_status_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".clock'),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = sqlc.arg(user_id)
+  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL;
+
+-- name: SetWorkLiveBooksGroup :execrows
+UPDATE books SET
+  group_id = sqlc.narg(group_id),
+  group_name = sqlc.narg(group_name),
+  group_updated_at = sqlc.narg(clock),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL
+  AND book_hash IN (
+    SELECT l.hash FROM library_books l
+    WHERE l.work_id = sqlc.arg(work_id) AND l.superseded_at IS NULL AND l.format != 'CBR'
+  );
+
+-- name: BatchSyncSiblingBookStates :exec
+UPDATE books SET
+  group_id = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_id'),
+  group_name = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_name'),
+  group_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_updated_at'),
+  reading_status = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status'),
+  reading_status_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status_updated_at'),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = sqlc.arg(user_id)
+  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.deleted_at IS NULL;
+
 -- name: DistinctUserShelves :many
 SELECT DISTINCT group_name FROM books
 WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL AND group_name IS NOT NULL AND group_name != '';

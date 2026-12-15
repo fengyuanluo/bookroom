@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"context"
 	"errors"
 
 	"github.com/dlclark/regexp2"
@@ -74,14 +73,4 @@ type ReplaceRuleTestRequest struct {
 type ReplaceRuleTestResponse struct {
 	ElapsedMS int64
 	Text      string
-}
-
-// ReplaceRuleRepository persists replacement rules.
-type ReplaceRuleRepository interface {
-	Save(ctx context.Context, rule *ReplaceRule) error
-	FindByID(ctx context.Context, id int64) (*ReplaceRule, error)
-	List(ctx context.Context, filter ReplaceRuleFilter) ([]*ReplaceRule, int, error)
-	Delete(ctx context.Context, id int64) error
-	FindEnabledByTitleScope(ctx context.Context, bookName, origin string) ([]*ReplaceRule, error)
-	FindEnabledByContentScope(ctx context.Context, bookName, origin string) ([]*ReplaceRule, error)
 }

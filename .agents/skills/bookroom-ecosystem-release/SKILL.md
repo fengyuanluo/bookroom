@@ -1,36 +1,32 @@
 ---
 name: bookroom-ecosystem-release
-description: Coordinate cross-repository contract changes, shared golden test vectors, OpenAPI schema sync, go.work development vs go.mod release pinning, and release ordering across bookroom-sdk, BookRoom, bookroom-search, and BookRoom-Reader. Activate when modifying shared contracts, text normalization, or preparing a multi-repo release.
+description: Coordinate BookRoom OpenAPI contract changes, generated code drift checks, golden test vectors in internal/library/testdata, and external BookRoom Reader TypeScript contract parity. Activate when modifying api/openapi.yaml, shared wire semantics, text normalization, or preparing a release.
 ---
 
-# BookRoom Ecosystem Contract & Release Workflow
+# BookRoom Contract & Release Workflow
 
-The BookRoom ecosystem spans four repositories sharing a single OpenAPI schema SSoT and cross-language normalization/hashing vectors:
-1. `bookroom-sdk` (Go zero-dependency core: `schema/common.openapi.yaml`, `protocol`, `relevance`, `netutil`, `ndjson`, `explore`, `provider`, `client`, `testdata/golden_vectors.json`)
-2. `BookRoom` (Go server: `api/openapi.yaml` + `internal/library/testdata/golden_vectors.json`)
-3. `bookroom-search` (Go search aggregator: `api/openapi.yaml`)
-4. `BookRoom-Reader` (TypeScript/Tauri/Android client: `apps/readest-app/src/services/bookroom/contract.gen.ts` + `src/__tests__/services/search/golden_vectors.json`)
+ADR 0021 archived the former cross-repo shared Go SDK and external aggregation search service. BookRoom is the single Server HTTP contract source of truth:
+
+1. `BookRoom` (this repo): `api/openapi.yaml` is the sole OpenAPI SSoT; `api/oapi-codegen.yaml` generates `internal/api/api.gen.go`; `internal/library/testdata/golden_vectors.json` stores hashing/CJK/WorkKey golden vectors; `internal/searchrank` and `internal/model` carry shared algorithms.
+2. `BookRoom-Reader` (external TypeScript/Tauri/Android client): `apps/readest-app/src/services/bookroom/contract.gen.ts` is generated from this repo's `api/openapi.yaml` via `scripts/generate-bookroom-contract.mjs`, and `src/__tests__/services/search/golden_vectors.json` mirrors the hashing/CJK vectors when applicable.
 
 ## Canonical Change & Release Order (Never Reverse)
 
-1. **`bookroom-sdk` first**:
-   - Edit `schema/common.openapi.yaml`, `protocol/`, `internal/textnorm/`, or `testdata/golden_vectors.json`.
-   - Run `make check` and `make bench` inside `bookroom-sdk` (enforces `protocol/contract_test.go` reflection lock, 0-alloc `warm_ScorePrepared`, and zero third-party deps).
-   - Tag `bookroom-sdk` (`vX.Y.Z`) and push before removing `go.work` overrides when cutting a standalone release.
-2. **`BookRoom` & `bookroom-search` in parallel**:
-   - During local workspace development, parent `/root/Coding/apps/go.work` overrides `bookroom-sdk` across both Go services—do NOT blindly run `go mod tidy` against an untagged local `bookroom-sdk` change!
-   - Propagate schema changes via `sync-openapi`:
-     - `BookRoom`: `go run ./cmd/sync-openapi -target ../BookRoom/api/openapi.yaml -exclude StreamFrame`
-     - `bookroom-search`: `go run ./cmd/sync-openapi -target ../bookroom-search/api/openapi.yaml`
-   - Run `make generate` and `make check` in both repos (if `bookroom-sdk/internal/textnorm` changed, check `NormalizerVersion` + parity tests in `BookRoom/internal/library` and `bookroom-search/internal/search`).
-3. **`BookRoom-Reader` last**:
-   - Copy updated `bookroom-sdk/testdata/golden_vectors.json` -> `apps/readest-app/src/__tests__/services/search/golden_vectors.json` whenever CJK/author/WorkKey rules change.
-   - Regenerate TS contract from `BookRoom` & `bookroom-search` OpenAPI specs: `pnpm --filter @readest/readest-app generate:api` (`contract.gen.ts` is excluded in root `biome.json`).
-   - Verify `pnpm --filter @readest/readest-app check:api`, `tsc --noEmit`, `biome check`, Vitest (`goldenVectorsParity.test.ts` + `workGrouping.test.ts`), and `pnpm build-web` (`out/sw.js` emitted).
+1. **Change the BookRoom SSoT first**:
+   - Edit `api/openapi.yaml` with backward-compatible additions only (oasdiff breaking-change gate runs in CI).
+   - Add/update unit tests and, when normalization/hash/WorkKey rules change, `internal/library/testdata/golden_vectors.json` plus the consuming tests in `internal/library` / `internal/searchrank`.
+   - Run `make generate` and `make check` (`vet`, `gofmt`, `check-drift`, read-only `check-generated`, race tests) in this repo. Do not hand-edit generated files.
+2. **Update external BookRoom Reader contract last**:
+   - In the sibling `BookRoom-Reader` repo, regenerate `contract.gen.ts` via `pnpm --filter @readest/readest-app generate:api` (or the repo's `scripts/generate-bookroom-contract.mjs`).
+   - Mirror hashing/CJK golden vectors into `apps/readest-app/src/__tests__/services/search/golden_vectors.json` when the shared algorithm changed, and update the TS normalization/WorkKey parity tests.
+   - Verify `pnpm --filter @readest/readest-app check:api`, `tsc --noEmit`, `biome check`, relevant Vitest suites, and `pnpm build-web` (`out/sw.js` emitted).
+3. **Deploy order**:
+   - Server is a pure API service (ADR 0021); Web is an independent Next.js `standalone` container with same-domain reverse-proxy routing (`/api/v1/*`, `/api/sync*`, `/api/storage/*`, `/auth/v1/*`, `/kosync/*`, `/opds/*`, `/healthz`, `/openapi.json` to Go).
+   - Deploy backward-compatible server changes before or alongside clients that consume new optional fields; never require clients to remove fields before server rollout.
 
 ## Ecosystem Parity Check Script
 
-Run [`./scripts/check_ecosystem_parity.sh`](./scripts/check_ecosystem_parity.sh) to verify all cross-repo invariants in one command:
+Run [`./scripts/check_ecosystem_parity.sh`](./scripts/check_ecosystem_parity.sh) to verify single-repo SSoT and Reader contract drift:
 
 ```bash
 ./.agents/skills/bookroom-ecosystem-release/scripts/check_ecosystem_parity.sh --help
@@ -38,6 +34,6 @@ Run [`./scripts/check_ecosystem_parity.sh`](./scripts/check_ecosystem_parity.sh)
 ```
 
 This checks:
-- Exact byte parity between `bookroom-sdk/testdata/golden_vectors.json` and `BookRoom-Reader/.../golden_vectors.json`, plus JSON validity of `BookRoom/internal/library/testdata/golden_vectors.json`.
-- `sync-openapi -check` on both `BookRoom/api/openapi.yaml` (`-exclude StreamFrame`) and `bookroom-search/api/openapi.yaml`.
-- `node apps/readest-app/scripts/generate-bookroom-contract.mjs --check` in `BookRoom-Reader`.
+- `internal/library/testdata/golden_vectors.json` is valid JSON and includes the expected vector groups.
+- `api/openapi.yaml` exists and parses (operation count reported when Python is available).
+- `BookRoom-Reader` `scripts/generate-bookroom-contract.mjs --check` confirms `contract.gen.ts` matches this repo's `api/openapi.yaml`.
