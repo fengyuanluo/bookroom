@@ -2,20 +2,22 @@
 
 ## Architecture Boundaries (`internal/arch_test.go`)
 
-`TestArchitectureBoundaries` parses every `.go` file AST and enforces 4 hard compile boundaries:
-1. Only `internal/api`, `internal/httpapi`, and `cmd/bookroom` may import `bookroom/internal/api`. Domain/service packages (`model`, `library`, `scrape`, `readest`, `kosync`, `opds`, `stats`, `auth`, `proxy`, `store`, `apperr`, `config`) are forbidden.
-2. Packages under `internal/scrape/providers/*` MUST NOT import `bookroom/internal/library`.
+`TestArchitectureBoundaries` parses every `.go` file AST and enforces hard compile boundaries:
+1. Only `internal/api`, `internal/httpapi`, and `cmd/bookroom` may import `bookroom/internal/api`.
+2. Packages under `internal/scrape/providers/*` MUST NOT import `bookroom/internal/store`, `bookroom/internal/httpapi`, `bookroom/internal/legado`, or `bookroom/internal/library`.
 3. `internal/model` MUST NOT import `bookroom/internal/store`.
 4. Domain/service packages MUST NOT import `github.com/gin-gonic/*`, `github.com/getkin/kin-openapi*`, or `github.com/oapi-codegen/*`.
+5. Leaf utilities (`apperr`, `netutil`, `hash`, `searchrank`) MUST NOT depend on `store`, `library`, `legado`, `serial`, or `httpapi`.
+6. Strict service DAG: `config` has zero internal imports; `readest`, `scrape`, `kosync`, `opds`, `stats`, `auth`, and `packager` forbid reverse dependencies on sibling services or `internal/httpapi` (only allowed lower layers such as `store`/`model`/`apperr`/`netutil` are imported).
+7. `internal/legado*` MUST NOT import `httpapi`, `library`, `serial`, or `readest`.
+8. ADR 0021 mechanical assertions: archived cross-repo SDK, old server proxy import path, and legacy third-party SSRF library imports are forbidden; the old proxy directory must not exist; `go.mod` must not contain retired dependencies; `ginCtx(` may appear only under `internal/httpapi`.
+9. `internal/scrape/arch_test.go` additionally verifies provider packages stay flat with 1–2 non-test Go files.
 
-## OpenAPI + `oapi-codegen` + `sdk/sync-openapi`
+## OpenAPI + `oapi-codegen`
 
 - Contract file: `api/openapi.yaml` (`api/oapi-codegen.yaml` targets `internal/api/api.gen.go`, implementing `StrictServerInterface`).
-- Contract sync check (`Makefile`):
-  ```bash
-  (cd ../bookroom-sdk && go run ./cmd/sync-openapi -check -target /root/Coding/apps/BookRoom/api/openapi.yaml -exclude StreamFrame)
-  ```
-- Native `/api/v1/*` routes pass through `kin-openapi` spec validation middleware (`internal/httpapi/server.go`); non-native compatibility routes (`/api/sync*`, `/api/storage/*`, `/auth/v1/*`, `/kosync/*`, `/opds*`) skip strict schema validation to tolerate real-world client quirks and validate in handlers/services.
+- The former cross-repo shared SDK and its `sync-openapi` command were archived by ADR 0021; this repo's `api/openapi.yaml` is the single HTTP contract SSoT. `make check-generated` verifies generated Go matches spec and SQL without mutating the working tree.
+- External `BookRoom-Reader` contract drift is checked separately with `node scripts/generate-bookroom-contract.mjs --check`.
 
 ## `internal/model` <-> `internal/api` Mapping (`internal/httpapi/mapper_model.go`)
 
@@ -34,5 +36,5 @@
 
 ## Handler & E2E Test Template
 
-- **Long-running paths (`internal/httpapi/server.go:305`)**: `POST /api/v1/books`, `/api/v1/books/import`, `/api/storage/objects/*`, `/api/opds/proxy`, `/api/search-source/proxy`, and `GET/HEAD` book downloads extend HTTP read/write deadlines to `30m` via `http.NewResponseController` (note: wrappers implementing `Unwrap() http.ResponseWriter` preserve deadline control).
+- **Long-running paths (`internal/httpapi/server.go`)**: `POST /api/v1/books`, `/api/v1/books/import`, `/api/storage/objects/*`, `/api/v1/discover/search`, `/api/v1/discover/import`, `/api/v1/legado/sources/check`, `/api/v1/works/{workId}/{check-update,rescrape}`, `/api/v1/legado/rule-subs/{subId}/refresh`, and `GET/HEAD` book downloads extend HTTP read/write deadlines to `30m` via `http.NewResponseController` (wrappers implementing `Unwrap() http.ResponseWriter` preserve deadline control). SSE endpoints send keepalive heartbeats (12s for source check) and cancel upstream work on write failure/disconnect.
 - **E2E tests**: Construct `e := newEnv(t, envOptions{...})` (real temporary SQLite + Gin router; inject fake HTTP providers or `httptest.Server` via `envOptions`), issue requests with `e.call(...)`, and assert responses with `e.expect(resp, wantStatus, &out)`.

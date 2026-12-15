@@ -11,7 +11,8 @@
 | GoTrue 子集 | `/auth/v1` | 密码 / 刷新令牌 | `{"error", "error_description"}` | `readest.koplugin` 登录 |
 | KOSync | `/kosync` | `x-auth-user` + `x-auth-key`（设备密钥的 MD5） | `{"code", "message"}` | KOReader、CrossPoint 等 |
 | OPDS 1.2 | `/opds` | HTTP Basic（账号密码或设备密钥） | 纯文本 + `WWW-Authenticate` | 任何 OPDS 阅读器 |
-| 跨域代理 | `/api/opds/proxy` `/api/kosync` … | Bearer 或 `?access_token=` | `{"error", "details"}` | Readest Web 版 |
+
+> **已退役路由：`410 Gone (Retired per ADR 0021)`**。旧服务端跨域代理（`/api/opds/proxy`、`/api/kosync`、`/api/bookorbit`、`/api/grimmory`、`/api/hardcover/graphql`、`/api/notion*`、`/api/search-source/proxy`）以及旧推荐搜索/代签路由（`GET /api/v1/search-sources/recommendations`、`POST /api/v1/search-sources/{sourceId}/token`）均已移除，请求返回 RFC 9457 `application/problem+json`（`type: /problems/endpoint_retired`, `status: 410`）。旧多源聚合搜索协议（ADR 0015–0017）同步退役，现行发现搜索由 `GET /api/v1/discover/search`（SSE）与 Legado 3.x 书源引擎提供（ADR 0021/0022）。
 
 Readest 兼容端点保持 Readest 自己的线格式（snake_case、ISO 时间串、`null` 照 PostgREST 输出），因为未修改的 Readest 代码在调用它们；细节和差异见 [compatibility.md](compatibility.md)。
 
@@ -112,8 +113,9 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 - 用 `POST /api/v1/metadata/providers/{providerId}/test` 做隔离探活与根因诊断：不传查询参数会自动使用各源内置 `SampleQuery`，可选 `fetchDetail` 与 `probeCover`，返回耗时、候选预览与 10 类 `diagnosis.category`（`ok` / `no_results` / `missing_credentials` / `auth_failed` / `rate_limited` / `antibot_challenge` / `network_error` / `decode_error` / `upstream_http_error` / `disabled`），不写入书库或全局暂停状态。
 - 批量整理书单用 `PUT /api/v1/books/{hash}/state` 和 `POST /api/v1/shelves/rename`；它们写的就是 Readest 的分组，客户端下次同步即可见。
 - 不要调用 Readest 兼容端点做整理工作：它们的合并规则依赖客户端时钟，原生端点会替你盖好时间戳。
+- 发现与书源：`GET /api/v1/discover/search?q=…` 以 SSE 流式返回本地书库与 Legado 书源结果；书源管理与分阶段校验（`/api/v1/legado/*`）需要管理员令牌，校验支持 `deep`/`quick`/`search_only` 模式与 12 秒心跳。旧跨域代理与 `/api/v1/search-sources/*` 已退役并返回 `410 Gone`。
 
-## 端点索引
+## 端点索引（由 `api/openapi.yaml` 生成：104 条路径 / 127 个操作）
 
 ### system
 
@@ -175,6 +177,8 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | GET | `/api/v1/works/{workId}` | `getWork` | bearerAuth | One work with all of its files and the current user's state |
 | DELETE | `/api/v1/works/{workId}` | `deleteWork` | bearerAuth[admin] | Remove an entire work and all of its files from the library |
 | PUT | `/api/v1/works/{workId}/primary` | `setWorkPrimaryFile` | bearerAuth[admin] | Pin or reset the primary file of a work |
+| POST | `/api/v1/works/{workId}/check-update` | `checkSerialWorkUpdate` | bearerAuth | Check an EPUB3 serial work for newly published chapters and append them without shifting existing chapter CFI offsets |
+| POST | `/api/v1/works/{workId}/rescrape` | `rescrapeSerialWork` | bearerAuth | Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes) |
 
 ### shelves
 
@@ -190,6 +194,46 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 |---|---|---|---|---|
 | GET | `/api/v1/sources` | `listSources` | bearerAuth | List available search and explore sub-sources |
 
+### legado
+
+| 方法 | 路径 | operationId | 鉴权 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/v1/legado/sources` | `listLegadoSources` | bearerAuth[admin] | List all stored Legado book sources |
+| POST | `/api/v1/legado/sources` | `importLegadoSources` | bearerAuth[admin] | Import one or an array of Legado 3.x / MD3 / Sigma text book sources (manual imports are never marked trusted) |
+| GET | `/api/v1/legado/sources/summary` | `listLegadoSourcesSummary` | bearerAuth[admin] | Paginated and filtered lightweight list of Legado book sources without raw rules or cookies |
+| GET | `/api/v1/legado/sources/ids` | `listLegadoSourceIDs` | bearerAuth[admin] | List only the IDs of all Legado book sources matching the summary filters (select-all without paging) |
+| GET | `/api/v1/legado/sources/export` | `exportLegadoSources` | bearerAuth[admin] | Export all stored Legado book sources as a standard JSON array |
+| POST | `/api/v1/legado/sources/export` | `exportSelectedLegadoSources` | bearerAuth[admin] | Export the selected Legado book sources as a standard JSON array (Legado "export selection") |
+| GET | `/api/v1/legado/sources/groups` | `listLegadoSourceGroups` | bearerAuth[admin] | List distinct book source group tokens with source counts |
+| POST | `/api/v1/legado/sources/groups/rename` | `renameLegadoSourceGroup` | bearerAuth[admin] | Rename a group token across every book source that carries it |
+| POST | `/api/v1/legado/sources/groups/remove` | `removeLegadoSourceGroup` | bearerAuth[admin] | Remove a group token from every book source that carries it; the sources themselves are kept |
+| POST | `/api/v1/legado/sources/batch` | `batchLegadoSources` | bearerAuth[admin] | Apply one Legado selection action to many book sources atomically |
+| POST | `/api/v1/legado/sources/import/preview` | `previewLegadoSourceImport` | bearerAuth[admin] | Parse pasted text, an uploaded file body, or a remote URL into Legado book sources and classify each against stored sources without writing anything |
+| POST | `/api/v1/legado/sources/import/commit` | `commitLegadoSourceImport` | bearerAuth[admin] | Import the selected previewed sources applying Legado import options (custom group, keep name/group/enabled); unsupported sources are re-checked and skipped |
+| POST | `/api/v1/legado/sources/check` | `checkLegadoSourcesSSE` | bearerAuth[admin] | Run Legado source validation (domain/search/discovery/info/toc/content) over the selected sources, rewriting their invalid-group markers, streamed over SSE |
+| GET | `/api/v1/legado/sources/{sourceId}` | `getLegadoSource` | bearerAuth[admin] | Fetch one complete Legado book source JSON by sourceId for inspection/editing |
+| PATCH | `/api/v1/legado/sources/{sourceId}` | `patchLegadoSource` | bearerAuth[admin] | Update Legado source flags/order/group/name |
+| DELETE | `/api/v1/legado/sources/{sourceId}` | `deleteLegadoSource` | bearerAuth[admin] | Delete a Legado book source |
+| POST | `/api/v1/legado/sources/{sourceId}/test` | `testLegadoSource` | bearerAuth[admin] | Run a live search smoke check against a Legado source |
+| GET | `/api/v1/legado/sources/{sourceId}/login-ui` | `getLegadoLoginUI` | bearerAuth[admin] | Fetch dynamic loginUi schema and persisted infoMap for a source |
+| POST | `/api/v1/legado/sources/{sourceId}/login-action` | `runLegadoLoginAction` | bearerAuth[admin] | Execute a source loginUi JS action in legado-worker and persist cookies/variables |
+| GET | `/api/v1/legado/rule-subs` | `listLegadoRuleSubs` | bearerAuth[admin] | List configured Legado RuleSub subscriptions |
+| POST | `/api/v1/legado/rule-subs` | `upsertLegadoRuleSub` | bearerAuth[admin] | Create or update a Legado RuleSub subscription |
+| POST | `/api/v1/legado/rule-subs/{subId}/refresh` | `refreshLegadoRuleSub` | bearerAuth[admin] | Fetch and import sources/rules from a RuleSub URL |
+| DELETE | `/api/v1/legado/rule-subs/{subId}` | `deleteLegadoRuleSub` | bearerAuth[admin] | Delete a RuleSub subscription |
+| GET | `/api/v1/legado/replace-rules` | `listLegadoReplaceRules` | bearerAuth[admin] | List all Legado chapter purification replace rules |
+| POST | `/api/v1/legado/replace-rules` | `importLegadoReplaceRules` | bearerAuth[admin] | Import one or an array of Legado ReplaceRules |
+| GET | `/api/v1/legado/replace-rules/export` | `exportLegadoReplaceRules` | bearerAuth[admin] | Export all Legado ReplaceRules as JSON array |
+| POST | `/api/v1/legado/replace-rules/export` | `exportSelectedLegadoReplaceRules` | bearerAuth[admin] | Export the selected Legado ReplaceRules as a JSON array (Legado "export selection") |
+| GET | `/api/v1/legado/replace-rules/groups` | `listLegadoReplaceRuleGroups` | bearerAuth[admin] | List distinct ReplaceRule group tokens with rule counts |
+| POST | `/api/v1/legado/replace-rules/groups/rename` | `renameLegadoReplaceRuleGroup` | bearerAuth[admin] | Rename a group token across every ReplaceRule that carries it |
+| POST | `/api/v1/legado/replace-rules/groups/remove` | `removeLegadoReplaceRuleGroup` | bearerAuth[admin] | Remove a group token from every ReplaceRule that carries it |
+| POST | `/api/v1/legado/replace-rules/batch` | `batchLegadoReplaceRules` | bearerAuth[admin] | Apply one Legado selection action to many ReplaceRules atomically |
+| POST | `/api/v1/legado/replace-rules/import/preview` | `previewLegadoReplaceRuleImport` | bearerAuth[admin] | Parse pasted text, an uploaded file body, or a remote URL into ReplaceRules and classify each against stored rules without writing anything |
+| POST | `/api/v1/legado/replace-rules/import/commit` | `commitLegadoReplaceRuleImport` | bearerAuth[admin] | Import the selected previewed ReplaceRules applying the Legado custom-group option |
+| PATCH | `/api/v1/legado/replace-rules/{ruleId}` | `patchLegadoReplaceRule` | bearerAuth[admin] | Update a Legado ReplaceRule |
+| DELETE | `/api/v1/legado/replace-rules/{ruleId}` | `deleteLegadoReplaceRule` | bearerAuth[admin] | Delete a Legado ReplaceRule |
+
 ### explore
 
 | 方法 | 路径 | operationId | 鉴权 | 说明 |
@@ -198,6 +242,18 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | GET | `/api/v1/explore/sources/{sourceId}/kinds` | `getExploreKinds` | bearerAuth | Get explore kinds for a source |
 | POST | `/api/v1/explore/sources/{sourceId}/action` | `runExploreAction` | bearerAuth | Run an interactive explore action for a source |
 | GET | `/api/v1/explore/books` | `listExploreBooks` | bearerAuth | List works using the unified explore query contract |
+
+### discover
+
+| 方法 | 路径 | operationId | 鉴权 | 说明 |
+|---|---|---|---|---|
+| GET | `/api/v1/discover/catalog` | `getDiscoverCatalog` | bearerAuth | List built-in BookRoom library and enabled Legado sources with ExploreKind definitions |
+| GET | `/api/v1/discover/sources/{sourceId}/kinds` | `getDiscoverSourceKinds` | bearerAuth | Lazily evaluate or return cached Legado ExploreKind categories for a single discover source |
+| GET | `/api/v1/discover/books` | `listDiscoverBooks` | bearerAuth | Browse books for a discover source and explore category URL |
+| GET | `/api/v1/discover/search` | `discoverSearchSSE` | bearerAuth | Multi-source concurrent discovery search streamed over Server-Sent Events (SSE) |
+| GET | `/api/v1/discover/cover` | `getDiscoverCover` | bearerAuth | Same-origin SSRF-guarded cover proxy executing optional coverDecodeJs in legado-worker |
+| POST | `/api/v1/discover/import` | `importDiscoverBook` | bearerAuth | Fetch and ingest a discover book into BookRoom (EPUB3 serial, one-shot TXT snapshot, or type=3 file download); supports SSE chapter progress when Accept: text/event-stream or ?stream=1 |
+| GET | `/api/v1/discover/book` | `getDiscoverBookInfo` | bearerAuth | Fetch live book detail (Legado BookInfo) for one source + bookUrl, annotated with library membership; table of contents is not fetched |
 
 ### metadata
 
@@ -278,21 +334,14 @@ curl -s 'localhost:8080/api/v1/stats/books?limit=10' -H "$H"
 | GET | `/opds/books/{hash}/file` | `opdsDownload` | basicAuth | Acquisition link target |
 | GET | `/opds/books/{hash}/cover` | `opdsCover` | basicAuth | Image and thumbnail link target |
 
-### proxy
+## 已退役路由（`410 Gone (Retired per ADR 0021)`）
 
-| 方法 | 路径 | operationId | 鉴权 | 说明 |
-|---|---|---|---|---|
-| GET | `/api/opds/proxy` | `proxyOpds` | bearerAuth / accessTokenQuery | Fetch an external OPDS feed, cover or book |
-| HEAD | `/api/opds/proxy` | `proxyOpdsHead` | bearerAuth / accessTokenQuery | HEAD variant of the OPDS proxy |
-| POST | `/api/kosync` | `proxyKosync` | bearerAuth | Forward a KOSync call to an external server |
-| POST | `/api/bookorbit` | `proxyBookorbit` | bearerAuth | Forward a BookOrbit KOReader-plugin call |
-| POST | `/api/grimmory` | `proxyGrimmory` | bearerAuth | Forward a Grimmory API call |
-| POST | `/api/hardcover/graphql` | `proxyHardcover` | bearerAuth | Forward a Hardcover GraphQL request |
-| POST | `/api/notion/{collection}` | `proxyNotion1Post` | bearerAuth | Notion `POST /pages` |
-| GET | `/api/notion/{collection}/{id}` | `proxyNotion2Get` | bearerAuth | Notion `GET /users/me`, `/data_sources/{id}`, `/databases/{id}`, `/pages/{id}` |
-| PATCH | `/api/notion/{collection}/{id}` | `proxyNotion2Patch` | bearerAuth | Notion `PATCH /pages/{id}` |
-| DELETE | `/api/notion/{collection}/{id}` | `proxyNotion2Delete` | bearerAuth | Notion `DELETE /blocks/{id}` |
-| GET | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Get` | bearerAuth | Notion `GET /blocks/{id}/children` |
-| POST | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Post` | bearerAuth | Notion `POST /data_sources/{id}/query` |
-| PATCH | `/api/notion/{collection}/{id}/{action}` | `proxyNotion3Patch` | bearerAuth | Notion `PATCH /blocks/{id}/children` |
-| POST | `/api/search-source/proxy` | `proxySearchSource` | bearerAuth | Forward an allow-listed request to an external BookRoom search source |
+以下旧路由不再出现在 `api/openapi.yaml`，由 `internal/httpapi` 显式注册 `410 Gone` + RFC 9457 `application/problem+json`（`type: /problems/endpoint_retired`）：
+
+| 方法 | 旧路径 | 退役原因 |
+|---|---|---|
+| GET / HEAD | `/api/opds/proxy` | 服务端跨域 OPDS 代理已移除（Web 容器独立代理） |
+| POST | `/api/kosync`、`/api/bookorbit`、`/api/grimmory`、`/api/hardcover/graphql`、`/api/notion*` | 服务端第三方跨域代理已移除 |
+| POST | `/api/search-source/proxy` | 旧外部搜索源代理已移除 |
+| GET / POST | `/api/v1/search-sources/recommendations`、`/api/v1/search-sources/{sourceId}/token` | 旧推荐搜索挂载与代签搜索凭证协议已移除 |
+| 任意 | 旧多源聚合搜索协议（ADR 0015–0017，见 `docs/search-protocol.md`） | 退役；现行发现搜索由 `GET /api/v1/discover/search` + Legado 书源提供 |

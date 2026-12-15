@@ -1,6 +1,6 @@
 # 0019. 模块化 28 源元数据刮削架构、安全配置分离与 Agent 诊断探针
 
-Status: implemented
+Status: implemented (amended by [ADR 0021](0021-slim-v2-architecture.md): SSRF guard moved to `internal/netutil`)
 Check: `go test ./internal/scrape/...` (`internal/scrape/providers/*`, `internal/scrape/all`, `00008_provider_configs.sql`)
 
 此前 `internal/scrape` 将 Google Books、Open Library、Hardcover、豆瓣与小说汇硬编码在单包文件里，增删源需同时修改 `config.Config`、`cmd/bookroom/main.go` 与集中测试，且无法在运行时开关、重排优先级或独立探活。为在保留原有 `Provider` 契约的前提下扩展至 28 个元数据源并支持运行时治理与 Agent 诊断，将刮削子系统重构为自注册独立子包插件架构。
@@ -15,9 +15,9 @@ Check: `go test ./internal/scrape/...` (`internal/scrape/providers/*`, `internal
 - **向后兼容的可选接口**：保留原有 `Provider` 接口（`ID`、`Name`、`WorkType`、`Enabled`、`Search`、`Get`）不变，新增可选能力接口：
   - `Describable`：暴露 `Descriptor`（多 `WorkTypes`、语言、`DefaultPriority`、`DefaultEnabled`、`DefaultRateLimit`、`RequiresAuth`、`AuthEnvVars`、`RiskLevel`、`Capabilities`、`SourceProject`、`DocsURL`、`SettingsSchema`、`SampleQuery`）。
   - `Configurable`：支持运行时配置变更后热重配。
-  - `CoverHeaderProvider`：按域名后缀白名单下发防盗链请求头（如 `douban` 仅对 `doubanio.com` 及其子域附加 `Referer: https://book.douban.com/`），主服务下载封面时经 `code.dny.dev/ssrf` 拨号防护并在跨主机重定向时剥离 `Referer`、`Authorization` 与 `Cookie`。
+  - `CoverHeaderProvider`：按域名后缀白名单下发防盗链请求头（如 `douban` 仅对 `doubanio.com` 及其子域附加 `Referer: https://book.douban.com/`），主服务下载封面时经 `internal/netutil` 拨号防护并在跨主机重定向时剥离 `Referer`、`Authorization` 与 `Cookie`。
   - `PauseResetter`：支持管理员清除持久化冷却时同步重置内存限流/暂停窗口。
-- **全客户端 SSRF 与路径安全基线**：所有元数据源共用的 `scrape.HTTPClient` 默认内置 `code.dny.dev/ssrf` 拨号守卫并限制最多 5 跳 `http`/`https` 重定向（禁止 `userinfo` 并在跨主机跳转时剥离 `Authorization`、`X-Goog-Api-Key`、`Cookie` 与 `Referer`）；各源 `Get(id)` 统一通过 `SafePathSegment` / `SafeDOIPath` 拦截 `.`/`..`/分隔符注入，且 `BOOKROOM_*_URL` 上游地址只接受环境变量而不暴露运行时 `baseUrl` 修改。
+- **全客户端 SSRF 与路径安全基线**：所有元数据源共用的 `scrape.HTTPClient` 默认内置 `internal/netutil` 拨号守卫并限制最多 5 跳 `http`/`https` 重定向（禁止 `userinfo` 并在跨主机跳转时剥离 `Authorization`、`X-Goog-Api-Key`、`Cookie` 与 `Referer`）；各源 `Get(id)` 统一通过 `SafePathSegment` / `SafeDOIPath` 拦截 `.`/`..`/分隔符注入，且 `BOOKROOM_*_URL` 上游地址只接受环境变量而不暴露运行时 `baseUrl` 修改。
 
 ### 2. SQLite 非密钥运行时配置与环境变量密钥分离
 
@@ -34,7 +34,7 @@ Check: `go test ./internal/scrape/...` (`internal/scrape/providers/*`, `internal
 ### 4. Agent 诊断探针与源选型剪枝
 
 - **4 个管理与诊断端点**：在 `api/openapi.yaml` 保持 `MetadataProvider` 原有 `required` 字段零破坏扩展的同时，新增 `PUT /api/v1/metadata/providers/order`、`PATCH /api/v1/metadata/providers/{providerId}`、`DELETE /api/v1/metadata/providers/{providerId}/pause` 与 `POST /api/v1/metadata/providers/{providerId}/test`（仅管理员 `bearerAuth: [admin]`）。
-- **隔离探针**：`TestProvider` 使用 15 秒超时，在存在 `Factory` 时基于当前配置构造一次性独立 `Provider` 实例执行探针（不共享线上实例及其 `*HTTPClient` 暂停窗口），不指定查询时自动使用各源 `SampleQuery`，可选执行 `fetchDetail` 与经 `code.dny.dev/ssrf` 守卫的 `probeCover`，返回耗时、候选数、最佳候选与 10 类结构化 `diagnosis`（`ok`、`no_results`、`missing_credentials`、`auth_failed`、`rate_limited`、`antibot_challenge`、`network_error`、`decode_error`、`upstream_http_error`、`disabled`），既支持在生产源冷却期独立探活，也不会写入书库或污染线上 `paused_until` 与 `last_error`。
+- **隔离探针**：`TestProvider` 使用 15 秒超时，在存在 `Factory` 时基于当前配置构造一次性独立 `Provider` 实例执行探针（不共享线上实例及其 `*HTTPClient` 暂停窗口），不指定查询时自动使用各源 `SampleQuery`，可选执行 `fetchDetail` 与经 `internal/netutil` 守卫的 `probeCover`，返回耗时、候选数、最佳候选与 10 类结构化 `diagnosis`（`ok`、`no_results`、`missing_credentials`、`auth_failed`、`rate_limited`、`antibot_challenge`、`network_error`、`decode_error`、`upstream_http_error`、`disabled`），既支持在生产源冷却期独立探活，也不会写入书库或污染线上 `paused_until` 与 `last_error`。
 - **源矩阵剪枝**：阶段一实测验证后，排除已关停源（Aladin）、强反爬/Cloudflare 拦截源（Kobo、Romance.io、Moly、Amazon、Google Scholar、Goodreads 私有前端密钥）、海外超时无公开 API 源（NLC）及纯有声书源（BookRoom 与客户端均不支持音频格式），并加固原有 5 源（Google Books 改用 `X-Goog-Api-Key` 请求头、Open Library `/api/books` 快路径与语言码归一、Hardcover 角色过滤与 `isbn_10` 回退、豆瓣 `<br>` 解析与 `.doubanio.com` 白名单防盗链、小说汇标签去重与非网文守卫）。
 
 ## 考虑过的方案
