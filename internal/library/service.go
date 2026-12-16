@@ -161,10 +161,25 @@ func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, o
 	return b, created, err
 }
 
-// Spool copies r into a temporary file, enforcing the upload limit.
+// Spool copies r into a temporary file, enforcing the upload limit. F-35: it does
+// not compute a SHA-256 that callers discard (IngestSpooledFile hashes the file).
 func (s *Service) Spool(r io.Reader) (string, error) {
-	p, _, _, err := s.spoolDigest(r)
-	return p, err
+	f, err := os.CreateTemp(s.tmpDir, "upload-*")
+	if err != nil {
+		return "", err
+	}
+	n, err := io.Copy(f, io.LimitReader(r, s.maxUpload+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > s.maxUpload {
+		err = apperr.TooLarge(fmt.Sprintf("file exceeds %d bytes", s.maxUpload))
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 func (s *Service) spoolDigest(r io.Reader) (string, string, int64, error) {
@@ -990,6 +1005,9 @@ func (s *Service) CoverFile(ctx context.Context, hash string) (File, string, err
 
 // CoverMIMEs resolves cover image MIME types for a batch of book hashes (used by OPDS feeds).
 func (s *Service) CoverMIMEs(ctx context.Context, hashes []string) (map[string]string, error) {
+	if len(hashes) > 5000 {
+		return nil, apperr.BadRequest("hashes length exceeds max 5000")
+	}
 	out := make(map[string]string, len(hashes))
 	const batch = 500
 	for start := 0; start < len(hashes); start += batch {

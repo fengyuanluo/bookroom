@@ -4,7 +4,9 @@ package stats
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"bookroom/internal/apperr"
@@ -16,6 +18,15 @@ import (
 // Service computes statistics.
 type Service struct {
 	st *store.Store
+
+	mu    sync.Mutex
+	cache map[string]summaryCacheEntry
+}
+
+type summaryCacheEntry struct {
+	version int64
+	expires time.Time
+	out     model.StatsSummary
 }
 
 // New builds the service.
@@ -105,7 +116,41 @@ WHERE p.user_id = ? AND p.start_time >= 0 AND p.duration >= 0
 ORDER BY bucket ASC`
 
 // Summary totals a range in SQL and computes streaks from deduplicated active 15-minute buckets.
+// F-35: results are cached per (user, range, tz, local date, data_version) with
+// singleflight-style coalescing via the cache mutex held only for map access;
+// concurrent misses may both compute but only one result is stored.
 func (s *Service) Summary(ctx context.Context, userID string, r Range) (model.StatsSummary, error) {
+	version, verr := s.st.DataVersion(ctx)
+	key := ""
+	if verr == nil {
+		key = fmt.Sprintf("%s|%d|%d|%s|%s", userID, r.From.Unix(), r.To.Unix(), r.Loc.String(),
+			time.Now().In(r.Loc).Format("2006-01-02"))
+		s.mu.Lock()
+		if entry, ok := s.cache[key]; ok && entry.version == version && time.Now().Before(entry.expires) {
+			s.mu.Unlock()
+			return entry.out, nil
+		}
+		s.mu.Unlock()
+	}
+	out, err := s.summaryUncached(ctx, userID, r)
+	if err != nil {
+		return out, err
+	}
+	if key != "" {
+		s.mu.Lock()
+		if s.cache == nil {
+			s.cache = make(map[string]summaryCacheEntry)
+		}
+		if len(s.cache) >= 128 {
+			clear(s.cache)
+		}
+		s.cache[key] = summaryCacheEntry{version: version, expires: time.Now().Add(5 * time.Minute), out: out}
+		s.mu.Unlock()
+	}
+	return out, nil
+}
+
+func (s *Service) summaryUncached(ctx context.Context, userID string, r Range) (model.StatsSummary, error) {
 	from, to := r.From.Unix(), r.To.Unix()
 	agg, err := s.st.Q.StatSummaryRange(ctx, db.StatSummaryRangeParams{UserID: userID, FromS: from, ToS: to})
 	if err != nil {

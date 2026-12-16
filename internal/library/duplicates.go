@@ -3,6 +3,7 @@ package library
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -94,6 +95,16 @@ func (k dupEdgeKind) confidenceAndReason() (int, model.DuplicateWorkGroupConfide
 	}
 }
 
+type dupCluster struct {
+	rank            int
+	confidence      model.DuplicateWorkGroupConfidence
+	reason          model.DuplicateWorkGroupReason
+	key             string
+	minWorkID       string
+	suggestedTarget string
+	memberIdxs      []int
+}
+
 type unionFind struct {
 	parent []int
 	edge   []dupEdgeKind
@@ -138,38 +149,63 @@ func (u *unionFind) union(a, b int, kind dupEdgeKind, bucketKey string) {
 	}
 }
 
-// scanDuplicateNodes performs the two lightweight full-table scans (library_books + works)
-// behind ScanDuplicates, caching the normalized node slice against SQLite's data_version and TTL.
-func (s *Service) scanDuplicateNodes(ctx context.Context) ([]dupScanNode, error) {
+// scanDuplicateClusters loads nodes and their computed clusters through the
+// version-invalidated cache, coalescing concurrent scans (F-34). Clusters are
+// cached alongside nodes so paging does not rebuild buckets + union-find per page.
+func (s *Service) scanDuplicateClusters(ctx context.Context) ([]dupScanNode, []dupCluster, error) {
 	version, ok := s.cacheVersion(ctx)
 	if !ok {
-		return s.loadDuplicateNodes(ctx)
+		nodes, err := s.loadDuplicateNodes(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nodes, computeDupClusters(nodes), nil
 	}
 	now := time.Now()
 	s.cache.mu.Lock()
 	if entry := s.cache.dupNodes; entry != nil && entry.version == version && now.Before(entry.expires) {
-		nodes := entry.nodes
+		nodes, clusters := entry.nodes, entry.clusters
 		s.cache.mu.Unlock()
-		return nodes, nil
+		return nodes, clusters, nil
 	}
 	s.cache.mu.Unlock()
 
-	nodes, err := s.loadDuplicateNodes(ctx)
-	if err != nil {
-		return nil, err
+	type result struct {
+		nodes    []dupScanNode
+		clusters []dupCluster
 	}
-	s.cache.mu.Lock()
-	s.cache.dupNodes = &dupNodesCacheEntry{version: version, expires: now.Add(cacheTTL), nodes: nodes}
-	s.cache.mu.Unlock()
-	return nodes, nil
+	val, err := s.doFlight(ctx, "dup:"+itoa(version), func(loadCtx context.Context) (any, error) {
+		nodes, err := s.loadDuplicateNodes(loadCtx)
+		if err != nil {
+			return nil, err
+		}
+		clusters := computeDupClusters(nodes)
+		if len(nodes) <= maxDupCacheNodes {
+			s.cache.mu.Lock()
+			s.cache.dupNodes = &dupNodesCacheEntry{version: version, expires: time.Now().Add(cacheTTL), nodes: nodes, clusters: clusters}
+			s.cache.mu.Unlock()
+		}
+		return result{nodes, clusters}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	res := val.(result)
+	return res.nodes, res.clusters, nil
 }
 
 func (s *Service) loadDuplicateNodes(ctx context.Context) ([]dupScanNode, error) {
+	// F-34: both scans run in one WAL read snapshot so nodes never mix two commits.
+	tx, err := s.st.R.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	// 1. Single sequential pass over `library_books` collecting best format rank AND unique non-conflicting
 	//    filename volume markers per work so multi-volume sets (e.g. `OnePiece_v01..v100.cbz` with identical
 	//    `<Title>One Piece</Title>` and missing numeric `series_index`) partition into O(1) per-volume buckets.
 	fileScanByWork := make(map[string]*workFileScan, 1024)
-	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books WHERE superseded_at IS NULL`)
+	fmtRows, err := tx.QueryContext(ctx, `SELECT format, work_id, original_filename FROM library_books WHERE superseded_at IS NULL`)
 	if err != nil {
 		return nil, err
 	}
@@ -216,8 +252,12 @@ func (s *Service) loadDuplicateNodes(ctx context.Context) ([]dupScanNode, error)
 	_ = fmtRows.Close()
 
 	// 2. Single sequential scan of lightweight `works` columns.
-	wRows, err := s.st.R.QueryContext(ctx, `SELECT id, title, norm_title, norm_author, series, series_index,
-		isbn, work_type, cover_file, locked_fields, authors, description, publisher, published, language, tags, created_at
+	// Richness fields are projected as booleans in SQL; full description/authors/tags
+	// text is never materialized just to test emptiness (F-34).
+	wRows, err := tx.QueryContext(ctx, `SELECT id, title, norm_title, norm_author, series, series_index,
+		isbn, work_type, (cover_file != ''), locked_fields,
+		(authors != '' AND authors != '[]'), (description != ''), (publisher != ''),
+		(published != ''), (language != ''), (tags != '' AND tags != '[]'), created_at
 		FROM works ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -225,43 +265,47 @@ func (s *Service) loadDuplicateNodes(ctx context.Context) ([]dupScanNode, error)
 	nodes := make([]dupScanNode, 0, len(fileScanByWork))
 	for wRows.Next() {
 		var (
-			n                                                          dupScanNode
-			coverFile, lockedFields, authors, desc, pub, pubd, lang, t string
+			n                        dupScanNode
+			lockedFields             string
+			hasCover, hasAuthors     int
+			hasDesc, hasPub, hasPubd int
+			hasLang, hasTags         int
 		)
 		if err := wRows.Scan(
 			&n.id, &n.title, &n.normTitle, &n.normAuthor, &n.series, &n.seriesIndex,
-			&n.isbn, &n.workType, &coverFile, &lockedFields, &authors, &desc, &pub, &pubd, &lang, &t, &n.createdAt,
+			&n.isbn, &n.workType, &hasCover, &lockedFields, &hasAuthors, &hasDesc,
+			&hasPub, &hasPubd, &hasLang, &hasTags, &n.createdAt,
 		); err != nil {
 			_ = wRows.Close()
 			return nil, err
 		}
-		n.hasCover = coverFile != ""
+		n.hasCover = hasCover != 0
 		if lockedFields != "" && lockedFields != "[]" {
 			n.lockCount = len(decodeFields(lockedFields))
 		}
 		rich := 0
-		if authors != "" && authors != "[]" {
+		if hasAuthors != 0 {
 			rich++
 		}
 		if n.isbn != "" {
 			rich++
 		}
-		if desc != "" {
+		if hasDesc != 0 {
 			rich++
 		}
-		if pub != "" {
+		if hasPub != 0 {
 			rich++
 		}
-		if pubd != "" {
+		if hasPubd != 0 {
 			rich++
 		}
-		if lang != "" {
+		if hasLang != 0 {
 			rich++
 		}
 		if n.series != "" {
 			rich++
 		}
-		if t != "" && t != "[]" {
+		if hasTags != 0 {
 			rich++
 		}
 		n.metaRichness = rich
@@ -301,29 +345,9 @@ func (s *Service) loadDuplicateNodes(ctx context.Context) ([]dupScanNode, error)
 	return nodes, nil
 }
 
-// ScanDuplicates previews candidate duplicate work clusters across the library in pure O(N) time using
-// volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
-// `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
-// ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
-func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (model.DuplicateWorkGroupPage, error) {
-	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
-	if err != nil {
-		return model.DuplicateWorkGroupPage{}, err
-	}
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-
-	// 1+2. Load lightweight work/file scan nodes through the short-lived version-invalidated cache.
-	nodes, err := s.scanDuplicateNodes(ctx)
-	if err != nil {
-		return model.DuplicateWorkGroupPage{}, err
-	}
-
-	if len(nodes) < 2 {
-		return model.DuplicateWorkGroupPage{Items: []model.DuplicateGroup{}, Total: 0}, nil
-	}
-
+// computeDupClusters builds volume-disambiguated hash buckets + union-find (F-34:
+// result is cached with the nodes, so this O(N) pass runs once per data version).
+func computeDupClusters(nodes []dupScanNode) []dupCluster {
 	// 3. Populate O(N) volume-disambiguated hash bucket maps, including an authorless
 	//    (title + series + volume) bucket so authorless duplicates appear in preview without unsafe auto-ingest merging.
 	isbnBuckets := make(map[string][]int)
@@ -415,16 +439,6 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		compMap[r] = append(compMap[r], i)
 	}
 
-	type dupCluster struct {
-		rank            int
-		confidence      model.DuplicateWorkGroupConfidence
-		reason          model.DuplicateWorkGroupReason
-		key             string
-		minWorkID       string
-		suggestedTarget string
-		memberIdxs      []int
-	}
-
 	var clusters []dupCluster
 	for root, members := range compMap {
 		if len(members) < 2 {
@@ -463,6 +477,31 @@ func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, 
 		}
 		return cmp.Compare(a.minWorkID, b.minWorkID)
 	})
+	return clusters
+}
+
+// ScanDuplicates previews candidate duplicate work clusters across the library in pure O(N) time using
+// volume-disambiguated hash buckets (`isbn:<isbn13>|<vol>`, `ta:<norm_title>\x00<norm_author>|<vol>`,
+// `ed:<clean_title>\x00<norm_author>|<vol>`) + Union-Find, keyset-paged by `(confidenceRank ASC, minWorkId ASC)`
+// ([R1-10], [R2-2]). No O(N^2) pairwise string similarity is ever computed.
+func (s *Service) ScanDuplicates(ctx context.Context, userID string, limit int, cursorStr string) (model.DuplicateWorkGroupPage, error) {
+	cur, hasCursor, err := decodeDuplicateCursor(cursorStr)
+	if err != nil {
+		return model.DuplicateWorkGroupPage{}, err
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+
+	// 1+2. Load nodes + clusters through the short-lived version-invalidated cache.
+	nodes, clusters, err := s.scanDuplicateClusters(ctx)
+	if err != nil {
+		return model.DuplicateWorkGroupPage{}, err
+	}
+
+	if len(nodes) < 2 {
+		return model.DuplicateWorkGroupPage{Items: []model.DuplicateGroup{}, Total: 0}, nil
+	}
 
 	total := len(clusters)
 	startIdx := 0

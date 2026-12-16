@@ -25,8 +25,6 @@ WHERE excluded.deleted_at IS NOT NULL OR (stat_pages.deleted_at IS NULL AND excl
 -- name: PullStatBooks :many
 SELECT * FROM stat_books WHERE user_id = ? AND updated_at > ? ORDER BY updated_at;
 
--- name: DeletedStatBooks :many
-SELECT * FROM stat_books WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY book_hash;
 
 -- name: PullStatPages :many
 SELECT * FROM stat_pages
@@ -44,7 +42,9 @@ LIMIT sqlc.arg(lim);
 -- name: StatPagesAt :many
 SELECT * FROM stat_pages
 WHERE user_id = sqlc.arg(user_id) AND updated_at = sqlc.arg(updated_at)
-  AND (sqlc.narg(book) IS NULL OR book_hash = sqlc.narg(book));
+  AND (sqlc.narg(book) IS NULL OR book_hash = sqlc.narg(book))
+ORDER BY book_hash, page, start_time
+LIMIT sqlc.arg(lim);
 
 -- name: StatSummaryRange :one
 -- Totals for live (not statistics-deleted) page events in [from_s, to_s).
@@ -99,3 +99,56 @@ WHERE p.user_id = sqlc.arg(user_id) AND p.start_time >= sqlc.arg(from_s) AND p.s
 GROUP BY p.book_hash
 ORDER BY seconds DESC, last_read DESC, p.book_hash ASC
 LIMIT sqlc.arg(lim);
+
+-- name: PullStatBooksPage :many
+SELECT * FROM stat_books WHERE user_id = sqlc.arg(user_id) AND updated_at > sqlc.arg(since)
+ORDER BY updated_at ASC, book_hash ASC
+LIMIT sqlc.arg(lim);
+
+-- name: StatBooksAtUpdatedAt :many
+SELECT * FROM stat_books WHERE user_id = sqlc.arg(user_id) AND updated_at = sqlc.arg(updated_at)
+ORDER BY book_hash
+LIMIT sqlc.arg(lim);
+
+-- name: DeletedStatBooksSince :many
+SELECT * FROM stat_books
+WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NOT NULL AND deleted_at > CAST(sqlc.arg(since) AS INTEGER)
+ORDER BY deleted_at ASC, book_hash ASC
+LIMIT sqlc.arg(lim);
+
+-- name: DeletedStatBooksByHashes :many
+SELECT * FROM stat_books
+WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NOT NULL AND book_hash IN (sqlc.slice(hashes));
+
+-- name: BatchUpsertStatBooks :exec
+INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at)
+SELECT sqlc.arg(user_id), json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.title'),
+  json_extract(j.value, '$.authors'), sqlc.arg(now)
+FROM json_each(sqlc.arg(items)) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash) DO UPDATE SET
+  title = excluded.title, authors = excluded.authors, updated_at = excluded.updated_at;
+
+-- name: BatchDeleteStatBooks :exec
+INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
+SELECT sqlc.arg(user_id), json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.title'),
+  json_extract(j.value, '$.authors'), sqlc.arg(now), sqlc.arg(now)
+FROM json_each(sqlc.arg(items)) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash) DO UPDATE SET
+  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE stat_books.title END,
+  authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE stat_books.authors END,
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at;
+
+-- name: BatchUpsertStatPages :exec
+INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at)
+SELECT sqlc.arg(user_id), json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.page'),
+  json_extract(j.value, '$.start_time'), json_extract(j.value, '$.duration'),
+  json_extract(j.value, '$.total_pages'), json_extract(j.value, '$.ext'), sqlc.arg(now),
+  json_extract(j.value, '$.deleted_at')
+FROM json_each(sqlc.arg(items)) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
+  duration = excluded.duration, total_pages = excluded.total_pages, ext = COALESCE(excluded.ext, stat_pages.ext),
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+WHERE excluded.deleted_at IS NOT NULL OR (stat_pages.deleted_at IS NULL AND excluded.duration > stat_pages.duration);

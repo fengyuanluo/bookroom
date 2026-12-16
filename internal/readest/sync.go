@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"bookroom/internal/apperr"
@@ -20,6 +21,23 @@ import (
 
 // batch bounds the IN (...) lists of one query.
 const batch = 500
+
+// F-17 pull bounds: every collection is server-capped (default == max page), and
+// trailing-timestamp tie completion is itself capped, so one pull materializes at
+// most maxPullLimit+maxPullTieExtra rows per collection regardless of client input
+// (negative/huge limits clamp instead of meaning "full table").
+const (
+	defaultPullLimit = 5000
+	maxPullLimit     = 5000
+	maxPullTieExtra  = 5000
+)
+
+func clampPullLimit(limit int) int {
+	if limit <= 0 {
+		return defaultPullLimit
+	}
+	return min(limit, maxPullLimit)
+}
 
 // Push array caps keep a single sync transaction bounded so one client cannot stall the write pool.
 const (
@@ -49,12 +67,13 @@ type PullParams struct {
 	Type     string
 	Book     string
 	MetaHash string
-	// Limit bounds the page size for books (`type=books` or unfiltered) and stat_pages (`type=stats` or
-	// unfiltered); configs and notes are always returned in full for the requested `since` cursor.
+	// Limit bounds the page size of every returned collection; <=0 uses the server
+	// default and values above the server maximum clamp (F-17).
 	Limit int
 }
 
-// Pull returns rows changed since the cursor.
+// Pull returns rows changed since the cursor. Collections are fetched concurrently
+// on the read pool and each is bounded by clampPullLimit plus capped tie completion.
 func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.ReadestPullResponse, error) {
 	res := model.ReadestPullResponse{
 		Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{},
@@ -71,101 +90,198 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 	if p.MetaHash != "" {
 		meta = p.MetaHash
 	}
+	limit := clampPullLimit(p.Limit)
 	q := s.st.Q
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	run := func(i int, fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fn(); err != nil {
+				errs[i] = err
+				cancel()
+			}
+		}()
+	}
+
 	if p.Type == "" || p.Type == "books" {
-		var rows []db.Book
-		if p.Limit > 0 {
-			rows, err = q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(p.Limit)})
-			if err == nil && len(rows) == p.Limit {
-				// Complete the page to its trailing synced_at so a strict `> cursor` skips nothing.
-				var extra []db.Book
-				extra, err = q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta})
-				seen := map[string]bool{}
+		run(0, func() error {
+			rows, err := q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit)})
+			if err != nil {
+				return err
+			}
+			if len(rows) == limit {
+				// Complete the page to its trailing synced_at (capped) so a strict
+				// `> cursor` skips nothing within the tie bound.
+				extra, err := q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
+					UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta,
+					Lim: int64(limit + maxPullTieExtra),
+				})
+				if err != nil {
+					return err
+				}
+				seen := make(map[string]bool, len(rows))
 				for _, r := range rows {
 					seen[r.BookHash] = true
 				}
 				for _, r := range extra {
-					if !seen[r.BookHash] {
+					if !seen[r.BookHash] && len(rows) < limit+maxPullTieExtra {
 						rows = append(rows, r)
 					}
 				}
 			}
-		} else {
-			rows, err = q.PullBooks(ctx, db.PullBooksParams{UserID: userID, Since: since, Book: book, Meta: meta})
-		}
-		if err != nil {
-			return res, err
-		}
-		for i := range rows {
-			res.Books = append(res.Books, bookRow(&rows[i]))
-		}
-		// Readest's hotfix for its initial-sync race: an empty first pull carries one deleted dummy book.
-		if len(res.Books) == 0 && since < 1000 {
-			now := time.Now().UnixMilli()
-			dummy := db.Book{UserID: userID, BookHash: "00000000000000000000000000000000", Format: "EPUB", Title: "Dummy Book",
-				CreatedAt: &now, UpdatedAt: &now, DeletedAt: &now, SyncedAt: now}
-			res.Books = append(res.Books, bookRow(&dummy))
-		}
+			res.Books = make([]model.ReadestBookRow, 0, len(rows))
+			for i := range rows {
+				res.Books = append(res.Books, bookRow(&rows[i]))
+			}
+			// Readest's hotfix for its initial-sync race: an empty first pull carries one deleted dummy book.
+			if len(res.Books) == 0 && since < 1000 {
+				now := time.Now().UnixMilli()
+				dummy := db.Book{UserID: userID, BookHash: "00000000000000000000000000000000", Format: "EPUB", Title: "Dummy Book",
+					CreatedAt: &now, UpdatedAt: &now, DeletedAt: &now, SyncedAt: now}
+				res.Books = append(res.Books, bookRow(&dummy))
+			}
+			return nil
+		})
 	}
 	if p.Type == "" || p.Type == "configs" {
-		rows, err := q.PullConfigs(ctx, db.PullConfigsParams{UserID: userID, Since: new(since), Book: book, Meta: meta})
-		if err != nil {
-			return res, err
-		}
-		for i := range rows {
-			res.Configs = append(res.Configs, configRow(&rows[i]))
-		}
+		run(1, func() error {
+			rows, err := q.PullConfigsPage(ctx, db.PullConfigsPageParams{
+				UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
+			})
+			if err != nil {
+				return err
+			}
+			if len(rows) == limit {
+				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
+				extra, err := q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
+					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra),
+				})
+				if err != nil {
+					return err
+				}
+				seen := make(map[string]bool, len(rows))
+				for _, r := range rows {
+					seen[r.BookHash] = true
+				}
+				for _, r := range extra {
+					if !seen[r.BookHash] && len(rows) < limit+maxPullTieExtra {
+						rows = append(rows, r)
+					}
+				}
+			}
+			res.Configs = make([]model.ReadestConfigRow, 0, len(rows))
+			for i := range rows {
+				res.Configs = append(res.Configs, configRow(&rows[i]))
+			}
+			return nil
+		})
 	}
 	if p.Type == "" || p.Type == "notes" {
-		rows, err := q.PullNotes(ctx, db.PullNotesParams{UserID: userID, Since: new(since), Book: book, Meta: meta})
-		if err != nil {
-			return res, err
-		}
-		rows = dedupeNotes(rows, func(n *db.BookNote) string { return n.ID })
-		for i := range rows {
-			res.Notes = append(res.Notes, noteRow(&rows[i]))
-		}
+		run(2, func() error {
+			rows, err := q.PullNotesPage(ctx, db.PullNotesPageParams{
+				UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
+			})
+			if err != nil {
+				return err
+			}
+			if len(rows) == limit {
+				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
+				extra, err := q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
+					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra),
+				})
+				if err != nil {
+					return err
+				}
+				seen := make(map[string]bool, len(rows))
+				for _, r := range rows {
+					seen[r.BookHash+"|"+r.ID] = true
+				}
+				for _, r := range extra {
+					k := r.BookHash + "|" + r.ID
+					if !seen[k] && len(rows) < limit+maxPullTieExtra {
+						rows = append(rows, r)
+					}
+				}
+			}
+			rows = dedupeNotes(rows, func(n *db.BookNote) string { return n.ID })
+			res.Notes = make([]model.ReadestNoteRow, 0, len(rows))
+			for i := range rows {
+				res.Notes = append(res.Notes, noteRow(&rows[i]))
+			}
+			return nil
+		})
 	}
 	if p.Type == "" || p.Type == "stats" {
-		if err := s.pullStats(ctx, userID, since, book, p.Limit, &res); err != nil {
+		run(3, func() error {
+			return s.pullStats(ctx, userID, since, book, limit, &res)
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return res, err
 		}
 	}
 	return res, nil
 }
 
+func effectiveAt(updated, deleted *int64) int64 {
+	return max(ms(updated), ms(deleted))
+}
+
 func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book any, limit int, res *model.ReadestPullResponse) error {
 	q := s.st.Q
-	statBooks, err := q.PullStatBooks(ctx, db.PullStatBooksParams{UserID: userID, UpdatedAt: since})
+	statBooks, err := q.PullStatBooksPage(ctx, db.PullStatBooksPageParams{UserID: userID, Since: since, Lim: int64(limit)})
 	if err != nil {
 		return err
 	}
-	var pages []db.StatPage
-	if limit > 0 {
-		pages, err = q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
-		if err == nil && len(pages) == limit {
-			var extra []db.StatPage
-			extra, err = q.StatPagesAt(ctx, db.StatPagesAtParams{UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book})
-			type key struct {
-				h    string
-				p, t int64
-			}
-			seen := map[key]bool{}
-			for _, r := range pages {
-				seen[key{r.BookHash, r.Page, r.StartTime}] = true
-			}
-			for _, r := range extra {
-				if !seen[key{r.BookHash, r.Page, r.StartTime}] {
-					pages = append(pages, r)
-				}
+	if len(statBooks) == limit {
+		extra, err := q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
+			UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: int64(limit + maxPullTieExtra),
+		})
+		if err != nil {
+			return err
+		}
+		seen := make(map[string]bool, len(statBooks))
+		for _, b := range statBooks {
+			seen[b.BookHash] = true
+		}
+		for _, b := range extra {
+			if !seen[b.BookHash] && len(statBooks) < limit+maxPullTieExtra {
+				statBooks = append(statBooks, b)
 			}
 		}
-	} else {
-		pages, err = q.PullStatPages(ctx, db.PullStatPagesParams{UserID: userID, Since: since, Book: book})
 	}
+	pages, err := q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
 	if err != nil {
 		return err
+	}
+	if len(pages) == limit {
+		extra, err := q.StatPagesAt(ctx, db.StatPagesAtParams{
+			UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: int64(limit + maxPullTieExtra),
+		})
+		if err != nil {
+			return err
+		}
+		type key struct {
+			h    string
+			p, t int64
+		}
+		seen := make(map[key]bool, len(pages))
+		for _, r := range pages {
+			seen[key{r.BookHash, r.Page, r.StartTime}] = true
+		}
+		for _, r := range extra {
+			k := key{r.BookHash, r.Page, r.StartTime}
+			if !seen[k] && len(pages) < limit+maxPullTieExtra {
+				pages = append(pages, r)
+			}
+		}
 	}
 	byHash := map[string]db.StatBook{}
 	order := []string{}
@@ -174,33 +290,66 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 		order = append(order, b.BookHash)
 	}
 	// Cross-device reading stats deletion (Readest v0.12.26, #7494/#7664): flag every page event of a deleted
-	// book whose start_time*1000 < deleted_at, and merge any deletion committed after the PullStatBooks read.
+	// book whose start_time*1000 < deleted_at. F-17: deletions are fetched bounded —
+	// those since the cursor (capped) plus those for hashes on this page — instead of
+	// materializing every deleted stat_book on every pull.
 	deletedAt := map[string]int64{}
-	deletions, err := q.DeletedStatBooks(ctx, userID)
+	deletions, err := q.DeletedStatBooksSince(ctx, db.DeletedStatBooksSinceParams{
+		UserID: userID, Since: since, Lim: int64(limit + maxPullTieExtra),
+	})
 	if err != nil {
 		return err
 	}
-	for _, d := range deletions {
+	mergeDeletion := func(d db.StatBook) {
 		deletedAt[d.BookHash] = ms(d.DeletedAt)
 		if d.UpdatedAt > since {
 			if _, ok := byHash[d.BookHash]; !ok {
+				if len(order) >= limit+maxPullTieExtra {
+					return
+				}
 				order = append(order, d.BookHash)
 			}
 			byHash[d.BookHash] = d
 		}
 	}
+	for _, d := range deletions {
+		mergeDeletion(d)
+	}
+	pageHashes := make([]string, 0, len(pages))
+	seenHash := map[string]bool{}
+	for _, pg := range pages {
+		if !seenHash[pg.BookHash] {
+			seenHash[pg.BookHash] = true
+			pageHashes = append(pageHashes, pg.BookHash)
+		}
+	}
+	for start := 0; start < len(pageHashes); start += batch {
+		rows, err := q.DeletedStatBooksByHashes(ctx, db.DeletedStatBooksByHashesParams{
+			UserID: userID, Hashes: pageHashes[start:min(start+batch, len(pageHashes))],
+		})
+		if err != nil {
+			return err
+		}
+		for _, d := range rows {
+			if _, ok := deletedAt[d.BookHash]; !ok {
+				deletedAt[d.BookHash] = ms(d.DeletedAt)
+			}
+		}
+	}
+	res.StatBooks = make([]model.ReadestStatBook, 0, len(order))
 	for _, h := range order {
 		b := byHash[h]
 		res.StatBooks = append(res.StatBooks, statBookRow(&b))
 	}
+	res.StatPages = make([]model.ReadestStatPage, 0, len(pages))
 	for i := range pages {
-		p := &pages[i]
-		if at, ok := deletedAt[p.BookHash]; ok && p.StartTime*1000 < at {
-			if p.DeletedAt == nil || at > *p.DeletedAt {
-				p.DeletedAt = new(at)
+		pg := &pages[i]
+		if at, ok := deletedAt[pg.BookHash]; ok && pg.StartTime*1000 < at {
+			if pg.DeletedAt == nil || at > *pg.DeletedAt {
+				pg.DeletedAt = new(at)
 			}
 		}
-		res.StatPages = append(res.StatPages, statPageRow(p))
+		res.StatPages = append(res.StatPages, statPageRow(pg))
 	}
 	return nil
 }
@@ -282,18 +431,52 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 		if req.StatBooks != nil {
 			// Readest v0.12.26 (#7664, #8095/#8097): strip NUL bytes from title/authors; keep live upserts
 			// from clearing deleted_at, and stamp deletions with server current time.
+			// F-36: dedupe by hash (last wins, as sequential upserts did) then one
+			// json_each statement per 500 instead of one statement per row.
+			type statBookItem struct {
+				BookHash string `json:"book_hash"`
+				Title    string `json:"title"`
+				Authors  string `json:"authors"`
+				deleted  bool
+			}
+			byHash := map[string]*statBookItem{}
+			var order []string
 			for _, b := range *req.StatBooks {
 				if b.BookHash == "" {
 					continue
 				}
-				title, authors := sanitizeStr(b.Title), sanitizeStr(b.Authors)
-				var err error
-				if (b.DeletedAt != nil && *b.DeletedAt != "") || (b.DeletedAtMs != nil && *b.DeletedAtMs != 0) {
-					err = q.DeleteStatBook(ctx, db.DeleteStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: title, Authors: authors, Now: now})
-				} else {
-					err = q.UpsertStatBook(ctx, db.UpsertStatBookParams{UserID: user.ID, BookHash: b.BookHash, Title: title, Authors: authors, UpdatedAt: now})
+				item := &statBookItem{
+					BookHash: b.BookHash, Title: sanitizeStr(b.Title), Authors: sanitizeStr(b.Authors),
+					deleted: (b.DeletedAt != nil && *b.DeletedAt != "") || (b.DeletedAtMs != nil && *b.DeletedAtMs != 0),
 				}
+				if _, ok := byHash[b.BookHash]; !ok {
+					order = append(order, b.BookHash)
+				}
+				byHash[b.BookHash] = item
+			}
+			var live, deleted []statBookItem
+			for _, h := range order {
+				if byHash[h].deleted {
+					deleted = append(deleted, *byHash[h])
+				} else {
+					live = append(live, *byHash[h])
+				}
+			}
+			for start := 0; start < len(live); start += batch {
+				payload, err := json.Marshal(live[start:min(start+batch, len(live))])
 				if err != nil {
+					return err
+				}
+				if err := q.BatchUpsertStatBooks(ctx, db.BatchUpsertStatBooksParams{UserID: user.ID, Now: now, Items: string(payload)}); err != nil {
+					return err
+				}
+			}
+			for start := 0; start < len(deleted); start += batch {
+				payload, err := json.Marshal(deleted[start:min(start+batch, len(deleted))])
+				if err != nil {
+					return err
+				}
+				if err := q.BatchDeleteStatBooks(ctx, db.BatchDeleteStatBooksParams{UserID: user.ID, Now: now, Items: string(payload)}); err != nil {
 					return err
 				}
 			}
@@ -304,29 +487,65 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 				maxStatStartTime = float64(math.MaxInt64 / 2000)
 				maxStatInt       = float64(int64(1) << 53)
 			)
-			for _, p := range *req.StatPages {
-				if p.BookHash == "" ||
-					!validStatFloat(p.Page, maxStatInt) ||
-					!validStatFloat(p.StartTime, maxStatStartTime) ||
-					!validStatFloat(p.Duration, maxStatDuration) ||
-					(p.TotalPages != nil && !validStatFloat(*p.TotalPages, maxStatInt)) {
+			type statPageItem struct {
+				BookHash   string  `json:"book_hash"`
+				Page       int64   `json:"page"`
+				StartTime  int64   `json:"start_time"`
+				Duration   int64   `json:"duration"`
+				TotalPages int64   `json:"total_pages"`
+				Ext        *string `json:"ext"`
+				DeletedAt  *int64  `json:"deleted_at"`
+			}
+			var items []statPageItem
+			seenKey := map[string]int{}
+			var dupRows []db.UpsertStatPageParams
+			for _, pg := range *req.StatPages {
+				if pg.BookHash == "" ||
+					!validStatFloat(pg.Page, maxStatInt) ||
+					!validStatFloat(pg.StartTime, maxStatStartTime) ||
+					!validStatFloat(pg.Duration, maxStatDuration) ||
+					(pg.TotalPages != nil && !validStatFloat(*pg.TotalPages, maxStatInt)) {
 					continue
 				}
-				row := db.UpsertStatPageParams{
-					UserID: user.ID, BookHash: p.BookHash, Page: int64(p.Page), StartTime: int64(p.StartTime),
-					Duration: int64(p.Duration), Ext: rawJSON(p.Ext), UpdatedAt: now,
+				item := statPageItem{
+					BookHash: pg.BookHash, Page: int64(pg.Page), StartTime: int64(pg.StartTime),
+					Duration: int64(pg.Duration), Ext: rawJSON(pg.Ext),
 				}
-				if p.TotalPages != nil {
-					row.TotalPages = int64(*p.TotalPages)
+				if pg.TotalPages != nil {
+					item.TotalPages = int64(*pg.TotalPages)
 				}
-				if p.DeletedAt != nil && *p.DeletedAt != "" {
-					if t, ok := parseISO(*p.DeletedAt); ok {
-						row.DeletedAt = &t
+				if pg.DeletedAt != nil && *pg.DeletedAt != "" {
+					if t, ok := parseISO(*pg.DeletedAt); ok {
+						item.DeletedAt = &t
 					}
 				}
-				if row.DeletedAt == nil && p.DeletedAtMs != nil && *p.DeletedAtMs != 0 {
-					row.DeletedAt = new(*p.DeletedAtMs)
+				if item.DeletedAt == nil && pg.DeletedAtMs != nil && *pg.DeletedAtMs != 0 {
+					item.DeletedAt = new(*pg.DeletedAtMs)
 				}
+				key := item.BookHash + "|" + strconv.FormatInt(item.Page, 10) + "|" + strconv.FormatInt(item.StartTime, 10)
+				if _, dup := seenKey[key]; dup {
+					// Duplicate PK in one push: keep exact sequential upsert semantics
+					// (duration-gated WHERE) for the repeats instead of batching them.
+					dupRows = append(dupRows, db.UpsertStatPageParams{
+						UserID: user.ID, BookHash: item.BookHash, Page: item.Page, StartTime: item.StartTime,
+						Duration: item.Duration, TotalPages: item.TotalPages, Ext: item.Ext,
+						UpdatedAt: now, DeletedAt: item.DeletedAt,
+					})
+					continue
+				}
+				seenKey[key] = len(items)
+				items = append(items, item)
+			}
+			for start := 0; start < len(items); start += batch {
+				payload, err := json.Marshal(items[start:min(start+batch, len(items))])
+				if err != nil {
+					return err
+				}
+				if err := q.BatchUpsertStatPages(ctx, db.BatchUpsertStatPagesParams{UserID: user.ID, Now: now, Items: string(payload)}); err != nil {
+					return err
+				}
+			}
+			for _, row := range dupRows {
 				if err := q.UpsertStatPage(ctx, row); err != nil {
 					return err
 				}
@@ -389,6 +608,7 @@ func uniqueStrings(in []string) []string {
 
 func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.ReadestBookIn, now int64, touchedWorks map[string]bool) ([]string, error) {
 	outHashes := make([]string, 0, len(in))
+	var pending []*db.Book
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
 		hashes := make([]string, 0, len(chunk))
@@ -515,14 +735,20 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.Re
 				write.UploadedAt = new(lw.LibraryBook.CreatedAt)
 			}
 			write.SyncedAt = now
-			if err := q.UpsertBook(ctx, library.ToUpsertBookParams(write)); err != nil {
-				return nil, err
-			}
+			pending = append(pending, write)
 			server[write.BookHash] = write
 			// An admin's metadata edit made in Readest becomes the work's metadata (locked) and propagates
 			// to all other rows of the work (including the admin's own sibling format rows, [R1-3]).
-			if lw != nil && user.IsAdmin && ms(write.MetadataUpdatedAt) > lw.Work.UpdatedAt &&
-				(stored == nil || stored.DeletedAt != nil || ms(write.MetadataUpdatedAt) > ms(stored.MetadataUpdatedAt)) {
+			adminEdit := lw != nil && user.IsAdmin && ms(write.MetadataUpdatedAt) > lw.Work.UpdatedAt &&
+				(stored == nil || stored.DeletedAt != nil || ms(write.MetadataUpdatedAt) > ms(stored.MetadataUpdatedAt))
+			if adminEdit {
+				// Admin metadata propagation reads/writes DB rows: flush pending first.
+				if err := flushBookWrites(ctx, q, pending); err != nil {
+					return nil, err
+				}
+				pending = nil
+			}
+			if adminEdit {
 				var tags []string
 				if write.Tags != nil {
 					_ = json.Unmarshal([]byte(*write.Tags), &tags)
@@ -557,6 +783,10 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.Re
 				}
 			}
 		}
+		if err := flushBookWrites(ctx, q, pending); err != nil {
+			return nil, err
+		}
+		pending = nil
 	}
 	return outHashes, nil
 }
@@ -567,6 +797,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 		hadPriorConfig bool
 	}
 	var written []writtenConfig
+	var pendingConfigs []db.BookConfig
 	var changedHashes []string
 	seenChanged := map[string]bool{}
 	markChanged := func(h string) {
@@ -615,14 +846,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 				res.Configs = append(res.Configs, configRow(stored))
 				continue
 			}
-			if err := q.UpsertConfig(ctx, db.UpsertConfigParams{
-				UserID: write.UserID, BookHash: write.BookHash, MetaHash: write.MetaHash, Location: write.Location,
-				Xpointer: write.Xpointer, Progress: write.Progress, RsvpPosition: write.RsvpPosition,
-				SearchConfig: write.SearchConfig, ViewSettings: write.ViewSettings, TtsPacks: write.TtsPacks,
-				CreatedAt: write.CreatedAt, UpdatedAt: write.UpdatedAt, DeletedAt: write.DeletedAt,
-			}); err != nil {
-				return err
-			}
+			pendingConfigs = append(pendingConfigs, *write)
 			server[write.BookHash] = write
 			res.Configs = append(res.Configs, configRow(write))
 			written = append(written, writtenConfig{cfg: *write, hadPriorConfig: hadPrior})
@@ -630,6 +854,9 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 				markChanged(write.BookHash)
 			}
 		}
+	}
+	if err := flushConfigWrites(ctx, q, pendingConfigs); err != nil {
+		return err
 	}
 	// Piggyback reading progress onto the books row so other devices' library views refresh; never
 	// downgrade a newer books row backward when config.updated_at < books.updated_at.
@@ -701,6 +928,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 }
 
 func pushNotes(ctx context.Context, q *db.Queries, userID string, in []model.ReadestNoteIn, now int64, res *model.ReadestPushResponse) error {
+	var pendingNotes []db.BookNote
 	for start := 0; start < len(in); start += batch {
 		chunk := in[start:min(start+batch, len(in))]
 		ids := make([]string, 0, len(chunk))
@@ -745,16 +973,197 @@ func pushNotes(ctx context.Context, q *db.Queries, userID string, in []model.Rea
 				res.Notes = append(res.Notes, noteRow(stored))
 				continue
 			}
-			if err := q.UpsertNote(ctx, db.UpsertNoteParams{
-				UserID: write.UserID, BookHash: write.BookHash, ID: write.ID, MetaHash: write.MetaHash, Type: write.Type,
-				Cfi: write.Cfi, Xpointer0: write.Xpointer0, Xpointer1: write.Xpointer1, Page: write.Page, Text: write.Text,
-				Style: write.Style, Color: write.Color, Note: write.Note, Global: write.Global, Ink: write.Ink,
-				Crosspoint: write.Crosspoint, CreatedAt: write.CreatedAt, UpdatedAt: write.UpdatedAt, DeletedAt: write.DeletedAt,
-			}); err != nil {
-				return err
-			}
+			pendingNotes = append(pendingNotes, *write)
 			server[write.BookHash+"|"+write.ID] = write
 			res.Notes = append(res.Notes, noteRow(write))
+		}
+	}
+	return flushNoteWrites(ctx, q, pendingNotes)
+}
+
+// F-36 batch flush helpers: merged rows are collected during the per-row CRDT merge
+// (which stays sequential in memory) and written with one json_each upsert per 500
+// rows, instead of ~11k individually-parsed statements holding the single writer.
+
+type bookBatchItem struct {
+	UserID                 string  `json:"user_id"`
+	BookHash               string  `json:"book_hash"`
+	MetaHash               *string `json:"meta_hash"`
+	Format                 string  `json:"format"`
+	Title                  string  `json:"title"`
+	SourceTitle            *string `json:"source_title"`
+	OriginalFilename       *string `json:"original_filename"`
+	Author                 string  `json:"author"`
+	GroupID                *string `json:"group_id"`
+	GroupName              *string `json:"group_name"`
+	GroupUpdatedAt         *int64  `json:"group_updated_at"`
+	Tags                   *string `json:"tags"`
+	Progress               *string `json:"progress"`
+	ReadingStatus          *string `json:"reading_status"`
+	ReadingStatusUpdatedAt *int64  `json:"reading_status_updated_at"`
+	CoverHash              *string `json:"cover_hash"`
+	CoverUpdatedAt         *int64  `json:"cover_updated_at"`
+	PageCount              *int64  `json:"page_count"`
+	Metadata               *string `json:"metadata"`
+	MetadataUpdatedAt      *int64  `json:"metadata_updated_at"`
+	CreatedAt              *int64  `json:"created_at"`
+	UpdatedAt              *int64  `json:"updated_at"`
+	DeletedAt              *int64  `json:"deleted_at"`
+	UploadedAt             *int64  `json:"uploaded_at"`
+	SyncedAt               int64   `json:"synced_at"`
+}
+
+func flushBookWrites(ctx context.Context, q *db.Queries, pending []*db.Book) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	// Last write per hash wins (full-row upsert); synced_at is bumped by the number
+	// of collapsed writes to match sequential MAX(now, synced_at+1) behaviour.
+	byHash := make(map[string]*bookBatchItem, len(pending))
+	var order []string
+	for _, b := range pending {
+		if item, ok := byHash[b.BookHash]; ok {
+			synced := max(b.SyncedAt, item.SyncedAt+1)
+			*item = bookBatchItem{
+				UserID: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
+				SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author,
+				GroupID: b.GroupID, GroupName: b.GroupName, GroupUpdatedAt: b.GroupUpdatedAt, Tags: b.Tags,
+				Progress: b.Progress, ReadingStatus: b.ReadingStatus, ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt,
+				CoverHash: b.CoverHash, CoverUpdatedAt: b.CoverUpdatedAt, PageCount: b.PageCount,
+				Metadata: b.Metadata, MetadataUpdatedAt: b.MetadataUpdatedAt, CreatedAt: b.CreatedAt,
+				UpdatedAt: b.UpdatedAt, DeletedAt: b.DeletedAt, UploadedAt: b.UploadedAt, SyncedAt: synced,
+			}
+			continue
+		}
+		byHash[b.BookHash] = &bookBatchItem{
+			UserID: b.UserID, BookHash: b.BookHash, MetaHash: b.MetaHash, Format: b.Format, Title: b.Title,
+			SourceTitle: b.SourceTitle, OriginalFilename: b.OriginalFilename, Author: b.Author,
+			GroupID: b.GroupID, GroupName: b.GroupName, GroupUpdatedAt: b.GroupUpdatedAt, Tags: b.Tags,
+			Progress: b.Progress, ReadingStatus: b.ReadingStatus, ReadingStatusUpdatedAt: b.ReadingStatusUpdatedAt,
+			CoverHash: b.CoverHash, CoverUpdatedAt: b.CoverUpdatedAt, PageCount: b.PageCount,
+			Metadata: b.Metadata, MetadataUpdatedAt: b.MetadataUpdatedAt, CreatedAt: b.CreatedAt,
+			UpdatedAt: b.UpdatedAt, DeletedAt: b.DeletedAt, UploadedAt: b.UploadedAt, SyncedAt: b.SyncedAt,
+		}
+		order = append(order, b.BookHash)
+	}
+	items := make([]bookBatchItem, 0, len(order))
+	for _, h := range order {
+		items = append(items, *byHash[h])
+	}
+	for start := 0; start < len(items); start += batch {
+		payload, err := json.Marshal(items[start:min(start+batch, len(items))])
+		if err != nil {
+			return err
+		}
+		if err := q.BatchUpsertBooks(ctx, string(payload)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type configBatchItem struct {
+	UserID       string  `json:"user_id"`
+	BookHash     string  `json:"book_hash"`
+	MetaHash     *string `json:"meta_hash"`
+	Location     *string `json:"location"`
+	Xpointer     *string `json:"xpointer"`
+	Progress     *string `json:"progress"`
+	RsvpPosition *string `json:"rsvp_position"`
+	SearchConfig *string `json:"search_config"`
+	ViewSettings *string `json:"view_settings"`
+	TtsPacks     *string `json:"tts_packs"`
+	CreatedAt    *int64  `json:"created_at"`
+	UpdatedAt    *int64  `json:"updated_at"`
+	DeletedAt    *int64  `json:"deleted_at"`
+}
+
+func flushConfigWrites(ctx context.Context, q *db.Queries, pending []db.BookConfig) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	byHash := make(map[string]configBatchItem, len(pending))
+	var order []string
+	for i := range pending {
+		c := &pending[i]
+		if _, ok := byHash[c.BookHash]; !ok {
+			order = append(order, c.BookHash)
+		}
+		byHash[c.BookHash] = configBatchItem{
+			UserID: c.UserID, BookHash: c.BookHash, MetaHash: c.MetaHash, Location: c.Location,
+			Xpointer: c.Xpointer, Progress: c.Progress, RsvpPosition: c.RsvpPosition,
+			SearchConfig: c.SearchConfig, ViewSettings: c.ViewSettings, TtsPacks: c.TtsPacks,
+			CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, DeletedAt: c.DeletedAt,
+		}
+	}
+	items := make([]configBatchItem, 0, len(order))
+	for _, h := range order {
+		items = append(items, byHash[h])
+	}
+	for start := 0; start < len(items); start += batch {
+		payload, err := json.Marshal(items[start:min(start+batch, len(items))])
+		if err != nil {
+			return err
+		}
+		if err := q.BatchUpsertConfigs(ctx, string(payload)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type noteBatchItem struct {
+	UserID     string   `json:"user_id"`
+	BookHash   string   `json:"book_hash"`
+	ID         string   `json:"id"`
+	MetaHash   *string  `json:"meta_hash"`
+	Type       *string  `json:"type"`
+	Cfi        *string  `json:"cfi"`
+	Xpointer0  *string  `json:"xpointer0"`
+	Xpointer1  *string  `json:"xpointer1"`
+	Page       *float64 `json:"page"`
+	Text       *string  `json:"text"`
+	Style      *string  `json:"style"`
+	Color      *string  `json:"color"`
+	Note       *string  `json:"note"`
+	Global     *int64   `json:"global"`
+	Ink        *string  `json:"ink"`
+	Crosspoint *string  `json:"crosspoint"`
+	CreatedAt  *int64   `json:"created_at"`
+	UpdatedAt  *int64   `json:"updated_at"`
+	DeletedAt  *int64   `json:"deleted_at"`
+}
+
+func flushNoteWrites(ctx context.Context, q *db.Queries, pending []db.BookNote) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	byKey := make(map[string]noteBatchItem, len(pending))
+	var order []string
+	for i := range pending {
+		n := &pending[i]
+		k := n.BookHash + "|" + n.ID
+		if _, ok := byKey[k]; !ok {
+			order = append(order, k)
+		}
+		byKey[k] = noteBatchItem{
+			UserID: n.UserID, BookHash: n.BookHash, ID: n.ID, MetaHash: n.MetaHash, Type: n.Type,
+			Cfi: n.Cfi, Xpointer0: n.Xpointer0, Xpointer1: n.Xpointer1, Page: n.Page, Text: n.Text,
+			Style: n.Style, Color: n.Color, Note: n.Note, Global: n.Global, Ink: n.Ink,
+			Crosspoint: n.Crosspoint, CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt, DeletedAt: n.DeletedAt,
+		}
+	}
+	items := make([]noteBatchItem, 0, len(order))
+	for _, k := range order {
+		items = append(items, byKey[k])
+	}
+	for start := 0; start < len(items); start += batch {
+		payload, err := json.Marshal(items[start:min(start+batch, len(items))])
+		if err != nil {
+			return err
+		}
+		if err := q.BatchUpsertNotes(ctx, string(payload)); err != nil {
+			return err
 		}
 	}
 	return nil
