@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand/v2"
 	"mime"
 	"net/http"
@@ -185,6 +186,28 @@ type cachedExploreKinds struct {
 type exploreKindsCache struct {
 	mu  sync.Mutex
 	lru *lru.Cache[string, cachedExploreKinds]
+	// hashMemo avoids re-hashing multi-MB jsLib/header strings on every
+	// catalog/search request (F-33); keyed by the exact rule strings.
+	hashMemo map[[3]string]string
+}
+
+// ruleHash returns hashExploreRule memoized by the exact inputs.
+func (c *exploreKindsCache) ruleHash(exploreURL, jsLib, header string) string {
+	key := [3]string{exploreURL, jsLib, header}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hashMemo == nil {
+		c.hashMemo = map[[3]string]string{}
+	}
+	if h, ok := c.hashMemo[key]; ok {
+		return h
+	}
+	h := hashExploreRule(exploreURL, jsLib, header)
+	if len(c.hashMemo) >= 4096 {
+		clear(c.hashMemo)
+	}
+	c.hashMemo[key] = h
+	return h
 }
 
 func (c *exploreKindsCache) ensureInit() {
@@ -203,7 +226,7 @@ func hashExploreRule(exploreURL, jsLib, header string) string {
 
 func (c *exploreKindsCache) get(sourceID, exploreURL, jsLib, header string) (cachedExploreKinds, bool) {
 	now := time.Now()
-	wantHash := hashExploreRule(exploreURL, jsLib, header)
+	wantHash := c.ruleHash(exploreURL, jsLib, header)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.lru == nil {
@@ -222,18 +245,21 @@ func (c *exploreKindsCache) get(sourceID, exploreURL, jsLib, header string) (cac
 
 func (c *exploreKindsCache) setSuccess(sourceID, exploreURL, jsLib, header string, kinds []legado.ExploreKind) {
 	now := time.Now()
+	ruleHash := c.ruleHash(exploreURL, jsLib, header)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInit()
 	c.lru.Add(sourceID, cachedExploreKinds{
-		ruleHash:  hashExploreRule(exploreURL, jsLib, header),
+		ruleHash:  ruleHash,
 		kinds:     append([]legado.ExploreKind(nil), kinds...),
 		expiresAt: now.Add(exploreKindsCacheTTL),
 	})
 }
 
 func (c *exploreKindsCache) setFailure(sourceID, exploreURL, jsLib, header string, err error) {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A caller/leader timeout is not evidence the source is broken;
+		// negative-caching it poisoned the source for 3 minutes (F-41).
 		return
 	}
 	mapped := mapWorkerErr(err)
@@ -245,11 +271,12 @@ func (c *exploreKindsCache) setFailure(sourceID, exploreURL, jsLib, header strin
 		msg = ae.Detail
 	}
 	now := time.Now()
+	ruleHash := c.ruleHash(exploreURL, jsLib, header)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInit()
 	c.lru.Add(sourceID, cachedExploreKinds{
-		ruleHash:  hashExploreRule(exploreURL, jsLib, header),
+		ruleHash:  ruleHash,
 		errStatus: status,
 		errCode:   code,
 		errMsg:    msg,
@@ -405,11 +432,12 @@ func (s *Server) evalOrGetDynamicExploreKinds(ctx context.Context, src *legado.B
 	if s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
-	sfKey := fmt.Sprintf("%s:%s:%v", src.SourceID, hashExploreRule(src.ExploreURL, src.JSLib, src.Header), forceRefresh)
+	sfKey := fmt.Sprintf("%s:%s:%v", src.SourceID, s.kindsCache.ruleHash(src.ExploreURL, src.JSLib, src.Header), forceRefresh)
 	ch := s.kindsGroup.DoChan(sfKey, func() (any, error) {
-		// Inherit the caller's cancellation/budget so a 4s catalog budget or client disconnect
-		// cancels the shared singleflight worker RPC promptly.
-		kctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		// Detach from the leader's ctx: a 4s catalog warmup budget or a
+		// leader disconnect must not fail followers sharing this call or
+		// negative-cache the source (F-41). The call has its own budget.
+		kctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 		kinds, kerr := s.Worker.ExploreKinds(kctx, src)
 		if kerr != nil {
@@ -431,11 +459,118 @@ func (s *Server) evalOrGetDynamicExploreKinds(ctx context.Context, src *legado.B
 	}
 }
 
+// serialWorkSet resolves IsSerialWork for many works in chunked IN queries
+// instead of one query per row (F-33).
+func (s *Server) serialWorkSet(ctx context.Context, workIDs []string) map[string]bool {
+	out := map[string]bool{}
+	if s.Serial == nil || s.Store == nil || len(workIDs) == 0 {
+		return out
+	}
+	seen := map[string]bool{}
+	ids := make([]string, 0, len(workIDs))
+	for _, id := range workIDs {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for start := 0; start < len(ids); start += 500 {
+		end := min(start+500, len(ids))
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.Store.R.QueryContext(ctx,
+			`SELECT work_id FROM serial_sources WHERE work_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return out
+		}
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil {
+				out[id] = true
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+// enabledSourcesSnapshot caches the full enabled-source list keyed by the
+// SQLite data_version, so repeated searches do not re-decode every source's
+// rules/JS while any write (import, patch, check result, cookie state)
+// invalidates the snapshot immediately (F-33). Callers get copies.
+var sourceSnapshot struct {
+	mu      sync.Mutex
+	store   any
+	version int64
+	sources []legado.BookSource
+}
+
+func (s *Server) enabledSourcesSnapshot(ctx context.Context) ([]legado.BookSource, error) {
+	var version int64
+	var versionErr error
+	if s.Store != nil {
+		version, versionErr = s.Store.DataVersion(ctx)
+	}
+	if versionErr == nil && s.Store != nil {
+		sourceSnapshot.mu.Lock()
+		if sourceSnapshot.store == any(s.Store) && sourceSnapshot.version == version && sourceSnapshot.sources != nil {
+			cached := cloneBookSources(sourceSnapshot.sources)
+			sourceSnapshot.mu.Unlock()
+			return cached, nil
+		}
+		sourceSnapshot.mu.Unlock()
+	}
+	all, err := s.Legado.ListSources(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	if versionErr == nil && s.Store != nil {
+		sourceSnapshot.mu.Lock()
+		sourceSnapshot.store = any(s.Store)
+		sourceSnapshot.version = version
+		sourceSnapshot.sources = cloneBookSources(all)
+		sourceSnapshot.mu.Unlock()
+	}
+	return all, nil
+}
+
+func cloneBookSources(in []legado.BookSource) []legado.BookSource {
+	out := make([]legado.BookSource, len(in))
+	for i, src := range in {
+		src.Cookies = maps.Clone(src.Cookies)
+		src.Variables = maps.Clone(src.Variables)
+		out[i] = src
+	}
+	return out
+}
+
 func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalogRequestObject) (api.GetDiscoverCatalogResponseObject, error) {
 	rctx := rc(ctx)
 	user := currentUser(ctx)
 
-	libKinds, libErr := s.Lib.ExploreKinds(rctx, user.ID)
+	// Library kinds and the catalog projection are independent; fetch both
+	// concurrently instead of serialising two DB round-trips (F-33).
+	type libKindsResult struct {
+		kinds []model.ExploreKind
+		err   error
+	}
+	libCh := make(chan libKindsResult, 1)
+	go func() {
+		kinds, err := s.Lib.ExploreKinds(rctx, user.ID)
+		libCh <- libKindsResult{kinds, err}
+	}()
+	var catalogList []legado.CatalogSourceMeta
+	var catalogErr error
+	if s.Legado != nil {
+		catalogList, catalogErr = s.Legado.ListCatalogSources(rctx, true)
+	}
+	libRes := <-libCh
+	libKinds, libErr := libRes.kinds, libRes.err
 	if libErr != nil && s.Log != nil {
 		s.Log.WarnContext(rctx, "discover catalog: library explore kinds unavailable", "err", truncateErrorDetail(libErr.Error(), 512))
 	}
@@ -453,7 +588,7 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 	// 2. Enabled Legado sources (lightweight column projection; avoids decoding full source JSON).
 	// When many explore sources are enabled, static exploreUrl entries also defer to lazy /kinds.
 	if s.Legado != nil {
-		list, err := s.Legado.ListCatalogSources(rctx, true)
+		list, err := catalogList, catalogErr
 		if err != nil {
 			return nil, err
 		}
@@ -629,13 +764,20 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 		if err != nil {
 			return nil, err
 		}
+		workIDs := make([]string, 0, len(bp.Items))
+		for _, b := range bp.Items {
+			if b.WorkId != nil {
+				workIDs = append(workIDs, *b.WorkId)
+			}
+		}
+		serialSet := s.serialWorkSet(rctx, workIDs)
 		items := make([]searchrank.MergedWork, 0, len(bp.Items))
 		for _, b := range bp.Items {
 			wid := ""
 			if b.WorkId != nil {
 				wid = *b.WorkId
 			}
-			isSer := s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(rctx, wid)
+			isSer := wid != "" && strings.EqualFold(string(b.Format), "EPUB") && serialSet[wid]
 			author := strings.Join(b.Authors, ", ")
 			cov := ""
 			if b.HasCover {
@@ -850,15 +992,28 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 	maxSources := s.maxSearchSources()
 	searchTimeout := s.searchTimeout()
 
+	// Global + per-user admission before opening the stream, so overload is
+	// a clean 429 rather than N unbounded 16-way fan-outs (F-07).
+	release, err := acquireLongTask(rctx, userID, longTaskWeightSearch)
+	if err != nil {
+		return nil, err
+	}
 	return discoverWriter(func(w http.ResponseWriter) error {
-		stream := newSSEStream(w)
-		defer stream.close()
+		defer release()
 		streamCtx, cancelStream := context.WithCancel(rctx)
 		defer cancelStream()
+		stream := newSSEStream(w)
+		defer func() {
+			if rctx.Err() != nil {
+				stream.abort()
+			} else {
+				stream.close()
+			}
+		}()
 		stopKeepalive := stream.startKeepalive(streamCtx, sseKeepAliveInterval, cancelStream)
 		defer stopKeepalive()
 		emit := func(event string, payload any) error {
-			err := stream.event(event, payload)
+			err := stream.eventCtx(streamCtx, event, payload)
 			if err != nil {
 				if s.Log != nil {
 					s.Log.Warn("discover search SSE write failed", "event", event, "err", err)
@@ -873,6 +1028,13 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 		if page == 1 && (scope == "" || scope == library.LibrarySourceID) {
 			bp, err := s.Lib.List(streamCtx, userID, library.ListQuery{Q: q, Limit: 50, Desc: true})
 			if err == nil {
+				workIDs := make([]string, 0, len(bp.Items))
+				for _, b := range bp.Items {
+					if b.WorkId != nil {
+						workIDs = append(workIDs, *b.WorkId)
+					}
+				}
+				serialSet := s.serialWorkSet(streamCtx, workIDs)
 				libCandidates := make([]searchrank.Candidate, 0, len(bp.Items))
 				for _, b := range bp.Items {
 					wid := ""
@@ -894,7 +1056,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 						BookHash:   b.Hash,
 						WorkID:     wid,
 						Format:     string(b.Format),
-						IsSerial:   s.Serial != nil && wid != "" && strings.EqualFold(string(b.Format), "EPUB") && s.Serial.IsSerialWork(streamCtx, wid),
+						IsSerial:   wid != "" && strings.EqualFold(string(b.Format), "EPUB") && serialSet[wid],
 					})
 				}
 				if err := emit("results", map[string]any{
@@ -910,13 +1072,21 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 		// 2. Bounded concurrent fan-out across enabled Legado sources via multiplexed legado-worker.
 		var extSources []legado.BookSource
 		if s.Legado != nil && s.Worker != nil && scope != library.LibrarySourceID {
-			all, err := s.Legado.ListSources(streamCtx, true)
-			if err == nil {
-				for _, src := range all {
-					if scope != "" && src.SourceID != scope && !legado.HasGroupTokenFold(src.BookSourceGroup, scope) {
-						continue
+			// Exact source scope loads just that source instead of decoding
+			// every enabled source's rules/JS first (F-33).
+			if scope != "" {
+				if one, err := s.Legado.GetSource(streamCtx, scope); err == nil && one != nil && one.Enabled {
+					extSources = []legado.BookSource{*one}
+				}
+			}
+			if len(extSources) == 0 {
+				if all, err := s.enabledSourcesSnapshot(streamCtx); err == nil {
+					for _, src := range all {
+						if scope != "" && src.SourceID != scope && !legado.HasGroupTokenFold(src.BookSourceGroup, scope) {
+							continue
+						}
+						extSources = append(extSources, src)
 					}
-					extSources = append(extSources, src)
 				}
 			}
 		}
@@ -1106,6 +1276,26 @@ func (s *Server) GetDiscoverCover(ctx context.Context, r api.GetDiscoverCoverReq
 
 type importProgressFunc func(stage string, current, total int, message string)
 
+// runDiscoverImportDeduped deduplicates concurrent imports of the same book
+// by the same user (double-click / retry) and applies long-task admission to
+// the single leader execution (F-07). Followers share the leader's result.
+func (s *Server) runDiscoverImportDeduped(ctx context.Context, userID, sourceID, bookURL, format, shelf string, onProgress importProgressFunc, onWait func()) (map[string]any, error) {
+	key := strings.Join([]string{"discover-import", userID, sourceID, bookURL, format, shelf}, "\x00")
+	val, _, err := runDeduped(ctx, key, discoverImportTotalBudget, onWait, func(leaderCtx context.Context) (any, error) {
+		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightImport)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer release()
+		return s.runDiscoverImport(leaderCtx, userID, sourceID, bookURL, format, shelf, onProgress)
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := val.(map[string]any)
+	return res, nil
+}
+
 func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBookRequestObject) (api.ImportDiscoverBookResponseObject, error) {
 	rctx := rc(ctx)
 	userID := currentUser(ctx).ID
@@ -1134,14 +1324,20 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 
 	if wantSSE {
 		return discoverWriter(func(w http.ResponseWriter) error {
-			stream := newSSEStream(w)
-			defer stream.close()
 			streamCtx, cancelStream := context.WithCancel(rctx)
 			defer cancelStream()
+			stream := newSSEStream(w)
+			defer func() {
+				if rctx.Err() != nil {
+					stream.abort()
+				} else {
+					stream.close()
+				}
+			}()
 			stopKeepalive := stream.startKeepalive(streamCtx, sseKeepAliveInterval, cancelStream)
 			defer stopKeepalive()
 			emit := func(event string, payload any) error {
-				err := stream.event(event, payload)
+				err := stream.eventCtx(streamCtx, event, payload)
 				if err != nil {
 					if s.Log != nil {
 						s.Log.Warn("discover import SSE write failed", "event", event, "err", err)
@@ -1155,7 +1351,7 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 			var progressMu sync.Mutex
 			lastStage := ""
 			lastCurrent, lastTotal := 0, 0
-			res, err := s.runDiscoverImport(streamCtx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, func(stage string, current, total int, message string) {
+			res, err := s.runDiscoverImportDeduped(streamCtx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, func(stage string, current, total int, message string) {
 				progressMu.Lock()
 				lastStage, lastCurrent, lastTotal = stage, current, total
 				progressMu.Unlock()
@@ -1165,6 +1361,8 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 					"total":   total,
 					"message": message,
 				})
+			}, func() {
+				_ = emit("progress", map[string]any{"stage": "waiting", "current": 0, "total": 0, "message": "同一本书正在导入中，等待其完成…"})
 			})
 			if rctx.Err() != nil || stream.failed() {
 				return nil
@@ -1196,7 +1394,7 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 		}), nil
 	}
 
-	res, err := s.runDiscoverImport(rctx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, nil)
+	res, err := s.runDiscoverImportDeduped(rctx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1271,8 +1469,14 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContents") {
 		notify("chapters", 0, len(toc), "批量拉取正文中…")
 		fetchedMap, err = s.Worker.ChapterBatch(ctx, src, bookURL, toc, &info)
-		if err != nil {
+		if err != nil && len(fetchedMap) == 0 {
 			return nil, mapWorkerErr(err)
+		}
+		if err != nil && s.Log != nil {
+			// Partial batch: chapters present in fetchedMap are used, the
+			// rest fall back to per-chapter fetches below (F-32).
+			s.Log.WarnContext(ctx, "discover import: chapter batch partial, falling back per chapter",
+				"fetched", len(fetchedMap), "total", len(toc), "err", err)
 		}
 	}
 
@@ -1343,8 +1547,9 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 				}
 				progressMu.Lock()
 				doneCount++
-				notify("chapters", doneCount, totalCh, sl.ch.Title)
+				done := doneCount
 				progressMu.Unlock()
+				notify("chapters", done, totalCh, sl.ch.Title)
 			}
 		}()
 	}
@@ -1680,7 +1885,25 @@ func mapSerialFetchErr(err error) error {
 }
 
 func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWorkUpdateRequestObject) (api.CheckSerialWorkUpdateResponseObject, error) {
-	rctx := rc(ctx)
+	userID := currentUser(ctx).ID
+	key := "serial-check\x00" + strings.TrimSpace(r.WorkId)
+	val, _, err := runDeduped(rc(ctx), key, serialWorkTotalTimeout, nil, func(leaderCtx context.Context) (any, error) {
+		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer release()
+		return s.checkSerialWorkUpdateInner(leaderCtx, ctx, r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := val.(api.CheckSerialWorkUpdateResponseObject)
+	return res, nil
+}
+
+func (s *Server) checkSerialWorkUpdateInner(leaderCtx, ctx context.Context, r api.CheckSerialWorkUpdateRequestObject) (api.CheckSerialWorkUpdateResponseObject, error) {
+	rctx := leaderCtx
 	workID := strings.TrimSpace(r.WorkId)
 	releaseOp, opErr := acquireUserOp(currentUser(ctx).ID, currentUser(ctx).IsAdmin, "serial-check-update", workID, time.Minute, 1)
 	if opErr != nil {
@@ -1736,7 +1959,25 @@ func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWor
 }
 
 func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWorkRequestObject) (api.RescrapeSerialWorkResponseObject, error) {
-	rctx := rc(ctx)
+	userID := currentUser(ctx).ID
+	key := "serial-rescrape\x00" + strings.TrimSpace(r.WorkId)
+	val, _, err := runDeduped(rc(ctx), key, serialWorkTotalTimeout, nil, func(leaderCtx context.Context) (any, error) {
+		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer release()
+		return s.rescrapeSerialWorkInner(leaderCtx, ctx, r)
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := val.(api.RescrapeSerialWorkResponseObject)
+	return res, nil
+}
+
+func (s *Server) rescrapeSerialWorkInner(leaderCtx, ctx context.Context, r api.RescrapeSerialWorkRequestObject) (api.RescrapeSerialWorkResponseObject, error) {
+	rctx := leaderCtx
 	workID := strings.TrimSpace(r.WorkId)
 	if !currentUser(ctx).IsAdmin {
 		return nil, apperr.Forbidden("admin privileges required to rescrape a shared serial work")

@@ -83,6 +83,11 @@ type ImportFetcher struct {
 	allowLoopback bool
 	headerTimeout time.Duration
 	idleTimeoutNs atomic.Int64
+	// One client/transport per fetcher (guard-specific, so trusted and
+	// untrusted pools stay separate) instead of a fresh transport per
+	// request that could never reuse connections (F-39).
+	client        *http.Client
+	trustedClient *http.Client // trusted-guard pool, never shared with untrusted (F-03/F-39)
 }
 
 // SetIdleTimeout updates the stream idle read timeout safely.
@@ -124,6 +129,34 @@ func NewImportFetcher(opts ImportFetchOptions) *ImportFetcher {
 	}
 	f := &ImportFetcher{guard: g, trustedGuard: trusted, allowLoopback: opts.AllowLoopback, headerTimeout: ht}
 	f.idleTimeoutNs.Store(int64(it))
+	f.client = &http.Client{
+		Transport: &http.Transport{
+			DialContext:         g.DialContext,
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 4,
+			MaxConnsPerHost:     8,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	f.trustedClient = &http.Client{
+		Transport: &http.Transport{
+			DialContext:         trusted.DialContext,
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:        64,
+			MaxIdleConnsPerHost: 4,
+			MaxConnsPerHost:     8,
+			IdleConnTimeout:     60 * time.Second,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return f
 }
 
@@ -214,16 +247,23 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 			return nil, apperr.BadRequest("invalid url")
 		}
 		req.Header = curHdr.Clone()
-		client := &http.Client{
-			Transport: &http.Transport{
-				DialContext:         hopGuard.DialContext,
-				MaxIdleConns:        16,
-				MaxIdleConnsPerHost: 4,
-				IdleConnTimeout:     60 * time.Second,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		// Reuse the guard-specific pooled client (F-39); trusted and
+		// untrusted pools must never mix (F-03). Struct-literal fetchers
+		// in tests fall back to a per-hop client on the hop guard.
+		client := f.client
+		if hopGuard == f.trustedGuard {
+			client = f.trustedClient
+		}
+		if client == nil {
+			client = &http.Client{
+				Transport: &http.Transport{
+					DialContext:       hopGuard.DialContext,
+					ForceAttemptHTTP2: true,
+				},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 		rresp, doErr := client.Do(req)
 		won := state.CompareAndSwap(0, 1)
@@ -244,6 +284,7 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 			resp = rresp
 			break
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(rresp.Body, 64<<10))
 		rresp.Body.Close()
 		if hop >= maxImportRedirects {
 			cancel()
@@ -277,6 +318,7 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		uerr := importUpstreamStatusErr(resp)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
 		cancel()
 		return nil, uerr

@@ -1512,7 +1512,21 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 	return strings.TrimSpace(text), nil
 }
 
+const (
+	chapterBatchChunkSize   = 100
+	chapterBatchWorkers     = 4
+	chapterBatchMaxOutBytes = 24 << 20
+)
+
+// ErrChapterBatchTooLarge reports that the batch output cap was reached;
+// the returned map holds the chapters fetched before the cap (F-32).
+var ErrChapterBatchTooLarge = errors.New("legado: chapter batch output exceeds size limit")
+
 // ChapterBatch fetches multiple chapters, invoking mainJs getContents(chapters, book) when available.
+// Chapters are deduplicated by URL, MainJS is called in bounded chunks, the
+// fallback fetches with a bounded worker pool (one runtime per worker), and
+// partial results are returned alongside per-chapter errors instead of
+// discarding the whole batch on the first failure (F-32).
 func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL string, chapters []Chapter, bookOpt ...*BookInfo) (map[string]string, error) {
 	if src == nil || len(chapters) == 0 {
 		return map[string]string{}, nil
@@ -1523,49 +1537,85 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	} else if bookURL != "" {
 		book = &BookInfo{BookURL: bookURL}
 	}
-	sr, err := e.openRuntime(ctx, src)
-	if err != nil {
-		return nil, err
+	// Deduplicate by URL: duplicate entries share one fetch and one map slot
+	// instead of overwriting each other.
+	uniq := make([]Chapter, 0, len(chapters))
+	seen := make(map[string]bool, len(chapters))
+	for _, ch := range chapters {
+		if ch.URL == "" || seen[ch.URL] {
+			continue
+		}
+		seen[ch.URL] = true
+		uniq = append(uniq, ch)
 	}
-	defer sr.Close(ctx)
+	chapters = uniq
+
+	batchCtx, cancel := context.WithTimeout(ctx, chapterBatchBudget)
+	defer cancel()
+
+	out := make(map[string]string, len(chapters))
+	outBytes := 0
+	add := func(url, text string) bool {
+		if text == "" || out[url] != "" {
+			return true
+		}
+		if outBytes+len(text) > chapterBatchMaxOutBytes {
+			return false
+		}
+		out[url] = text
+		outBytes += len(text)
+		return true
+	}
 
 	if strings.TrimSpace(src.MainJS) != "" {
-		bookArg := sr.buildMainJSBookArg(ctx, book, "")
-		chArgs := make([]map[string]any, 0, len(chapters))
-		for _, ch := range chapters {
-			chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
-		}
-		for _, fnName := range []string{"getContents", "getContentBatch"} {
-			raw, berr := sr.callMainJSOptional(script.WithStage(ctx, "content"), fnName, chArgs, bookArg)
-			if berr != nil {
-				continue
-			}
-			out := make(map[string]string, len(chapters))
-			if raw != "" {
-				var byURL map[string]string
-				if json.Unmarshal([]byte(raw), &byURL) == nil {
-					for k, v := range byURL {
-						if v != "" {
-							out[k] = v
-						}
+		sr, err := e.openRuntime(batchCtx, src)
+		if err == nil {
+			defer sr.Close(ctx)
+			bookArg := sr.buildMainJSBookArg(batchCtx, book, "")
+			for start := 0; start < len(chapters); start += chapterBatchChunkSize {
+				chunk := chapters[start:min(start+chapterBatchChunkSize, len(chapters))]
+				chArgs := make([]map[string]any, 0, len(chunk))
+				for _, ch := range chunk {
+					chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
+				}
+				for _, fnName := range []string{"getContents", "getContentBatch"} {
+					before := len(out)
+					raw, berr := sr.callMainJSOptional(script.WithStage(batchCtx, "content"), fnName, chArgs, bookArg)
+					if berr != nil || raw == "" {
+						continue
 					}
-				} else {
-					var arr []string
-					if json.Unmarshal([]byte(raw), &arr) == nil {
-						for i, text := range arr {
-							if i < len(chapters) && text != "" {
-								out[chapters[i].URL] = text
+					var byURL map[string]string
+					if json.Unmarshal([]byte(raw), &byURL) == nil {
+						for _, ch := range chunk {
+							if !add(ch.URL, byURL[ch.URL]) {
+								return out, ErrChapterBatchTooLarge
+							}
+						}
+					} else {
+						var arr []string
+						if json.Unmarshal([]byte(raw), &arr) == nil {
+							for i, text := range arr {
+								if i < len(chunk) && !add(chunk[i].URL, text) {
+									return out, ErrChapterBatchTooLarge
+								}
 							}
 						}
 					}
+					if len(out) > before {
+						break
+					}
 				}
-			}
-			// Merge any chapter text populated via java.cacheContent(url, text).
-			sourceKey := script.SourceNamespaceKey(src.SourceID, src.BookSourceURL)
-			for _, ch := range chapters {
-				if out[ch.URL] == "" {
-					if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
-						out[ch.URL] = cached
+				// Merge any chapter text populated via java.cacheContent(url, text).
+				// Namespace key must match the JS cache isolation (F-23);
+				// chunk loop + add() cap from F-32.
+				sourceKey := script.SourceNamespaceKey(src.SourceID, src.BookSourceURL)
+				for _, ch := range chunk {
+					if out[ch.URL] == "" {
+						if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
+							if !add(ch.URL, cached) {
+								return out, ErrChapterBatchTooLarge
+							}
+						}
 					}
 				}
 			}
@@ -1575,22 +1625,68 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 		}
 	}
 
-	batchCtx, cancel := context.WithTimeout(ctx, chapterBatchBudget)
-	defer cancel()
-	out := make(map[string]string, len(chapters))
+	// Fallback: bounded parallel fetch, one runtime per worker (a runtime's
+	// JS session is not safe to share concurrently).
+	type job struct {
+		idx int
+		ch  Chapter
+	}
+	jobs := make(chan job)
+	var mu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	workers := min(chapterBatchWorkers, len(chapters))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sr, err := e.openRuntime(batchCtx, src)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				for range jobs {
+				}
+				return
+			}
+			defer sr.Close(ctx)
+			for j := range jobs {
+				if err := batchCtx.Err(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					continue
+				}
+				nextURL := ""
+				if j.idx+1 < len(chapters) {
+					nextURL = chapters[j.idx+1].URL
+				}
+				txt, err := e.chapterWithRuntime(batchCtx, sr, j.ch.URL, nextURL, book)
+				mu.Lock()
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", j.ch.URL, err))
+				} else if !add(j.ch.URL, txt) {
+					errs = append(errs, ErrChapterBatchTooLarge)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
 	for i, ch := range chapters {
-		if err := batchCtx.Err(); err != nil {
-			return nil, err
+		select {
+		case jobs <- job{idx: i, ch: ch}:
+		case <-batchCtx.Done():
+			mu.Lock()
+			errs = append(errs, batchCtx.Err())
+			mu.Unlock()
+			goto drained
 		}
-		nextURL := ""
-		if i+1 < len(chapters) {
-			nextURL = chapters[i+1].URL
-		}
-		txt, err := e.chapterWithRuntime(batchCtx, sr, ch.URL, nextURL, book)
-		if err != nil {
-			return nil, err
-		}
-		out[ch.URL] = txt
+	}
+drained:
+	close(jobs)
+	wg.Wait()
+	if len(errs) > 0 {
+		return out, errors.Join(errs...)
 	}
 	return out, nil
 }

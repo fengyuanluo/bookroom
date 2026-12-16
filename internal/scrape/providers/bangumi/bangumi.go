@@ -149,8 +149,11 @@ func (p *Provider) Search(ctx context.Context, q scrape.Query) ([]scrape.Candida
 	var res struct {
 		Data []subject `json:"data"`
 	}
-	if err := p.c.PostJSON(ctx, p.Base+"/v0/search/subjects", p.headers(), reqBody, &res); err != nil {
+	if err := p.c.PostJSON(ctx, p.Base+"/v0/search/subjects?limit=20", p.headers(), reqBody, &res); err != nil {
 		return nil, err
+	}
+	if len(res.Data) > 20 {
+		res.Data = res.Data[:20]
 	}
 	out := make([]scrape.Candidate, 0, len(res.Data))
 	for i := range res.Data {

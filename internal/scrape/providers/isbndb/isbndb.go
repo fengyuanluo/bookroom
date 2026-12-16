@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"bookroom/internal/model"
 	"bookroom/internal/scrape"
@@ -62,6 +64,17 @@ type Provider struct {
 	scrape.BaseProvider
 	Key string
 	c   *scrape.HTTPClient
+
+	// Short-TTL ISBN cache: Search(isbn) is implemented via Get, and the
+	// caller then Gets again; without this each fill paid two upstream
+	// calls (F-37).
+	mu    sync.Mutex
+	cache map[string]isbndbCacheEntry
+}
+
+type isbndbCacheEntry struct {
+	cand    scrape.Candidate
+	expires time.Time
 }
 
 // New constructs an ISBNdb provider with the given API key.
@@ -152,6 +165,12 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	if err != nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
+	p.mu.Lock()
+	if ent, ok := p.cache[safeID]; ok && time.Now().Before(ent.expires) {
+		p.mu.Unlock()
+		return ent.cand, nil
+	}
+	p.mu.Unlock()
 	var res struct {
 		Book *isbndbBook `json:"book"`
 	}
@@ -161,7 +180,14 @@ func (p *Provider) Get(ctx context.Context, id string) (scrape.Candidate, error)
 	if res.Book == nil {
 		return scrape.Candidate{}, scrape.ErrNotFound
 	}
-	return toCandidate(*res.Book), nil
+	cand := toCandidate(*res.Book)
+	p.mu.Lock()
+	if p.cache == nil || len(p.cache) >= 128 {
+		p.cache = map[string]isbndbCacheEntry{}
+	}
+	p.cache[safeID] = isbndbCacheEntry{cand: cand, expires: time.Now().Add(time.Minute)}
+	p.mu.Unlock()
+	return cand, nil
 }
 
 func toCandidate(b isbndbBook) scrape.Candidate {

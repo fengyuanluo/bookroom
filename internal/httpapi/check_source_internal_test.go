@@ -31,7 +31,7 @@ func TestParseSourceCheckOptionsModes(t *testing.T) {
 	require.False(t, quick.CheckDiscovery)
 	require.False(t, quick.CheckContent)
 	require.Equal(t, 3, quick.HostFailThreshold)
-	require.Zero(t, quick.TotalBudget)
+	require.Equal(t, 30*time.Minute, quick.TotalBudget, "server-side default total budget (F-08)")
 
 	searchOnlyMode := api.SearchOnly
 	searchOnly := parseSourceCheckOptions(&api.LegadoSourceCheckRequest{

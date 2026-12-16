@@ -79,6 +79,13 @@ const maxImportCoverBytes = 10 << 20
 
 func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) (api.UploadBookResponseObject, error) {
 	u := currentUser(ctx)
+	// Upload spool/ingest is a long task: bound it globally and per user
+	// so concurrent uploads cannot saturate CPU/disk (F-07).
+	release, err := acquireLongTask(rc(ctx), u.ID, longTaskWeightImport)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	var (
 		tmpPath  string
 		filename string
@@ -297,11 +304,19 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 	if err := baseCtx.Err(); err != nil {
 		return nil, err
 	}
-	isLeader := false
+	var isLeader atomic.Bool
 	ch := s.importGroup.DoChan(sfKey, func() (any, error) {
-		isLeader = true
+		isLeader.Store(true)
+		// No Forget anywhere (F-41): singleflight removes the key itself
+		// when this leader returns. Forgetting early (last waiter gone)
+		// let a retry start a second full download mid-ingest.
 		sfCtx, cancel := context.WithTimeout(waitCtx, 30*time.Minute)
 		defer cancel()
+		release, aerr := acquireLongTask(sfCtx, u.ID, longTaskWeightImport)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer release()
 
 		resp, err := s.importFetcher().FetchBookStream(sfCtx, importFetchRequest{
 			URL:      req.Url,
@@ -384,7 +399,7 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		return nil, err
 	}
 	res := v.(importResult)
-	if shared && !isLeader && seedMeta != nil {
+	if shared && !isLeader.Load() && seedMeta != nil {
 		if err := s.Lib.FillMetadata(rc(ctx), res.hash, seedMeta); err != nil {
 			return nil, err
 		}
@@ -424,11 +439,14 @@ func (s *Server) acquireImportWaiter(baseCtx context.Context, key string) (conte
 			s.importMu.Lock()
 			w.waiters--
 			if w.waiters <= 0 {
+				// Cancel orphaned work, but do NOT Forget the singleflight
+				// key here: the leader may still be spooling/ingesting and
+				// a retry must join it, not start a second copy (F-41).
+				// singleflight drops the key when the leader returns.
 				w.cancel()
 				if s.importWaiters[key] == w {
 					delete(s.importWaiters, key)
 				}
-				s.importGroup.Forget(key)
 			}
 			s.importMu.Unlock()
 		})

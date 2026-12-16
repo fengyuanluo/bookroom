@@ -180,6 +180,14 @@ type PauseResetter interface {
 	ResetPause()
 }
 
+// RuntimeStateAdopter is implemented by providers that can carry live
+// runtime state (limiter debt, pause window, failure count, dynamic
+// secrets/tokens) across a factory rebuild so a config update does not
+// reset upstream protection state (F-38).
+type RuntimeStateAdopter interface {
+	AdoptRuntimeStateFrom(old Provider, rateLimit float64)
+}
+
 // ErrNotFound means the source has no such record.
 var ErrNotFound = errors.New("scrape: record not found")
 

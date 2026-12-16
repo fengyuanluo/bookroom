@@ -18,6 +18,11 @@ func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadat
 	if r.Body != nil {
 		q = *r.Body
 	}
+	release, err := acquireLongTask(rc(ctx), currentUser(ctx).ID, longTaskWeightSearch)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	res, err := s.Scrape.Search(rc(ctx), r.Hash, apiMetadataQueryToModel(q))
 	if err != nil {
 		return nil, err
@@ -26,6 +31,11 @@ func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadat
 }
 
 func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataRequestObject) (api.ApplyBookMetadataResponseObject, error) {
+	release, err := acquireLongTask(rc(ctx), currentUser(ctx).ID, longTaskWeightSearch)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	b, err := s.Scrape.Apply(rc(ctx), currentUser(ctx).ID, r.Hash, apiApplyMetadataRequestToModel(*r.Body))
 	if err != nil {
 		return nil, err
