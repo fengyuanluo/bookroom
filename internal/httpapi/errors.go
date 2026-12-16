@@ -12,6 +12,7 @@ import (
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 	"bookroom/internal/kosync"
+	"bookroom/internal/legadoworker"
 )
 
 // family is the wire dialect of a route.
@@ -59,6 +60,13 @@ func (s *Server) renderError(c *gin.Context, err error) {
 		ae = bodyBudgetError()
 	} else if errors.As(err, &mbe) {
 		ae = apperr.TooLarge("request body too large")
+	} else if errors.Is(err, legadoworker.ErrWorkerBusy) {
+		ae = apperr.New(http.StatusTooManyRequests, "worker-busy", "legado worker at capacity, retry later")
+		ae.Header = http.Header{"Retry-After": {"5"}}
+	} else if errors.Is(err, legadoworker.ErrRequestTooLarge) || errors.Is(err, legadoworker.ErrResponseTooLarge) {
+		ae = apperr.TooLarge("legado worker frame exceeds size limit")
+	} else if errors.Is(err, legadoworker.ErrWorkerClosed) {
+		ae = apperr.New(http.StatusServiceUnavailable, "worker-closed", "legado worker is shutting down")
 	} else if parsed, ok := apperr.As(err); ok {
 		ae = parsed
 		if ae.Status >= 500 {

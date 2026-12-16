@@ -277,8 +277,8 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 				ch := in.Chapters[i]
 				i++
 				return packager.TXTChapter{
-					Title:   legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope),
-					Content: legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope),
+					Title:   legado.ApplyReplaceRulesContext(ctx, ch.Title, in.ReplaceRules, true, in.SourceScope),
+					Content: legado.ApplyReplaceRulesContext(ctx, ch.Content, in.ReplaceRules, false, in.SourceScope),
 				}, true, nil
 			})
 		})
@@ -299,8 +299,8 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 				ch := in.Chapters[i]
 				idx := i
 				i++
-				cleanTitle := legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope)
-				cleanText := legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope)
+				cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, in.ReplaceRules, true, in.SourceScope)
+				cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, in.ReplaceRules, false, in.SourceScope)
 				xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
 				cachedChs = append(cachedChs, cachedChapterRow{
 					idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
@@ -594,8 +594,8 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 			ch := newChapters[newIdx]
 			idx := baseIdx + newIdx
 			newIdx++
-			cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
-			cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
+			cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
+			cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
 			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
 			addedRows = append(addedRows, cachedChapterRow{
 				idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
@@ -740,8 +740,8 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON); err != ni
 			ch := allChapters[i]
 			idx := i
 			i++
-			cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
-			cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
+			cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
+			cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
 			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
 			rows = append(rows, cachedChapterRow{idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
 			return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil

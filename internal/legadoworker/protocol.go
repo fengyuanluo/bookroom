@@ -33,6 +33,8 @@ func methodTimeout(method string) time.Duration {
 		return 3 * time.Second
 	case "fetch_rule_sub":
 		return 60 * time.Second
+	case "chapter_batch":
+		return 300 * time.Second // align with engine chapterBatchBudget (F-32)
 	default:
 		return 120 * time.Second
 	}

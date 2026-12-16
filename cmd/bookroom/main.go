@@ -242,6 +242,7 @@ func (a *app) serve(ctx context.Context) error {
 		Handler:           srv.Handler(),
 		BaseContext:       func(net.Listener) context.Context { return serveCtx },
 		ReadHeaderTimeout: 15 * time.Second,
+		MaxHeaderBytes:    64 << 10, // F-52: bound slow/oversized headers
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,

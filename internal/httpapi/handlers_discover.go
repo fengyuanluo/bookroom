@@ -1156,7 +1156,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 					"sourceId":    source.SourceID,
 					"sourceName":  source.BookSourceName,
 					"code":        code,
-					"detail":      detail,
+					"detail":      sanitizeErrorDetail(detail, http.StatusBadGateway),
 					"remediation": remediation,
 				}); emitErr != nil {
 					return
@@ -1386,7 +1386,7 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 					"current", current,
 					"total", total,
 				)
-				_ = emit("error", map[string]any{"code": code, "detail": detail})
+				_ = emit("error", map[string]any{"code": code, "detail": sanitizeErrorDetail(detail, http.StatusBadGateway)})
 				return nil
 			}
 			_ = emit("done", res)
