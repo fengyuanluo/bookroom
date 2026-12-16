@@ -1,0 +1,174 @@
+package httpapi
+
+// Trust-boundary helpers shared by discover/serial/metadata entry points
+// (fix group 4: F-21/F-22/F-24/F-25/F-45). Kept in one file so handlers only
+// gain one-line guard calls and merge conflicts with other groups stay small.
+
+import (
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"bookroom/internal/apperr"
+	"bookroom/internal/legado"
+	urlrule "bookroom/internal/legado/rule/url"
+	"bookroom/internal/library"
+)
+
+// getEnabledSource loads a source for a normal-user entry point, enforcing:
+//   - Enabled (and EnabledExplore when requireExplore) — disabled sources are
+//     hidden as 404, matching the IDOR口径 (F-22);
+//   - dynamic trust revalidation (F-24): a persisted is_trusted=1 is honoured
+//     only while the source URL still matches the operator trusted hosts AND
+//     its subscription (when still attached) is still trusted on a trusted
+//     host. Otherwise the returned copy is downgraded to untrusted so the
+//     worker never receives a stale trusted flag.
+func (s *Server) getEnabledSource(ctx context.Context, sourceID string, requireExplore bool) (*legado.BookSource, error) {
+	if s.Legado == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
+	}
+	src, err := s.Legado.GetSource(ctx, sourceID)
+	if err != nil || src == nil {
+		return nil, apperr.NotFound("book source not found")
+	}
+	if !src.Enabled || (requireExplore && !src.EnabledExplore) {
+		return nil, apperr.NotFound("book source not found")
+	}
+	s.revalidateSourceTrust(ctx, src)
+	return src, nil
+}
+
+// revalidateSourceTrust downgrades src.IsTrusted in place when the persisted
+// flag no longer matches current operator/subscription state.
+func (s *Server) revalidateSourceTrust(ctx context.Context, src *legado.BookSource) {
+	if src == nil || !src.IsTrusted || s.Legado == nil {
+		return
+	}
+	if !s.Legado.IsURLTrusted(src.BookSourceURL) {
+		src.IsTrusted = false
+		return
+	}
+	if strings.TrimSpace(src.SubID) == "" {
+		// No subscription provenance recorded. Store-side reconciliation
+		// (delete/downgrade/orphan clearing is_trusted in the same tx) is the
+		// primary defence here; the URL trusted-host check above still applies.
+		return
+	}
+	subs, err := s.Legado.ListRuleSubs(ctx)
+	if err != nil {
+		src.IsTrusted = false
+		return
+	}
+	for _, sub := range subs {
+		if sub.ID == src.SubID {
+			if !sub.IsTrusted || !s.Legado.IsURLTrusted(sub.URL) {
+				src.IsTrusted = false
+			}
+			return
+		}
+	}
+	// Subscription row not found: deletion now clears is_trusted in the same
+	// tx (store), so a dangling sub_id here is legacy/fixture state; the
+	// trusted-host URL check above remains the entry-point defence. A
+	// one-time startup reconciliation for pre-fix rows is a cross-group item.
+}
+
+// stripClientURLOptions removes any Legado UrlOption suffix from a
+// client-supplied URL (F-21). Server-generated upstream URLs (toc/chapter/
+// cover from source rules) must NOT pass through here.
+func stripClientURLOptions(raw string) string {
+	return urlrule.StripClientOptions(strings.TrimSpace(raw))
+}
+
+// coverContentType validates cover bytes as a bitmap image (F-45) and returns
+// the canonical Content-Type. SVG/HTML/text are rejected.
+func coverContentType(data []byte) (string, bool) {
+	switch library.SniffImage(data) {
+	case "jpg":
+		return "image/jpeg", true
+	case "png":
+		return "image/png", true
+	case "gif":
+		return "image/gif", true
+	case "webp":
+		return "image/webp", true
+	}
+	return "", false
+}
+
+// --- Per-user cooldown / concurrency limiter (F-25) ---
+//
+// Process-wide (Server has no field for this; server.go is owned by group 3).
+// Admins are exempt: the limit targets ordinary users repeatedly triggering
+// shared-work rescrapes / metadata fan-out.
+
+type userOpLimiter struct {
+	mu       sync.Mutex
+	last     map[string]time.Time
+	inflight map[string]int
+}
+
+var sharedUserOpLimiter = &userOpLimiter{
+	last:     map[string]time.Time{},
+	inflight: map[string]int{},
+}
+
+// acquireUserOp enforces a per-user cooldown and in-flight cap for kind.
+// On success it returns a release func; on limit it returns a 429 apperr
+// carrying Retry-After. cooldownKey scopes the cooldown (e.g. work/hash);
+// pass "" for a per-user-wide cooldown.
+func acquireUserOp(userID string, isAdmin bool, kind, cooldownKey string, cooldown time.Duration, maxInflight int) (func(), error) {
+	if isAdmin || userID == "" {
+		return func() {}, nil
+	}
+	now := time.Now()
+	coolKey := kind + "\x00" + userID + "\x00" + cooldownKey
+	flightKey := kind + "\x00" + userID
+	l := sharedUserOpLimiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if maxInflight > 0 && l.inflight[flightKey] >= maxInflight {
+		return nil, rateLimitedErr(30)
+	}
+	if cooldown > 0 {
+		if prev, ok := l.last[coolKey]; ok {
+			if wait := cooldown - now.Sub(prev); wait > 0 {
+				return nil, rateLimitedErr(int(wait.Seconds()) + 1)
+			}
+		}
+		l.last[coolKey] = now
+		// Opportunistic cleanup so the map cannot grow unboundedly.
+		if len(l.last) > 4096 {
+			for k, t := range l.last {
+				if now.Sub(t) > time.Hour {
+					delete(l.last, k)
+				}
+			}
+		}
+	}
+	l.inflight[flightKey]++
+	released := false
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if released {
+			return
+		}
+		released = true
+		if l.inflight[flightKey] > 0 {
+			l.inflight[flightKey]--
+		}
+	}, nil
+}
+
+func rateLimitedErr(retryAfterSecs int) error {
+	if retryAfterSecs < 1 {
+		retryAfterSecs = 1
+	}
+	ae := apperr.New(http.StatusTooManyRequests, "rate-limited", "too many requests; retry later")
+	ae.Header = http.Header{"Retry-After": {strconv.Itoa(retryAfterSecs)}}
+	return ae
+}

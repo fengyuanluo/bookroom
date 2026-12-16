@@ -99,6 +99,7 @@ func (f *HTTPFetcher) CloseIdleConnections() {
 
 func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 	var key routeKey
+	key.boundOrigin = req.TrustedOrigin
 	key.disableRedirects = req.DisableRedirects || f.maxRedirects <= 0
 
 	headerTimeout := f.timeout
@@ -163,6 +164,7 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 
 	maxRedir := max(0, f.maxRedirects)
 	guard := ssrfnet.NewGuard(ssrfnet.Options{
+		BoundOrigin:           key.boundOrigin,
 		AllowPrivate:          f.allowPrivate,
 		AllowLoopback:         f.allowLoopback,
 		TrustedHosts:          f.trustedHosts,

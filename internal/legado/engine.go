@@ -349,6 +349,11 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 			}
 		}
 	}
+	if f.src != nil && f.src.IsTrusted && req.TrustedOrigin == "" {
+		// Per-source获信 origin binding (F-44): trusted exception only on the
+		// source's own origin, never other trusted hosts.
+		req.TrustedOrigin = f.src.BookSourceURL
+	}
 	// For trusted sources, allow non-2xx so we can decode structured RFC 9457 application/problem+json errors.
 	wantProblemDecode := f.src != nil && f.src.IsTrusted && !req.AllowNonSuccess
 	if wantProblemDecode {
@@ -785,6 +790,15 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 	resp, err := e.fetchURLResponseWithRuntime(ctx, sr, sub.URL, limit, ruleSubHTTPTimeout, extraHeaders, allowNotModified)
 	if err != nil {
 		return RuleSubFetchResult{}, err
+	}
+	if (sub.IsTrusted || sub.AutoUpdate) && resp.URL != "" {
+		// Trusted/auto-updating feeds must not silently move origin or
+		// downgrade https->http via redirect (F-24).
+		if origin, oerr := url.Parse(strings.TrimSpace(sub.URL)); oerr == nil {
+			if final, ferr := url.Parse(resp.URL); ferr == nil && final.Host != "" && !netutil.SameOrigin(origin, final) {
+				return RuleSubFetchResult{}, fmt.Errorf("legado: rule sub redirect changed origin from %s to %s", netutil.SanitizeURL(sub.URL), netutil.SanitizeURL(resp.URL))
+			}
+		}
 	}
 	respETag := strings.TrimSpace(resp.Headers.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
@@ -1787,6 +1801,21 @@ func (e *Engine) evalRuleSubJSWithRuntime(ctx context.Context, sr *sourceRuntime
 	return scriptValToString(val), nil
 }
 
+// sniffBitmapContentType identifies jpg/png/gif/webp by magic bytes.
+func sniffBitmapContentType(b []byte) (string, bool) {
+	switch {
+	case len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
+		return "image/jpeg", true
+	case len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n":
+		return "image/png", true
+	case len(b) >= 4 && string(b[:4]) == "GIF8":
+		return "image/gif", true
+	case len(b) > 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		return "image/webp", true
+	}
+	return "", false
+}
+
 // FetchCover downloads a cover image via the SSRF-guarded fetcher and optionally runs coverDecodeJs.
 func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL string) (CoverResult, error) {
 	if src == nil {
@@ -1811,7 +1840,6 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 		return CoverResult{}, mapScriptError(err)
 	}
 	data := resp.Body
-	ct := resp.Headers.Get("Content-Type")
 
 	if decodeJS := strings.TrimSpace(src.CoverDecodeJS); decodeJS != "" {
 		decoded, derr := e.decodeCoverWithJS(ctx, sr, src, coverURL, data)
@@ -1820,13 +1848,14 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 		}
 		if len(decoded) > 0 {
 			data = decoded
-			ct = http.DetectContentType(data)
 		}
 	}
-	if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
-		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") || ct == "" {
-			ct = detected
-		}
+	// Bitmap only (F-45): never pass through upstream Content-Type. HTML/SVG
+	// (script-bearing) covers are rejected; the canonical type comes from
+	// magic bytes, not the upstream header.
+	ct, ok := sniffBitmapContentType(data)
+	if !ok {
+		return CoverResult{}, fmt.Errorf("legado: cover is not a supported bitmap image")
 	}
 	return CoverResult{Data: data, ContentType: ct}, nil
 }

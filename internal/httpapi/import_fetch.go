@@ -70,8 +70,17 @@ func matchesCallerToken(ctx context.Context, headerVal string) bool {
 }
 
 // ImportFetcher opens SSRF-guarded GET streams for importing books and covers via /api/v1/books/import.
+//
+// Trust boundary (F-03): the fetcher holds two guards. User-supplied URLs
+// (POST /api/v1/books/import, coverUrl) always use the untrusted guard, which
+// has no trusted-host exception. The trusted guard is used only for a
+// download URL produced by an IsTrusted source, and only while the target
+// stays on that source's own获信 origin (scheme+host+port); any other hop
+// falls back to the untrusted guard.
 type ImportFetcher struct {
-	guard         *netutil.Guard
+	guard         *netutil.Guard // untrusted: never carries trusted-host exceptions
+	trustedGuard  *netutil.Guard // trusted: only for IsTrusted source downloads on their bound origin
+	allowLoopback bool
 	headerTimeout time.Duration
 	idleTimeoutNs atomic.Int64
 }
@@ -96,6 +105,10 @@ type ImportFetchOptions struct {
 // NewImportFetcher constructs an SSRF-guarded ImportFetcher backed by internal/netutil.
 func NewImportFetcher(opts ImportFetchOptions) *ImportFetcher {
 	g := netutil.MustGuard(netutil.Policy{
+		AllowLoopback: opts.AllowLoopback,
+		DialTimeout:   15 * time.Second,
+	})
+	trusted := netutil.MustGuard(netutil.Policy{
 		AllowLoopback:        opts.AllowLoopback,
 		AllowTrustedInternal: len(opts.TrustedHosts) > 0,
 		TrustedHosts:         opts.TrustedHosts,
@@ -109,7 +122,7 @@ func NewImportFetcher(opts ImportFetchOptions) *ImportFetcher {
 	if it <= 0 {
 		it = defaultImportIdleTO
 	}
-	f := &ImportFetcher{guard: g, headerTimeout: ht}
+	f := &ImportFetcher{guard: g, trustedGuard: trusted, allowLoopback: opts.AllowLoopback, headerTimeout: ht}
 	f.idleTimeoutNs.Store(int64(it))
 	return f
 }
@@ -119,6 +132,31 @@ type importFetchRequest struct {
 	Headers  map[string]string
 	MaxBytes int64
 	Accept   string
+	// TrustedSourceOrigin, when set, is the BookSourceURL of an IsTrusted
+	// source that produced URL server-side. Only targets on this exact origin
+	// may use the trusted guard; everything else is untrusted. Never set this
+	// from client input.
+	TrustedSourceOrigin string
+}
+
+// guardFor returns the guard allowed for target under this request's trust
+// binding. A trusted binding applies only on the bound origin and only when
+// that origin itself matches the operator trusted-host allowlist.
+func (f *ImportFetcher) guardFor(r importFetchRequest, target *url.URL) *netutil.Guard {
+	if f.trustedGuard == nil || strings.TrimSpace(r.TrustedSourceOrigin) == "" {
+		return f.guard
+	}
+	origin, err := url.Parse(strings.TrimSpace(r.TrustedSourceOrigin))
+	if err != nil || origin.Host == "" {
+		return f.guard
+	}
+	if !netutil.SameOrigin(origin, target) {
+		return f.guard
+	}
+	if !f.allowLoopback && !f.trustedGuard.IsTrustedURL(target) {
+		return f.guard
+	}
+	return f.trustedGuard
 }
 
 type importFetchResponse struct {
@@ -136,23 +174,19 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 	if start.Scheme != "http" && start.Scheme != "https" {
 		return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "only http(s) URLs are supported")
 	}
-	header, err := buildImportHeaders(ctx, r.Headers, r.Accept)
+	reqHeaders := r.Headers
+	if strings.TrimSpace(r.TrustedSourceOrigin) != "" {
+		// Source headers (may carry credentials for the获信 origin) must not
+		// leak to a download host on a different origin.
+		if origin, oerr := url.Parse(strings.TrimSpace(r.TrustedSourceOrigin)); oerr != nil || !netutil.SameOrigin(origin, start) {
+			reqHeaders = nil
+		}
+	}
+	header, err := buildImportHeaders(ctx, reqHeaders, r.Accept)
 	if err != nil {
 		return nil, err
 	}
-	hadCreds := netutil.HasSensitiveHeaders(header) || len(r.Headers) > 0
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext:         f.guard.DialContext,
-			MaxIdleConns:        16,
-			MaxIdleConnsPerHost: 4,
-			IdleConnTimeout:     60 * time.Second,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	hadCreds := netutil.HasSensitiveHeaders(header) || len(reqHeaders) > 0
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	curURL := start
@@ -160,7 +194,8 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 	var resp *http.Response
 
 	for hop := 0; ; hop++ {
-		if err := f.guard.ValidateURL(curURL); err != nil {
+		hopGuard := f.guardFor(r, curURL)
+		if err := hopGuard.ValidateURL(curURL); err != nil {
 			cancel()
 			return nil, mapImportNetErr(err)
 		}
@@ -179,6 +214,17 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 			return nil, apperr.BadRequest("invalid url")
 		}
 		req.Header = curHdr.Clone()
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext:         hopGuard.DialContext,
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 4,
+				IdleConnTimeout:     60 * time.Second,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		rresp, doErr := client.Do(req)
 		won := state.CompareAndSwap(0, 1)
 		timer.Stop()

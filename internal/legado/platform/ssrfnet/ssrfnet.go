@@ -37,6 +37,9 @@ type Options struct {
 	DisableRedirects      bool
 	DialTimeout           time.Duration
 	ResponseHeaderTimeout time.Duration
+	BoundOrigin           string   // when set, trusted-host exception applies only on this origin (per-source binding, F-44)
+	AllowedPorts          []uint16 // explicit port allowlist; empty defaults to {80,443} in netutil
+	AllowAnyPort          bool     // explicit opt-in to any port
 	ProxyURL              string
 	TLSClientConfig       *tls.Config
 	ConfigureTransport    func(*http.Transport)
@@ -45,10 +48,8 @@ type Options struct {
 
 // Guard validates target URLs and produces SSRF-hardened *http.Client instances.
 type Guard struct {
-	opts             Options
-	netGuard         *netutil.Guard
-	trustedHosts     map[string]bool
-	trustedHostPorts map[string]bool
+	opts     Options
+	netGuard *netutil.Guard
 }
 
 // NewGuard constructs a Guard with dial-time IP protection and trusted-host exceptions.
@@ -66,34 +67,22 @@ func NewGuard(opts Options) *Guard {
 		opts.ResponseHeaderTimeout = 30 * time.Second
 	}
 
-	g := &Guard{
+	// Trusted-host判定与 netutil 共用同一实现（scheme+host+port）：plain host
+	// 仅默认端口，host:port 精确匹配；禁止在此维护第二套更宽松的判定。
+	return &Guard{
 		opts: opts,
 		netGuard: netutil.MustGuard(netutil.Policy{
-			AllowPrivate:       opts.AllowPrivate,
-			AllowCGNAT:         opts.AllowPrivate,
-			AllowInternalNames: opts.AllowPrivate,
-			AllowLoopback:      opts.AllowLoopback,
-			DialTimeout:        opts.DialTimeout,
+			AllowPrivate:         opts.AllowPrivate,
+			AllowCGNAT:           opts.AllowPrivate,
+			AllowInternalNames:   opts.AllowPrivate,
+			AllowLoopback:        opts.AllowLoopback,
+			AllowTrustedInternal: len(opts.TrustedHosts) > 0,
+			TrustedHosts:         opts.TrustedHosts,
+			AllowedPorts:         opts.AllowedPorts,
+			AllowAnyPort:         opts.AllowAnyPort,
+			DialTimeout:          opts.DialTimeout,
 		}),
-		trustedHosts:     make(map[string]bool),
-		trustedHostPorts: make(map[string]bool),
 	}
-	for _, raw := range opts.TrustedHosts {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		if host, port, err := net.SplitHostPort(raw); err == nil && port != "" {
-			if h := netutil.NormalizeHost(host); h != "" {
-				g.trustedHostPorts[h+":"+port] = true
-			}
-			continue
-		}
-		if h := netutil.NormalizeHost(raw); h != "" {
-			g.trustedHosts[h] = true
-		}
-	}
-	return g
 }
 
 // ValidateURL validates an http(s) URL before issuing a request.
@@ -115,6 +104,12 @@ func (g *Guard) ValidateParsedURL(u *url.URL) error {
 	}
 	if g.isTrusted(u) {
 		return nil
+	}
+	if g.opts.BoundOrigin != "" && len(g.opts.TrustedHosts) > 0 && g.netGuard.IsTrustedURL(u) {
+		// Trusted host, but not this source's获信 origin: source A must not
+		// reach trusted host B (F-44). Block rather than fall through to the
+		// netGuard trusted exception.
+		return wrapBlocked(netutil.ErrBlocked)
 	}
 	return wrapBlocked(g.netGuard.ValidateURL(u))
 }
@@ -363,23 +358,33 @@ func SameOrigin(a, b *url.URL) bool {
 }
 
 func (g *Guard) isTrusted(u *url.URL) bool {
-	host := netutil.NormalizeHost(u.Hostname())
-	if g.trustedHosts[host] {
+	if len(g.opts.TrustedHosts) == 0 || !g.netGuard.IsTrustedURL(u) {
+		return false
+	}
+	if g.opts.BoundOrigin == "" {
 		return true
 	}
-	if port := netutil.EffectivePort(u); port != "" {
-		return g.trustedHostPorts[host+":"+port]
-	}
-	return false
+	origin, err := url.Parse(g.opts.BoundOrigin)
+	return err == nil && netutil.SameOrigin(origin, u)
 }
 
 func (g *Guard) isTrustedAddr(addr string) bool {
+	if len(g.opts.TrustedHosts) == 0 || !g.netGuard.IsTrustedAddr(addr) {
+		return false
+	}
+	if g.opts.BoundOrigin == "" {
+		return true
+	}
+	origin, err := url.Parse(g.opts.BoundOrigin)
+	if err != nil || origin.Host == "" {
+		return false
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return g.trustedHosts[netutil.NormalizeHost(addr)]
+		return false
 	}
-	h := netutil.NormalizeHost(host)
-	return g.trustedHosts[h] || g.trustedHostPorts[h+":"+port]
+	return netutil.NormalizeHost(host) == netutil.NormalizeHost(origin.Hostname()) &&
+		port == netutil.EffectivePort(origin)
 }
 
 func wrapBlocked(err error) error {

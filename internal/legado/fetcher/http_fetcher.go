@@ -29,6 +29,7 @@ const (
 )
 
 type routeKey struct {
+	boundOrigin      string
 	proxy            string
 	pinHost          string
 	pinIP            string

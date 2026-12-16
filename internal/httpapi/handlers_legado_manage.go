@@ -38,15 +38,13 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 	if sourceID == "" || bookURL == "" {
 		return nil, apperr.BadRequest("source and url query parameters are required")
 	}
-	if s.Legado == nil || s.Worker == nil {
-		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
-	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
+	bookURL = stripClientURLOptions(bookURL)
+	src, err := s.getEnabledSource(rctx, sourceID, false)
 	if err != nil {
 		return nil, err
 	}
-	if src == nil {
-		return nil, apperr.NotFound("book source not found")
+	if s.Worker == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
 	infoCtx, infoCancel := context.WithTimeout(rctx, discoverSingleCallTimeout)
 	info, err := s.Worker.BookInfo(infoCtx, src, bookURL)

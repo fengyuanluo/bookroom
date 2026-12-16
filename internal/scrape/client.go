@@ -680,8 +680,12 @@ func isSSRFError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if netutil.IsBlocked(err) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "prohibited ip") ||
+		strings.Contains(msg, "prohibited port") ||
 		strings.Contains(msg, "denied by:") ||
 		strings.Contains(msg, "invalid redirect url") ||
 		strings.Contains(msg, "too many redirects")

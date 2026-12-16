@@ -80,7 +80,8 @@ type Policy struct {
 	AllowTrustedInternal bool          // permit explicit operator-whitelisted loopback/private entries in TrustedHosts ONLY
 	TrustedHosts         []string      // optional explicit host or host:port exceptions
 	StrictTrustedHosts   bool          // return an error on invalid/unsafe TrustedHosts entries when !AllowLoopback
-	AllowedPorts         []uint16      // optional allowlist; empty permits any valid port 1..65535
+	AllowedPorts         []uint16      // optional allowlist; empty defaults to {80, 443} (see AllowAnyPort)
+	AllowAnyPort         bool          // explicit opt-in: permit any port (disables the default {80,443} restriction)
 	DialTimeout          time.Duration // defaults to 10s when <= 0
 }
 
@@ -277,7 +278,10 @@ func (g *Guard) IsTrustedURL(u *url.URL) bool {
 		if g.policy.AllowLoopback {
 			return true
 		}
-		return port == "80" || port == "443"
+		// Plain-host entries bind to the scheme's default port only:
+		// http://host:443 and https://host:80 are not trusted.
+		scheme := strings.ToLower(u.Scheme)
+		return (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
 	}
 	return false
 }
@@ -324,12 +328,27 @@ func (g *Guard) IsBlockedHostname(host string) bool {
 		!strings.Contains(h, ".")
 }
 
-// CheckPort validates port against AllowedPorts (when configured).
+// CheckPort validates port against AllowedPorts. When no explicit allowlist is
+// configured the default is {80, 443} so user/upstream-controlled URLs cannot be
+// used as a port-scan oracle against public hosts; callers that legitimately need
+// other ports set AllowedPorts or AllowAnyPort explicitly. AllowLoopback and
+// AllowPrivate are operator/test opt-ins to non-public targets and are exempt.
+// Trusted host:port entries are exempted by callers via IsTrustedURL/IsTrustedAddr
+// before dialing (DialControl only sees the resolved IP:port).
 func (g *Guard) CheckPort(port uint16) error {
 	if port == 0 {
 		return fmt.Errorf("%w: port 0", ErrProhibitedPort)
 	}
-	if len(g.allowedPorts) > 0 && !g.allowedPorts[port] {
+	if len(g.allowedPorts) > 0 {
+		if !g.allowedPorts[port] {
+			return fmt.Errorf("%w: port %d", ErrProhibitedPort, port)
+		}
+		return nil
+	}
+	if g.policy.AllowAnyPort || g.policy.AllowLoopback || g.policy.AllowPrivate {
+		return nil
+	}
+	if port != 80 && port != 443 {
 		return fmt.Errorf("%w: port %d", ErrProhibitedPort, port)
 	}
 	return nil
@@ -390,6 +409,13 @@ func (g *Guard) ValidateURL(u *url.URL) error {
 	if g.IsTrustedURL(u) {
 		return nil
 	}
+	if portStr := EffectivePort(u); portStr != "" {
+		if portNum, err := strconv.Atoi(portStr); err == nil {
+			if err := g.CheckPort(uint16(portNum)); err != nil {
+				return err
+			}
+		}
+	}
 	host := NormalizeHost(u.Hostname())
 	if g.IsBlockedHostname(host) {
 		return fmt.Errorf("%w: hostname %q is blocked", ErrBlocked, host)
@@ -446,13 +472,11 @@ func (g *Guard) Dialer() *net.Dialer {
 // DialContext enforces strict SSRF checks on every connection except hosts explicitly
 // whitelisted in TrustedHosts when AllowTrustedInternal is enabled.
 func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err == nil && g.policy.AllowTrustedInternal {
-		norm := NormalizeHost(host)
-		if g.trustedHosts[norm] || g.trustedHostPorts[norm+":"+port] {
-			d := &net.Dialer{Timeout: g.policy.DialTimeout}
-			return d.DialContext(ctx, network, addr)
-		}
+	if _, _, err := net.SplitHostPort(addr); err == nil && g.policy.AllowTrustedInternal && g.IsTrustedAddr(addr) {
+		// Plain-host entries only exempt ports 80/443 (IsTrustedAddr); host:port
+		// entries exempt exactly that port. Never bypass IP checks for other ports.
+		d := &net.Dialer{Timeout: g.policy.DialTimeout}
+		return d.DialContext(ctx, network, addr)
 	}
 	return g.Dialer().DialContext(ctx, network, addr)
 }
@@ -479,10 +503,12 @@ func (g *Guard) NewHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// TrustedDialer returns a *net.Dialer for TrustedHosts (permitting loopback only when AllowLoopback is set).
+// TrustedDialer returns a *net.Dialer for already-validated TrustedHosts URLs
+// (caller must have checked IsTrustedURL; DialControl cannot see the hostname).
+// Without AllowTrustedInternal it falls back to full dial-time SSRF control.
 func (g *Guard) TrustedDialer() *net.Dialer {
 	d := &net.Dialer{Timeout: g.policy.DialTimeout}
-	if !g.policy.AllowLoopback {
+	if !g.policy.AllowLoopback && !g.policy.AllowTrustedInternal {
 		d.Control = g.DialControl
 	}
 	return d

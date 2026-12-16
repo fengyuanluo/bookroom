@@ -579,9 +579,9 @@ func (s *Server) GetDiscoverSourceKinds(ctx context.Context, r api.GetDiscoverSo
 	if s.Legado == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
 	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
-	if err != nil || src == nil {
-		return nil, apperr.NotFound("book source not found")
+	src, err := s.getEnabledSource(rctx, sourceID, false)
+	if err != nil {
+		return nil, err
 	}
 	if !src.EnabledExplore || strings.TrimSpace(src.ExploreURL) == "" {
 		return jsonDiscoverResp(http.StatusOK, map[string]any{"sourceId": src.SourceID, "kinds": []legado.ExploreKind{}}), nil
@@ -670,13 +670,14 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 		}), nil
 	}
 
-	if s.Legado == nil || s.Worker == nil {
+	src, err := s.getEnabledSource(rctx, sourceID, true)
+	if err != nil {
+		return nil, err
+	}
+	if s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
 	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
-	if err != nil || src == nil {
-		return nil, apperr.NotFound("book source not found")
-	}
+	exploreURL = stripClientURLOptions(exploreURL)
 	if exploreURL == "" {
 		return nil, apperr.BadRequest("url query parameter is required")
 	}
@@ -1073,24 +1074,30 @@ func (s *Server) GetDiscoverCover(ctx context.Context, r api.GetDiscoverCoverReq
 	if sourceID == "" || rawURL == "" {
 		return nil, apperr.BadRequest("source and url query parameters are required")
 	}
-	if s.Legado == nil || s.Worker == nil {
+	src, err := s.getEnabledSource(rctx, sourceID, false)
+	if err != nil {
+		return nil, err
+	}
+	if s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
 	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
-	if err != nil || src == nil {
-		return nil, apperr.NotFound("book source not found")
-	}
+	rawURL = stripClientURLOptions(rawURL)
 	cctx, ccancel := context.WithTimeout(rctx, discoverSingleCallTimeout)
 	cov, err := s.Worker.FetchCover(cctx, src, rawURL)
 	ccancel()
 	if err != nil {
 		return nil, mapWorkerErr(err)
 	}
+	coverCT, ok := coverContentType(cov.Data)
+	if !ok {
+		return nil, apperr.New(http.StatusBadGateway, "upstream", "upstream cover is not a supported bitmap image")
+	}
 	return discoverWriter(func(w http.ResponseWriter) error {
-		w.Header().Set("Content-Type", cov.ContentType)
+		w.Header().Set("Content-Type", coverCT)
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.WriteHeader(http.StatusOK)
 		_, err := w.Write(cov.Data)
 		return err
@@ -1102,9 +1109,6 @@ type importProgressFunc func(stage string, current, total int, message string)
 func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBookRequestObject) (api.ImportDiscoverBookResponseObject, error) {
 	rctx := rc(ctx)
 	userID := currentUser(ctx).ID
-	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
-		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "discover import not initialized")
-	}
 	if r.Body == nil {
 		return nil, apperr.BadRequest("invalid json body")
 	}
@@ -1120,6 +1124,13 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 		reqFormat = string(*r.Body.Format)
 	}
 	reqShelf := derefStr(r.Body.Shelf)
+	// F-22: disabled source is 404 even before worker availability is considered.
+	if _, err := s.getEnabledSource(rctx, reqSourceID, false); err != nil {
+		return nil, err
+	}
+	if s.Worker == nil || s.Serial == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "discover import not initialized")
+	}
 
 	if wantSSE {
 		return discoverWriter(func(w http.ResponseWriter) error {
@@ -1200,9 +1211,10 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 			onProgress(stage, current, total, msg)
 		}
 	}
-	src, err := s.Legado.GetSource(ctx, sourceID)
-	if err != nil || src == nil {
-		return nil, apperr.NotFound("book source not found")
+	bookURL = stripClientURLOptions(bookURL)
+	src, err := s.getEnabledSource(ctx, sourceID, false)
+	if err != nil {
+		return nil, err
 	}
 	notify("book_info", 0, 0, "正在解析书籍详情…")
 	info, err := s.Worker.BookInfo(ctx, src, bookURL)
@@ -1420,18 +1432,23 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 	if len(info.DownloadURLs) == 0 {
 		return nil, apperr.New(http.StatusBadGateway, "download_url_missing", "file source did not return downloadUrls")
 	}
-	dlURL := info.DownloadURLs[0]
+	dlURL := stripClientURLOptions(info.DownloadURLs[0])
 	hdrs := map[string]string{}
 	if strings.TrimSpace(src.Header) != "" {
 		_ = json.Unmarshal([]byte(src.Header), &hdrs)
 	}
 	fetcher := s.importFetcher()
-	// The server-wide fetcher already carries the operator's trusted source hosts
-	// (NewImportFetcher in New); replacing it here would drop test/operator overrides.
+	// Trusted guard only for an IsTrusted source downloading from its own
+	//获信 origin (F-03); untrusted sources always use the untrusted guard.
+	trustedOrigin := ""
+	if src.IsTrusted {
+		trustedOrigin = src.BookSourceURL
+	}
 	resp, err := fetcher.FetchBookStream(ctx, importFetchRequest{
-		URL:      dlURL,
-		Headers:  hdrs,
-		MaxBytes: s.Cfg.MaxUpload,
+		URL:                 dlURL,
+		Headers:             hdrs,
+		MaxBytes:            s.Cfg.MaxUpload,
+		TrustedSourceOrigin: trustedOrigin,
 	})
 	if err != nil {
 		return nil, err
@@ -1665,6 +1682,11 @@ func mapSerialFetchErr(err error) error {
 func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWorkUpdateRequestObject) (api.CheckSerialWorkUpdateResponseObject, error) {
 	rctx := rc(ctx)
 	workID := strings.TrimSpace(r.WorkId)
+	releaseOp, opErr := acquireUserOp(currentUser(ctx).ID, currentUser(ctx).IsAdmin, "serial-check-update", workID, time.Minute, 1)
+	if opErr != nil {
+		return nil, opErr
+	}
+	defer releaseOp()
 	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
 	}
@@ -1674,8 +1696,8 @@ func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWor
 	if err != nil {
 		return nil, apperr.NotFound("work is not an EPUB3 serial")
 	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
-	if err != nil || src == nil {
+	src, err := s.getEnabledSource(rctx, sourceID, false)
+	if err != nil {
 		return nil, apperr.NotFound("bound book source not found")
 	}
 	opCtx, opCancel := context.WithTimeout(rctx, serialWorkTotalTimeout)
@@ -1716,17 +1738,20 @@ func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWor
 func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWorkRequestObject) (api.RescrapeSerialWorkResponseObject, error) {
 	rctx := rc(ctx)
 	workID := strings.TrimSpace(r.WorkId)
-	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
-		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
+	if !currentUser(ctx).IsAdmin {
+		return nil, apperr.Forbidden("admin privileges required to rescrape a shared serial work")
 	}
 	var sourceID, bookURL, tocURL string
 	err := s.Store.R.QueryRowContext(rctx, `SELECT source_id, book_url, toc_url FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &bookURL, &tocURL)
 	if err != nil {
 		return nil, apperr.NotFound("work is not an EPUB3 serial")
 	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
-	if err != nil || src == nil {
+	src, err := s.getEnabledSource(rctx, sourceID, false)
+	if err != nil {
 		return nil, apperr.NotFound("bound book source not found")
+	}
+	if s.Worker == nil || s.Serial == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
 	}
 	opCtx, opCancel := context.WithTimeout(rctx, serialWorkTotalTimeout)
 	defer opCancel()
@@ -2011,9 +2036,9 @@ func (s *Server) UpsertLegadoRuleSub(ctx context.Context, r api.UpsertLegadoRule
 	}
 	if b.IsTrusted != nil {
 		sub.IsTrusted = *b.IsTrusted
-	} else {
-		sub.IsTrusted = s.Legado.IsURLTrusted(sub.URL)
 	}
+	// Omitted isTrusted defaults to false: trust is never auto-granted merely
+	// because the feed URL sits on a trusted host (F-24).
 	if b.DefaultEnabled != nil {
 		v := *b.DefaultEnabled
 		sub.DefaultEnabled = &v

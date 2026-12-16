@@ -31,7 +31,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}), WithTimeout(2*time.Second))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}), WithTimeout(2*time.Second))
 		resp, err := f.Fetch(context.Background(), domain.FetchRequest{
 			URL:              srv.URL + "/redir",
 			DisableRedirects: true,
@@ -61,7 +61,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 		_, err := f.Fetch(context.Background(), domain.FetchRequest{
 			URL: srv.URL,
 			Headers: map[string]string{
@@ -98,7 +98,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 		}))
 		defer targetSrv.Close()
 
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(targetSrv.URL, "http://")}))
 		resp, err := f.Fetch(context.Background(), domain.FetchRequest{
 			URL:   targetSrv.URL,
 			Proxy: proxySrv.URL,
@@ -129,7 +129,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 		resp, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL})
 		if err != nil {
 			t.Fatal(err)
@@ -146,7 +146,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 				hits.Add(1)
 				w.WriteHeader(code)
 			}))
-			f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+			f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 			_, err := f.Fetch(context.Background(), domain.FetchRequest{
 				URL:   srv.URL,
 				Retry: 3,
@@ -173,7 +173,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 		}))
 		defer srv.Close()
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 		_, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL})
 		if err == nil {
 			t.Fatalf("expected 429 error")
@@ -212,7 +212,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 				}))
 				defer srv.Close()
 
-				f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+				f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 				start := time.Now()
 				resp, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Retry: 1})
 				elapsed := time.Since(start)
@@ -261,7 +261,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 				}))
 				defer srv.Close()
 
-				f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+				f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 				resp, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Retry: 2})
 				if err != nil {
 					t.Fatalf("GET retry after %s failed: %v", mode, err)
@@ -291,7 +291,7 @@ func TestHTTPFetcherUpgrades(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		f := NewHTTPFetcher(WithTrustedHosts([]string{"127.0.0.1"}))
+		f := NewHTTPFetcher(WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}))
 		_, err := f.Fetch(context.Background(), domain.FetchRequest{URL: srv.URL, Method: http.MethodPost, Retry: 3})
 		if err == nil {
 			t.Fatalf("expected POST EOF error")

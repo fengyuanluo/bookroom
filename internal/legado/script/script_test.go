@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestScriptSigmaMD3Upgrades(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	f := fetcher.NewHTTPFetcher(fetcher.WithTrustedHosts([]string{"127.0.0.1"}), fetcher.WithTimeout(2*time.Second))
+	f := fetcher.NewHTTPFetcher(fetcher.WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}), fetcher.WithTimeout(2*time.Second))
 
 	t.Run("per-source-page VM reuse runs jsLib once", func(t *testing.T) {
 		rt := script.NewRuntime(script.Policy{Timeout: 2 * time.Second})
