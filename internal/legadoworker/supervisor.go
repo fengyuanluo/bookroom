@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,13 +31,15 @@ import (
 type Options struct {
 	BinaryPath     string   // defaults to os.Executable()
 	Args           []string // defaults to ["legado-worker"]
-	ExtraEnv       []string
+	ExtraEnv       []string // explicit additions; secret-looking keys are stripped (F-27)
 	TrustedHosts   []string
 	MemLimitMiB    int           // soft GOMEMLIMIT inside worker (default 384)
 	HardRSSMiB     int           // hard parent RSS watchdog kill ceiling (default 512)
 	MaxConcurrency int           // in-flight RPC ceiling inside worker (clamped 16..64, default 32)
 	PollInterval   time.Duration // RSS watchdog poll cadence (default 50ms)
-	OnStateChange  func(ctx context.Context, sourceID string, state legado.SourceState)
+	// OnStateChange is invoked serially in delta-arrival order; it must be
+	// fast and must not call back into the Supervisor (production enqueues).
+	OnStateChange func(ctx context.Context, sourceID string, state legado.SourceState)
 }
 
 type workerResult struct {
@@ -56,62 +61,125 @@ func skipStateChange(ctx context.Context) bool {
 }
 
 const (
-	workerWriteTimeout          = 5 * time.Second
-	maxConsecutiveWriteTimeouts = 3
+	workerWriteTimeout   = 5 * time.Second
+	priorityAdmissionCap = 16
+	priorityWriteQueue   = 32
+	cancelWriteQueue     = 64
 )
+
+// admission is a bounded semaphore: at most cap holders and at most maxWait
+// waiters; beyond that Acquire fails immediately with ErrWorkerBusy instead of
+// piling up unbounded goroutines (F-06). Waiting respects ctx and supervisor Close.
+type admission struct {
+	sem     chan struct{}
+	mu      sync.Mutex
+	waiting int
+	maxWait int
+	closed  <-chan struct{}
+}
+
+func newAdmission(capacity int, closed <-chan struct{}) *admission {
+	return &admission{sem: make(chan struct{}, capacity), maxWait: capacity, closed: closed}
+}
+
+func (a *admission) acquire(ctx context.Context) (func(), error) {
+	select {
+	case a.sem <- struct{}{}:
+		return a.releaseFunc(), nil
+	default:
+	}
+	a.mu.Lock()
+	if a.waiting >= a.maxWait {
+		a.mu.Unlock()
+		return nil, ErrWorkerBusy
+	}
+	a.waiting++
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.waiting--
+		a.mu.Unlock()
+	}()
+	select {
+	case a.sem <- struct{}{}:
+		return a.releaseFunc(), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-a.closed:
+		return nil, ErrWorkerClosed
+	}
+}
+
+func (a *admission) releaseFunc() func() {
+	var once sync.Once
+	return func() { once.Do(func() { <-a.sem }) }
+}
+
+// writeRequest is one NDJSON frame handed to the proc's single writer goroutine.
+// State machine (mu): pending -> started (writer owns the frame) or cancelled
+// (caller gave up before the writer touched it; writer skips it, stream intact).
+type writeRequest struct {
+	payload []byte
+	done    chan error
+	mu      sync.Mutex
+	started bool
+	skipped bool
+}
+
+func (w *writeRequest) begin() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.skipped {
+		return false
+	}
+	w.started = true
+	return true
+}
+
+// trySkip reports whether the frame had already started writing. If it had, the
+// caller must send a cancel frame after it; if not, no frame will ever be sent.
+func (w *writeRequest) trySkip() (alreadyStarted bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.started {
+		return true
+	}
+	w.skipped = true
+	return false
+}
 
 type writeDeadliner interface {
 	SetWriteDeadline(time.Time) error
 }
 
 type workerProc struct {
-	cmd                 *exec.Cmd
-	pid                 int
-	stdinMu             sync.Mutex
-	stdin               io.WriteCloser
-	pendingMu           sync.Mutex
-	pending             map[string]chan workerResult
-	killedByRSS         atomic.Bool
-	closed              bool
-	stopWatch           chan struct{}
-	done                chan struct{}
-	writeTimeoutStreak  atomic.Int32
-	leakedInflightSlots atomic.Int32
-}
+	cmd       *exec.Cmd
+	pid       int
+	startedAt time.Time
+	workDir   string
+	removeDir bool
 
-func (p *workerProc) writeLine(payload []byte, timeout time.Duration) error {
-	p.stdinMu.Lock()
-	defer p.stdinMu.Unlock()
-	if p.stdin == nil {
-		return ErrWorkerCrashed
-	}
-	if timeout <= 0 {
-		timeout = workerWriteTimeout
-	}
-	if dl, ok := p.stdin.(writeDeadliner); ok {
-		_ = dl.SetWriteDeadline(time.Now().Add(timeout))
-		defer func() { _ = dl.SetWriteDeadline(time.Time{}) }()
-	}
-	_, err := p.stdin.Write(payload)
-	return err
-}
+	stdin    io.WriteCloser
+	writeCh  chan *writeRequest // normal frames
+	prioCh   chan *writeRequest // ping/probe + cancel frames, drained first
+	writerWG sync.WaitGroup
 
-func isWriteTimeout(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+	pendingMu  sync.Mutex
+	pending    map[string]chan workerResult
+	pendingCap int
+	closed     bool
+
+	killedByRSS  atomic.Bool
+	terminateOne sync.Once
+	stopWatch    chan struct{}
+	done         chan struct{}
 }
 
 func (p *workerProc) register(id string) (chan workerResult, bool) {
 	ch := make(chan workerResult, 1)
 	p.pendingMu.Lock()
 	defer p.pendingMu.Unlock()
-	if p.closed {
+	if p.closed || len(p.pending) >= p.pendingCap {
 		return nil, false
 	}
 	p.pending[id] = ch
@@ -134,6 +202,7 @@ func (p *workerProc) deliver(resp rpcResponse) {
 	if ok {
 		ch <- workerResult{resp: resp}
 	}
+	// Unknown IDs are late replies to cancelled requests: drop them.
 }
 
 func (p *workerProc) failAll(err error) {
@@ -151,16 +220,149 @@ func (p *workerProc) failAll(err error) {
 	}
 }
 
-func (p *workerProc) kill() {
-	p.stdinMu.Lock()
-	if p.stdin != nil {
-		_ = p.stdin.Close()
-		p.stdin = nil
+func (p *workerProc) isClosed() bool {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	return p.closed
+}
+
+// terminate kills the worker exactly once and fails every pending caller with err.
+// It never blocks on the writer: after any partial/timed-out frame write the NDJSON
+// stream is untrustworthy, so the only safe recovery is a fresh process (F-05).
+func (p *workerProc) terminate(err error) {
+	p.terminateOne.Do(func() {
+		if err == nil {
+			err = ErrWorkerCrashed
+		}
+		p.failAll(err)
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Signal(syscall.SIGKILL)
+		}
+	})
+}
+
+func (p *workerProc) kill() { p.terminate(ErrWorkerCrashed) }
+
+// enqueueWrite hands a frame to the single writer goroutine without ever blocking
+// the caller on a full queue: a full queue is ErrWorkerBusy (F-05/F-06).
+func (p *workerProc) enqueueWrite(w *writeRequest, priority bool) error {
+	if p.isClosed() {
+		return ErrWorkerCrashed
 	}
-	p.stdinMu.Unlock()
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Signal(syscall.SIGKILL)
+	ch := p.writeCh
+	if priority {
+		ch = p.prioCh
 	}
+	select {
+	case ch <- w:
+		return nil
+	default:
+		return ErrWorkerBusy
+	}
+}
+
+// writerLoop is the only goroutine that writes to worker stdin, so frames can
+// never interleave. Cancel/priority frames overtake queued normal frames.
+// Any write error or partial write terminates the proc immediately (F-05):
+// a half frame left in the pipe would corrupt every following frame.
+func (p *workerProc) writerLoop() {
+	defer p.writerWG.Done()
+	defer p.failQueuedWrites()
+	for {
+		// Drain priority first whenever anything is waiting there.
+		select {
+		case w := <-p.prioCh:
+			if !p.writeFrame(w) {
+				return
+			}
+			continue
+		default:
+		}
+		select {
+		case w := <-p.prioCh:
+			if !p.writeFrame(w) {
+				return
+			}
+		case w := <-p.writeCh:
+			if !p.writeFrame(w) {
+				return
+			}
+		case <-p.done:
+			return
+		}
+	}
+}
+
+// failQueuedWrites unblocks every caller whose frame never got written.
+func (p *workerProc) failQueuedWrites() {
+	for {
+		select {
+		case w := <-p.prioCh:
+			w.done <- ErrWorkerCrashed
+			continue
+		default:
+		}
+		select {
+		case w := <-p.writeCh:
+			w.done <- ErrWorkerCrashed
+		default:
+			return
+		}
+	}
+}
+
+// writeFrame writes one whole frame; it returns false when the writer must exit.
+func (p *workerProc) writeFrame(w *writeRequest) bool {
+	if !w.begin() {
+		w.done <- nil // skipped before start: nothing was sent
+		return true
+	}
+	if dl, ok := p.stdin.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Now().Add(workerWriteTimeout))
+	}
+	n, err := writeAll(p.stdin, w.payload)
+	if dl, ok := p.stdin.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Time{})
+	}
+	if err == nil && n != len(w.payload) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.done <- err
+		p.terminate(fmt.Errorf("%w: write: %v", ErrWorkerCrashed, err))
+		return false
+	}
+	w.done <- nil
+	return true
+}
+
+func writeAll(w io.Writer, payload []byte) (int, error) {
+	total := 0
+	for total < len(payload) {
+		n, err := w.Write(payload[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
+}
+
+func isWriteTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // Supervisor owns a respawnable, concurrently multiplexed legado-worker child process
@@ -170,9 +372,24 @@ func (p *workerProc) kill() {
 type Supervisor struct {
 	opts Options
 
-	mu     sync.Mutex
-	proc   *workerProc
-	reqSeq atomic.Uint64
+	mu         sync.Mutex
+	proc       *workerProc
+	closed     bool
+	rapidExits int
+	nextSpawn  time.Time
+
+	closedCh  chan struct{}
+	closeOnce sync.Once
+	reqSeq    atomic.Uint64
+
+	normalAdm   *admission
+	priorityAdm *admission
+
+	// stateMu serializes snapshot-clone and delta-merge of a shared *BookSource
+	// so concurrent RPCs on the same source never race on its maps (F-01).
+	// Only the clone/merge critical sections hold it; Marshal and RPC run unlocked
+	// on per-call copies. Deltas merge in response-arrival order.
+	stateMu sync.Mutex
 }
 
 // NewSupervisor creates a Supervisor (child process is spawned lazily on first call).
@@ -197,7 +414,11 @@ func NewSupervisor(opts Options) *Supervisor {
 		opts.Args = []string{"legado-worker"}
 	}
 	opts.MaxConcurrency = clampWorkerConcurrency(opts.MaxConcurrency)
-	return &Supervisor{opts: opts}
+	s := &Supervisor{opts: opts, closedCh: make(chan struct{})}
+	// Admission aligns with worker capacity: maxConc executing + 2*maxConc queued.
+	s.normalAdm = newAdmission(3*opts.MaxConcurrency, s.closedCh)
+	s.priorityAdm = newAdmission(priorityAdmissionCap, s.closedCh)
+	return s
 }
 
 // MaxConcurrency reports the configured worker RPC concurrency ceiling.
@@ -208,44 +429,102 @@ func (s *Supervisor) MaxConcurrency() int {
 	return s.opts.MaxConcurrency
 }
 
-// Close terminates the child worker if running and waits for its goroutines to exit.
+// Close terminates the child worker, prevents any respawn (F-19), and waits a
+// bounded time for its goroutines. Safe to call multiple times and concurrently
+// with in-flight calls, which fail with ErrWorkerClosed.
 func (s *Supervisor) Close() {
+	s.closeOnce.Do(func() { close(s.closedCh) })
 	s.mu.Lock()
+	s.closed = true
 	p := s.proc
 	s.proc = nil
 	s.mu.Unlock()
 	if p != nil {
-		p.kill()
-		<-p.done
+		p.terminate(ErrWorkerClosed)
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+		}
 	}
 }
 
-func (s *Supervisor) activeProc() (*workerProc, error) {
+func (s *Supervisor) isClosed() bool {
+	select {
+	case <-s.closedCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// activeProc returns the live worker, spawning one if needed. Repeated rapid
+// crashes arm an exponential respawn backoff (F-30); waiting respects ctx/Close.
+func (s *Supervisor) activeProc(ctx context.Context) (*workerProc, error) {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, ErrWorkerClosed
+		}
+		if s.proc != nil && !s.proc.isClosed() {
+			p := s.proc
+			s.mu.Unlock()
+			return p, nil
+		}
+		if wait := time.Until(s.nextSpawn); wait > 0 {
+			s.mu.Unlock()
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-s.closedCh:
+				timer.Stop()
+				return nil, ErrWorkerClosed
+			}
+		}
+		p, err := s.spawnLocked()
+		if err != nil {
+			s.noteRapidExitLocked()
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.proc = p
+		s.mu.Unlock()
+		return p, nil
+	}
+}
+
+// noteRapidExitLocked arms respawn backoff after >=3 consecutive rapid exits:
+// 200ms doubling to a 5s cap. A single OOM/crash still respawns immediately.
+func (s *Supervisor) noteRapidExitLocked() {
+	s.rapidExits++
+	if s.rapidExits >= 3 {
+		backoff := 200 * time.Millisecond << min(s.rapidExits-3, 5)
+		if backoff > 5*time.Second {
+			backoff = 5 * time.Second
+		}
+		s.nextSpawn = time.Now().Add(backoff)
+	}
+}
+
+func (s *Supervisor) noteProcExit(p *workerProc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.proc != nil && !s.proc.isClosed() {
-		return s.proc, nil
-	}
-	p, err := s.spawnLocked()
-	if err != nil {
-		return nil, err
-	}
-	s.proc = p
-	return p, nil
-}
-
-func (p *workerProc) isClosed() bool {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-	return p.closed
-}
-
-func (s *Supervisor) clearProc(p *workerProc) {
-	s.mu.Lock()
 	if s.proc == p {
 		s.proc = nil
 	}
-	s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if time.Since(p.startedAt) < 2*time.Second {
+		s.noteRapidExitLocked()
+	} else {
+		s.rapidExits = 0
+		s.nextSpawn = time.Time{}
+	}
 }
 
 // setEnv replaces an existing KEY=... entry in place so the child never inherits a stale
@@ -261,6 +540,53 @@ func setEnv(env []string, key, value string) []string {
 	return append(env, prefix+value)
 }
 
+// workerEnvAllowlist is the only parent environment the worker inherits (F-27):
+// locale/timezone, TLS roots, proxy settings and GOMAXPROCS. Everything else —
+// JWT/storage secrets, admin password, scrape tokens — stays in the parent.
+var workerEnvAllowlist = map[string]bool{
+	"PATH": true, "TZ": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "GOMAXPROCS": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "no_proxy": true,
+}
+
+func isSecretEnvKey(key string) bool {
+	upper := strings.ToUpper(key)
+	for _, frag := range []string{"SECRET", "PASSWORD", "PASSWD", "TOKEN", "API_KEY", "APIKEY", "PRIVATE", "CREDENTIAL", "_KEY"} {
+		if strings.Contains(upper, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildWorkerEnv assembles the child environment from the allowlist, explicit
+// ExtraEnv (secret-looking keys stripped even there), and supervisor-controlled
+// variables, which always win.
+func buildWorkerEnv(parentEnv, extraEnv []string, memLimitMiB, maxConcurrency int, trustedHosts []string, workDir string) []string {
+	var env []string
+	for _, kv := range parentEnv {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && workerEnvAllowlist[key] {
+			env = append(env, kv)
+		}
+	}
+	for _, kv := range extraEnv {
+		key, _, ok := strings.Cut(kv, "=")
+		if ok && !isSecretEnvKey(key) {
+			env = setEnv(env, key, kv[len(key)+1:])
+		}
+	}
+	env = setEnv(env, "BOOKROOM_LEGADO_MEM_LIMIT_MIB", strconv.Itoa(memLimitMiB))
+	env = setEnv(env, "BOOKROOM_LEGADO_MAX_CONCURRENCY", strconv.Itoa(maxConcurrency))
+	env = setEnv(env, "BOOKROOM_TRUSTED_SOURCE_HOSTS", strings.Join(trustedHosts, ","))
+	if workDir != "" {
+		env = setEnv(env, "HOME", workDir)
+		env = setEnv(env, "TMPDIR", workDir)
+	}
+	return env
+}
+
 func (s *Supervisor) spawnLocked() (*workerProc, error) {
 	bin := s.opts.BinaryPath
 	if bin == "" {
@@ -271,36 +597,58 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 		}
 	}
 	cmd := exec.Command(bin, s.opts.Args...)
-	env := os.Environ()
-	env = setEnv(env, "BOOKROOM_LEGADO_MEM_LIMIT_MIB", strconv.Itoa(s.opts.MemLimitMiB))
-	env = setEnv(env, "BOOKROOM_LEGADO_MAX_CONCURRENCY", strconv.Itoa(s.opts.MaxConcurrency))
-	env = setEnv(env, "BOOKROOM_TRUSTED_SOURCE_HOSTS", strings.Join(s.opts.TrustedHosts, ","))
-	env = append(env, s.opts.ExtraEnv...)
-	cmd.Env = env
+	// Isolated cwd: the worker never runs inside the data directory (F-27).
+	workDir, dirErr := os.MkdirTemp("", "bookroom-legado-worker-*")
+	removeDir := dirErr == nil
+	if dirErr != nil {
+		workDir = os.TempDir()
+	}
+	cmd.Dir = workDir
+	cmd.Env = buildWorkerEnv(os.Environ(), s.opts.ExtraEnv, s.opts.MemLimitMiB, s.opts.MaxConcurrency, s.opts.TrustedHosts, workDir)
+	cmd.Stderr = os.Stderr      // worker diagnostics join the parent log instead of /dev/null
+	applyWorkerSysProcAttr(cmd) // Pdeathsig on Linux: no orphan worker if parent dies
+	cmd.WaitDelay = 2 * time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		if removeDir {
+			_ = os.RemoveAll(workDir)
+		}
 		return nil, err
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
+		if removeDir {
+			_ = os.RemoveAll(workDir)
+		}
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		if removeDir {
+			_ = os.RemoveAll(workDir)
+		}
 		return nil, err
 	}
 	pid := cmd.Process.Pid
 	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("1000\n"), 0o644)
 
 	p := &workerProc{
-		cmd:       cmd,
-		pid:       pid,
-		stdin:     stdin,
-		pending:   make(map[string]chan workerResult),
-		stopWatch: make(chan struct{}),
-		done:      make(chan struct{}),
+		cmd:        cmd,
+		pid:        pid,
+		startedAt:  time.Now(),
+		workDir:    workDir,
+		removeDir:  removeDir,
+		stdin:      stdin,
+		writeCh:    make(chan *writeRequest, 3*s.opts.MaxConcurrency),
+		prioCh:     make(chan *writeRequest, priorityWriteQueue+cancelWriteQueue),
+		pending:    make(map[string]chan workerResult),
+		pendingCap: 3*s.opts.MaxConcurrency + priorityAdmissionCap,
+		stopWatch:  make(chan struct{}),
+		done:       make(chan struct{}),
 	}
+	p.writerWG.Add(1)
+	go p.writerLoop()
 
 	// Persistent 50ms /proc/<pid>/statm RSS watchdog for this worker instance.
 	hardRSSBytes := int64(s.opts.HardRSSMiB) << 20
@@ -314,7 +662,7 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 			case <-ticker.C:
 				if rss, ok := readProcRSSBytes(pid); ok && rss > hardRSSBytes {
 					p.killedByRSS.Store(true)
-					p.kill()
+					p.terminate(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
 					return
 				}
 			}
@@ -326,31 +674,47 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 		defer close(p.done)
 		defer close(p.stopWatch)
 		sc := bufio.NewScanner(stdoutPipe)
-		sc.Buffer(make([]byte, 64<<10), 32<<20)
+		sc.Buffer(make([]byte, 64<<10), maxRPCFrameBytes+(64<<10))
+		var frameErr error
 		for sc.Scan() {
 			line := sc.Bytes()
 			if len(line) == 0 {
 				continue
 			}
+			if len(line) > maxRPCFrameBytes {
+				frameErr = fmt.Errorf("response frame %d bytes exceeds %d byte limit", len(line), maxRPCFrameBytes)
+				p.terminate(fmt.Errorf("%w: %v", ErrWorkerCrashed, frameErr))
+				break
+			}
 			var resp rpcResponse
 			if err := json.Unmarshal(line, &resp); err != nil {
-				p.kill()
+				frameErr = err
+				p.terminate(fmt.Errorf("%w: invalid response frame: %v", ErrWorkerCrashed, err))
+				break
+			}
+			if resp.ID == "" {
+				// An ID-less frame (e.g. bad_request from a half-written request)
+				// means the stream is desynchronized: kill, never silently drop (F-05).
+				frameErr = errors.New("id-less response frame")
+				p.terminate(fmt.Errorf("%w: %v", ErrWorkerCrashed, frameErr))
 				break
 			}
 			p.deliver(resp)
 		}
 		scErr := sc.Err()
-		if scErr != nil {
-			// Explicitly kill worker on scanner frame error (e.g. bufio.ErrTooLong >32MiB)
-			// so cmd.Wait never hangs and all in-flight callers fail immediately.
-			p.kill()
+		if scErr != nil && frameErr == nil {
+			frameErr = scErr
+			p.terminate(fmt.Errorf("%w: stdout frame error: %v", ErrWorkerCrashed, scErr))
 		}
 		_ = cmd.Wait()
-		s.clearProc(p)
+		if p.removeDir {
+			_ = os.RemoveAll(p.workDir)
+		}
+		s.noteProcExit(p)
 		if p.killedByRSS.Load() {
 			p.failAll(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
-		} else if scErr != nil {
-			p.failAll(fmt.Errorf("%w: stdout frame error: %v", ErrWorkerCrashed, scErr))
+		} else if frameErr != nil {
+			p.failAll(fmt.Errorf("%w: stdout frame error: %v", ErrWorkerCrashed, frameErr))
 		} else {
 			p.failAll(ErrWorkerCrashed)
 		}
@@ -359,71 +723,225 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 	return p, nil
 }
 
+// cloneRequestForCall deep-copies every mutable map/slice the Marshal step will
+// traverse, under stateMu for the shared source, so concurrent calls sharing one
+// *BookSource cannot race (F-01). Returns the original source for delta merge.
+func (s *Supervisor) cloneRequestForCall(req *rpcRequest) *legado.BookSource {
+	orig := req.Source
+	if orig != nil {
+		s.stateMu.Lock()
+		cp := *orig
+		cp.Cookies = maps.Clone(orig.Cookies)
+		cp.Variables = maps.Clone(orig.Variables)
+		cp.HomepageModules = slices.Clone(orig.HomepageModules)
+		req.State = legado.SourceState{
+			Cookies:   maps.Clone(orig.Cookies),
+			Variables: maps.Clone(orig.Variables),
+		}
+		s.stateMu.Unlock()
+		req.Source = &cp
+	} else {
+		req.State.Cookies = maps.Clone(req.State.Cookies)
+		req.State.Variables = maps.Clone(req.State.Variables)
+		req.State.DeletedCookies = slices.Clone(req.State.DeletedCookies)
+		req.State.DeletedVariables = slices.Clone(req.State.DeletedVariables)
+	}
+	req.InfoMap = maps.Clone(req.InfoMap)
+	req.Chapters = slices.Clone(req.Chapters)
+	if req.Book != nil {
+		book := *req.Book
+		book.DownloadURLs = slices.Clone(book.DownloadURLs)
+		book.RelatedBooks = slices.Clone(book.RelatedBooks)
+		req.Book = &book
+	}
+	if req.RuleSub != nil {
+		sub := *req.RuleSub
+		if sub.DefaultEnabled != nil {
+			v := *sub.DefaultEnabled
+			sub.DefaultEnabled = &v
+		}
+		req.RuleSub = &sub
+	}
+	return orig
+}
+
+// estimateRequestBytes sums string/byte/map payload sizes with an early cap so an
+// oversize source is rejected before Marshal allocates a >24MiB frame (F-30).
+func estimateRequestBytes(req *rpcRequest) int {
+	return estimateValue(reflect.ValueOf(req), 0, maxRPCFrameBytes+1)
+}
+
+func estimateValue(v reflect.Value, depth, cap int) int {
+	if depth > 16 || !v.IsValid() {
+		return 0
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		if v.IsNil() {
+			return 0
+		}
+		return estimateValue(v.Elem(), depth+1, cap)
+	case reflect.String:
+		return min(v.Len(), cap)
+	case reflect.Slice, reflect.Array:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return min(v.Len(), cap)
+		}
+		total := 0
+		for i := 0; i < v.Len() && total <= cap; i++ {
+			total += estimateValue(v.Index(i), depth+1, cap-total)
+		}
+		return total
+	case reflect.Map:
+		if v.IsNil() {
+			return 0
+		}
+		total := 0
+		iter := v.MapRange()
+		for iter.Next() && total <= cap {
+			total += estimateValue(iter.Key(), depth+1, cap-total)
+			total += estimateValue(iter.Value(), depth+1, cap-total)
+		}
+		return total
+	case reflect.Struct:
+		total := 0
+		for i := 0; i < v.NumField() && total <= cap; i++ {
+			total += estimateValue(v.Field(i), depth+1, cap-total)
+		}
+		return total
+	default:
+		return 0
+	}
+}
+
+func (s *Supervisor) sendCancel(p *workerProc, reqID string) {
+	cancelLine, _ := json.Marshal(rpcRequest{ID: "cancel-" + reqID, Method: "cancel", CancelID: reqID})
+	w := &writeRequest{payload: append(cancelLine, '\n'), done: make(chan error, 1)}
+	if err := p.enqueueWrite(w, true); err != nil {
+		// A cancel that cannot even queue means the stream is saturated beyond
+		// recovery; killing the worker is the only way to guarantee the task stops.
+		p.terminate(ErrWorkerCrashed)
+	}
+}
+
 func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	p, err := s.activeProc()
+	if s.isClosed() {
+		return 0, ErrWorkerClosed
+	}
+	// Deadline starts before admission queueing and crosses to the worker (F-06).
+	callCtx, cancel := context.WithTimeout(ctx, methodTimeout(req.Method))
+	defer cancel()
+
+	origSource := s.cloneRequestForCall(&req)
+	if estimateRequestBytes(&req) > maxRPCFrameBytes {
+		return 0, fmt.Errorf("%w: request payload exceeds %d byte limit", ErrRequestTooLarge, maxRPCFrameBytes)
+	}
+
+	adm := s.normalAdm
+	if isPriorityMethod(req.Method) {
+		adm = s.priorityAdm
+	}
+	release, err := adm.acquire(callCtx)
 	if err != nil {
 		return 0, err
 	}
+	defer release()
 
 	req.ID = strconv.FormatUint(s.reqSeq.Add(1), 10)
+	if dl, ok := callCtx.Deadline(); ok {
+		req.DeadlineUnixMs = dl.UnixMilli()
+	}
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return 0, err
 	}
+	if len(payload) > maxRPCFrameBytes {
+		// Rejected in the parent: the worker and every sibling request survive (F-30).
+		return 0, fmt.Errorf("%w: request frame %d bytes exceeds %d byte limit", ErrRequestTooLarge, len(payload), maxRPCFrameBytes)
+	}
 	payload = append(payload, '\n')
 
-	respCh, ok := p.register(req.ID)
-	if !ok {
-		// Worker exited right between activeProc and register; respawn once cleanly.
-		p, err = s.activeProc()
+	var p *workerProc
+	var respCh chan workerResult
+	for attempt := 0; attempt < 2; attempt++ {
+		p, err = s.activeProc(callCtx)
 		if err != nil {
 			return 0, err
 		}
+		var ok bool
 		respCh, ok = p.register(req.ID)
-		if !ok {
-			return p.pid, ErrWorkerCrashed
+		if ok {
+			break
 		}
+		if s.isClosed() {
+			return p.pid, ErrWorkerClosed
+		}
+		if attempt == 1 {
+			return p.pid, ErrWorkerBusy
+		}
+		// Worker exited between activeProc and register; respawn once cleanly.
 	}
 
-	if err := p.writeLine(payload, 0); err != nil {
+	w := &writeRequest{payload: payload, done: make(chan error, 1)}
+	if err := p.enqueueWrite(w, isPriorityMethod(req.Method)); err != nil {
 		p.unregister(req.ID)
-		if isWriteTimeout(err) {
-			p.writeTimeoutStreak.Add(1)
-			p.leakedInflightSlots.Add(1)
-			if p.writeTimeoutStreak.Load() >= maxConsecutiveWriteTimeouts || p.leakedInflightSlots.Load() >= int32(max(1, s.MaxConcurrency()/2)) {
-				p.kill()
-			}
-		} else {
-			p.kill()
-		}
-		return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, err)
+		return p.pid, err
 	}
-	p.writeTimeoutStreak.Store(0)
+	select {
+	case werr := <-w.done:
+		if werr != nil {
+			p.unregister(req.ID)
+			return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, werr)
+		}
+	case <-callCtx.Done():
+		p.unregister(req.ID)
+		if w.trySkip() {
+			s.sendCancel(p, req.ID)
+		}
+		return p.pid, callCtx.Err()
+	case <-p.done:
+		p.unregister(req.ID)
+		select {
+		case res := <-respCh:
+			if res.err != nil {
+				return p.pid, res.err
+			}
+		default:
+		}
+		return p.pid, ErrWorkerCrashed
+	}
 
 	select {
-	case <-ctx.Done():
+	case <-callCtx.Done():
 		p.unregister(req.ID)
-		// Send targeted cancel RPC so ONLY this request aborts inside the worker;
-		// sibling concurrent requests keep running undisturbed and worker stays alive!
-		cancelLine, _ := json.Marshal(rpcRequest{ID: "cancel-" + req.ID, Method: "cancel", CancelID: req.ID})
-		_ = p.writeLine(append(cancelLine, '\n'), time.Second)
-		return p.pid, ctx.Err()
+		s.sendCancel(p, req.ID)
+		return p.pid, callCtx.Err()
 	case res := <-respCh:
 		if res.err != nil {
 			return p.pid, res.err
 		}
 		resp := res.resp
-		if resp.State != nil && req.Source != nil {
-			applyStateDelta(req.Source, *resp.State)
-			if s.opts.OnStateChange != nil && req.Source.SourceID != "" && !skipStateChange(ctx) {
-				s.opts.OnStateChange(ctx, req.Source.SourceID, *resp.State)
+		if resp.State != nil && origSource != nil {
+			delta := cloneSourceState(*resp.State)
+			// Merge + callback under one lock so persistence observes deltas
+			// in exactly the order they were merged into the source (F-01).
+			s.stateMu.Lock()
+			applyStateDelta(origSource, delta)
+			if s.opts.OnStateChange != nil && origSource.SourceID != "" && !skipStateChange(ctx) {
+				s.opts.OnStateChange(ctx, origSource.SourceID, delta)
 			}
+			s.stateMu.Unlock()
 		}
 		if resp.Error != "" {
 			if resp.Problem != nil {
+				if resp.Problem.Code == "timeout" || resp.ErrorCode == "timeout" {
+					// Worker and parent share the same deadline now; whichever
+					// fires first, callers must see DeadlineExceeded.
+					return resp.WorkerPID, fmt.Errorf("%w: %w", context.DeadlineExceeded, resp.Problem)
+				}
 				return resp.WorkerPID, resp.Problem
 			}
 			switch resp.ErrorCode {
@@ -433,6 +951,12 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 				return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
 			case "canceled":
 				return resp.WorkerPID, context.Canceled
+			case "timeout":
+				return resp.WorkerPID, context.DeadlineExceeded
+			case "worker_busy":
+				return resp.WorkerPID, fmt.Errorf("%w: %s", ErrWorkerBusy, resp.Error)
+			case "response_too_large":
+				return resp.WorkerPID, fmt.Errorf("%w: %s", ErrResponseTooLarge, resp.Error)
 			default:
 				return resp.WorkerPID, errors.New(resp.Error)
 			}
@@ -443,6 +967,15 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 			}
 		}
 		return resp.WorkerPID, nil
+	}
+}
+
+func cloneSourceState(st legado.SourceState) legado.SourceState {
+	return legado.SourceState{
+		Cookies:          maps.Clone(st.Cookies),
+		DeletedCookies:   slices.Clone(st.DeletedCookies),
+		Variables:        maps.Clone(st.Variables),
+		DeletedVariables: slices.Clone(st.DeletedVariables),
 	}
 }
 
