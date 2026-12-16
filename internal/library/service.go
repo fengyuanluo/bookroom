@@ -246,11 +246,10 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		return model.Book{}, false, false, err
 	}
 
-	if err := ValidateBookFileContext(ctx, src, format); err != nil {
+	m, err := ValidateAndParse(ctx, src, format, name)
+	if err != nil {
 		return model.Book{}, false, false, err
 	}
-
-	m := Parse(ctx, src, format, name)
 	now := time.Now().UnixMilli()
 	lb := db.LibraryBook{
 		Hash:             hash,

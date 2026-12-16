@@ -6,6 +6,7 @@ package packager
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
@@ -164,6 +165,30 @@ func normalizeParagraphs(raw string) []string {
 // WriteReproducibleEPUB writes a standards-compliant EPUB 3.2 archive (with EPUB 2 toc.ncx fallback)
 // using fixed ZIP timestamps and deterministic ordering.
 func WriteReproducibleEPUB(w io.Writer, meta EPUBMeta, chapters []EPUBChapter) error {
+	i := 0
+	return WriteReproducibleEPUBStream(context.Background(), w, meta, func() (EPUBChapter, bool, error) {
+		if i >= len(chapters) {
+			return EPUBChapter{}, false, nil
+		}
+		ch := chapters[i]
+		i++
+		return ch, true, nil
+	})
+}
+
+// EPUBChapterNext yields chapters one at a time for WriteReproducibleEPUBStream;
+// ok=false ends the book. Returning chapters lazily (e.g. from a DB cursor) keeps
+// peak memory at one chapter instead of the whole book (F-20).
+type EPUBChapterNext func() (ch EPUBChapter, ok bool, err error)
+
+// WriteReproducibleEPUBStream is WriteReproducibleEPUB with chapters pulled
+// lazily and ctx checked per chapter. Output is byte-identical to the slice
+// form for the same chapters: only (index,title) refs are retained for the
+// nav/NCX/OPF written after the chapter entries.
+func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta, next EPUBChapterNext) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(meta.Title) == "" {
 		meta.Title = "未命名作品"
 	}
@@ -239,8 +264,19 @@ func WriteReproducibleEPUB(w io.Writer, meta EPUBMeta, chapters []EPUBChapter) e
 		return err
 	}
 
-	// 6. Chapter XHTML files (verbatim bytes from CleanXHTML)
-	for _, ch := range chapters {
+	// 6. Chapter XHTML files (verbatim bytes from CleanXHTML), streamed one at a time.
+	var chapters []EPUBChapter // refs only: Index+Title, CleanXHTML dropped
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ch, ok, err := next()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
 		data := ch.CleanXHTML
 		if len(data) == 0 {
 			data, _ = BuildChapterXHTML(ch.Title, "")
@@ -248,6 +284,10 @@ func WriteReproducibleEPUB(w io.Writer, meta EPUBMeta, chapters []EPUBChapter) e
 		if err := writeEntry("OEBPS/"+ChapterFilename(ch.Index), data); err != nil {
 			return err
 		}
+		chapters = append(chapters, EPUBChapter{Index: ch.Index, Title: ch.Title})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// 7. EPUB 3 nav.xhtml & EPUB 2 toc.ncx

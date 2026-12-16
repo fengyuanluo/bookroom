@@ -2,6 +2,7 @@ package library
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/xml"
 	"errors"
 	"html"
@@ -55,19 +56,29 @@ type opfPackage struct {
 		MediaType  string `xml:"media-type,attr"`
 		Properties string `xml:"properties,attr"`
 	} `xml:"manifest>item"`
+	Spine []struct {
+		IDRef string `xml:"idref,attr"`
+	} `xml:"spine>itemref"`
 }
 
-func parseEPUB(filePath string) (Metadata, error) {
+func parseEPUB(ctx context.Context, filePath string) (Metadata, error) {
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
 		return Metadata{}, err
 	}
 	defer zr.Close()
+	return parseEPUBZip(ctx, &zr.Reader)
+}
+
+func parseEPUBZip(ctx context.Context, zr *zip.Reader) (Metadata, error) {
 	if len(zr.File) > maxZIPEntries {
 		return Metadata{}, errors.New("too many zip entries")
 	}
 	files := make(map[string]*zip.File, len(zr.File))
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return Metadata{}, err
+		}
 		files[f.Name] = f
 	}
 	var c epubContainer
@@ -85,18 +96,25 @@ func parseEPUB(filePath string) (Metadata, error) {
 	if err := decodeXML(files[opfPath], &pkg); err != nil {
 		return Metadata{}, err
 	}
-	m := opfMetadata(&pkg)
+	return epubMetadata(ctx, &pkg, files, opfPath), nil
+}
 
-	if href := coverHref(&pkg); href != "" {
-		if f := lookupEPUBEntry(files, path.Dir(opfPath), href); f != nil && f.UncompressedSize64 <= maxCoverBytes {
-			if b, err := readZipFile(f); err == nil {
-				if ext := SniffImage(b); ext != "" {
-					m.Cover, m.CoverExt = b, ext
+// epubMetadata derives Metadata (incl. bounded cover) from an already-parsed
+// OPF, shared by parseEPUBZip and the one-pass ValidateAndParse.
+func epubMetadata(ctx context.Context, pkg *opfPackage, files map[string]*zip.File, opfPath string) Metadata {
+	m := opfMetadata(pkg)
+	if ctx.Err() == nil {
+		if href := coverHref(pkg); href != "" {
+			if f := lookupEPUBEntry(files, path.Dir(opfPath), href); f != nil && f.UncompressedSize64 <= maxCoverBytes {
+				if b, err := readZipFile(f); err == nil {
+					if ext := SniffImage(b); ext != "" {
+						m.Cover, m.CoverExt = b, ext
+					}
 				}
 			}
 		}
 	}
-	return m, nil
+	return m
 }
 
 // lookupEPUBEntry resolves an OPF manifest href against the OPF directory: strip #fragment and

@@ -73,6 +73,71 @@ type IngestResult struct {
 	FilePath     string `json:"-"`
 }
 
+// Serial ingestion budgets (F-20/B-12). Exported so callers that fetch a TOC
+// (handlers_discover) can enforce the same ceilings before fetching chapter
+// bodies; the service re-checks them as the last line of defence. Pure safety
+// ceilings stay constants, not Config knobs (foundation contract §1).
+const (
+	// MaxChapters caps chapters per serial book (audit suggestion: 20000).
+	MaxChapters = 20000
+	// MaxChapterBytes caps one chapter's raw fetched content.
+	MaxChapterBytes = 8 << 20
+	// MaxTotalChapterBytes caps cumulative raw chapter content per book.
+	MaxTotalChapterBytes int64 = 256 << 20
+	// MaxSerialFileBytes caps the packaged EPUB/TXT written to disk.
+	MaxSerialFileBytes   int64 = 512 << 20
+	maxChapterTitleBytes       = 16 << 10
+	maxChapterURLBytes         = 8 << 10
+)
+
+// validateChapterInputs enforces count/per-chapter/total budgets against
+// existingCount/existingBytes already stored for the work (append path).
+func validateChapterInputs(ctx context.Context, chapters []ChapterInput, existingCount int, existingBytes int64) error {
+	if existingCount < 0 || existingCount+len(chapters) > MaxChapters {
+		return apperr.TooLarge("serial: chapter count exceeds limit")
+	}
+	total := existingBytes
+	for i, ch := range chapters {
+		if i%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if len(ch.Content) > MaxChapterBytes {
+			return apperr.TooLarge("serial: chapter content exceeds limit")
+		}
+		if len(ch.Title) > maxChapterTitleBytes || len(ch.URL) > maxChapterURLBytes {
+			return apperr.TooLarge("serial: chapter title or URL exceeds limit")
+		}
+		total += int64(len(ch.Content))
+		if total > MaxTotalChapterBytes {
+			return apperr.TooLarge("serial: total chapter content exceeds limit")
+		}
+	}
+	return nil
+}
+
+// insertCachedChapters inserts rows with one prepared statement inside tx
+// instead of re-parsing the INSERT per chapter (F-20).
+func insertCachedChapters(ctx context.Context, tx *sql.Tx, workID string, rows []cachedChapterRow) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO serial_chapters (work_id, chapter_idx, title, chapter_url, clean_xhtml, content_hash)
+VALUES (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, ch := range rows {
+		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash); err != nil {
+			return fmt.Errorf("serial: insert serial_chapter %d: %w", ch.idx, err)
+		}
+	}
+	return nil
+}
+
 // keyedMutex serializes in-process mutations per workID while releasing idle entries.
 type keyedMutex struct {
 	mu    sync.Mutex
@@ -171,6 +236,13 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		return IngestResult{}, fmt.Errorf("serial: unsupported format %q (expected EPUB or TXT)", format)
 	}
 
+	if err := validateChapterInputs(ctx, in.Chapters, 0, 0); err != nil {
+		return IngestResult{}, err
+	}
+	if len(in.CoverBytes) > packager.MaxCoverBytes {
+		return IngestResult{}, apperr.TooLarge("serial: cover exceeds limit")
+	}
+
 	workSeed := uuid.NewString()
 	workIDSum := md5.Sum([]byte(workSeed))
 	workID := "wk_" + hex.EncodeToString(workIDSum[:])
@@ -178,65 +250,65 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	metaHash := ComputeMetaHash(in.Title, in.Author, identifier)
 
 	var (
-		fileBytes []byte
-		ext       string
-		cachedChs []cachedChapterRow
-		isSerial  bool
+		ext         string
+		cachedChs   []cachedChapterRow
+		isSerial    bool
+		bookHash    string
+		fullSHA     string
+		dstPath     string
+		fileSize    int64
+		createdFile bool
+		err         error
 	)
 
+	// Stream the packaged book to a temp file (hashing as we go) instead of
+	// holding input + XHTML slice + EPUB buffer + fileBytes copies (F-20).
 	if format == "TXT" {
 		ext = "txt"
-		txtChs := make([]packager.TXTChapter, 0, len(in.Chapters))
-		for _, ch := range in.Chapters {
-			cleanTitle := legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope)
-			cleanText := legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope)
-			txtChs = append(txtChs, packager.TXTChapter{Title: cleanTitle, Content: cleanText})
-		}
-		var buf bytes.Buffer
-		if err := packager.WriteStaticTXT(&buf, packager.EPUBMeta{
-			Title:       in.Title,
-			Author:      in.Author,
-			Description: in.Description,
-		}, txtChs); err != nil {
-			return IngestResult{}, err
-		}
-		fileBytes = buf.Bytes()
 		isSerial = false
+		i := 0
+		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
+			return packager.WriteStaticTXTStream(ctx, w, packager.EPUBMeta{
+				Title: in.Title, Author: in.Author, Description: in.Description,
+			}, func() (packager.TXTChapter, bool, error) {
+				if i >= len(in.Chapters) {
+					return packager.TXTChapter{}, false, nil
+				}
+				ch := in.Chapters[i]
+				i++
+				return packager.TXTChapter{
+					Title:   legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope),
+					Content: legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope),
+				}, true, nil
+			})
+		})
 	} else {
 		ext = "epub"
 		isSerial = true
-		epubChs := make([]packager.EPUBChapter, 0, len(in.Chapters))
 		cachedChs = make([]cachedChapterRow, 0, len(in.Chapters))
-		for i, ch := range in.Chapters {
-			cleanTitle := legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope)
-			cleanText := legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope)
-			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
-			epubChs = append(epubChs, packager.EPUBChapter{Index: i, Title: cleanTitle, CleanXHTML: xhtml})
-			cachedChs = append(cachedChs, cachedChapterRow{
-				idx:         i,
-				title:       cleanTitle,
-				url:         ch.URL,
-				cleanXHTML:  xhtml,
-				contentHash: sumHex,
+		i := 0
+		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
+			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
+				Identifier: identifier, Title: in.Title, Author: in.Author,
+				Description: in.Description, Language: "zh-CN", Tags: in.Tags,
+				CoverBytes: in.CoverBytes, CoverMIME: in.CoverMIME,
+			}, func() (packager.EPUBChapter, bool, error) {
+				if i >= len(in.Chapters) {
+					return packager.EPUBChapter{}, false, nil
+				}
+				ch := in.Chapters[i]
+				idx := i
+				i++
+				cleanTitle := legado.ApplyReplaceRules(ch.Title, in.ReplaceRules, true, in.SourceScope)
+				cleanText := legado.ApplyReplaceRules(ch.Content, in.ReplaceRules, false, in.SourceScope)
+				xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+				cachedChs = append(cachedChs, cachedChapterRow{
+					idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
+				})
+				return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
 			})
-		}
-		var buf bytes.Buffer
-		if err := packager.WriteReproducibleEPUB(&buf, packager.EPUBMeta{
-			Identifier:  identifier,
-			Title:       in.Title,
-			Author:      in.Author,
-			Description: in.Description,
-			Language:    "zh-CN",
-			Tags:        in.Tags,
-			CoverBytes:  in.CoverBytes,
-			CoverMIME:   in.CoverMIME,
-		}, epubChs); err != nil {
-			return IngestResult{}, err
-		}
-		fileBytes = buf.Bytes()
+		})
 	}
-
-	bookHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, "", fileBytes, ext)
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -315,7 +387,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	}
 
 	if !reuseWork {
-		if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+		if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, fileSize, fullSHA, dstPath); err != nil {
 			return IngestResult{}, err
 		}
 
@@ -335,7 +407,7 @@ INSERT INTO library_books (
   hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
   added_by, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			bookHash, workID, format, int64(len(fileBytes)), bookHash+"."+ext, origName, fnMD5, fullSHA,
+			bookHash, workID, format, fileSize, bookHash+"."+ext, origName, fnMD5, fullSHA,
 			nullableStr(in.UserID), now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: insert library_book: %w", err)
@@ -397,14 +469,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: insert serial_sources: %w", err)
 		}
-		for _, ch := range cachedChs {
-			_, err = tx.ExecContext(ctx, `
-INSERT INTO serial_chapters (work_id, chapter_idx, title, chapter_url, clean_xhtml, content_hash)
-VALUES (?, ?, ?, ?, ?, ?)`,
-				workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash)
-			if err != nil {
-				return IngestResult{}, fmt.Errorf("serial: insert serial_chapter %d: %w", ch.idx, err)
-			}
+		if err := insertCachedChapters(ctx, tx, workID, cachedChs); err != nil {
+			return IngestResult{}, err
 		}
 	}
 
@@ -470,72 +536,74 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON)
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
 
+	// Aggregate first so budgets are enforced before streaming anything.
+	var existingCount, existingMaxIdx int
+	var existingBytes int64
+	if err := s.st.R.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(MAX(chapter_idx), -1), COALESCE(SUM(LENGTH(clean_xhtml)), 0)
+FROM serial_chapters WHERE work_id = ?`, workID).Scan(&existingCount, &existingMaxIdx, &existingBytes); err != nil {
+		return IngestResult{}, err
+	}
+	if existingCount > 0 && existingMaxIdx != existingCount-1 {
+		return IngestResult{}, apperr.Conflict("serial: cached chapters are not contiguous")
+	}
+	if err := validateChapterInputs(ctx, newChapters, existingCount, existingBytes); err != nil {
+		return IngestResult{}, err
+	}
+	baseIdx := existingCount
+	totalChapters := existingCount + len(newChapters)
+	addedRows := make([]cachedChapterRow, 0, len(newChapters))
+
+	identifier := StableIdentifier(workID)
+	metaHash := ComputeMetaHash(title, author, identifier)
+
+	// Stream existing chapters from a DB cursor (one XHTML in memory at a
+	// time, reused verbatim for CFI stability) then the new chapters,
+	// straight into the temp EPUB file (F-20). The whole book is never
+	// materialised as slices/buffers in this process.
 	rows, err := s.st.R.QueryContext(ctx, `
-SELECT chapter_idx, title, chapter_url, clean_xhtml, content_hash
+SELECT chapter_idx, title, clean_xhtml
 FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	if err != nil {
 		return IngestResult{}, err
 	}
-	var allEPUBChapters []packager.EPUBChapter
-	for rows.Next() {
-		var r cachedChapterRow
-		if err := rows.Scan(&r.idx, &r.title, &r.url, &r.cleanXHTML, &r.contentHash); err != nil {
+	defer rows.Close()
+	newIdx := 0
+	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
+		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
+			Identifier: identifier, Title: title, Author: author,
+			Description: desc, Language: "zh-CN", Tags: tags,
+		}, func() (packager.EPUBChapter, bool, error) {
+			if rows.Next() {
+				var idx int
+				var chTitle string
+				var xhtml []byte
+				if err := rows.Scan(&idx, &chTitle, &xhtml); err != nil {
+					return packager.EPUBChapter{}, false, err
+				}
+				return packager.EPUBChapter{Index: idx, Title: chTitle, CleanXHTML: xhtml}, true, nil
+			}
+			// Release the read connection before publish queries the DB.
 			rows.Close()
-			return IngestResult{}, err
-		}
-		// Reuse verbatim cached clean_xhtml bytes for old chapters!
-		allEPUBChapters = append(allEPUBChapters, packager.EPUBChapter{
-			Index:      r.idx,
-			Title:      r.title,
-			CleanXHTML: r.cleanXHTML,
+			if err := rows.Err(); err != nil {
+				return packager.EPUBChapter{}, false, err
+			}
+			if newIdx >= len(newChapters) {
+				return packager.EPUBChapter{}, false, nil
+			}
+			ch := newChapters[newIdx]
+			idx := baseIdx + newIdx
+			newIdx++
+			cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
+			cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
+			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+			addedRows = append(addedRows, cachedChapterRow{
+				idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
+			})
+			return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
 		})
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return IngestResult{}, err
-	}
-	if err := rows.Close(); err != nil {
-		return IngestResult{}, err
-	}
-
-	baseIdx := len(allEPUBChapters)
-	addedRows := make([]cachedChapterRow, 0, len(newChapters))
-	for i, ch := range newChapters {
-		idx := baseIdx + i
-		cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
-		cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
-		xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
-		allEPUBChapters = append(allEPUBChapters, packager.EPUBChapter{
-			Index:      idx,
-			Title:      cleanTitle,
-			CleanXHTML: xhtml,
-		})
-		addedRows = append(addedRows, cachedChapterRow{
-			idx:         idx,
-			title:       cleanTitle,
-			url:         ch.URL,
-			cleanXHTML:  xhtml,
-			contentHash: sumHex,
-		})
-	}
-
-	identifier := StableIdentifier(workID)
-	metaHash := ComputeMetaHash(title, author, identifier)
-	var buf bytes.Buffer
-	if err := packager.WriteReproducibleEPUB(&buf, packager.EPUBMeta{
-		Identifier:  identifier,
-		Title:       title,
-		Author:      author,
-		Description: desc,
-		Language:    "zh-CN",
-		Tags:        tags,
-	}, allEPUBChapters); err != nil {
-		return IngestResult{}, err
-	}
-	fileBytes := buf.Bytes()
-
-	// Step 1: Write & fsync new EPUB file to FUSE/library BEFORE opening SQLite transaction.
-	newHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, workID, fileBytes, "epub")
+	})
+	rows.Close()
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -581,26 +649,20 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &chapterCount)
 		return IngestResult{}, apperr.Conflict("serial: concurrent chapter update detected")
 	}
 
-	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA, dstPath); err != nil {
 		return IngestResult{}, err
 	}
 
-	for _, ch := range addedRows {
-		_, err = tx.ExecContext(ctx, `
-INSERT INTO serial_chapters (work_id, chapter_idx, title, chapter_url, clean_xhtml, content_hash)
-VALUES (?, ?, ?, ?, ?, ?)`,
-			workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash)
-		if err != nil {
-			return IngestResult{}, fmt.Errorf("serial: insert appended chapter %d: %w", ch.idx, err)
-		}
+	if err := insertCachedChapters(ctx, tx, workID, addedRows); err != nil {
+		return IngestResult{}, err
 	}
 
-	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, int64(len(fileBytes)), fullSHA, dstPath, now); err != nil {
+	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, dstPath, now); err != nil {
 		return IngestResult{}, err
 	}
 
 	if newHash != oldHash {
-		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, len(allEPUBChapters), now); err != nil {
+		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, totalChapters, now); err != nil {
 			return IngestResult{}, err
 		}
 	} else if _, err := tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
@@ -609,7 +671,7 @@ VALUES (?, ?, ?, ?, ?, ?)`,
 
 	_, err = tx.ExecContext(ctx, `
 UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`,
-		len(allEPUBChapters), now, now, workID)
+		totalChapters, now, now, workID)
 	if err != nil {
 		return IngestResult{}, fmt.Errorf("serial: update serial_sources: %w", err)
 	}
@@ -630,7 +692,7 @@ UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_a
 		OldHash:      oldHash,
 		MetaHash:     metaHash,
 		Format:       "EPUB",
-		ChapterCount: len(allEPUBChapters),
+		ChapterCount: totalChapters,
 		AddedCount:   len(addedRows),
 		IsSerial:     true,
 		FilePath:     dstPath,
@@ -660,32 +722,31 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON); err != ni
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
 
-	allEPUB := make([]packager.EPUBChapter, 0, len(allChapters))
-	rows := make([]cachedChapterRow, 0, len(allChapters))
-	for i, ch := range allChapters {
-		cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
-		cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
-		xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
-		allEPUB = append(allEPUB, packager.EPUBChapter{Index: i, Title: cleanTitle, CleanXHTML: xhtml})
-		rows = append(rows, cachedChapterRow{idx: i, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
-	}
-
-	identifier := StableIdentifier(workID)
-	metaHash := ComputeMetaHash(title, author, identifier)
-	var buf bytes.Buffer
-	if err := packager.WriteReproducibleEPUB(&buf, packager.EPUBMeta{
-		Identifier:  identifier,
-		Title:       title,
-		Author:      author,
-		Description: desc,
-		Language:    "zh-CN",
-		Tags:        tags,
-	}, allEPUB); err != nil {
+	if err := validateChapterInputs(ctx, allChapters, 0, 0); err != nil {
 		return IngestResult{}, err
 	}
-	fileBytes := buf.Bytes()
-
-	newHash, fullSHA, dstPath, createdFile, err := s.writeAndSyncLibraryFile(ctx, workID, fileBytes, "epub")
+	rows := make([]cachedChapterRow, 0, len(allChapters))
+	identifier := StableIdentifier(workID)
+	metaHash := ComputeMetaHash(title, author, identifier)
+	i := 0
+	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
+		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
+			Identifier: identifier, Title: title, Author: author,
+			Description: desc, Language: "zh-CN", Tags: tags,
+		}, func() (packager.EPUBChapter, bool, error) {
+			if i >= len(allChapters) {
+				return packager.EPUBChapter{}, false, nil
+			}
+			ch := allChapters[i]
+			idx := i
+			i++
+			cleanTitle := legado.ApplyReplaceRules(ch.Title, replaceRules, true, sourceScope)
+			cleanText := legado.ApplyReplaceRules(ch.Content, replaceRules, false, sourceScope)
+			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+			rows = append(rows, cachedChapterRow{idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
+			return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+		})
+	})
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -724,32 +785,28 @@ WHERE w.id = ?`, workID).Scan(&oldHash)
 		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
 	}
 
-	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, int64(len(fileBytes)), fullSHA, dstPath); err != nil {
+	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA, dstPath); err != nil {
 		return IngestResult{}, err
 	}
 
 	if _, err = tx.ExecContext(ctx, `DELETE FROM serial_chapters WHERE work_id = ?`, workID); err != nil {
 		return IngestResult{}, err
 	}
-	for _, ch := range rows {
-		if _, err = tx.ExecContext(ctx, `
-INSERT INTO serial_chapters (work_id, chapter_idx, title, chapter_url, clean_xhtml, content_hash)
-VALUES (?, ?, ?, ?, ?, ?)`, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash); err != nil {
-			return IngestResult{}, err
-		}
+	if err := insertCachedChapters(ctx, tx, workID, rows); err != nil {
+		return IngestResult{}, err
 	}
 
-	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, int64(len(fileBytes)), fullSHA, dstPath, now); err != nil {
+	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, dstPath, now); err != nil {
 		return IngestResult{}, err
 	}
 	if newHash != oldHash {
-		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, len(allEPUB), now); err != nil {
+		if err := migrateSerialVersionTx(ctx, tx, workID, oldHash, newHash, metaHash, len(rows), now); err != nil {
 			return IngestResult{}, err
 		}
 	} else if _, err = tx.ExecContext(ctx, `UPDATE works SET primary_hash = ?, updated_at = ? WHERE id = ?`, newHash, now, workID); err != nil {
 		return IngestResult{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`, len(allEPUB), now, now, workID); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_at = ? WHERE work_id = ?`, len(rows), now, now, workID); err != nil {
 		return IngestResult{}, err
 	}
 	if s.TestHookFailBeforeCommit != nil {
@@ -763,7 +820,7 @@ VALUES (?, ?, ?, ?, ?, ?)`, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.
 	committed = true
 	return IngestResult{
 		WorkID: workID, Hash: newHash, OldHash: oldHash, MetaHash: metaHash,
-		Format: "EPUB", ChapterCount: len(allEPUB), AddedCount: len(allEPUB), IsSerial: true, FilePath: dstPath,
+		Format: "EPUB", ChapterCount: len(rows), AddedCount: len(rows), IsSerial: true, FilePath: dstPath,
 	}, nil
 }
 
@@ -794,16 +851,65 @@ type cachedChapterRow struct {
 	contentHash string
 }
 
-// writeAndSyncLibraryFile writes data to its content-addressed path atomically without ever
-// clobbering an existing file. created reports whether this call actually created dstPath
-// (the only case callers may delete on TX rollback).
-func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, data []byte, ext string) (bookHash, fullSHA, dstPath string, created bool, err error) {
-	bookHash, err = hash.PartialMD5(bytes.NewReader(data), int64(len(data)))
-	if err != nil {
-		return "", "", "", false, err
+type cappedHashWriter struct {
+	w     io.Writer
+	h     interface{ Write([]byte) (int, error) }
+	size  int64
+	limit int64
+}
+
+func (c *cappedHashWriter) Write(p []byte) (int, error) {
+	if c.size+int64(len(p)) > c.limit {
+		return 0, apperr.TooLarge("serial: packaged book exceeds limit")
 	}
-	sum256 := sha256.Sum256(data)
-	fullSHA = hex.EncodeToString(sum256[:])
+	n, err := c.w.Write(p)
+	c.size += int64(n)
+	if n > 0 {
+		_, _ = c.h.Write(p[:n])
+	}
+	return n, err
+}
+
+// buildAndPublishLibraryFile streams a packaged book to a temp file under the
+// library dir (hashing and size-capping as it writes, fsync before publish),
+// then publishes it to its content-addressed path without ever clobbering an
+// existing file. created reports whether this call actually created dstPath
+// (the only case callers may delete on TX rollback). Peak memory is one
+// chapter plus writer buffers, independent of book size (F-20).
+func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext string, build func(w io.Writer) error) (bookHash, fullSHA, dstPath string, fileSize int64, created bool, err error) {
+	if err := os.MkdirAll(s.libDir, 0o750); err != nil {
+		return "", "", "", 0, false, err
+	}
+	tmpPath := filepath.Join(s.libDir, ".tmp-"+uuid.NewString())
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o640)
+	if err != nil {
+		return "", "", "", 0, false, err
+	}
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	h256 := sha256.New()
+	cw := &cappedHashWriter{w: tmp, h: h256, limit: MaxSerialFileBytes}
+	if err := build(cw); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return "", "", "", 0, false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return "", "", "", 0, false, err
+	}
+	fileSize = cw.size
+	fullSHA = hex.EncodeToString(h256.Sum(nil))
+	bookHash, err = hash.PartialMD5(tmp, fileSize)
+	if err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return "", "", "", 0, false, err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanupTmp()
+		return "", "", "", 0, false, err
+	}
 	dstPath = s.libraryFilePath(bookHash, ext)
 
 	reusableWork := false
@@ -812,72 +918,60 @@ func (s *Service) writeAndSyncLibraryFile(ctx context.Context, workID string, da
 			reusableWork = true
 		} else {
 			if existing.WorkID != workID {
-				return "", "", "", false, apperr.Conflict("file hash already belongs to another work")
+				cleanupTmp()
+				return "", "", "", 0, false, apperr.Conflict("file hash already belongs to another work")
 			}
-			if existing.Size != int64(len(data)) {
-				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different file size")
+			if existing.Size != fileSize {
+				cleanupTmp()
+				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different file size")
 			}
 			if existing.FullSha256 != "" && existing.FullSha256 != fullSHA {
-				return "", "", "", false, apperr.Conflict("partial MD5 collision: existing book has different content")
+				cleanupTmp()
+				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different content")
 			}
 		}
 	} else if !store.IsNotFound(qerr) {
-		return "", "", "", false, qerr
+		cleanupTmp()
+		return "", "", "", 0, false, qerr
 	}
 
 	if info, statErr := os.Stat(dstPath); statErr == nil {
+		cleanupTmp()
 		if info.IsDir() {
-			return "", "", "", false, apperr.Conflict("library file path is a directory")
+			return "", "", "", 0, false, apperr.Conflict("library file path is a directory")
 		}
 		diskSHA, herr := fileSHA256(dstPath)
 		if herr != nil {
-			return "", "", "", false, herr
+			return "", "", "", 0, false, herr
 		}
 		if !reusableWork && diskSHA != fullSHA {
-			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+			return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
 		}
-		return bookHash, diskSHA, dstPath, false, nil
+		return bookHash, diskSHA, dstPath, fileSize, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", "", "", false, statErr
+		cleanupTmp()
+		return "", "", "", 0, false, statErr
 	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		return "", "", "", false, err
-	}
-	tmpPath := dstPath + ".tmp-" + uuid.NewString()[:8]
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return "", "", "", false, err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return "", "", "", false, err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return "", "", "", false, err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", "", "", false, err
+		cleanupTmp()
+		return "", "", "", 0, false, err
 	}
 	published, err := publishFileNoClobber(tmpPath, dstPath)
 	if err != nil {
-		_ = os.Remove(tmpPath)
-		return "", "", "", false, err
+		cleanupTmp()
+		return "", "", "", 0, false, err
 	}
 	if !published {
 		diskSHA, herr := fileSHA256(dstPath)
 		if herr != nil {
-			return "", "", "", false, herr
+			return "", "", "", 0, false, herr
 		}
 		if !reusableWork && diskSHA != fullSHA {
-			return "", "", "", false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+			return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
 		}
 		fullSHA = diskSHA
 	}
-	return bookHash, fullSHA, dstPath, published, nil
+	return bookHash, fullSHA, dstPath, fileSize, published, nil
 }
 
 // publishFileNoClobber atomically moves tmp to dst only if dst does not already exist.

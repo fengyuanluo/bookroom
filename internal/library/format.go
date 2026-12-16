@@ -2,6 +2,7 @@ package library
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -10,13 +11,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwaples/rardecode/v2"
 	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 
 	"bookroom/internal/apperr"
 	"bookroom/internal/hash"
@@ -230,95 +232,251 @@ func ValidateBookFile(path string, format Format) error {
 // checks are delegated to packager so every entry point shares one validation baseline, followed
 // by library-specific deep inspection (EPUB OPF/scripts, FB2 active content, RAR budget walk).
 func ValidateBookFileContext(ctx context.Context, path string, format Format) error {
+	_, err := validateBookFile(ctx, path, format, false)
+	return err
+}
+
+// ValidateAndParse validates and extracts metadata in one pass (F-18): for
+// ZIP-backed formats the archive is opened once and the budget check, deep
+// active-content inspection and metadata/cover extraction share that reader,
+// instead of the previous packager-scan + library-scan + parseEPUB triple open.
+func ValidateAndParse(ctx context.Context, path string, format Format, originalName string) (Metadata, error) {
+	m, err := validateBookFile(ctx, path, format, true)
+	if err != nil {
+		return Metadata{}, err
+	}
+	if format != EPUB && format != CBZ {
+		m = Parse(ctx, path, format, originalName)
+		return m, nil
+	}
+	return finishMetadata(m, originalName), nil
+}
+
+func validateBookFile(ctx context.Context, path string, format Format, wantMetadata bool) (Metadata, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return Metadata{}, err
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return Metadata{}, err
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return err
+		return Metadata{}, err
+	}
+	// ZIP-backed formats: one zip.NewReader serves budget + deep inspection
+	// (+ metadata). Other formats keep the shared packager baseline.
+	if format == EPUB || format == CBZ || format == FBZ {
+		if st.Size() <= 0 {
+			return Metadata{}, apperr.Unsupported("book file is empty")
+		}
+		var headBuf [512]byte
+		n, _ := io.ReadFull(io.NewSectionReader(f, 0, st.Size()), headBuf[:])
+		if looksLikeHTML(headBuf[:n]) || looksLikeChallengeHTML(headBuf[:n]) {
+			return Metadata{}, apperr.Unsupported("file appears to be HTML, not a valid " + string(format))
+		}
+		zr, err := zip.NewReader(f, st.Size())
+		if err != nil || len(zr.File) == 0 {
+			return Metadata{}, apperr.Unsupported("invalid " + string(format) + " archive")
+		}
+		if err := packager.ValidateZipEntries(ctx, zr, st.Size()); err != nil {
+			return Metadata{}, err
+		}
+		for _, entry := range zr.File {
+			if !validateZipEntryPath(entry.Name) {
+				return Metadata{}, apperr.Unsupported("invalid archive entry path")
+			}
+		}
+		switch format {
+		case EPUB:
+			pkg, files, opfPath, err := validateEPUBArchive(ctx, zr)
+			if err != nil {
+				return Metadata{}, err
+			}
+			if wantMetadata {
+				return epubMetadata(ctx, pkg, files, opfPath), nil
+			}
+		case CBZ, FBZ:
+			// Active content hiding in a comic/FB2 container: scan markup
+			// entries (SVG pages, HTML, the FB2 document inside FBZ).
+			if err := scanZipMarkupEntries(ctx, zr); err != nil {
+				return Metadata{}, err
+			}
+			if format == CBZ && wantMetadata {
+				m, _ := parseCBZZip(ctx, zr)
+				return m, nil
+			}
+		}
+		return Metadata{}, nil
 	}
 	if err := packager.ValidateBookReaderAtContext(ctx, f, st.Size(), packager.BookFormat(format)); err != nil {
-		return err
+		return Metadata{}, err
 	}
 	var buf [4096]byte
 	n, err := io.ReadFull(io.NewSectionReader(f, 0, st.Size()), buf[:])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return err
+		return Metadata{}, err
 	}
 	head := buf[:n]
 	if isBinaryFormat(format) && (looksLikeHTML(head) || looksLikeChallengeHTML(head)) {
-		return apperr.Unsupported("file appears to be HTML, not a valid " + string(format))
+		return Metadata{}, apperr.Unsupported("file appears to be HTML, not a valid " + string(format))
 	}
 	switch format {
 	case TXT:
 		if looksLikeHTML(head) || looksLikeChallengeHTML(head) {
-			return apperr.Unsupported("file appears to be HTML, not a valid TXT")
+			return Metadata{}, apperr.Unsupported("file appears to be HTML, not a valid TXT")
 		}
 		if isEmptyOrWhitespaceTXT(f, head) {
-			return apperr.Unsupported("TXT file is empty or whitespace-only")
-		}
-	case EPUB:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		zr, err := zip.OpenReader(path)
-		if err != nil {
-			return apperr.Unsupported("invalid EPUB archive")
-		}
-		defer zr.Close()
-		if err := validateEPUBArchive(zr); err != nil {
-			return err
-		}
-	case CBZ, FBZ:
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		zr, err := zip.OpenReader(path)
-		if err != nil {
-			return apperr.Unsupported("invalid ZIP archive")
-		}
-		defer zr.Close()
-		if len(zr.File) > maxZIPEntries {
-			return apperr.Unsupported("archive has too many entries")
-		}
-		for _, entry := range zr.File {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !validateZipEntryPath(entry.Name) {
-				return apperr.Unsupported("invalid archive entry path")
-			}
+			return Metadata{}, apperr.Unsupported("TXT file is empty or whitespace-only")
 		}
 	case FB2:
-		if looksLikeHTML(head) || looksLikeChallengeHTML(head) || containsActiveHTMLScript(head) {
-			return apperr.Unsupported("FB2 file contains disallowed HTML or script content")
+		if looksLikeHTML(head) || looksLikeChallengeHTML(head) {
+			return Metadata{}, apperr.Unsupported("FB2 file contains disallowed HTML or script content")
+		}
+		// Full-file streaming scan (was: first 4KiB only, B-11).
+		active, err := scanActiveStream(ctx, io.NewSectionReader(f, 0, st.Size()), st.Size())
+		if err != nil {
+			return Metadata{}, err
+		}
+		if active {
+			return Metadata{}, apperr.Unsupported("FB2 file contains disallowed HTML or script content")
 		}
 	case PDF:
 		if !bytes.Contains(head, []byte("%PDF-")) {
-			return apperr.Unsupported("invalid PDF: missing %PDF- header")
+			return Metadata{}, apperr.Unsupported("invalid PDF: missing %PDF- header")
 		}
 	case CBR:
 		if !bytes.HasPrefix(head, []byte("Rar!\x1a\x07")) {
-			return apperr.Unsupported("invalid CBR: missing RAR header")
+			return Metadata{}, apperr.Unsupported("invalid CBR: missing RAR header")
 		}
 		if err := walkRAR(ctx, path, func(*rardecode.FileHeader, io.Reader) error { return nil }); err != nil {
 			if errors.Is(err, errTooManyRAREntries) {
-				return apperr.Unsupported("CBR archive has too many entries")
+				return Metadata{}, apperr.Unsupported("CBR archive has too many entries")
 			}
 			if errors.Is(err, errRARBudgetExceeded) {
-				return apperr.Unsupported("CBR archive exceeds decompression limit")
+				return Metadata{}, apperr.Unsupported("CBR archive exceeds decompression limit")
 			}
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+				return Metadata{}, ctxErr
 			}
 		}
 	}
+	return Metadata{}, nil
+}
+
+// scanZipMarkupEntries stream-scans markup entries inside CBZ/FBZ containers.
+func scanZipMarkupEntries(ctx context.Context, zr *zip.Reader) error {
+	const maxEntry = 64 << 20
+	const maxTotal = 128 << 20
+	var total int64
+	for _, entry := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		switch strings.ToLower(path.Ext(entry.Name)) {
+		case ".fb2", ".xhtml", ".html", ".htm", ".svg", ".xml":
+		default:
+			continue
+		}
+		if entry.UncompressedSize64 > maxEntry {
+			return apperr.Unsupported("archive content document exceeds inspection limit")
+		}
+		total += int64(entry.UncompressedSize64)
+		if total > maxTotal {
+			return apperr.Unsupported("archive content exceeds inspection limit")
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			return apperr.Unsupported("unreadable archive entry")
+		}
+		active, err := scanActiveStream(ctx, rc, maxEntry)
+		rc.Close()
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return apperr.Unsupported("unreadable archive entry")
+		}
+		if active {
+			return apperr.Unsupported("archive contains active script or unsafe HTML payload")
+		}
+	}
 	return nil
+}
+
+// scanActiveStream streams r through the active-content scanner in bounded
+// chunks (UTF-16 BOM input is transcoded first), checking ctx per chunk and
+// refusing more than maxBytes of (decoded) input. Returns bytes consumed via
+// the active verdict only; callers needing counts wrap r themselves.
+func scanActiveStream(ctx context.Context, r io.Reader, maxBytes int64) (bool, error) {
+	br := bufio.NewReaderSize(r, 32<<10)
+	var reader io.Reader = br
+	if bom, _ := br.Peek(2); len(bom) == 2 &&
+		((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)) {
+		reader = transform.NewReader(br, unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder())
+	}
+	sc := newActiveContentScanner()
+	buf := make([]byte, 32<<10)
+	var total int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := reader.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > maxBytes {
+				return false, apperr.Unsupported("content exceeds inspection limit")
+			}
+			sc.write(buf[:n])
+			if sc.active() {
+				return true, nil
+			}
+		}
+		if err == io.EOF {
+			return sc.active(), nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+}
+
+// scanCSSStream is scanActiveStream for stylesheet entries.
+func scanCSSStream(ctx context.Context, r io.Reader, maxBytes int64) (bool, error) {
+	buf := make([]byte, 32<<10)
+	var total int64
+	tail := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			total += int64(n)
+			if total > maxBytes {
+				return false, apperr.Unsupported("content exceeds inspection limit")
+			}
+			combined := tail + normaliseCSS(string(buf[:n]))
+			if unsafeCSS(combined) {
+				return true, nil
+			}
+			if len(combined) > 128 {
+				combined = combined[len(combined)-128:]
+			}
+			tail = combined
+		}
+		if err == io.EOF {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
 }
 
 // DetectSpoolFormat sniffs a spooled attachment's leading bytes for a supported format.
@@ -441,16 +599,6 @@ func isEmptyOrWhitespaceTXT(f *os.File, head []byte) bool {
 	}
 }
 
-var (
-	activeScriptTagRe  = regexp.MustCompile(`(?i)<\s*script(?:[\s>/]|$)`)
-	activeEventAttrRe  = regexp.MustCompile(`(?i)<[a-z][^>]*\s+on(?:abort|afterprint|animation[a-z]*|auxclick|before[a-z]+|blur|canplay[a-z]*|change|click|close|contextmenu|copy|cuechange|cut|dblclick|drag[a-z]*|drop|durationchange|emptied|ended|error|focus[a-z]*|formdata|gotpointercapture|hashchange|input|invalid|key[a-z]+|load[a-z]*|lostpointercapture|message|mouse[a-z]+|offline|online|page[a-z]+|paste|pause|play[a-z]*|pointer[a-z]+|popstate|progress|ratechange|reset|resize|scroll[a-z]*|search|seek[a-z]*|select[a-z]*|slotchange|stalled|storage|submit|suspend|timeupdate|toggle|touch[a-z]+|transition[a-z]+|unload|volumechange|waiting|wheel)\s*=`)
-	activeScriptHrefRe = regexp.MustCompile(`(?i)<[a-z][^>]*\s+(?:href|src|action|xlink:href|formaction)\s*=\s*(?:"\s*|'\s*)?(?:javascript|vbscript|data\s*:\s*text/html)\s*:`)
-)
-
-func containsActiveHTMLScript(b []byte) bool {
-	return activeScriptTagRe.Match(b) || activeEventAttrRe.Match(b) || activeScriptHrefRe.Match(b)
-}
-
 func validateZipEntryPath(name string) bool {
 	if strings.ContainsRune(name, '\\') {
 		return false
@@ -458,35 +606,35 @@ func validateZipEntryPath(name string) bool {
 	return packager.ValidateArchiveEntryPath(name) == nil
 }
 
-func validateEPUBArchive(zr *zip.ReadCloser) error {
-	if len(zr.File) > maxZIPEntries {
-		return apperr.Unsupported("EPUB archive has too many entries")
-	}
+func validateEPUBArchive(ctx context.Context, zr *zip.Reader) (*opfPackage, map[string]*zip.File, string, error) {
 	files := make(map[string]*zip.File, len(zr.File))
 	for _, entry := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, "", err
+		}
 		if !validateZipEntryPath(entry.Name) {
-			return apperr.Unsupported("invalid EPUB: unsafe archive entry path")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: unsafe archive entry path")
 		}
 		files[entry.Name] = entry
 	}
 	if mt := files["mimetype"]; mt != nil && !mt.FileInfo().IsDir() {
 		rc, err := mt.Open()
 		if err != nil {
-			return apperr.Unsupported("invalid EPUB: unreadable mimetype")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: unreadable mimetype")
 		}
 		b, err := io.ReadAll(io.LimitReader(rc, 256))
 		rc.Close()
 		if err != nil || strings.TrimSpace(string(b)) != "application/epub+zip" {
-			return apperr.Unsupported("invalid EPUB: invalid mimetype")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: invalid mimetype")
 		}
 	}
 	containerFile := files["META-INF/container.xml"]
 	if containerFile == nil || containerFile.FileInfo().IsDir() {
-		return apperr.Unsupported("invalid EPUB: missing META-INF/container.xml")
+		return nil, nil, "", apperr.Unsupported("invalid EPUB: missing META-INF/container.xml")
 	}
 	var c epubContainer
 	if err := decodeXML(containerFile, &c); err != nil {
-		return apperr.Unsupported("invalid EPUB: malformed META-INF/container.xml")
+		return nil, nil, "", apperr.Unsupported("invalid EPUB: malformed META-INF/container.xml")
 	}
 	opfPath := ""
 	for _, rf := range c.Rootfiles {
@@ -496,65 +644,97 @@ func validateEPUBArchive(zr *zip.ReadCloser) error {
 		}
 	}
 	if opfPath == "" || !validateZipEntryPath(opfPath) {
-		return apperr.Unsupported("invalid EPUB: missing OPF rootfile")
+		return nil, nil, "", apperr.Unsupported("invalid EPUB: missing OPF rootfile")
 	}
 	opfPath = path.Clean(opfPath)
 	opfFile := files[opfPath]
 	if opfFile == nil || opfFile.FileInfo().IsDir() {
-		return apperr.Unsupported("invalid EPUB: OPF package entry missing")
+		return nil, nil, "", apperr.Unsupported("invalid EPUB: OPF package entry missing")
 	}
 	var pkg opfPackage
 	if err := decodeXML(opfFile, &pkg); err != nil {
-		return apperr.Unsupported("invalid EPUB: malformed OPF package")
+		return nil, nil, "", apperr.Unsupported("invalid EPUB: malformed OPF package")
 	}
 
-	activeManifest := map[string]bool{}
+	// Entries to inspect: every spine item (whatever its extension or declared
+	// media type — a renamed chapter with a lying manifest is still rendered),
+	// manifest content documents, and content-looking extensions anywhere.
+	inspect := map[string]bool{}
+	cssInspect := map[string]bool{}
 	opfDir := path.Dir(opfPath)
-	for _, it := range pkg.Manifest {
+	byID := map[string]int{}
+	for i, it := range pkg.Manifest {
+		byID[it.ID] = i
 		mt := strings.ToLower(strings.TrimSpace(it.MediaType))
 		if strings.Contains(mt, "javascript") || strings.Contains(mt, "ecmascript") {
-			return apperr.Unsupported("invalid EPUB: script manifest entries are not allowed")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: script manifest entries are not allowed")
 		}
-		if mt == "application/xhtml+xml" || mt == "text/html" || mt == "image/svg+xml" {
-			if f := lookupEPUBEntry(files, opfDir, it.Href); f != nil {
-				activeManifest[f.Name] = true
+		f := lookupEPUBEntry(files, opfDir, it.Href)
+		if f == nil {
+			continue
+		}
+		switch mt {
+		case "application/xhtml+xml", "text/html", "image/svg+xml", "application/smil+xml":
+			inspect[f.Name] = true
+		case "text/css":
+			cssInspect[f.Name] = true
+		}
+	}
+	for _, ref := range pkg.Spine {
+		if i, ok := byID[ref.IDRef]; ok {
+			if f := lookupEPUBEntry(files, opfDir, pkg.Manifest[i].Href); f != nil {
+				inspect[f.Name] = true
 			}
 		}
 	}
 
 	const maxEPUBInspectEntry = 16 << 20
 	const maxEPUBInspectTotal = 64 << 20
-	var totalRead int64
+	var totalDeclared int64
 	for _, entry := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, "", err
+		}
 		if entry.FileInfo().IsDir() {
 			continue
 		}
 		ext := strings.ToLower(path.Ext(entry.Name))
 		if ext == ".js" || ext == ".mjs" {
-			return apperr.Unsupported("invalid EPUB: script files are not allowed")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: script files are not allowed")
 		}
-		if !activeManifest[entry.Name] && ext != ".xhtml" && ext != ".html" && ext != ".htm" && ext != ".svg" {
+		isCSS := cssInspect[entry.Name] || ext == ".css"
+		isContent := inspect[entry.Name] || ext == ".xhtml" || ext == ".html" ||
+			ext == ".htm" || ext == ".svg" || ext == ".xml" || ext == ".ncx" || ext == ".opf" || ext == ".smil"
+		if !isCSS && !isContent {
 			continue
+		}
+		if entry.UncompressedSize64 > maxEPUBInspectEntry {
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: content document exceeds inspection limit")
+		}
+		totalDeclared += int64(entry.UncompressedSize64)
+		if totalDeclared > maxEPUBInspectTotal {
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: archive content exceeds inspection limit")
 		}
 		rc, err := entry.Open()
 		if err != nil {
-			return apperr.Unsupported("invalid EPUB: unreadable content document")
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: unreadable content document")
 		}
-		b, err := io.ReadAll(io.LimitReader(rc, maxEPUBInspectEntry+1))
+		var active bool
+		if isCSS && !isContent {
+			active, err = scanCSSStream(ctx, rc, maxEPUBInspectEntry)
+		} else {
+			active, err = scanActiveStream(ctx, rc, maxEPUBInspectEntry)
+		}
 		rc.Close()
 		if err != nil {
-			return apperr.Unsupported("invalid EPUB: unreadable content document")
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, "", ctxErr
+			}
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: unreadable content document")
 		}
-		if len(b) > maxEPUBInspectEntry {
-			return apperr.Unsupported("invalid EPUB: content document exceeds inspection limit")
-		}
-		totalRead += int64(len(b))
-		if totalRead > maxEPUBInspectTotal {
-			return apperr.Unsupported("invalid EPUB: archive content exceeds inspection limit")
-		}
-		if containsActiveHTMLScript(b) {
-			return apperr.Unsupported("invalid EPUB: active script or unsafe HTML payload is not allowed")
+		if active {
+			return nil, nil, "", apperr.Unsupported("invalid EPUB: active script or unsafe HTML payload is not allowed")
 		}
 	}
-	return nil
+	return &pkg, files, opfPath, nil
 }
