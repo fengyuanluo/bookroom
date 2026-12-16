@@ -108,16 +108,10 @@ func TestAuthRateLimiterHardCapAndPeekBounded(t *testing.T) {
 	for i := 0; i < authLimiterMaxEntries/2+32; i++ {
 		l.allowTwo("a-"+strconv.Itoa(i), 2, time.Second, "b-"+strconv.Itoa(i), 2, time.Second)
 	}
-	l.mu.Lock()
-	n := len(l.buckets)
-	l.mu.Unlock()
-	require.LessOrEqual(t, n, authLimiterMaxEntries)
+	require.LessOrEqual(t, l.size(), authLimiterMaxEntries)
 
 	for i := 0; i < 64; i++ {
 		l.peekTwo("p1-"+strconv.Itoa(i), 2, time.Second, "p2-"+strconv.Itoa(i), 2, time.Second)
 	}
-	l.mu.Lock()
-	n = len(l.buckets)
-	l.mu.Unlock()
-	require.LessOrEqual(t, n, authLimiterMaxEntries)
+	require.LessOrEqual(t, l.size(), authLimiterMaxEntries)
 }

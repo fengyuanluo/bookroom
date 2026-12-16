@@ -164,7 +164,7 @@ paths:
       tags: [auth]
       operationId: changePassword
       summary: Change the current user's password
-      description: Revokes every refresh token of the user.
+      description: Revokes every refresh token and device key of the user. Rate-limited per user and IP.
       requestBody:
         required: true
         content:
@@ -2951,13 +2951,13 @@ components:
       type: object
       required: [username, password]
       properties:
-        username: {type: string, minLength: 1}
-        password: {type: string, minLength: 1}
+        username: {type: string, minLength: 1, maxLength: 256}
+        password: {type: string, minLength: 1, maxLength: 1024}
     RefreshRequest:
       type: object
       required: [refreshToken]
       properties:
-        refreshToken: {type: string, minLength: 1}
+        refreshToken: {type: string, minLength: 1, maxLength: 1024}
     TokenPair:
       type: object
       required: [accessToken, refreshToken, tokenType, expiresIn, expiresAt, user]
@@ -2989,20 +2989,20 @@ components:
       required: [username, password]
       properties:
         username: {type: string, minLength: 1, maxLength: 64, pattern: '^[^:\s]+$'}
-        password: {type: string, minLength: 8}
-        email: {type: string, format: email}
+        password: {type: string, minLength: 8, maxLength: 1024}
+        email: {type: string, format: email, maxLength: 320}
         isAdmin: {type: boolean, default: false}
     ChangePasswordRequest:
       type: object
       required: [currentPassword, newPassword]
       properties:
-        currentPassword: {type: string}
-        newPassword: {type: string, minLength: 8}
+        currentPassword: {type: string, maxLength: 1024}
+        newPassword: {type: string, minLength: 8, maxLength: 1024}
     ResetPasswordRequest:
       type: object
       required: [password]
       properties:
-        password: {type: string, minLength: 8}
+        password: {type: string, minLength: 8, maxLength: 1024}
 
     # ── devices ──
     Device:
@@ -3025,6 +3025,7 @@ components:
       required: [name]
       properties:
         name: {type: string, minLength: 1, maxLength: 100}
+        currentPassword: {type: string, maxLength: 1024, description: 'Step-up confirmation. Required unless the access token was issued within the last 10 minutes (recent password login); a supplied password is always verified.'}
     DeviceCreated:
       type: object
       required: [device, key, kosyncUsername]
@@ -3821,6 +3822,8 @@ components:
         - script_failed
         - partial_aborted
         - canceled
+        - method_not_allowed
+        - service_unavailable
         - not_scheduled
         - not_implemented
         - internal_error
@@ -4373,9 +4376,9 @@ components:
     GoTrueTokenRequest:
       type: object
       properties:
-        email: {type: string}
-        password: {type: string}
-        refresh_token: {type: string}
+        email: {type: string, maxLength: 256}
+        password: {type: string, maxLength: 1024}
+        refresh_token: {type: string, maxLength: 1024}
     GoTrueUser:
       type: object
       required: [id, aud, role, email]

@@ -9,8 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexedwards/argon2id"
@@ -33,6 +36,9 @@ type User struct {
 	IsAdmin      bool
 	TokenVersion int64
 	CreatedAt    time.Time
+	// UpdatedAt moves on password change / RevokeAll; the HTTP layer uses it to retire signed
+	// storage URLs issued before the last credential change (F-48).
+	UpdatedAt time.Time
 }
 
 // Tokens is a freshly issued access/refresh pair.
@@ -67,6 +73,22 @@ type Service struct {
 	basicMu    sync.Mutex
 	basicCache map[[32]byte]basicEntry
 
+	// userCache backs VerifyAccess so the hot path does not hit SQLite per request (F-53). Entries
+	// are dropped on password change, RevokeAll and account deletion, so revocation stays immediate
+	// within this process; the short TTL bounds staleness from any other writer.
+	userMu    sync.Mutex
+	userCache map[string]cachedUser
+
+	// refreshTombstones remembers consumed refresh-token hashes so presenting one again is treated
+	// as token theft and revokes the whole session family (F-48). In-memory only until the store
+	// schema grows a family/tombstone table (cross-group request in the fix report).
+	refreshMu         sync.Mutex
+	refreshTombstones map[string]refreshTombstone
+	refreshFamilies   map[string]*refreshFamily
+	tokenFamily       map[string]string // refresh hash -> family ID
+
+	argonWaiting atomic.Int32
+
 	revokedMu       sync.Mutex
 	revokedJTIs     map[string]time.Time
 	revokedOverflow bool
@@ -83,15 +105,44 @@ type Service struct {
 }
 
 type basicEntry struct {
+	user    User
+	expires time.Time
+}
+
+type cachedUser struct {
+	user    User
+	expires time.Time
+}
+
+type refreshTombstone struct {
+	userID   string
+	familyID string
+	expires  time.Time
+}
+
+// refreshFamily is one login chain: every rotation inherits it, so reuse of a consumed token
+// revokes exactly that chain (its refresh tokens and access JTIs), not the account's other
+// sessions or device keys.
+type refreshFamily struct {
 	userID  string
+	hashes  map[string]bool
+	jtis    map[string]time.Time
 	expires time.Time
 }
 
 const (
-	basicCacheTTL       = 5 * time.Minute
-	deviceTouchInterval = time.Minute
-	maxInMemRevokedJTIs = 2048
-	jtiPruneInterval    = 10 * time.Minute
+	basicCacheTTL        = 5 * time.Minute
+	userCacheTTL         = 5 * time.Second
+	maxCachedUsers       = 1024
+	deviceTouchInterval  = time.Minute
+	maxInMemRevokedJTIs  = 2048
+	jtiPruneInterval     = 10 * time.Minute
+	maxRefreshTombstones = 16384
+	// Argon2 admission (F-31/F-48): at most this many callers may queue for a hashing slot and
+	// none waits longer than argon2MaxWait; excess load gets a retryable 429 instead of piling
+	// up goroutines holding decoded request bodies.
+	argon2MaxWaiters = 32
+	argon2MaxWait    = 5 * time.Second
 )
 
 // New builds the service, loading persisted unexpired JTIs into memory. onCreate may be nil.
@@ -99,7 +150,11 @@ func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, on
 	now := time.Now()
 	s := &Service{
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
-		basicCache: map[[32]byte]basicEntry{}, revokedJTIs: map[string]time.Time{}, lastJTIPrune: now,
+		basicCache: map[[32]byte]basicEntry{}, userCache: map[string]cachedUser{},
+		refreshTombstones: map[string]refreshTombstone{},
+		refreshFamilies:   map[string]*refreshFamily{},
+		tokenFamily:       map[string]string{},
+		revokedJTIs:       map[string]time.Time{}, lastJTIPrune: now,
 		lastTouched: map[string]time.Time{},
 		argonSem:    make(chan struct{}, argon2ConcurrencyCap(MemLimitMiB())),
 		hashCreate:  argon2id.CreateHash,
@@ -124,7 +179,7 @@ func (s *Service) Close() {
 }
 
 func toUser(id, username string, email *string, admin int64, created int64, tokenVersion int64) User {
-	u := User{ID: id, Username: username, IsAdmin: admin != 0, TokenVersion: tokenVersion, CreatedAt: time.UnixMilli(created).UTC()}
+	u := User{ID: id, Username: username, IsAdmin: admin != 0, TokenVersion: tokenVersion, CreatedAt: time.UnixMilli(created).UTC(), UpdatedAt: time.UnixMilli(created).UTC()}
 	if email != nil {
 		u.Email = *email
 	}
@@ -132,13 +187,18 @@ func toUser(id, username string, email *string, admin int64, created int64, toke
 }
 
 func fromRow(r db.User) User {
-	return toUser(r.ID, r.Username, r.Email, r.IsAdmin, r.CreatedAt, r.TokenVersion)
+	u := toUser(r.ID, r.Username, r.Email, r.IsAdmin, r.CreatedAt, r.TokenVersion)
+	u.UpdatedAt = time.UnixMilli(r.UpdatedAt).UTC()
+	return u
 }
 
 // CreateUser adds an account. Usernames are case-insensitive and may not contain ':' or whitespace (KOSync
 // and HTTP Basic both reserve ':').
 func (s *Service) CreateUser(ctx context.Context, username, password, email string, admin bool) (User, error) {
 	username = strings.TrimSpace(username)
+	if len(username) > 256 || len(password) > 1024 || len(email) > 320 {
+		return User{}, apperr.BadRequest("username, password or email too long")
+	}
 	if username == "" || strings.ContainsAny(username, ": \t\r\n") {
 		return User{}, apperr.BadRequest("username must be non-empty without ':' or whitespace")
 	}
@@ -155,6 +215,9 @@ func (s *Service) CreateUser(ctx context.Context, username, password, email stri
 		row.IsAdmin = 1
 	}
 	if email = strings.TrimSpace(email); email != "" {
+		if !strings.Contains(email, "@") || strings.ContainsAny(email, " \t\r\n") {
+			return User{}, apperr.BadRequest("email is invalid")
+		}
 		row.Email = &email
 	}
 	err = s.st.Tx(ctx, func(q *db.Queries) error {
@@ -235,16 +298,25 @@ func (s *Service) DeleteUser(ctx context.Context, actorID, id string) error {
 		return apperr.NotFound("no such user")
 	}
 	s.clearBasicCache()
+	s.dropCachedUser(id)
 	return nil
 }
 
 // Authenticate checks a login (username or email) and password.
 func (s *Service) Authenticate(ctx context.Context, login, password string) (User, error) {
+	if len(login) > 256 || len(password) > 1024 {
+		return User{}, apperr.Unauthorized("invalid username or password")
+	}
 	r, err := s.st.Q.GetUserByLogin(ctx, strings.TrimSpace(login))
 	if store.IsNotFound(err) {
 		// Spend comparable time under the shared semaphore so response timing does not reveal which usernames exist.
-		if _, cerr := s.compareArgon2Hash(ctx, password, dummyHash); cerr != nil && ctx.Err() != nil {
-			return User{}, cerr
+		if _, cerr := s.compareArgon2Hash(ctx, password, dummyHash()); cerr != nil {
+			if ae, ok := apperr.As(cerr); ok && ae.Status == http.StatusTooManyRequests {
+				return User{}, cerr
+			}
+			if ctx.Err() != nil {
+				return User{}, cerr
+			}
 		}
 		return User{}, apperr.Unauthorized("invalid username or password")
 	}
@@ -253,6 +325,9 @@ func (s *Service) Authenticate(ctx context.Context, login, password string) (Use
 	}
 	ok, err := s.compareArgon2Hash(ctx, password, r.PasswordHash)
 	if err != nil {
+		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusTooManyRequests {
+			return User{}, err
+		}
 		if ctx.Err() != nil {
 			return User{}, err
 		}
@@ -264,6 +339,12 @@ func (s *Service) Authenticate(ctx context.Context, login, password string) (Use
 	return fromRow(r), nil
 }
 
+func argon2BusyError() error {
+	ae := apperr.New(http.StatusTooManyRequests, "rate-limited", "too many authentication attempts; retry shortly")
+	ae.Header = http.Header{"Retry-After": {strconv.Itoa(2)}}
+	return ae
+}
+
 func (s *Service) acquireArgon2(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -271,11 +352,26 @@ func (s *Service) acquireArgon2(ctx context.Context) error {
 	if s.argonSem == nil {
 		return nil
 	}
+	// Fast path: a free slot never counts as waiting.
+	select {
+	case s.argonSem <- struct{}{}:
+		return nil
+	default:
+	}
+	if s.argonWaiting.Add(1) > argon2MaxWaiters {
+		s.argonWaiting.Add(-1)
+		return argon2BusyError()
+	}
+	defer s.argonWaiting.Add(-1)
+	timer := time.NewTimer(argon2MaxWait)
+	defer timer.Stop()
 	select {
 	case s.argonSem <- struct{}{}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-timer.C:
+		return argon2BusyError()
 	}
 }
 
@@ -309,10 +405,12 @@ func (s *Service) compareArgon2Hash(ctx context.Context, password, encodedHash s
 	return fn(password, encodedHash)
 }
 
-var dummyHash = func() string {
+// dummyHash is computed lazily so commands that never authenticate (version, backup) do not pay
+// an Argon2 hash at package init (F-31).
+var dummyHash = sync.OnceValue(func() string {
 	h, _ := argon2id.CreateHash("bookroom-timing-equalizer", argon2id.DefaultParams)
 	return h
-}()
+})
 
 // Login authenticates and issues a token pair, re-checking user existence and token_version inside a write
 // transaction so a concurrent RevokeAll, SetPassword, or DeleteUser cannot leave orphaned tokens.
@@ -337,18 +435,34 @@ func (s *Service) issueVerified(ctx context.Context, authenticated User) (Tokens
 		if ur.TokenVersion != authenticated.TokenVersion {
 			return apperr.Unauthorized("session invalidated during login; please retry")
 		}
-		out, err = s.issue(ctx, q, fromRow(ur))
+		out, err = s.issue(ctx, q, fromRow(ur), uuid.NewString())
 		return err
 	})
 	return out, err
 }
 
-// Refresh consumes a refresh token and issues a new pair.
+// Refresh consumes a refresh token and issues a new pair. Presenting an already-consumed token
+// again is treated as theft: that login chain (its refresh tokens and access JTIs) is revoked
+// before answering 401 (F-48). Other sessions and device keys are untouched.
 func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
+	if len(refresh) > 1024 {
+		return Tokens{}, apperr.Unauthorized("refresh token is invalid or already used")
+	}
+	hash := hashToken(refresh)
+	if familyID, reused := s.refreshReuse(hash); reused {
+		_ = s.revokeRefreshFamily(ctx, familyID)
+		return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
+	}
+	familyID := s.familyOf(hash)
+	if familyID == "" {
+		familyID = uuid.NewString() // token issued before this process started: start its chain here
+	}
 	var out Tokens
 	expired := false
+	var consumedUser string
+	var consumedExpiry time.Time
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
-		row, err := q.TakeRefreshToken(ctx, hashToken(refresh))
+		row, err := q.TakeRefreshToken(ctx, hash)
 		if store.IsNotFound(err) {
 			return apperr.Unauthorized("refresh token is invalid or already used")
 		}
@@ -364,16 +478,121 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		if err != nil {
 			return apperr.Unauthorized("user no longer exists")
 		}
-		out, err = s.issue(ctx, q, fromRow(ur))
+		consumedUser = row.UserID
+		consumedExpiry = time.UnixMilli(row.ExpiresAt)
+		out, err = s.issue(ctx, q, fromRow(ur), familyID)
 		return err
 	})
 	if err != nil {
+		// A concurrent rotation may have consumed the token first and recorded its tombstone
+		// while this transaction waited; that is reuse too.
+		if famID, reused := s.refreshReuse(hash); reused {
+			_ = s.revokeRefreshFamily(ctx, famID)
+			return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
+		}
 		return Tokens{}, err
 	}
 	if expired {
 		return Tokens{}, apperr.Unauthorized("refresh token expired")
 	}
+	s.recordRefreshTombstone(hash, consumedUser, familyID, consumedExpiry)
 	return out, nil
+}
+
+func (s *Service) familyOf(hash string) string {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	return s.tokenFamily[hash]
+}
+
+// revokeRefreshFamily deletes every refresh token in the chain and revokes its access JTIs.
+func (s *Service) revokeRefreshFamily(ctx context.Context, familyID string) error {
+	if familyID == "" {
+		return nil
+	}
+	s.refreshMu.Lock()
+	fam := s.refreshFamilies[familyID]
+	delete(s.refreshFamilies, familyID)
+	var hashes []string
+	jtis := map[string]time.Time{}
+	if fam != nil {
+		for h := range fam.hashes {
+			hashes = append(hashes, h)
+			delete(s.tokenFamily, h)
+		}
+		for j, exp := range fam.jtis {
+			jtis[j] = exp
+		}
+	}
+	s.refreshMu.Unlock()
+	if fam == nil {
+		return nil
+	}
+	now := time.Now()
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		for _, h := range hashes {
+			if _, err := q.TakeRefreshToken(ctx, h); err != nil && !store.IsNotFound(err) {
+				return err
+			}
+		}
+		for j, exp := range jtis {
+			if exp.After(now) {
+				if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+					Jti: j, ExpiresAt: exp.UnixMilli(),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	for j, exp := range jtis {
+		s.cacheRevokedJTI(j, exp)
+	}
+	return err
+}
+
+func (s *Service) refreshReuse(hash string) (string, bool) {
+	now := time.Now()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	t, ok := s.refreshTombstones[hash]
+	if !ok {
+		return "", false
+	}
+	if !t.expires.After(now) {
+		delete(s.refreshTombstones, hash)
+		return "", false
+	}
+	return t.familyID, true
+}
+
+func (s *Service) recordRefreshTombstone(hash, userID, familyID string, expires time.Time) {
+	if hash == "" || userID == "" || !expires.After(time.Now()) {
+		return
+	}
+	now := time.Now()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if s.refreshTombstones == nil {
+		s.refreshTombstones = map[string]refreshTombstone{}
+	}
+	if len(s.refreshTombstones) >= maxRefreshTombstones {
+		for k, t := range s.refreshTombstones {
+			if !t.expires.After(now) {
+				delete(s.refreshTombstones, k)
+			}
+		}
+		// Still full of live tombstones: drop arbitrary entries to stay bounded. Losing a
+		// tombstone only loses reuse detection for that token, never grants access.
+		for k := range s.refreshTombstones {
+			if len(s.refreshTombstones) < maxRefreshTombstones {
+				break
+			}
+			delete(s.refreshTombstones, k)
+		}
+	}
+	s.refreshTombstones[hash] = refreshTombstone{userID: userID, familyID: familyID, expires: expires}
 }
 
 // Logout revokes one refresh token and its paired access token JTI.
@@ -395,11 +614,17 @@ func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string
 	}
 	var pairedJTI string
 	var pairedExp time.Time
+	var logoutUser string
+	var logoutExpiry time.Time
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		if refresh != "" {
 			row, err := q.TakeRefreshTokenForLogout(ctx, hashToken(refresh))
 			if err != nil && !store.IsNotFound(err) {
 				return err
+			}
+			if err == nil {
+				logoutUser = row.UserID
+				logoutExpiry = time.UnixMilli(row.ExpiresAt)
 			}
 			if err == nil && row.AccessJti != "" && row.AccessExpiresAt > nowMs {
 				pairedJTI = row.AccessJti
@@ -439,6 +664,9 @@ func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string
 	}
 	if pairedJTI != "" {
 		s.cacheRevokedJTI(pairedJTI, pairedExp)
+	}
+	if refresh != "" && logoutUser != "" {
+		s.recordRefreshTombstone(hashToken(refresh), logoutUser, s.familyOf(hashToken(refresh)), logoutExpiry)
 	}
 	s.maybePruneExpiredJTIs(ctx)
 	return nil
@@ -592,18 +820,43 @@ func (s *Service) isJTIRevoked(ctx context.Context, jti string) bool {
 	return true
 }
 
-// RevokeAll revokes every refresh token and bumps token_version so all active access tokens fail immediately.
+// deleteUserDevicesTx removes every device key of the user inside an open transaction, so a
+// password change/reset or RevokeAll cannot leave a planted device key behind (F-26). It uses the
+// existing ListDevices/DeleteDevice queries; a bulk-delete query is a cross-group store request.
+func deleteUserDevicesTx(ctx context.Context, q *db.Queries, userID string) error {
+	rows, err := q.ListDevices(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if _, err := q.DeleteDevice(ctx, db.DeleteDeviceParams{ID: r.ID, UserID: userID}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RevokeAll revokes every refresh token and device key and bumps token_version so all active
+// access tokens fail immediately.
 func (s *Service) RevokeAll(ctx context.Context, userID string) error {
-	return s.st.Tx(ctx, func(q *db.Queries) error {
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		if err := q.DeleteUserRefreshTokens(ctx, userID); err != nil {
+			return err
+		}
+		if err := deleteUserDevicesTx(ctx, q, userID); err != nil {
 			return err
 		}
 		_, err := q.BumpUserTokenVersion(ctx, db.BumpUserTokenVersionParams{UpdatedAt: time.Now().UnixMilli(), ID: userID})
 		return err
 	})
+	if err == nil {
+		s.clearBasicCache()
+		s.dropCachedUser(userID)
+	}
+	return err
 }
 
-func (s *Service) issue(ctx context.Context, q *db.Queries, u User) (Tokens, error) {
+func (s *Service) issue(ctx context.Context, q *db.Queries, u User, familyID string) (Tokens, error) {
 	now := time.Now()
 	exp := now.Add(s.accessTTL)
 	tv := u.TokenVersion
@@ -630,7 +883,42 @@ func (s *Service) issue(ctx context.Context, q *db.Queries, u User) (Tokens, err
 	}); err != nil {
 		return Tokens{}, err
 	}
+	s.registerRefreshFamily(familyID, u.ID, hashToken(refresh), jti, exp, now.Add(s.refreshTTL))
 	return Tokens{Access: access, Refresh: refresh, ExpiresAt: exp.UTC(), ExpiresIn: int(s.accessTTL.Seconds()), User: u}, nil
+}
+
+func (s *Service) registerRefreshFamily(familyID, userID, hash, jti string, accessExp, refreshExp time.Time) {
+	if familyID == "" {
+		return
+	}
+	now := time.Now()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if s.refreshFamilies == nil {
+		s.refreshFamilies = map[string]*refreshFamily{}
+		s.tokenFamily = map[string]string{}
+	}
+	if len(s.refreshFamilies) >= 8192 {
+		for id, fam := range s.refreshFamilies {
+			if !fam.expires.After(now) {
+				for h := range fam.hashes {
+					delete(s.tokenFamily, h)
+				}
+				delete(s.refreshFamilies, id)
+			}
+		}
+	}
+	fam := s.refreshFamilies[familyID]
+	if fam == nil {
+		fam = &refreshFamily{userID: userID, hashes: map[string]bool{}, jtis: map[string]time.Time{}}
+		s.refreshFamilies[familyID] = fam
+	}
+	fam.hashes[hash] = true
+	fam.jtis[jti] = accessExp
+	if refreshExp.After(fam.expires) {
+		fam.expires = refreshExp
+	}
+	s.tokenFamily[hash] = familyID
 }
 
 // VerifyAccess validates an access token, checks revocation/token_version, and returns the current account.
@@ -656,6 +944,12 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 	if err != nil || sub == "" {
 		return User{}, apperr.Unauthorized("token has no subject")
 	}
+	if u, ok := s.cachedUser(sub); ok {
+		if int64(tvFloat) != u.TokenVersion {
+			return User{}, apperr.Unauthorized("access token has been revoked")
+		}
+		return u, nil
+	}
 	u, err := s.User(ctx, sub)
 	if err != nil {
 		return User{}, apperr.Unauthorized("user no longer exists")
@@ -663,16 +957,95 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 	if int64(tvFloat) != u.TokenVersion {
 		return User{}, apperr.Unauthorized("access token has been revoked")
 	}
+	s.storeCachedUser(u)
 	return u, nil
+}
+
+func (s *Service) cachedUser(id string) (User, bool) {
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	e, ok := s.userCache[id]
+	if !ok || !time.Now().Before(e.expires) {
+		if ok {
+			delete(s.userCache, id)
+		}
+		return User{}, false
+	}
+	return e.user, true
+}
+
+func (s *Service) storeCachedUser(u User) {
+	s.userMu.Lock()
+	defer s.userMu.Unlock()
+	if s.userCache == nil {
+		s.userCache = map[string]cachedUser{}
+	}
+	if len(s.userCache) >= maxCachedUsers {
+		now := time.Now()
+		for k, e := range s.userCache {
+			if !e.expires.After(now) {
+				delete(s.userCache, k)
+			}
+		}
+		for k := range s.userCache {
+			if len(s.userCache) < maxCachedUsers {
+				break
+			}
+			delete(s.userCache, k)
+		}
+	}
+	s.userCache[u.ID] = cachedUser{user: u, expires: time.Now().Add(userCacheTTL)}
+}
+
+func (s *Service) dropCachedUser(id string) {
+	s.userMu.Lock()
+	delete(s.userCache, id)
+	s.userMu.Unlock()
+}
+
+// AccessIssuedAt returns the iat of a valid access token, for recent-authentication (step-up)
+// checks such as device-key creation (F-26).
+func (s *Service) AccessIssuedAt(token string) (time.Time, bool) {
+	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return s.secret, nil },
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("bookroom"), jwt.WithExpirationRequired())
+	if err != nil {
+		return time.Time{}, false
+	}
+	iat, err := parsed.Claims.GetIssuedAt()
+	if err != nil || iat == nil {
+		return time.Time{}, false
+	}
+	return iat.Time, true
+}
+
+// VerifyCurrentPassword checks a password against the account, for step-up confirmation.
+func (s *Service) VerifyCurrentPassword(ctx context.Context, userID, password string) error {
+	u, err := s.User(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if _, err := s.Authenticate(ctx, u.Username, password); err != nil {
+		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusTooManyRequests {
+			return err
+		}
+		return apperr.Unauthorized("current password is wrong")
+	}
+	return nil
 }
 
 // ChangePassword verifies the current password, sets a new one and revokes refresh tokens.
 func (s *Service) ChangePassword(ctx context.Context, userID, current, next string) error {
+	if len(current) > 1024 || len(next) > 1024 {
+		return apperr.BadRequest("password too long")
+	}
 	u, err := s.User(ctx, userID)
 	if err != nil {
 		return err
 	}
 	if _, err := s.Authenticate(ctx, u.Username, current); err != nil {
+		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusTooManyRequests {
+			return err
+		}
 		return apperr.BadRequest("current password is wrong")
 	}
 	return s.SetPassword(ctx, userID, next)
@@ -680,8 +1053,8 @@ func (s *Service) ChangePassword(ctx context.Context, userID, current, next stri
 
 // SetPassword replaces a password without checking the old one (admin reset).
 func (s *Service) SetPassword(ctx context.Context, userID, password string) error {
-	if len(password) < 8 {
-		return apperr.BadRequest("password must be at least 8 characters")
+	if len(password) < 8 || len(password) > 1024 {
+		return apperr.BadRequest("password must be 8 to 1024 characters")
 	}
 	hash, err := s.createArgon2Hash(ctx, password)
 	if err != nil {
@@ -695,10 +1068,14 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 		if n == 0 {
 			return apperr.NotFound("no such user")
 		}
-		return q.DeleteUserRefreshTokens(ctx, userID)
+		if err := q.DeleteUserRefreshTokens(ctx, userID); err != nil {
+			return err
+		}
+		return deleteUserDevicesTx(ctx, q, userID)
 	})
 	if err == nil {
 		s.clearBasicCache()
+		s.dropCachedUser(userID)
 	}
 	return err
 }
@@ -706,8 +1083,8 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 // CreateDevice issues a device key. The key is returned once; only sha256(md5hex(key)) is stored.
 func (s *Service) CreateDevice(ctx context.Context, userID, name string) (Device, string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return Device{}, "", apperr.BadRequest("device name is required")
+	if name == "" || len(name) > 100 {
+		return Device{}, "", apperr.BadRequest("device name is required (max 100 characters)")
 	}
 	key := newDeviceKey()
 	now := time.Now()
@@ -761,7 +1138,9 @@ func (s *Service) UserByDeviceKeyMD5(ctx context.Context, keyMD5 string) (User, 
 	}
 	// Last-use bookkeeping must not slow the sync path or fail it; throttle writes per device.
 	s.touchDevice(row.DeviceID)
-	return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion), nil
+	u := toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion)
+	u.UpdatedAt = time.UnixMilli(row.UpdatedAt).UTC()
+	return u, nil
 }
 
 func (s *Service) touchDevice(id string) {
@@ -794,29 +1173,47 @@ func (s *Service) touchDevice(id string) {
 // clients authenticate every cover request.
 func (s *Service) Basic(ctx context.Context, username, password string) (User, error) {
 	username = strings.TrimSpace(username)
-	if username == "" || password == "" {
+	if username == "" || password == "" || len(username) > 256 || len(password) > 1024 {
 		return User{}, apperr.Unauthorized("credentials required")
 	}
-	if row, err := s.st.Q.GetDeviceUser(ctx, DeviceKeyHash(MD5Hex(password))); err == nil && strings.EqualFold(username, row.Username) {
-		s.touchDevice(row.DeviceID)
-		return toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion), nil
-	}
-	key := sha256.Sum256([]byte(username + "\x00" + password))
+	// Snapshot cache first (F-53): OPDS clients authenticate every cover request, and a hit must
+	// cost neither a device lookup nor a user lookup. Password change, RevokeAll, device deletion
+	// and account deletion all clear this cache, so snapshots cannot outlive revocation here.
+	key := sha256.Sum256([]byte(strings.ToLower(username) + "\x00" + password))
 	s.basicMu.Lock()
 	e, ok := s.basicCache[key]
 	s.basicMu.Unlock()
 	if ok && time.Now().Before(e.expires) {
-		return s.User(ctx, e.userID)
+		return e.user, nil
 	}
-	u, err := s.Authenticate(ctx, username, password)
-	if err != nil {
-		return User{}, err
+	var u User
+	if row, err := s.st.Q.GetDeviceUser(ctx, DeviceKeyHash(MD5Hex(password))); err == nil && strings.EqualFold(username, row.Username) {
+		s.touchDevice(row.DeviceID)
+		u = toUser(row.ID, row.Username, row.Email, row.IsAdmin, row.CreatedAt, row.TokenVersion)
+		u.UpdatedAt = time.UnixMilli(row.UpdatedAt).UTC()
+	} else {
+		var aerr error
+		u, aerr = s.Authenticate(ctx, username, password)
+		if aerr != nil {
+			return User{}, aerr
+		}
 	}
 	s.basicMu.Lock()
-	if len(s.basicCache) > 1024 {
-		clear(s.basicCache)
+	if len(s.basicCache) >= 1024 {
+		now := time.Now()
+		for k, ent := range s.basicCache {
+			if !ent.expires.After(now) {
+				delete(s.basicCache, k)
+			}
+		}
+		for k := range s.basicCache {
+			if len(s.basicCache) < 1024 {
+				break
+			}
+			delete(s.basicCache, k)
+		}
 	}
-	s.basicCache[key] = basicEntry{userID: u.ID, expires: time.Now().Add(basicCacheTTL)}
+	s.basicCache[key] = basicEntry{user: u, expires: time.Now().Add(basicCacheTTL)}
 	s.basicMu.Unlock()
 	return u, nil
 }
