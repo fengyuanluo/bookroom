@@ -2,6 +2,8 @@ package script
 
 import (
 	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -26,9 +28,17 @@ const (
 	defaultRewriteCacheSize = 1024
 	cacheShardCount         = 16 // power of two
 
-	fileCacheMaxEntryBytes  = 2 << 20   // 2 MiB per entry
-	fileCacheMaxSourceBytes = 16 << 20  // 16 MiB per source
-	fileCacheMaxGlobalBytes = 128 << 20 // 128 MiB global
+	fileCacheMaxEntryBytes  = 2 << 20  // 2 MiB per entry
+	fileCacheMaxSourceBytes = 8 << 20  // 8 MiB per source
+	fileCacheMaxGlobalBytes = 32 << 20 // 32 MiB global (was 128 MiB: F-04)
+
+	// F-04/F-10: script compile/rewrite caches are byte-weighted, not just
+	// entry-count bounded, and oversized scripts are hard-rejected.
+	maxScriptSourceBytes = 2 << 20   // hard reject JS source > 2 MiB
+	programCacheMaxBytes = 32 << 20  // weighted (source x2) program cache
+	programCacheMaxEntry = 512 << 10 // larger programs compile uncached
+	rewriteCacheMaxBytes = 16 << 20
+	rewriteCacheMaxEntry = 256 << 10
 )
 
 type cacheEntry struct {
@@ -308,19 +318,30 @@ func (b *logBuffer) Snapshot() []string {
 	return append([]string(nil), b.entries...)
 }
 
-// RewriteCache is the Engine-scoped LRU cache for compatibility/RegExpLiteral
-// script rewrites. Keys are the raw source strings, checked before any rewrite
-// or hashing work.
+// RewriteCache is the Engine-scoped byte-weighted LRU cache for
+// compatibility/RegExpLiteral script rewrites. Keys are SHA-256 hashes so
+// the cache does not retain a second full copy of every source, compilation
+// is singleflight per key, and entries are bounded by total bytes as well
+// as count (F-04/F-10).
 type RewriteCache struct {
 	mu       sync.Mutex
 	capacity int
+	maxBytes int64
+	bytes    int64
 	order    *list.List
 	entries  map[string]*list.Element
+	inflight map[string]*rewriteCall
 }
 
 type rewriteEntry struct {
 	key       string
 	rewritten string
+	size      int64
+}
+
+type rewriteCall struct {
+	done  chan struct{}
+	value string
 }
 
 func NewRewriteCache(capacity int) *RewriteCache {
@@ -329,39 +350,84 @@ func NewRewriteCache(capacity int) *RewriteCache {
 	}
 	return &RewriteCache{
 		capacity: capacity,
+		maxBytes: rewriteCacheMaxBytes,
 		order:    list.New(),
 		entries:  make(map[string]*list.Element),
+		inflight: make(map[string]*rewriteCall),
 	}
 }
 
+func scriptCacheKey(site, source string) string {
+	sum := sha256.Sum256([]byte(site + "\x00" + source))
+	return hex.EncodeToString(sum[:])
+}
+
 func (c *RewriteCache) Rewrite(source string) string {
+	if len(source) > maxScriptSourceBytes {
+		// Callers that compile must hard-reject (compileScript does); the
+		// rewrite-only path (eval/Function) rejects before calling here.
+		// Never cache or AST-rewrite an oversized script.
+		return source
+	}
 	if c == nil {
 		return rewriteJavaCompatScript(source)
 	}
+	key := scriptCacheKey("rewrite", source)
 	c.mu.Lock()
-	if elem, ok := c.entries[source]; ok {
+	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToBack(elem)
 		res := elem.Value.(*rewriteEntry).rewritten
 		c.mu.Unlock()
 		return res
 	}
+	if pending, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-pending.done
+		return pending.value
+	}
+	pending := &rewriteCall{done: make(chan struct{})}
+	c.inflight[key] = pending
 	c.mu.Unlock()
 
 	rewritten := rewriteJavaCompatScript(source)
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[source]; ok {
+	pending.value = rewritten
+	delete(c.inflight, key)
+	close(pending.done)
+	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToBack(elem)
-		return elem.Value.(*rewriteEntry).rewritten
+		res := elem.Value.(*rewriteEntry).rewritten
+		c.mu.Unlock()
+		return res
 	}
-	c.entries[source] = c.order.PushBack(&rewriteEntry{key: source, rewritten: rewritten})
-	for c.order.Len() > c.capacity {
-		oldest := c.order.Front()
-		delete(c.entries, oldest.Value.(*rewriteEntry).key)
-		c.order.Remove(oldest)
+	size := int64(len(rewritten)) + 64
+	if len(source) <= rewriteCacheMaxEntry && size <= c.maxBytes/4 {
+		c.entries[key] = c.order.PushBack(&rewriteEntry{key: key, rewritten: rewritten, size: size})
+		c.bytes += size
+		for c.order.Len() > c.capacity || c.bytes > c.maxBytes {
+			oldest := c.order.Front()
+			if oldest == nil {
+				break
+			}
+			ent := oldest.Value.(*rewriteEntry)
+			delete(c.entries, ent.key)
+			c.order.Remove(oldest)
+			c.bytes -= ent.size
+		}
 	}
+	c.mu.Unlock()
 	return rewritten
+}
+
+// Bytes returns the weighted bytes currently retained (tests/diagnostics).
+func (c *RewriteCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bytes
 }
 
 var defaultRewriteCache = NewRewriteCache(defaultRewriteCacheSize)
@@ -370,19 +436,31 @@ func rewriteDefault(source string) string {
 	return defaultRewriteCache.Rewrite(source)
 }
 
-// ProgramCache is the Engine-scoped compiled goja.Program LRU cache. It checks
-// the raw program key before rewriting or hashing, and shares one RewriteCache.
+// ProgramCache is the Engine-scoped compiled goja.Program cache: byte-
+// weighted LRU, hashed keys, per-key singleflight compilation, and a hard
+// 2 MiB script-source limit (F-04/F-10). Programs above the per-entry cap
+// still compile and run, they are just not retained.
 type ProgramCache struct {
 	mu       sync.Mutex
 	capacity int
+	maxBytes int64
+	bytes    int64
 	order    *list.List
 	entries  map[string]*list.Element
+	inflight map[string]*programCall
 	rewrite  *RewriteCache
 }
 
 type programEntry struct {
 	key     string
 	program *goja.Program
+	size    int64
+}
+
+type programCall struct {
+	done    chan struct{}
+	program *goja.Program
+	err     error
 }
 
 func NewProgramCache(capacity int) *ProgramCache {
@@ -398,10 +476,22 @@ func NewProgramCacheWithRewrite(capacity int, rewrite *RewriteCache) *ProgramCac
 	}
 	return &ProgramCache{
 		capacity: capacity,
+		maxBytes: programCacheMaxBytes,
 		order:    list.New(),
 		entries:  make(map[string]*list.Element),
+		inflight: make(map[string]*programCall),
 		rewrite:  rewrite,
 	}
+}
+
+// Bytes returns the weighted bytes currently retained (tests/diagnostics).
+func (c *ProgramCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bytes
 }
 
 func (c *ProgramCache) compile(source string) (*goja.Program, error) {
@@ -409,14 +499,24 @@ func (c *ProgramCache) compile(source string) (*goja.Program, error) {
 }
 
 func (c *ProgramCache) compileScript(site, source string) (*goja.Program, error) {
-	rawKey := site + "\x00" + source
+	if len(source) > maxScriptSourceBytes {
+		return nil, fmt.Errorf("%w: script source %d bytes exceeds %d byte limit", ErrScriptFailed, len(source), maxScriptSourceBytes)
+	}
+	key := scriptCacheKey(site, source)
 	c.mu.Lock()
-	if elem, ok := c.entries[rawKey]; ok {
+	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToBack(elem)
 		prog := elem.Value.(*programEntry).program
 		c.mu.Unlock()
 		return prog, nil
 	}
+	if pending, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-pending.done
+		return pending.program, pending.err
+	}
+	pending := &programCall{done: make(chan struct{})}
+	c.inflight[key] = pending
 	c.mu.Unlock()
 
 	rewritten := source
@@ -426,20 +526,37 @@ func (c *ProgramCache) compileScript(site, source string) (*goja.Program, error)
 		rewritten = rewriteDefault(source)
 	}
 	program, err := goja.Compile(site, rewritten, false)
+
+	c.mu.Lock()
+	pending.program, pending.err = program, err
+	delete(c.inflight, key)
+	close(pending.done)
 	if err != nil {
+		c.mu.Unlock()
 		return nil, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if elem, ok := c.entries[rawKey]; ok {
+	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToBack(elem)
-		return elem.Value.(*programEntry).program, nil
+		prog := elem.Value.(*programEntry).program
+		c.mu.Unlock()
+		return prog, nil
 	}
-	c.entries[rawKey] = c.order.PushBack(&programEntry{key: rawKey, program: program})
-	for c.order.Len() > c.capacity {
-		oldest := c.order.Front()
-		delete(c.entries, oldest.Value.(*programEntry).key)
-		c.order.Remove(oldest)
+	// Compiled bytecode + retained strings weigh roughly 2x source size.
+	size := int64(len(source))*2 + 256
+	if len(source) <= programCacheMaxEntry && size <= c.maxBytes/4 {
+		c.entries[key] = c.order.PushBack(&programEntry{key: key, program: program, size: size})
+		c.bytes += size
+		for c.order.Len() > c.capacity || c.bytes > c.maxBytes {
+			oldest := c.order.Front()
+			if oldest == nil {
+				break
+			}
+			ent := oldest.Value.(*programEntry)
+			delete(c.entries, ent.key)
+			c.order.Remove(oldest)
+			c.bytes -= ent.size
+		}
 	}
+	c.mu.Unlock()
 	return program, nil
 }

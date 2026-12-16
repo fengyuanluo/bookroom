@@ -111,6 +111,13 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 		if err != nil {
 			return nil, err
 		}
+		limit := f.maxBodyBytes
+		if req.MaxBodyBytes > 0 {
+			limit = req.MaxBodyBytes
+		}
+		if limit > 0 && int64(len(body)) > limit {
+			return nil, errResponseTooLarge
+		}
 		if req.EncodeBodyAsHex {
 			body = []byte(hex.EncodeToString(body))
 		}
@@ -256,6 +263,13 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 	if req.MaxBodyBytes > 0 {
 		bodyLimit = req.MaxBodyBytes
 	}
+	// F-04: reserve global body budget before reading/decoding so
+	// concurrent fetches cannot collectively exceed it.
+	releaseBody, err := sharedBodyBudget.acquire(ctx, bodyLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBody()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if err != nil {
 		return nil, err

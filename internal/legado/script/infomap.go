@@ -18,7 +18,7 @@ const (
 	maxInfoMapKeyBytes   = 256
 	maxInfoMapValBytes   = 16 << 10  // 16 KiB
 	maxInfoMapTotalBytes = 256 << 10 // 256 KiB
-	maxInfoMapStoreMaps  = 1024
+	maxInfoMapStoreMaps  = 128       // 128 x 256KiB = 32MiB retained ceiling (F-42; was 1024 = 256MiB)
 )
 
 var ErrInfoMapLimit = errors.New("infoMap size or key limit exceeded")

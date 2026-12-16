@@ -44,7 +44,7 @@ func rewriteRegExpAndConcat(script string) string {
 	if !strings.ContainsAny(script, "/+`") {
 		return script
 	}
-	if len(script) > maxJSRegexInputBytes {
+	if len(script) > maxScriptSourceBytes { // >2MiB hard-rejected at compile; never skip guards (F-04)
 		return script
 	}
 	program, err := parser.ParseFile(nil, "", script, 0)

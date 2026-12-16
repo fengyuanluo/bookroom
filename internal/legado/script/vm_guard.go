@@ -16,6 +16,7 @@ import (
 
 	"github.com/dop251/goja"
 
+	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/platform/redact"
 )
 
@@ -41,6 +42,7 @@ type vmGuardState struct {
 	maxAlloc      int64
 	budget        *MemoryBudget
 	budgetCharged int64
+	boundBook     *domain.Book // host-side book pointer, never exposed to JS (F-46)
 }
 
 const vmGuardShardCount = 32
@@ -120,6 +122,99 @@ func getVMGuardState(vm *goja.Runtime) *vmGuardState {
 	return nil
 }
 
+// --- Process heap watchdog (F-04 backstop) ---
+// Goja has no per-VM heap limit and plain JS allocation (object/array
+// growth) cannot be fully charged through recordAlloc. One shared
+// watchdog samples process heap while any VM executes; if heap grows far
+// beyond the baseline captured when execution started, it interrupts the
+// active VMs with ErrMemoryBudget instead of letting the supervisor
+// SIGKILL the whole worker (which fails every in-flight RPC). Collateral
+// interruption of co-resident evals is deliberate: it is strictly better
+// than process death, and only triggers at heap levels that would
+// otherwise approach the RSS hard limit.
+const (
+	heapWatchdogInterval  = 20 * time.Millisecond
+	heapWatchdogGrowthCap = 160 << 20 // growth above execution baseline
+	heapWatchdogFloor     = 256 << 20 // never interrupt below this heap size
+)
+
+var heapWatchdog = struct {
+	sync.Mutex
+	active   map[*goja.Runtime]int // refcount: nested executions share a VM
+	baseline uint64
+	running  bool
+}{active: map[*goja.Runtime]int{}}
+
+func heapLimitFor(baseline uint64) uint64 {
+	limit := baseline + heapWatchdogGrowthCap
+	if limit < heapWatchdogFloor {
+		limit = heapWatchdogFloor
+	}
+	return limit
+}
+
+func heapWatchdogEnter(vm *goja.Runtime) {
+	if vm == nil {
+		return
+	}
+	heapWatchdog.Lock()
+	if len(heapWatchdog.active) == 0 {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		heapWatchdog.baseline = ms.HeapAlloc
+	}
+	heapWatchdog.active[vm]++
+	start := !heapWatchdog.running
+	heapWatchdog.running = true
+	heapWatchdog.Unlock()
+	if start {
+		go heapWatchdogLoop()
+	}
+}
+
+func heapWatchdogExit(vm *goja.Runtime) {
+	heapWatchdog.Lock()
+	if heapWatchdog.active[vm] <= 1 {
+		delete(heapWatchdog.active, vm)
+	} else {
+		heapWatchdog.active[vm]--
+	}
+	heapWatchdog.Unlock()
+}
+
+func heapWatchdogLoop() {
+	ticker := time.NewTicker(heapWatchdogInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		heapWatchdog.Lock()
+		if len(heapWatchdog.active) == 0 {
+			heapWatchdog.running = false
+			heapWatchdog.Unlock()
+			return
+		}
+		baseline := heapWatchdog.baseline
+		vms := make([]*goja.Runtime, 0, len(heapWatchdog.active))
+		for vm := range heapWatchdog.active {
+			vms = append(vms, vm)
+		}
+		heapWatchdog.Unlock()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapAlloc > heapLimitFor(baseline) {
+			err := fmt.Errorf("%w: %w: process heap %d bytes exceeds watchdog limit %d", ErrScriptFailed, ErrMemoryBudget, ms.HeapAlloc, heapLimitFor(baseline))
+			for _, vm := range vms {
+				vm.Interrupt(err)
+			}
+			// Re-baseline so a heap that stays high (retained caches)
+			// does not interrupt every subsequent eval forever; the
+			// next growth spurt is what matters.
+			heapWatchdog.Lock()
+			heapWatchdog.baseline = ms.HeapAlloc
+			heapWatchdog.Unlock()
+		}
+	}
+}
+
 // BeginVMExecution binds ctx and resets the per-execution cumulative allocation counter on vm.
 // Callers should defer the returned cleanup function.
 func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
@@ -131,6 +226,7 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 		}
 	}
 	budget := memoryBudgetFromContext(ctx)
+	heapWatchdogEnter(vm)
 	st.mu.Lock()
 	prevCtx := st.ctx
 	prevDeadline := st.deadline
@@ -146,6 +242,7 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 	st.mu.Unlock()
 
 	return func() {
+		heapWatchdogExit(vm)
 		st.mu.Lock()
 		var release int64
 		if prevCtx == nil {

@@ -28,6 +28,11 @@ const (
 	defaultScriptTimeout    = 10 * time.Second
 	defaultMaxConcurrentVMs = 32
 	maxEvalHTTPSubreqs      = 25
+	// Operation-level caps (F-04/F-42): per-eval counters reset every
+	// element eval, so a Runtime (one engine operation) also carries
+	// cumulative subrequest/HTTP-byte budgets across all its evals.
+	maxOperationHTTPSubreqs = 2000
+	maxOperationHTTPBytes   = 256 << 20
 	maxBatchURLs            = 20
 	maxBatchConcurrency     = 4
 	maxReGetRecursionDepth  = 1
@@ -74,6 +79,8 @@ type Runtime struct {
 	callSites    *ProgramCache
 	rewriteCache *RewriteCache
 	budget       *MemoryBudget
+	opSubreqs    atomic.Int32
+	opHTTPBytes  atomic.Int64
 	logs         *logBuffer
 	ttfCache     *ttfCache
 	tempMu       sync.Mutex
@@ -91,6 +98,8 @@ type evalContext struct {
 	budget        *MemoryBudget
 	budgetCharged *atomic.Int64
 	httpBytes     *atomic.Int64
+	opSubreqs     *atomic.Int32
+	opHTTPBytes   *atomic.Int64
 }
 
 func (c evalContext) acquireBytes(n int64) error {
@@ -134,10 +143,28 @@ func (c evalContext) chargeHTTPResponse(n int64) error {
 			return err
 		}
 	}
+	if c.opHTTPBytes != nil {
+		for {
+			cur := c.opHTTPBytes.Load()
+			if cur+n > maxOperationHTTPBytes {
+				if c.budget != nil {
+					c.releaseBytes(n)
+				}
+				return fmt.Errorf("%w: %w: per-operation HTTP response bytes exceeded (%d > %d)",
+					ErrScriptFailed, ErrMemoryBudget, cur+n, maxOperationHTTPBytes)
+			}
+			if c.opHTTPBytes.CompareAndSwap(cur, cur+n) {
+				break
+			}
+		}
+	}
 	if c.httpBytes != nil {
 		for {
 			cur := c.httpBytes.Load()
 			if cur+n > maxEvalHTTPResponseBytes {
+				if c.opHTTPBytes != nil {
+					c.opHTTPBytes.Add(-n)
+				}
 				if c.budget != nil {
 					c.releaseBytes(n)
 				}
@@ -153,6 +180,11 @@ func (c evalContext) chargeHTTPResponse(n int64) error {
 }
 
 func (c evalContext) nextSubreq() error {
+	if c.opSubreqs != nil {
+		if n := c.opSubreqs.Add(1); n > maxOperationHTTPSubreqs {
+			return fmt.Errorf("%w: exceeded %d HTTP subrequests per operation", ErrScriptFailed, maxOperationHTTPSubreqs)
+		}
+	}
 	if c.subreqs == nil {
 		return nil
 	}
@@ -160,6 +192,51 @@ func (c evalContext) nextSubreq() error {
 		return fmt.Errorf("%w: exceeded %d HTTP subrequests per evaluation", ErrScriptFailed, maxEvalHTTPSubreqs)
 	}
 	return nil
+}
+
+// reserveHTTPBytes pre-charges n against per-eval/per-operation HTTP caps
+// and the shared MemoryBudget BEFORE a fetch reads its body, so batch
+// fetches account bytes as they arrive instead of after all bodies are
+// resident (F-04). On success the charge stands for the eval; call
+// releaseHTTPReservation only when no body is retained.
+func (c evalContext) reserveHTTPBytes(n int64) error {
+	return c.chargeHTTPResponse(n)
+}
+
+func (c evalContext) releaseHTTPReservation(n int64) {
+	if n <= 0 {
+		return
+	}
+	if c.httpBytes != nil {
+		c.httpBytes.Add(-n)
+	}
+	if c.opHTTPBytes != nil {
+		c.opHTTPBytes.Add(-n)
+	}
+	c.releaseBytes(n)
+}
+
+// httpBytesRemaining reports how many more HTTP response bytes this eval
+// may charge, for sizing per-request MaxBodyBytes before fetching.
+func (c evalContext) httpBytesRemaining() int64 {
+	remaining := int64(maxEvalHTTPResponseBytes)
+	if c.httpBytes != nil {
+		remaining -= c.httpBytes.Load()
+	}
+	if c.opHTTPBytes != nil {
+		if opRemaining := int64(maxOperationHTTPBytes) - c.opHTTPBytes.Load(); opRemaining < remaining {
+			remaining = opRemaining
+		}
+	}
+	if c.budget != nil {
+		if budgetRemaining := c.budget.Remaining(); budgetRemaining >= 0 && budgetRemaining < remaining {
+			remaining = budgetRemaining
+		}
+	}
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }
 
 func NewRuntime(policy Policy) *Runtime {
@@ -262,13 +339,30 @@ func withIncrementedReGetDepth(ctx context.Context) context.Context {
 // on one source page. The VM is created lazily on the first Eval so pure CSS/JSONPath/
 // XPath/Regex sources never instantiate goja or harden a sandbox.
 type PageSession struct {
-	r        *Runtime
-	src      *domain.BookSource
-	vm       *goja.Runtime
-	mu       sync.Mutex
-	closed   bool
-	tainted  bool
-	slotHeld bool
+	r              *Runtime
+	src            *domain.BookSource
+	vm             *goja.Runtime
+	mu             sync.Mutex
+	closed         bool
+	tainted        bool
+	slotHeld       bool
+	globalSlotHeld bool
+}
+
+// globalVMSem bounds live PageSession VMs across ALL Runtimes (F-42:
+// vmSem alone is per-Runtime, so concurrent operations each got their
+// own allowance). Sized to the worker concurrency ceiling.
+var globalVMSem = make(chan struct{}, 32)
+
+func (ps *PageSession) releaseSlotsLocked() {
+	if ps.slotHeld {
+		<-ps.r.vmSem
+		ps.slotHeld = false
+	}
+	if ps.globalSlotHeld {
+		<-globalVMSem
+		ps.globalSlotHeld = false
+	}
 }
 
 // NewPageSession creates a lazily initialized reusable page session for one source page.
@@ -324,11 +418,20 @@ func (ps *PageSession) ensureVMLocked(ctx context.Context) (*goja.Runtime, error
 	if ps.vm != nil && !ps.tainted {
 		return ps.vm, nil
 	}
+	if !ps.globalSlotHeld {
+		select {
+		case globalVMSem <- struct{}{}:
+			ps.globalSlotHeld = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if !ps.slotHeld {
 		select {
 		case ps.r.vmSem <- struct{}{}:
 			ps.slotHeld = true
 		case <-ctx.Done():
+			ps.releaseSlotsLocked()
 			return nil, ctx.Err()
 		}
 	}
@@ -336,10 +439,7 @@ func (ps *PageSession) ensureVMLocked(ctx context.Context) (*goja.Runtime, error
 	if err != nil {
 		ps.vm = nil
 		ps.tainted = true
-		if ps.slotHeld {
-			<-ps.r.vmSem
-			ps.slotHeld = false
-		}
+		ps.releaseSlotsLocked()
 		return nil, err
 	}
 	ps.vm = fresh
@@ -357,10 +457,7 @@ func (ps *PageSession) Close() {
 	if !ps.closed {
 		ps.closed = true
 		ps.vm = nil
-		if ps.slotHeld {
-			<-ps.r.vmSem
-			ps.slotHeld = false
-		}
+		ps.releaseSlotsLocked()
 	}
 }
 
@@ -418,15 +515,35 @@ func (ps *PageSession) evalRawWithBindings(ctx context.Context, script string, b
 	}
 	val, err := ps.r.evalRawInVM(ctx, vm, ps.src, script, bindings, false)
 	if err != nil {
-		// Discard tainted VM after unhandled script error/timeout so mutated state cannot leak across calls.
-		ps.tainted = true
-		ps.vm = nil
+		// F-42: only timeout/interrupt/allocation failures taint the VM.
+		// An ordinary JS exception (per-element field errors are routine)
+		// must not force a full VM + jsLib rebuild for the next element.
+		if isTaintingScriptError(err) {
+			ps.tainted = true
+			ps.vm = nil
+		}
 		return nil, err
 	}
 	if onValue != nil {
 		return onValue(val)
 	}
 	return val.Export(), nil
+}
+
+func isTaintingScriptError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrScriptTimeout) || errors.Is(err, ErrMemoryBudget) {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range []string{"script_timeout", "memory_budget_exceeded", "cumulative JS memory", "allocation limit exceeded", "allocation budget exceeded"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) Eval(ctx context.Context, script string, input any) (any, error) {
@@ -558,6 +675,8 @@ func (r *Runtime) newEvalContext(ctx context.Context, src *domain.BookSource, bi
 		budget:        r.budget,
 		budgetCharged: &atomic.Int64{},
 		httpBytes:     &atomic.Int64{},
+		opSubreqs:     &r.opSubreqs,
+		opHTTPBytes:   &r.opHTTPBytes,
 	}
 	if src != nil {
 		runCtx.sourceID = src.SourceID
@@ -597,11 +716,17 @@ func (c evalContext) wrap(kind error, err any) error {
 	return fmt.Errorf("%w: stage=%s: %s", kind, stage, message)
 }
 
+// sourceKeyForBindings returns the per-source isolation namespace (F-23),
+// not the stripped rate-limit key. Policy.SourceKey carries the full
+// source URL (or SourceID via src); suffix variants stay isolated.
 func (r *Runtime) sourceKeyForBindings(src *domain.BookSource, bindings Bindings) string {
-	if key := strings.TrimSpace(r.policy.SourceKey); key != "" {
-		return stripSourceSuffix(key)
+	if src != nil && (src.SourceID != "" || src.BookSourceURL != "") {
+		return SourceNamespaceKey(src.SourceID, src.BookSourceURL)
 	}
-	return stripSourceSuffix(sourceKeyFromBindings(src, bindings))
+	if key := strings.TrimSpace(r.policy.SourceKey); key != "" {
+		return SourceNamespaceKey("", key)
+	}
+	return SourceNamespaceKey("", sourceKeyFromBindings(src, bindings))
 }
 
 func sourceFromBindings(fallback *domain.BookSource, bindings Bindings) *domain.BookSource {

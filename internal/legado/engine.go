@@ -39,7 +39,7 @@ const (
 	contentPaginationBudget   = 2 * time.Minute
 	chapterBatchBudget        = 5 * time.Minute
 	defaultEngineMemoryBudget = 256 << 20
-	engineProgramCacheSize    = 4096
+	engineProgramCacheSize    = 1024 // byte-weighted cap is the real bound (F-10)
 )
 
 var (
@@ -56,6 +56,7 @@ type Engine struct {
 	trustedHosts         []string
 	allowLoopbackForTest bool
 	cache                *script.NamespacedCache
+	fileCache            *script.FileCache
 	budget               *script.MemoryBudget
 	programCache         *script.ProgramCache
 	rewriteCache         *script.RewriteCache
@@ -77,6 +78,7 @@ func NewEngine(trustedHosts []string) *Engine {
 	e := &Engine{
 		trustedHosts: append([]string(nil), trustedHosts...),
 		cache:        script.NewNamespacedCache(),
+		fileCache:    script.NewFileCache(""), // Engine-scoped: putFile/getFile hit across operations, retained bytes bounded once (F-04)
 		budget:       script.NewMemoryBudget(defaultEngineMemoryBudget),
 		programCache: script.NewProgramCacheWithRewrite(engineProgramCacheSize, rewriteCache),
 		rewriteCache: rewriteCache,
@@ -412,6 +414,8 @@ type sourceRuntime struct {
 	fetcher               *sourceFetcher
 	rt                    *script.Runtime
 	ps                    *script.PageSession
+	mainJSMu              sync.Mutex
+	mainJSLoaded          bool
 }
 
 func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRuntime, error) {
@@ -478,18 +482,19 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 		extraHdrs:  extraHdrs,
 	}
 
-	infoMap := e.infoMapStore.GetFor(ctx, src.BookSourceURL, vars)
+	infoMap := e.infoMapStore.GetFor(ctx, script.SourceNamespaceKey(src.SourceID, src.BookSourceURL), vars)
 
 	baseURL := sourceBaseURL(snapshot.BookSourceURL)
 	rt := script.NewRuntime(script.Policy{
 		AllowLog:     true,
 		Timeout:      defaultJSTimeout,
-		SourceKey:    script.NormalizeSourceKey(snapshot.BookSourceURL),
+		SourceKey:    snapshot.BookSourceURL, // full URL: Runtime derives F-23 namespace; rate-limit strips separately
 		BaseURL:      baseURL,
 		Fetcher:      sf,
 		Source:       dsrc,
 		Cookie:       sessCookies,
 		Cache:        e.cache,
+		FileCache:    e.fileCache,
 		Variables:    vars,
 		InfoMap:      infoMap,
 		MemoryBudget: e.budget,
@@ -1542,7 +1547,7 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 				}
 			}
 			// Merge any chapter text populated via java.cacheContent(url, text).
-			sourceKey := script.NormalizeSourceKey(src.BookSourceURL)
+			sourceKey := script.SourceNamespaceKey(src.SourceID, src.BookSourceURL)
 			for _, ch := range chapters {
 				if out[ch.URL] == "" {
 					if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
@@ -1707,7 +1712,12 @@ func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap ma
 	if code != "" {
 		execCode := stripJSWrapper(code)
 		if strings.TrimSpace(src.MainJS) != "" {
-			execCode = src.MainJS + "\n" + execCode
+			sr.mainJSMu.Lock()
+			err := sr.ensureMainJS(script.WithStage(ctx, "login"))
+			sr.mainJSMu.Unlock()
+			if err != nil {
+				return LoginActionResult{}, err
+			}
 		}
 		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), execCode, script.Bindings{
 			"source":  sr.dsrc,
@@ -2049,68 +2059,90 @@ func (sr *sourceRuntime) renderTemplateURL(ctx context.Context, rawTemplate, sta
 	return strings.TrimSpace(out), nil
 }
 
-// callMainJS invokes an exported function from Legado-MD3 / Legado-E `mainJs` inside the full Goja sandbox.
-func (sr *sourceRuntime) callMainJS(ctx context.Context, fnName string, callArgs ...any) (string, error) {
-	argLiterals := make([]string, 0, len(callArgs))
-	for _, a := range callArgs {
-		b, err := json.Marshal(a)
-		if err != nil {
+// mainJSFunctionNames are captured into a host-visible table after the
+// single MainJS evaluation per PageSession (F-10).
+var mainJSFunctionNames = []string{
+	"search", "getExplore", "explore", "getBookInfo", "getChapters",
+	"getContent", "getContents", "getContentBatch", "loginUi", "doLogin",
+	"login", "getLoginInfo",
+}
+
+const mainJSMissingMarker = "__brs_mainjs_missing"
+
+// ensureMainJS evaluates MainJS exactly once per PageSession and captures
+// its exported functions. Previously every call re-spliced the whole
+// MainJS (50KB-1MB) plus JSON arg literals into a fresh wrapper, so the
+// compile cache always missed and top-level code re-ran per chapter.
+// Caller must hold mainJSMu.
+func (sr *sourceRuntime) ensureMainJS(ctx context.Context) error {
+	if sr.mainJSLoaded {
+		return nil
+	}
+	var capture strings.Builder
+	capture.WriteString(sr.src.MainJS)
+	capture.WriteString("\n;var __brsMainJS=(function(){var __t={};")
+	for _, name := range mainJSFunctionNames {
+		fmt.Fprintf(&capture, "try{if(typeof %s===\"function\"){__t[%q]=%s;}}catch(e){}", name, name, name)
+	}
+	capture.WriteString("return __t;})();")
+	if _, err := sr.ps.EvalWithBindings(ctx, capture.String(), script.Bindings{
+		"source":  sr.dsrc,
+		"baseUrl": sr.baseURL,
+	}); err != nil {
+		sr.mainJSLoaded = false
+		return mapScriptError(err)
+	}
+	sr.mainJSLoaded = true
+	return nil
+}
+
+func (sr *sourceRuntime) callMainJSMode(ctx context.Context, fnName string, optional bool, callArgs []any) (string, error) {
+	sr.mainJSMu.Lock()
+	defer sr.mainJSMu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := sr.ensureMainJS(ctx); err != nil {
 			return "", err
 		}
-		argLiterals = append(argLiterals, string(b))
-	}
-	wrapper := fmt.Sprintf(`
-%s
-(function() {
-  if (typeof %s !== "function") {
-    throw new Error("mainJs missing required function: %s");
-  }
-  var __r = %s(%s);
+		missing := fmt.Sprintf("throw new Error(%q);", "mainJs missing required function: "+fnName)
+		if optional {
+			missing = `return "";`
+		}
+		wrapper := fmt.Sprintf(`(function(){
+  var __t = (typeof __brsMainJS !== "undefined") ? __brsMainJS : null;
+  if (!__t) throw new Error(%q);
+  var __f = __t[%q];
+  if (typeof __f !== "function") { %s }
+  var __r = __f.apply(null, __brsMainArgs);
   if (__r === null || __r === undefined) return "";
   if (typeof __r === "string") return __r;
   return JSON.stringify(__r);
-})();
-`, sr.src.MainJS, fnName, fnName, fnName, strings.Join(argLiterals, ", "))
-
-	val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
-		"source":  sr.dsrc,
-		"baseUrl": sr.baseURL,
-	})
-	if err != nil {
-		return "", mapScriptError(err)
+})();`, mainJSMissingMarker, fnName, missing)
+		val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
+			"source":        sr.dsrc,
+			"baseUrl":       sr.baseURL,
+			"__brsMainArgs": callArgs,
+		})
+		if err != nil {
+			if attempt == 0 && strings.Contains(err.Error(), mainJSMissingMarker) {
+				// VM was discarded (taint) after MainJS load: reload once.
+				sr.mainJSLoaded = false
+				continue
+			}
+			return "", mapScriptError(err)
+		}
+		return scriptValToString(val), nil
 	}
-	return scriptValToString(val), nil
+	return "", fmt.Errorf("mainJs %s: function table unavailable", fnName)
+}
+
+// callMainJS invokes an exported function from Legado-MD3 / Legado-E `mainJs` inside the full Goja sandbox.
+func (sr *sourceRuntime) callMainJS(ctx context.Context, fnName string, callArgs ...any) (string, error) {
+	return sr.callMainJSMode(ctx, fnName, false, callArgs)
 }
 
 // callMainJSOptional invokes an optional mainJs function (returning "", nil if not defined).
 func (sr *sourceRuntime) callMainJSOptional(ctx context.Context, fnName string, callArgs ...any) (string, error) {
-	argLiterals := make([]string, 0, len(callArgs))
-	for _, a := range callArgs {
-		b, err := json.Marshal(a)
-		if err != nil {
-			return "", err
-		}
-		argLiterals = append(argLiterals, string(b))
-	}
-	wrapper := fmt.Sprintf(`
-%s
-(function() {
-  if (typeof %s !== "function") return "";
-  var __r = %s(%s);
-  if (__r === null || __r === undefined) return "";
-  if (typeof __r === "string") return __r;
-  return JSON.stringify(__r);
-})();
-`, sr.src.MainJS, fnName, fnName, strings.Join(argLiterals, ", "))
-
-	val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
-		"source":  sr.dsrc,
-		"baseUrl": sr.baseURL,
-	})
-	if err != nil {
-		return "", mapScriptError(err)
-	}
-	return scriptValToString(val), nil
+	return sr.callMainJSMode(ctx, fnName, true, callArgs)
 }
 
 func (sr *sourceRuntime) callMainJSList(ctx context.Context, fnName string, params map[string]any) ([]SearchBook, error) {

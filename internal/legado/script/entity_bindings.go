@@ -43,10 +43,12 @@ func (r *Runtime) prepareBindingValue(vm *goja.Runtime, runCtx evalContext, key 
 	switch key {
 	case "book":
 		if b, ok := value.(*domain.Book); ok && b != nil {
+			setBoundBook(vm, b) // host-side only; JS never sees the pointer (F-46)
 			return bookBindingMap(b)
 		}
 		if sb, ok := value.(*domain.SearchBook); ok && sb != nil {
 			b := sb.ToBook()
+			setBoundBook(vm, &b)
 			return bookBindingMap(&b)
 		}
 	case "chapter":
@@ -59,7 +61,6 @@ func (r *Runtime) prepareBindingValue(vm *goja.Runtime, runCtx evalContext, key 
 
 func bookBindingMap(b *domain.Book) map[string]any {
 	return map[string]any{
-		"__ptr":              b,
 		"name":               b.Name,
 		"author":             b.Author,
 		"bookUrl":            b.BookURL,
@@ -100,7 +101,6 @@ func bookBindingMap(b *domain.Book) map[string]any {
 
 func chapterBindingMap(c *domain.BookChapter) map[string]any {
 	return map[string]any{
-		"__ptr":       c,
 		"url":         c.URL,
 		"title":       c.Title,
 		"isVolume":    c.IsVolume,
@@ -140,16 +140,20 @@ func chapterBindingMap(c *domain.BookChapter) map[string]any {
 }
 
 func boundBookPtr(vm *goja.Runtime) *domain.Book {
-	val := vm.Get("book")
-	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+	st := getVMGuardState(vm)
+	if st == nil {
 		return nil
 	}
-	if m, ok := val.Export().(map[string]any); ok {
-		if ptr, ok := m["__ptr"].(*domain.Book); ok {
-			return ptr
-		}
-	}
-	return nil
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.boundBook
+}
+
+func setBoundBook(vm *goja.Runtime, b *domain.Book) {
+	st := getOrCreateVMGuardState(vm)
+	st.mu.Lock()
+	st.boundBook = b
+	st.mu.Unlock()
 }
 
 func (r *Runtime) cacheFile(runCtx evalContext, vm *goja.Runtime, rawURL string, saveTime int64) (string, error) {

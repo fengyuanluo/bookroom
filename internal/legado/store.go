@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,6 +267,65 @@ func (r *Repo) UpdateRespondTime(ctx context.Context, sourceID string, ms int64)
 
 const bookVarKeyPrefix = "bookVar:"
 
+// Persisted source-state bounds (F-29). JS could previously write
+// unbounded variables/cookies, bloating the DB and every worker RPC that
+// carries source state. Limits are enforced at the persistence boundary
+// (and in the JS binding layer); oversized delta entries are skipped and
+// legacy bloated maps are pruned deterministically, keeping known
+// login/info keys first.
+const (
+	maxStateVariables     = 256
+	maxStateVariableKey   = 256
+	maxStateVariableValue = 256 << 10 // explore InfoMap envelope ceiling
+	maxStateVariablesJSON = 512 << 10
+	maxStateCookies       = 64
+	maxStateCookieKey     = 255
+	maxStateCookieValue   = 16 << 10
+	maxStateCookiesJSON   = 64 << 10
+	maxBookVarValue       = 64 << 10
+	maxBookVarURL         = 4 << 10
+)
+
+func boundStateMap(in map[string]string, maxEntries, maxKey, maxValue, maxTotal int, priority func(string) bool) map[string]string {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		pi, pj := priority != nil && priority(keys[i]), priority != nil && priority(keys[j])
+		if pi != pj {
+			return pi
+		}
+		return keys[i] < keys[j]
+	})
+	out := make(map[string]string, len(in))
+	total := 2
+	for _, k := range keys {
+		v := in[k]
+		if k == "" || len(k) > maxKey || len(v) > maxValue {
+			continue
+		}
+		if len(out) >= maxEntries {
+			break
+		}
+		entry := len(k) + len(v) + 8
+		if total+entry > maxTotal {
+			continue
+		}
+		total += entry
+		out[k] = v
+	}
+	return out
+}
+
+func isPriorityStateVariable(k string) bool {
+	switch k {
+	case "sourceVariable", "loginHeader", "loginInfo", "exploreInfoMap":
+		return true
+	}
+	return strings.HasPrefix(k, "v_")
+}
+
 // UpdateSourceState merges per-key runtime cookies and variables transactionally into SQLite,
 // storing per-book variables (`bookVar:*`) in the bounded `legado_book_vars` table (LRU capped
 // at MaxBookVarsPerSource) so concurrent source requests never overwrite each other's updates
@@ -298,7 +358,7 @@ func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, delta Sou
 		delete(cookies, k)
 	}
 	for k, v := range delta.Cookies {
-		if k != "" {
+		if k != "" && len(k) <= maxStateCookieKey && len(v) <= maxStateCookieValue {
 			cookies[k] = v
 		}
 	}
@@ -313,7 +373,7 @@ func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, delta Sou
 		if strings.HasPrefix(k, bookVarKeyPrefix) {
 			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
 			delete(vars, k)
-			if bookURL != "" {
+			if bookURL != "" && len(bookURL) <= maxBookVarURL && len(v) <= maxBookVarValue {
 				if _, e := tx.ExecContext(ctx, `
 INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
 VALUES (?, ?, ?, ?)
@@ -342,7 +402,7 @@ ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=
 		}
 		if strings.HasPrefix(k, bookVarKeyPrefix) {
 			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
-			if bookURL != "" {
+			if bookURL != "" && len(bookURL) <= maxBookVarURL && len(v) <= maxBookVarValue {
 				if _, e := tx.ExecContext(ctx, `
 INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
 VALUES (?, ?, ?, ?)
@@ -355,8 +415,12 @@ ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=
 			}
 			continue
 		}
-		vars[k] = v
+		if len(k) <= maxStateVariableKey && len(v) <= maxStateVariableValue {
+			vars[k] = v
+		}
 	}
+	vars = boundStateMap(vars, maxStateVariables, maxStateVariableKey, maxStateVariableValue, maxStateVariablesJSON, isPriorityStateVariable)
+	cookies = boundStateMap(cookies, maxStateCookies, maxStateCookieKey, maxStateCookieValue, maxStateCookiesJSON, nil)
 
 	if bookVarsTouched {
 		if _, e := tx.ExecContext(ctx, `

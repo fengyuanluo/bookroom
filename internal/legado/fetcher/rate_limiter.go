@@ -78,10 +78,12 @@ func (l *sourceRateLimiter) wait(ctx context.Context, key string, spec string) e
 		sh.evictLocked()
 	} else {
 		if rec.limit != limit || rec.interval != interval {
+			// F-42: spec change must NOT clear the window. JS
+			// putConcurrent alternating specs previously reset its own
+			// rate limit at will. Timestamps/TAT carry over; the new
+			// limit/interval applies to the retained history.
 			rec.limit = limit
 			rec.interval = interval
-			rec.timestamps = rec.timestamps[:0]
-			rec.tat = time.Time{}
 		}
 		rec.lastUpdated = now
 		if rec.elem != nil {
@@ -201,6 +203,12 @@ func parseConcurrentRate(spec string) (int, time.Duration, bool) {
 	intervalMS, err := strconv.Atoi(strings.TrimSpace(intervalText))
 	if err != nil || limit <= 0 || intervalMS <= 0 {
 		return 0, 0, false
+	}
+	if limit > 10000 {
+		limit = 10000
+	}
+	if intervalMS > 3600000 {
+		intervalMS = 3600000
 	}
 	return limit, time.Duration(intervalMS) * time.Millisecond, true
 }

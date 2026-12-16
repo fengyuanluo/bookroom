@@ -23,12 +23,9 @@ func (r *Runtime) fetchBytes(runCtx evalContext, vm *goja.Runtime, raw string) (
 		return nil, "", err
 	}
 	req.EncodeBodyAsHex = false
-	resp, err := r.policy.Fetcher.Fetch(runCtx.ctx, req)
+	resp, err := r.fetchReserved(runCtx.ctx, runCtx, req, nil)
 	if err != nil {
 		return nil, "", err
-	}
-	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
-		return nil, "", berr
 	}
 	fileType, _ := parseCustomURL(raw).Attribute["type"].(string)
 	return resp.Body, strings.TrimSpace(fileType), nil

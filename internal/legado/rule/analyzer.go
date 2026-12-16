@@ -41,13 +41,21 @@ type Context struct {
 	Source      any
 }
 
-const maxEvalDepth = 16
+const (
+	maxEvalDepth = 16
+	// F-42: list/string results and parsed-input retention are bounded.
+	maxRuleElements      = 20000
+	maxRuleStringResults = 20000
+	maxRuleStringBytes   = 16 << 20
+	parsedInputCacheSize = 4
+	parsedInputMaxBytes  = 32 << 20
+)
 
 type Analyzer struct {
 	ctx         Context
 	vars        map[string]string
 	evalDepth   int
-	parsedCache *parsedInput
+	parsedCache []*parsedInput // small LRU, most-recent last
 }
 
 func NewAnalyzer(ctx Context) *Analyzer {
@@ -67,11 +75,22 @@ func (a *Analyzer) prepareInput(input any) any {
 	input = unwrapNativeObject(input)
 	switch v := input.(type) {
 	case string:
-		if a.parsedCache != nil && a.parsedCache.raw == v {
-			return a.parsedCache
+		for i, p := range a.parsedCache {
+			if p.raw == v {
+				a.parsedCache = append(append(a.parsedCache[:i:i], a.parsedCache[i+1:]...), p)
+				return p
+			}
 		}
 		p := newParsedInput(v)
-		a.parsedCache = p
+		a.parsedCache = append(a.parsedCache, p)
+		total := 0
+		for _, cached := range a.parsedCache {
+			total += len(cached.raw)
+		}
+		for len(a.parsedCache) > parsedInputCacheSize || (total > parsedInputMaxBytes && len(a.parsedCache) > 1) {
+			total -= len(a.parsedCache[0].raw)
+			a.parsedCache = a.parsedCache[1:]
+		}
 		return p
 	case []byte:
 		return a.prepareInput(string(v))
@@ -163,11 +182,27 @@ func (a *Analyzer) ExpandString(ctx context.Context, text string, input any) (st
 }
 
 func (a *Analyzer) GetStringList(ctx context.Context, rule string, input any) ([]string, error) {
-	return a.getStringList(ctx, rule, input, true)
+	values, err := a.getStringList(ctx, rule, input, true)
+	return capStringResults(values), err
 }
 
 func (a *Analyzer) GetStringListRaw(ctx context.Context, rule string, input any) ([]string, error) {
-	return a.getStringList(ctx, rule, input, false)
+	values, err := a.getStringList(ctx, rule, input, false)
+	return capStringResults(values), err
+}
+
+func capStringResults(values []string) []string {
+	if len(values) > maxRuleStringResults {
+		values = values[:maxRuleStringResults]
+	}
+	total := 0
+	for i, v := range values {
+		total += len(v)
+		if total > maxRuleStringBytes {
+			return values[:i]
+		}
+	}
+	return values
 }
 
 func (a *Analyzer) GetElements(ctx context.Context, rule string, input any) ([]any, error) {
@@ -195,6 +230,9 @@ func (a *Analyzer) GetElements(ctx context.Context, rule string, input any) ([]a
 		elems = values
 	} else {
 		elems = []any{current}
+	}
+	if len(elems) > maxRuleElements {
+		elems = elems[:maxRuleElements]
 	}
 	if reverse && len(elems) > 1 {
 		elems = slices.Clone(elems)

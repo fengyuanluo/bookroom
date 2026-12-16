@@ -219,6 +219,78 @@ var safeAllocGuardProgram = goja.MustCompile("safe_alloc_guards.js", `
     });
   }
 
+  // F-04: plain heap growth via array/object accumulation. Each pushed
+  // element is charged a conservative 512 bytes against the cumulative
+  // per-eval budget, so while(true) a.push({x:'aaaaaaaa'}) trips the
+  // budget long before the worker RSS watchdog. (Goja has no per-VM heap
+  // cap; the process heap watchdog in vm_guard.go is the backstop.)
+  ["push", "unshift"].forEach(function(name){
+    var orig = Array.prototype[name];
+    if (typeof orig !== "function") return;
+    Object.defineProperty(Array.prototype, name, {
+      value: function(){
+        var len = Number(this && this.length) || 0;
+        if (len + arguments.length > maxArrayLen) throw rangeErr("Array.prototype." + name + " length limit exceeded");
+        // Charge in batches of 64 to avoid a Go call per push in legit loops.
+        if (arguments.length > 64) recordAlloc(arguments.length * 512);
+        else if (arguments.length > 0 && (len & 63) === 0) recordAlloc(64 * 512);
+        return orig.apply(this, arguments);
+      },
+      writable: false, configurable: false
+    });
+  });
+  var origSplice = Array.prototype.splice;
+  if (typeof origSplice === "function") {
+    Object.defineProperty(Array.prototype, "splice", {
+      value: function(){
+        var inserted = Math.max(arguments.length - 2, 0);
+        var len = Number(this && this.length) || 0;
+        if (len + inserted > maxArrayLen) throw rangeErr("Array.prototype.splice length limit exceeded");
+        if (inserted > 0) recordAlloc(inserted * 128);
+        return origSplice.apply(this, arguments);
+      },
+      writable: false, configurable: false
+    });
+  }
+  if (typeof Array.from === "function") {
+    var origArrayFrom = Array.from;
+    Object.defineProperty(Array, "from", {
+      value: function(src){
+        if (src && typeof src.length === "number") {
+          if (src.length > maxArrayLen) throw rangeErr("Array.from length limit exceeded");
+          if (src.length > 0) recordAlloc(src.length * 64);
+        }
+        return origArrayFrom.apply(Array, arguments);
+      },
+      writable: false, configurable: false
+    });
+  }
+  if (typeof String.fromCharCode === "function") {
+    var origFromCharCode = String.fromCharCode;
+    Object.defineProperty(String, "fromCharCode", {
+      value: function(){
+        if (arguments.length > maxArrayLen) throw rangeErr("String.fromCharCode length limit exceeded");
+        if (arguments.length >= 4096) recordAlloc(arguments.length * 2);
+        return origFromCharCode.apply(String, arguments);
+      },
+      writable: false, configurable: false
+    });
+  }
+  if (typeof JSON === "object" && JSON !== null && typeof JSON.stringify === "function") {
+    var origJSONStringify = JSON.stringify;
+    Object.defineProperty(JSON, "stringify", {
+      value: function(){
+        var out = origJSONStringify.apply(this, arguments);
+        if (typeof out === "string") {
+          if (out.length > maxBytes * 2) throw rangeErr("JSON.stringify allocation limit exceeded");
+          if (out.length >= 4096) recordAlloc(out.length);
+        }
+        return out;
+      },
+      writable: false, configurable: false
+    });
+  }
+
   if (typeof JSON === "object" && JSON !== null && typeof JSON.parse === "function") {
     var origJSONParse = JSON.parse;
     Object.defineProperty(JSON, "parse", {
@@ -458,7 +530,7 @@ func installSafeAllocGuards(vm *goja.Runtime, rewrite func(string) string) error
 		return safeArrayJoin(vm, state, call.Argument(0), call.Argument(1))
 	})
 	rewriteCode := vm.ToValue(func(code string, asFuncBody bool) string {
-		if len(code) > maxJSRegexInputBytes {
+		if len(code) > maxScriptSourceBytes {
 			throwRangeError(vm, "script source exceeds size limit")
 		}
 		if asFuncBody {

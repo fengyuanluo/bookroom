@@ -33,10 +33,23 @@ func (m *memoryVariableRepo) GetVariable(_ context.Context, sourceURL, name stri
 	return v, ok, nil
 }
 
+const (
+	maxVariableNameBytes  = 256
+	maxVariableValueBytes = 256 << 10 // infoMap envelope is the largest legit value
+	maxMemoryVariables    = 4096
+)
+
 func (m *memoryVariableRepo) PutVariable(_ context.Context, sourceURL, name, value string) error {
+	if len(name) > maxVariableNameBytes || len(value) > maxVariableValueBytes {
+		return fmt.Errorf("variable %q exceeds size limit", name)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.values[memoryVarKey(sourceURL, name)] = value
+	key := memoryVarKey(sourceURL, name)
+	if _, exists := m.values[key]; !exists && len(m.values) >= maxMemoryVariables {
+		return fmt.Errorf("too many variables")
+	}
+	m.values[key] = value
 	return nil
 }
 
@@ -64,6 +77,9 @@ func (s sourceState) get(name string) string {
 }
 
 func (s sourceState) set(name, value string) bool {
+	if len(name) > maxVariableNameBytes || len(value) > maxVariableValueBytes {
+		return false // F-29: JS cannot inflate persisted state unboundedly
+	}
 	var err error
 	if value == "" {
 		err = s.repo.DeleteVariable(s.ctx, s.sourceURL, name)
@@ -77,21 +93,34 @@ func (s sourceState) set(name, value string) bool {
 	return true
 }
 
+const (
+	maxTempVarsPerSource = 128
+	maxTempVarKeyBytes   = 256
+	maxTempVarValBytes   = 32 << 10
+	maxTempVarSources    = 64
+)
+
 func (r *Runtime) setTemporaryVar(sourceKey, key, value string) {
+	if len(key) > maxTempVarKeyBytes || len(value) > maxTempVarValBytes {
+		return
+	}
 	r.tempMu.Lock()
 	defer r.tempMu.Unlock()
 	if r.tempVars[sourceKey] == nil {
+		if len(r.tempVars) >= maxTempVarSources {
+			for k := range r.tempVars {
+				delete(r.tempVars, k)
+				break
+			}
+		}
 		r.tempVars[sourceKey] = make(map[string]string)
 	}
 	if value == "" {
 		delete(r.tempVars[sourceKey], key)
 		return
 	}
-	if len(r.tempVars[sourceKey]) > 512 {
-		for k := range r.tempVars[sourceKey] {
-			delete(r.tempVars[sourceKey], k)
-			break
-		}
+	if _, exists := r.tempVars[sourceKey][key]; !exists && len(r.tempVars[sourceKey]) >= maxTempVarsPerSource {
+		return
 	}
 	r.tempVars[sourceKey][key] = value
 }
@@ -118,6 +147,7 @@ func (r *Runtime) SourceBindings(ctx context.Context, src *domain.BookSource, re
 		state.repo = newMemoryVariableRepository()
 	}
 	key := stripSourceSuffix(src.BookSourceURL)
+	nsKey := SourceNamespaceKey(src.SourceID, src.BookSourceURL) // F-23 isolation for temp vars
 	getLoginInfo := func() any {
 		info := state.get(domain.VariableNameLoginInfo)
 		if strings.TrimSpace(info) == "" {
@@ -203,7 +233,7 @@ func (r *Runtime) SourceBindings(ctx context.Context, src *domain.BookSource, re
 		"setTemporaryVariable": func(name string, value any) string {
 			text := variableValueString(value)
 			if r != nil {
-				r.setTemporaryVar(key, name, text)
+				r.setTemporaryVar(nsKey, name, text)
 			}
 			return text
 		},
@@ -211,7 +241,7 @@ func (r *Runtime) SourceBindings(ctx context.Context, src *domain.BookSource, re
 			if r == nil {
 				return ""
 			}
-			return r.getTemporaryVar(key, name)
+			return r.getTemporaryVar(nsKey, name)
 		},
 		"variable": state.get(domain.VariableNameSourceVariable),
 	}
@@ -228,8 +258,11 @@ func NewMemoryCookieStore(shared *fetcher.SessionCookieStore) *MemoryCookieStore
 	return &MemoryCookieStore{cookies: map[string]string{}, shared: shared}
 }
 
-// NewScopedMemoryCookieStore creates a MemoryCookieStore restricted to domains derived from allowedURLs.
-// When allowedURLs yields no domains, all domains remain permitted (backward-compatible default).
+// NewScopedMemoryCookieStore creates a MemoryCookieStore restricted to the
+// exact hosts derived from allowedURLs (F-46). When allowedURLs yields no
+// hosts the store permits nothing: scoped stores default-deny. The unscoped
+// NewMemoryCookieStore remains for host-side seeding/fetch injection only
+// and is never exposed to JS directly.
 func NewScopedMemoryCookieStore(shared *fetcher.SessionCookieStore, allowedURLs ...string) *MemoryCookieStore {
 	var allowed map[string]struct{}
 	for _, raw := range allowedURLs {
@@ -239,6 +272,9 @@ func NewScopedMemoryCookieStore(shared *fetcher.SessionCookieStore, allowedURLs 
 			}
 			allowed[dom] = struct{}{}
 		}
+	}
+	if allowed == nil {
+		allowed = map[string]struct{}{} // non-nil + empty = default deny
 	}
 	return &MemoryCookieStore{
 		cookies: map[string]string{},
@@ -251,11 +287,36 @@ func (s *MemoryCookieStore) isAllowedDomain(dom string) bool {
 	if dom == "" {
 		return false
 	}
-	if len(s.allowed) == 0 {
-		return true
+	if s.allowed == nil {
+		return true // unscoped host-side store
 	}
-	_, ok := s.allowed[dom]
+	_, ok := s.allowed[dom] // exact host only, no sibling subdomains
 	return ok
+}
+
+// cookieAncestors returns host, then each parent domain down to (and
+// including) the registrable domain. A cookie explicitly stored for a
+// parent domain is visible to subdomains (standard cookie semantics and
+// legacy eTLD+1-keyed persisted cookies), while a cookie stored for
+// sub.example.com is never visible to other.example.com (F-46).
+func cookieAncestors(host string) []string {
+	if host == "" {
+		return nil
+	}
+	out := []string{host}
+	registrable, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil || registrable == "" {
+		return out
+	}
+	for cur := host; cur != registrable; {
+		i := strings.IndexByte(cur, '.')
+		if i < 0 {
+			break
+		}
+		cur = cur[i+1:]
+		out = append(out, cur)
+	}
+	return out
 }
 
 func (s *MemoryCookieStore) Bindings() map[string]any {
@@ -270,7 +331,12 @@ func (s *MemoryCookieStore) Bindings() map[string]any {
 	}
 }
 
+const maxCookieHeaderBytes = 16 << 10
+
 func (s *MemoryCookieStore) SetCookie(rawURL, cookie string) {
+	if len(cookie) > maxCookieHeaderBytes {
+		return
+	}
 	dom := cookieDomain(rawURL)
 	if !s.isAllowedDomain(dom) {
 		return
@@ -288,6 +354,9 @@ func (s *MemoryCookieStore) SetCookie(rawURL, cookie string) {
 }
 
 func (s *MemoryCookieStore) ReplaceCookie(rawURL, cookie string) {
+	if len(cookie) > maxCookieHeaderBytes {
+		return
+	}
 	if strings.TrimSpace(cookie) == "" {
 		return
 	}
@@ -315,13 +384,23 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 	if !s.isAllowedDomain(dom) {
 		return ""
 	}
-	if s.shared != nil {
-		return MapToCookie(s.shared.List(dom))
+	merged := map[string]string{}
+	ancestors := cookieAncestors(dom)
+	// Parent buckets first so the exact host wins on name conflicts.
+	for i := len(ancestors) - 1; i >= 0; i-- {
+		if s.shared != nil {
+			for k, v := range s.shared.List(ancestors[i]) {
+				merged[k] = v
+			}
+		} else {
+			s.mu.Lock()
+			for k, v := range CookieToMap(s.cookies[ancestors[i]]) {
+				merged[k] = v
+			}
+			s.mu.Unlock()
+		}
 	}
-	s.mu.Lock()
-	val := s.cookies[dom]
-	s.mu.Unlock()
-	return val
+	return MapToCookie(merged)
 }
 
 func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
@@ -329,13 +408,21 @@ func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
 	if !s.isAllowedDomain(dom) {
 		return ""
 	}
-	if s.shared != nil {
-		return s.shared.List(dom)[key]
+	for _, ancestor := range cookieAncestors(dom) {
+		if s.shared != nil {
+			if v, ok := s.shared.List(ancestor)[key]; ok {
+				return v
+			}
+		} else {
+			s.mu.Lock()
+			v, ok := CookieToMap(s.cookies[ancestor])[key]
+			s.mu.Unlock()
+			if ok {
+				return v
+			}
+		}
 	}
-	s.mu.Lock()
-	val := CookieToMap(s.cookies[dom])[key]
-	s.mu.Unlock()
-	return val
+	return ""
 }
 
 func (s *MemoryCookieStore) RemoveCookie(rawURL string) {
@@ -395,7 +482,9 @@ func MapToCookie(values map[string]string) string {
 	return strings.Join(parts, "; ")
 }
 
-// CookieDomain normalizes a URL into the eTLD+1 domain key used by MemoryCookieStore.
+// CookieDomain normalizes a URL into the exact-host bucket key used by
+// MemoryCookieStore (F-46: no longer eTLD+1, so sibling subdomains do not
+// share a bucket).
 func CookieDomain(rawURL string) string {
 	return cookieDomain(rawURL)
 }
@@ -405,9 +494,5 @@ func cookieDomain(rawURL string) string {
 	if err != nil || parsed.Hostname() == "" {
 		return ""
 	}
-	host := strings.TrimSpace(strings.ToLower(parsed.Hostname()))
-	if dom, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && strings.TrimSpace(dom) != "" {
-		return dom
-	}
-	return strings.TrimPrefix(host, "www.")
+	return strings.TrimSuffix(strings.TrimSpace(strings.ToLower(parsed.Hostname())), ".")
 }

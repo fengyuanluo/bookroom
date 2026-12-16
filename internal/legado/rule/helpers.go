@@ -84,6 +84,11 @@ func newCSSAdapter(input any) (*css.Adapter, error) {
 		if selection, ok := raw["__selection"].(*goquery.Selection); ok {
 			return css.NewFromSelection(selection), nil
 		}
+		if token, ok := raw["__selection"].(string); ok {
+			if selection := SelectionFromToken(token); selection != nil {
+				return css.NewFromSelection(selection), nil
+			}
+		}
 	}
 	if parsed, ok := input.(*parsedInput); ok {
 		return parsed.cssAdapter()
@@ -104,6 +109,11 @@ func selectionFromAnySlice(items []any) *goquery.Selection {
 			}
 		case map[string]any:
 			sel, _ = v["__selection"].(*goquery.Selection)
+			if sel == nil {
+				if token, ok := v["__selection"].(string); ok {
+					sel = SelectionFromToken(token)
+				}
+			}
 		}
 		if sel == nil || sel.Length() == 0 {
 			continue

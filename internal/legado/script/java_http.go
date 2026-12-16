@@ -18,6 +18,52 @@ import (
 	urlrule "bookroom/internal/legado/rule/url"
 )
 
+const maxScriptFetchBodyBytes = 10 << 20
+
+// fetchReserved sizes req.MaxBodyBytes from the eval's remaining HTTP
+// budget, pre-charges that amount against the per-eval/per-operation caps
+// and shared MemoryBudget before any body bytes are read, then reconciles
+// to the actual body size (F-04). Previously bodies were fully resident
+// (batch: all 20) before any accounting happened.
+func (r *Runtime) fetchReserved(ctx context.Context, runCtx evalContext, req domain.FetchRequest, eval urlrule.Evaluator) (*domain.FetchResponse, error) {
+	remaining := runCtx.httpBytesRemaining()
+	if remaining <= 0 {
+		return nil, fmt.Errorf("%w: %w: per-evaluation HTTP response bytes exceeded", ErrScriptFailed, ErrMemoryBudget)
+	}
+	limit := int64(maxScriptFetchBodyBytes)
+	if req.MaxBodyBytes > 0 && req.MaxBodyBytes < limit {
+		limit = req.MaxBodyBytes
+	}
+	if limit > remaining {
+		limit = remaining
+	}
+	req.MaxBodyBytes = limit
+	if err := runCtx.reserveHTTPBytes(limit); err != nil {
+		return nil, err
+	}
+	resp, err := urlrule.Fetch(ctx, r.policy.Fetcher, req, eval)
+	if err != nil || resp == nil {
+		runCtx.releaseHTTPReservation(limit)
+		if err != nil && limit < maxScriptFetchBodyBytes && strings.Contains(err.Error(), "response body too large") {
+			// The body cap came from the memory budget, not the site.
+			return nil, fmt.Errorf("%w: %w: response exceeds remaining HTTP budget %d bytes", ErrScriptFailed, ErrMemoryBudget, limit)
+		}
+		return resp, err
+	}
+	actual := int64(len(resp.Body))
+	if actual > limit {
+		// Fetcher ignored MaxBodyBytes (test doubles / data URIs): charge
+		// the excess or fail rather than retaining unaccounted bytes.
+		if cerr := runCtx.chargeHTTPResponse(actual - limit); cerr != nil {
+			runCtx.releaseHTTPReservation(limit)
+			return nil, cerr
+		}
+	} else if actual < limit {
+		runCtx.releaseHTTPReservation(limit - actual)
+	}
+	return resp, nil
+}
+
 func (r *Runtime) fetchScriptCall(runCtx evalContext, vm *goja.Runtime, method string, call goja.FunctionCall, disableRedirects bool) (*domain.FetchResponse, error) {
 	if r.policy.Fetcher == nil {
 		return nil, runCtx.wrap(ErrScriptFailed, "fetcher is not configured")
@@ -75,14 +121,7 @@ func (r *Runtime) fetchScriptCall(runCtx evalContext, vm *goja.Runtime, method s
 	}
 	callCtx, cancel := scriptCallContext(runCtx.ctx, call, timeoutIndex)
 	defer cancel()
-	resp, err := urlrule.Fetch(callCtx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
-	if err != nil {
-		return nil, err
-	}
-	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
-		return nil, berr
-	}
-	return resp, nil
+	return r.fetchReserved(callCtx, runCtx, req, vmRequestEvaluator(r, vm))
 }
 
 func (r *Runtime) fetchScriptURL(runCtx evalContext, vm *goja.Runtime, raw string, extraHeaders map[string]string, callTimeoutMS int64) (*domain.FetchResponse, error) {
@@ -103,14 +142,7 @@ func (r *Runtime) fetchScriptURL(runCtx evalContext, vm *goja.Runtime, raw strin
 		ctx, cancel = context.WithTimeout(ctx, req.Timeout)
 		defer cancel()
 	}
-	resp, err := urlrule.Fetch(ctx, r.policy.Fetcher, req, vmRequestEvaluator(r, vm))
-	if err != nil {
-		return nil, err
-	}
-	if berr := runCtx.chargeHTTPResponse(int64(len(resp.Body))); berr != nil {
-		return nil, berr
-	}
-	return resp, nil
+	return r.fetchReserved(ctx, runCtx, req, vmRequestEvaluator(r, vm))
 }
 
 func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []string, timeoutMS int64, skipRate bool) goja.Value {
@@ -151,6 +183,8 @@ func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []st
 	}
 	results := make([]fetchResult, len(urls))
 	sem := make(chan struct{}, maxBatchConcurrency)
+	batchCtx, cancelBatch := context.WithCancel(runCtx.ctx)
+	defer cancelBatch()
 	var wg sync.WaitGroup
 	for i := range tasks {
 		if tasks[i].err != nil {
@@ -163,26 +197,30 @@ func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []st
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-			case <-runCtx.ctx.Done():
-				results[i].err = runCtx.ctx.Err()
+			case <-batchCtx.Done():
+				results[i].err = batchCtx.Err()
 				return
 			}
-			callCtx := runCtx.ctx
+			callCtx := batchCtx
 			if timeoutMS > 0 {
 				var cancel context.CancelFunc
-				callCtx, cancel = context.WithTimeout(runCtx.ctx, time.Duration(timeoutMS)*time.Millisecond)
+				callCtx, cancel = context.WithTimeout(batchCtx, time.Duration(timeoutMS)*time.Millisecond)
 				defer cancel()
 			}
-			results[i].resp, results[i].err = urlrule.Fetch(callCtx, r.policy.Fetcher, req, nil)
+			// Reserve-before-read per task; a budget failure cancels the
+			// rest of the batch instead of letting all bodies land (F-04).
+			resp, ferr := r.fetchReserved(callCtx, runCtx, req, nil)
+			if ferr != nil && errors.Is(ferr, ErrMemoryBudget) {
+				cancelBatch()
+			}
+			results[i].resp, results[i].err = resp, ferr
 		}(i, tasks[i].req)
 	}
 	wg.Wait()
 
 	for i := range results {
-		if results[i].err == nil && results[i].resp != nil {
-			if berr := runCtx.chargeHTTPResponse(int64(len(results[i].resp.Body))); berr != nil {
-				throwJS(vm, berr)
-			}
+		if results[i].err != nil && errors.Is(results[i].err, ErrMemoryBudget) {
+			throwJS(vm, results[i].err)
 		}
 		responses[i] = r.newScriptHTTPResponse(vm, results[i].resp, results[i].err)
 	}
@@ -272,8 +310,44 @@ func (r *Runtime) newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResp
 			},
 		}
 	})
-	_ = obj.DefineDataProperty("__fetchResp", vm.ToValue(resp), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+	registerFetchResponse(obj, resp) // host-side only; JS cannot read the Go pointer (F-46)
 	return obj
+}
+
+// fetchResponseRegistry maps a JS response object to its Go response
+// without exposing the pointer as a JS property. Bounded, oldest evicted.
+var fetchResponseRegistry = struct {
+	sync.Mutex
+	byObj map[*goja.Object]*domain.FetchResponse
+	order []*goja.Object
+}{byObj: map[*goja.Object]*domain.FetchResponse{}}
+
+const maxRegisteredFetchResponses = 1024
+
+func registerFetchResponse(obj *goja.Object, resp *domain.FetchResponse) {
+	if obj == nil || resp == nil {
+		return
+	}
+	fetchResponseRegistry.Lock()
+	defer fetchResponseRegistry.Unlock()
+	if _, exists := fetchResponseRegistry.byObj[obj]; !exists {
+		fetchResponseRegistry.order = append(fetchResponseRegistry.order, obj)
+	}
+	fetchResponseRegistry.byObj[obj] = resp
+	for len(fetchResponseRegistry.order) > maxRegisteredFetchResponses {
+		oldest := fetchResponseRegistry.order[0]
+		fetchResponseRegistry.order = fetchResponseRegistry.order[1:]
+		delete(fetchResponseRegistry.byObj, oldest)
+	}
+}
+
+func lookupFetchResponse(obj *goja.Object) *domain.FetchResponse {
+	if obj == nil {
+		return nil
+	}
+	fetchResponseRegistry.Lock()
+	defer fetchResponseRegistry.Unlock()
+	return fetchResponseRegistry.byObj[obj]
 }
 
 // HTTPCheckInput wraps a response and optional fetch error for loginCheckJs evaluation.
@@ -316,10 +390,8 @@ func extractHTTPCheckValue(val goja.Value) (any, error) {
 		return nil, nil
 	}
 	if obj, ok := val.(*goja.Object); ok && obj != nil {
-		if raw := obj.Get("__fetchResp"); raw != nil && !goja.IsUndefined(raw) && !goja.IsNull(raw) {
-			if fr, ok := raw.Export().(*domain.FetchResponse); ok {
-				return fr, nil
-			}
+		if fr := lookupFetchResponse(obj); fr != nil {
+			return fr, nil
 		}
 	}
 	return val.Export(), nil

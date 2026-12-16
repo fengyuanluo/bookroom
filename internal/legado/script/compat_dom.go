@@ -9,6 +9,7 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/dop251/goja"
 
+	"bookroom/internal/legado/rule"
 	urlrule "bookroom/internal/legado/rule/url"
 )
 
@@ -130,7 +131,7 @@ func newElementCollection(vm *goja.Runtime, values []any) *goja.Object {
 func newSelectionBinding(vm *goja.Runtime, sel *goquery.Selection) map[string]any {
 	var binding map[string]any
 	binding = map[string]any{
-		"__selection": sel,
+		"__selection": rule.RegisterSelection(sel), // opaque token, not the Go pointer (F-46)
 		"select": func(r string) *goja.Object {
 			vals := make([]any, 0, sel.Find(r).Length())
 			sel.Find(r).Each(func(_ int, item *goquery.Selection) { vals = append(vals, newSelectionBinding(vm, item)) })
@@ -185,8 +186,12 @@ func selectionFromBinding(v any) *goquery.Selection {
 		return sel
 	}
 	if m, ok := v.(map[string]any); ok {
-		sel, _ := m["__selection"].(*goquery.Selection)
-		return sel
+		if sel, ok := m["__selection"].(*goquery.Selection); ok {
+			return sel
+		}
+		if token, ok := m["__selection"].(string); ok {
+			return rule.SelectionFromToken(token)
+		}
 	}
 	return nil
 }
