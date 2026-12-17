@@ -328,10 +328,16 @@ func (g *Guard) IsBlockedHostname(host string) bool {
 		!strings.Contains(h, ".")
 }
 
-// CheckPort validates port against AllowedPorts. When no explicit allowlist is
-// configured the default is {80, 443} so user/upstream-controlled URLs cannot be
-// used as a port-scan oracle against public hosts; callers that legitimately need
-// other ports set AllowedPorts or AllowAnyPort explicitly. AllowLoopback and
+// sensitivePorts are well-known non-HTTP services denied by default.
+var sensitivePorts = map[uint16]bool{
+	22: true, 23: true, 25: true, 53: true, 110: true, 143: true,
+	465: true, 587: true, 993: true, 995: true, 2375: true, 3306: true,
+	5432: true, 6379: true, 9200: true, 11211: true, 27017: true,
+}
+
+// CheckPort validates port against AllowedPorts. With no explicit allowlist,
+// sensitive non-HTTP ports are denied and other ports (incl. 8080/8443) are
+// allowed; callers that need stricter policy set AllowedPorts. AllowLoopback and
 // AllowPrivate are operator/test opt-ins to non-public targets and are exempt.
 // Trusted host:port entries are exempted by callers via IsTrustedURL/IsTrustedAddr
 // before dialing (DialControl only sees the resolved IP:port).
@@ -348,7 +354,11 @@ func (g *Guard) CheckPort(port uint16) error {
 	if g.policy.AllowAnyPort || g.policy.AllowLoopback || g.policy.AllowPrivate {
 		return nil
 	}
-	if port != 80 && port != 443 {
+	// Default policy (audit2 B2-06): non-standard HTTP ports (8080/8443/...)
+	// are legitimate for book sources and downloads, so only well-known
+	// non-HTTP service ports are denied as a port-scan/SSRF oracle guard.
+	// Callers needing stricter policy set AllowedPorts explicitly.
+	if sensitivePorts[port] {
 		return fmt.Errorf("%w: port %d", ErrProhibitedPort, port)
 	}
 	return nil

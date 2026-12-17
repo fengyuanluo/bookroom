@@ -435,7 +435,7 @@ func (s *Service) issueVerified(ctx context.Context, authenticated User) (Tokens
 		if ur.TokenVersion != authenticated.TokenVersion {
 			return apperr.Unauthorized("session invalidated during login; please retry")
 		}
-		out, err = s.issue(ctx, q, fromRow(ur), uuid.NewString())
+		out, err = s.issue(ctx, q, fromRow(ur), uuid.NewString(), time.Now())
 		return err
 	})
 	return out, err
@@ -480,7 +480,7 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		}
 		consumedUser = row.UserID
 		consumedExpiry = time.UnixMilli(row.ExpiresAt)
-		out, err = s.issue(ctx, q, fromRow(ur), familyID)
+		out, err = s.issue(ctx, q, fromRow(ur), familyID, time.Time{})
 		return err
 	})
 	if err != nil {
@@ -856,7 +856,11 @@ func (s *Service) RevokeAll(ctx context.Context, userID string) error {
 	return err
 }
 
-func (s *Service) issue(ctx context.Context, q *db.Queries, u User, familyID string) (Tokens, error) {
+// issue mints a token pair. authTime is the password-authentication time
+// (zero for refresh-minted pairs): step-up checks must use it, not iat, so a
+// stolen refresh token cannot mint a "recently authenticated" access token
+// and create a persistent device key (audit2 B2-08).
+func (s *Service) issue(ctx context.Context, q *db.Queries, u User, familyID string, authTime time.Time) (Tokens, error) {
 	now := time.Now()
 	exp := now.Add(s.accessTTL)
 	tv := u.TokenVersion
@@ -870,6 +874,9 @@ func (s *Service) issue(ctx context.Context, q *db.Queries, u User, familyID str
 	}
 	if u.Email != "" {
 		claims["email"] = u.Email
+	}
+	if !authTime.IsZero() {
+		claims["auth_time"] = authTime.Unix()
 	}
 	access, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.secret)
 	if err != nil {
@@ -1003,19 +1010,24 @@ func (s *Service) dropCachedUser(id string) {
 	s.userMu.Unlock()
 }
 
-// AccessIssuedAt returns the iat of a valid access token, for recent-authentication (step-up)
-// checks such as device-key creation (F-26).
+// AccessIssuedAt returns the auth_time (password authentication time) of a
+// valid access token for step-up checks (F-26/B2-08). Refresh-minted tokens
+// carry no auth_time and report false. The name is kept for callers.
 func (s *Service) AccessIssuedAt(token string) (time.Time, bool) {
 	parsed, err := jwt.Parse(token, func(t *jwt.Token) (any, error) { return s.secret, nil },
 		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer("bookroom"), jwt.WithExpirationRequired())
 	if err != nil {
 		return time.Time{}, false
 	}
-	iat, err := parsed.Claims.GetIssuedAt()
-	if err != nil || iat == nil {
+	claims, ok := parsed.Claims.(jwt.MapClaims)
+	if !ok {
 		return time.Time{}, false
 	}
-	return iat.Time, true
+	at, ok := claims["auth_time"].(float64)
+	if !ok || at <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(at), 0), true
 }
 
 // VerifyCurrentPassword checks a password against the account, for step-up confirmation.

@@ -1593,7 +1593,10 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 						}
 					} else {
 						var arr []string
-						if json.Unmarshal([]byte(raw), &arr) == nil {
+						// Array form is positional: accept only an exact-length
+						// array for this chunk, otherwise a source returning the
+						// whole book per chunk would misalign chapters (B2-05).
+						if json.Unmarshal([]byte(raw), &arr) == nil && len(arr) == len(chunk) {
 							for i, text := range arr {
 								if i < len(chunk) && !add(chunk[i].URL, text) {
 									return out, ErrChapterBatchTooLarge

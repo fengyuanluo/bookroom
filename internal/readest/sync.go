@@ -72,6 +72,37 @@ type PullParams struct {
 	Limit int
 }
 
+// completePullTie merges trailing-timestamp tie rows into a pull page without
+// ever letting the client's strict >cursor skip rows (audit2 B2-07): if the
+// tie group exceeds the cap, the whole trailing group is withheld (cursor
+// stays before it) unless the page consists solely of that group, in which
+// case the full group is fetched — correctness over the materialization cap
+// for that pathological page.
+func completePullTie[T any](rows, extra []T, limit int, tsOf func(T) int64, keyOf func(T) string, fetchAll func() ([]T, error)) ([]T, error) {
+	seen := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		seen[keyOf(r)] = true
+	}
+	for _, r := range extra {
+		if !seen[keyOf(r)] && len(rows) < limit+maxPullTieExtra {
+			rows = append(rows, r)
+			seen[keyOf(r)] = true
+		}
+	}
+	if len(extra) <= limit+maxPullTieExtra {
+		return rows, nil // tie group fully included
+	}
+	trailing := tsOf(rows[len(rows)-1])
+	cut := len(rows)
+	for cut > 0 && tsOf(rows[cut-1]) == trailing {
+		cut--
+	}
+	if cut > 0 {
+		return rows[:cut], nil
+	}
+	return fetchAll()
+}
+
 // Pull returns rows changed since the cursor. Collections are fetched concurrently
 // on the read pool and each is bounded by clampPullLimit plus capped tie completion.
 func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.ReadestPullResponse, error) {
@@ -119,19 +150,20 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 				// `> cursor` skips nothing within the tie bound.
 				extra, err := q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
 					UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta,
-					Lim: int64(limit + maxPullTieExtra),
+					Lim: int64(limit + maxPullTieExtra + 1),
 				})
 				if err != nil {
 					return err
 				}
-				seen := make(map[string]bool, len(rows))
-				for _, r := range rows {
-					seen[r.BookHash] = true
-				}
-				for _, r := range extra {
-					if !seen[r.BookHash] && len(rows) < limit+maxPullTieExtra {
-						rows = append(rows, r)
-					}
+				rows, err = completePullTie(rows, extra, limit,
+					func(r db.Book) int64 { return r.SyncedAt },
+					func(r db.Book) string { return r.BookHash },
+					func() ([]db.Book, error) {
+						return q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
+							UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta, Lim: -1})
+					})
+				if err != nil {
+					return err
 				}
 			}
 			res.Books = make([]model.ReadestBookRow, 0, len(rows))
@@ -159,19 +191,20 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 			if len(rows) == limit {
 				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
 				extra, err := q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
-					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra),
+					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra + 1),
 				})
 				if err != nil {
 					return err
 				}
-				seen := make(map[string]bool, len(rows))
-				for _, r := range rows {
-					seen[r.BookHash] = true
-				}
-				for _, r := range extra {
-					if !seen[r.BookHash] && len(rows) < limit+maxPullTieExtra {
-						rows = append(rows, r)
-					}
+				rows, err = completePullTie(rows, extra, limit,
+					func(r db.BookConfig) int64 { return effectiveAt(r.UpdatedAt, r.DeletedAt) },
+					func(r db.BookConfig) string { return r.BookHash },
+					func() ([]db.BookConfig, error) {
+						return q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: -1})
+					})
+				if err != nil {
+					return err
 				}
 			}
 			res.Configs = make([]model.ReadestConfigRow, 0, len(rows))
@@ -192,20 +225,20 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 			if len(rows) == limit {
 				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
 				extra, err := q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
-					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra),
+					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra + 1),
 				})
 				if err != nil {
 					return err
 				}
-				seen := make(map[string]bool, len(rows))
-				for _, r := range rows {
-					seen[r.BookHash+"|"+r.ID] = true
-				}
-				for _, r := range extra {
-					k := r.BookHash + "|" + r.ID
-					if !seen[k] && len(rows) < limit+maxPullTieExtra {
-						rows = append(rows, r)
-					}
+				rows, err = completePullTie(rows, extra, limit,
+					func(r db.BookNote) int64 { return effectiveAt(r.UpdatedAt, r.DeletedAt) },
+					func(r db.BookNote) string { return r.BookHash + "|" + r.ID },
+					func() ([]db.BookNote, error) {
+						return q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: -1})
+					})
+				if err != nil {
+					return err
 				}
 			}
 			rows = dedupeNotes(rows, func(n *db.BookNote) string { return n.ID })
@@ -242,19 +275,20 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 	}
 	if len(statBooks) == limit {
 		extra, err := q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
-			UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: int64(limit + maxPullTieExtra),
+			UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: int64(limit + maxPullTieExtra + 1),
 		})
 		if err != nil {
 			return err
 		}
-		seen := make(map[string]bool, len(statBooks))
-		for _, b := range statBooks {
-			seen[b.BookHash] = true
-		}
-		for _, b := range extra {
-			if !seen[b.BookHash] && len(statBooks) < limit+maxPullTieExtra {
-				statBooks = append(statBooks, b)
-			}
+		statBooks, err = completePullTie(statBooks, extra, limit,
+			func(b db.StatBook) int64 { return b.UpdatedAt },
+			func(b db.StatBook) string { return b.BookHash },
+			func() ([]db.StatBook, error) {
+				return q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
+					UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: -1})
+			})
+		if err != nil {
+			return err
 		}
 	}
 	pages, err := q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
@@ -263,24 +297,20 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 	}
 	if len(pages) == limit {
 		extra, err := q.StatPagesAt(ctx, db.StatPagesAtParams{
-			UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: int64(limit + maxPullTieExtra),
+			UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: int64(limit + maxPullTieExtra + 1),
 		})
 		if err != nil {
 			return err
 		}
-		type key struct {
-			h    string
-			p, t int64
-		}
-		seen := make(map[key]bool, len(pages))
-		for _, r := range pages {
-			seen[key{r.BookHash, r.Page, r.StartTime}] = true
-		}
-		for _, r := range extra {
-			k := key{r.BookHash, r.Page, r.StartTime}
-			if !seen[k] && len(pages) < limit+maxPullTieExtra {
-				pages = append(pages, r)
-			}
+		pages, err = completePullTie(pages, extra, limit,
+			func(r db.StatPage) int64 { return r.UpdatedAt },
+			func(r db.StatPage) string { return fmt.Sprintf("%s|%d|%d", r.BookHash, r.Page, r.StartTime) },
+			func() ([]db.StatPage, error) {
+				return q.StatPagesAt(ctx, db.StatPagesAtParams{
+					UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: -1})
+			})
+		if err != nil {
+			return err
 		}
 	}
 	byHash := map[string]db.StatBook{}

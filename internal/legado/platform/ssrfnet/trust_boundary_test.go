@@ -16,7 +16,9 @@ func TestSSRFNetPlainTrustedHostPortBinding(t *testing.T) {
 	_, err = g.ValidateURL("http://bookroom-search:9090/admin")
 	require.ErrorIs(t, err, ssrfnet.ErrBlocked)
 	_, err = g.ValidateURL("http://example.com:8080/")
-	require.ErrorIs(t, err, ssrfnet.ErrBlocked, "default ports {80,443}")
+	require.NoError(t, err, "non-standard HTTP ports allowed by default (B2-06)")
+	_, err = g.ValidateURL("http://example.com:22/")
+	require.ErrorIs(t, err, ssrfnet.ErrBlocked, "sensitive ports denied")
 }
 
 // F-44: per-source bound origin — source A cannot reach trusted host B.

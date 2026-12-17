@@ -33,15 +33,16 @@ func TestPlainTrustedHostPortAndSchemeBinding(t *testing.T) {
 	require.False(t, g.IsTrustedAddr("bookroom-search:8080"))
 }
 
-// F-44: default outbound ports are {80,443}; explicit opt-in restores others.
+// F-44/B2-06: default policy denies sensitive non-HTTP ports; legitimate
+// non-standard HTTP ports (8080/8443) stay reachable for book sources.
 func TestDefaultAllowedPorts(t *testing.T) {
 	g := netutil.MustGuard(netutil.Policy{})
-	for _, raw := range []string{"http://example.com:22/", "http://example.com:8080/", "https://example.com:8443/"} {
+	for _, raw := range []string{"http://example.com:22/", "http://example.com:3306/", "http://example.com:6379/"} {
 		u, _ := url.Parse(raw)
 		require.Error(t, g.ValidateURL(u), raw)
 		require.True(t, netutil.IsBlocked(g.ValidateURL(u)), raw)
 	}
-	for _, raw := range []string{"http://example.com/", "https://example.com/", "https://example.com:443/"} {
+	for _, raw := range []string{"http://example.com/", "https://example.com/", "https://example.com:443/", "http://example.com:8080/", "https://example.com:8443/"} {
 		u, _ := url.Parse(raw)
 		require.NoError(t, g.ValidateURL(u), raw)
 	}

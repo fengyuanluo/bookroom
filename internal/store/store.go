@@ -179,10 +179,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	// F-43: a small pool so concurrent cache-version checks do not serialize on
-	// one connection; each connection's data_version advances independently.
-	vdb.SetMaxOpenConns(4)
-	vdb.SetMaxIdleConns(4)
+	// PRAGMA data_version is per-connection: a pool would hand out different
+	// epochs for the same DB state and version-keyed caches could stale-hit
+	// (audit2 B2-01). Keep exactly one connection; the pragma is cheap.
+	vdb.SetMaxOpenConns(1)
+	vdb.SetMaxIdleConns(1)
 	s.versionDB = vdb
 	return s, nil
 }

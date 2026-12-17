@@ -76,6 +76,46 @@ func (s *Server) revalidateSourceTrust(ctx context.Context, src *legado.BookSour
 	// one-time startup reconciliation for pre-fix rows is a cross-group item.
 }
 
+// revalidateSourcesTrust is the batch form of revalidateSourceTrust for
+// search fan-out / snapshot paths (audit2 B2-02): one ListRuleSubs call,
+// then every persisted is_trusted flag is rechecked in place.
+func (s *Server) revalidateSourcesTrust(ctx context.Context, sources []legado.BookSource) {
+	anyTrusted := false
+	for i := range sources {
+		if sources[i].IsTrusted {
+			anyTrusted = true
+			break
+		}
+	}
+	if !anyTrusted || s.Legado == nil {
+		return
+	}
+	subs, err := s.Legado.ListRuleSubs(ctx)
+	subByID := map[string]legado.RuleSub{}
+	if err == nil {
+		for _, sub := range subs {
+			subByID[sub.ID] = sub
+		}
+	}
+	for i := range sources {
+		src := &sources[i]
+		if !src.IsTrusted {
+			continue
+		}
+		if !s.Legado.IsURLTrusted(src.BookSourceURL) {
+			src.IsTrusted = false
+			continue
+		}
+		if strings.TrimSpace(src.SubID) == "" {
+			continue
+		}
+		sub, ok := subByID[src.SubID]
+		if err != nil || (ok && (!sub.IsTrusted || !s.Legado.IsURLTrusted(sub.URL))) {
+			src.IsTrusted = false
+		}
+	}
+}
+
 // stripClientURLOptions removes any Legado UrlOption suffix from a
 // client-supplied URL (F-21). Server-generated upstream URLs (toc/chapter/
 // cover from source rules) must NOT pass through here.

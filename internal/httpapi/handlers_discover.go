@@ -529,6 +529,9 @@ func (s *Server) enabledSourcesSnapshot(ctx context.Context) ([]legado.BookSourc
 	if err != nil {
 		return nil, err
 	}
+	// Batch trust revalidation before caching (B2-02): stale is_trusted
+	// must not ride the snapshot into search fan-out.
+	s.revalidateSourcesTrust(ctx, all)
 	if versionErr == nil && s.Store != nil {
 		sourceSnapshot.mu.Lock()
 		sourceSnapshot.store = any(s.Store)
@@ -1076,6 +1079,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			// every enabled source's rules/JS first (F-33).
 			if scope != "" {
 				if one, err := s.Legado.GetSource(streamCtx, scope); err == nil && one != nil && one.Enabled {
+					s.revalidateSourceTrust(streamCtx, one)
 					extSources = []legado.BookSource{*one}
 				}
 			}

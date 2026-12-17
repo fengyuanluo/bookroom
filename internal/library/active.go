@@ -127,6 +127,9 @@ type activeContentScanner struct {
 	entityRoll int  // rolling match progress for "<!entity" inside decl
 	sawEntity  bool // ENTITY decl seen; external (SYSTEM/PUBLIC) ones are unsafe
 	systemRoll int
+	publicRoll int
+	commentPos int  // bytes seen in current comment (abrupt-close detection)
+	tagPrev    byte // previous byte inside current tag (self-closing detect)
 
 	termPos int // rolling terminator match (comment/cdata/pi)
 
@@ -350,7 +353,7 @@ func (s *activeContentScanner) step(c byte) {
 	case scanDecl:
 		s.stepDecl(c)
 	case scanComment:
-		s.stepTerminator(c, "-->", scanText)
+		s.stepComment(c)
 	case scanCDATA:
 		if s.rawTag == "style" {
 			// CDATA inside <style>: content is CSS until ]]>.
@@ -375,6 +378,52 @@ func (s *activeContentScanner) step(c byte) {
 		}
 	case scanTag:
 		s.stepTag(c)
+	}
+}
+
+// stepComment handles --> plus HTML abrupt closings <!--> and <!---> and
+// the --!> variant, which browsers honour but a plain --> scan misses (B2-03).
+func (s *activeContentScanner) stepComment(c byte) {
+	s.commentPos++
+	if s.commentPos == 1 && c == '>' { // <!-->
+		s.state = scanText
+		s.termPos = 0
+		return
+	}
+	if s.commentPos == 2 && c == '>' && s.termPos == 1 { // <!---> (termPos tracks first '-')
+		s.state = scanText
+		s.termPos = 0
+		return
+	}
+	// Track --> and --!> with a small state in termPos: 0 none, 1 '-', 2 '--', 3 '--!'
+	switch s.termPos {
+	case 0:
+		if c == '-' {
+			s.termPos = 1
+		}
+	case 1:
+		if c == '-' {
+			s.termPos = 2
+		} else {
+			s.termPos = 0
+		}
+	case 2:
+		switch c {
+		case '>':
+			s.state = scanText
+			s.termPos = 0
+		case '!':
+			s.termPos = 3
+		case '-':
+			// stay at 2
+		default:
+			s.termPos = 0
+		}
+	case 3:
+		if c == '>' {
+			s.state = scanText
+		}
+		s.termPos = 0
 	}
 }
 
@@ -420,6 +469,7 @@ func (s *activeContentScanner) stepDecl(c byte) {
 		if p == "--" {
 			s.state = scanComment
 			s.termPos = 0
+			s.commentPos = 0
 			return
 		}
 		if p == "[CDATA[" {
@@ -450,18 +500,25 @@ func (s *activeContentScanner) stepDecl(c byte) {
 	} else {
 		s.entityRoll = 0
 	}
-	if s.sawEntity && s.declQuote == 0 {
-		const sys = "system"
-		if lowerByte(c) == sys[s.systemRoll] {
-			s.systemRoll++
-			if s.systemRoll == len(sys) {
-				s.found = true
-				s.systemRoll = 0
+	if s.declQuote == 0 {
+		// External DTD/entity references are XXE regardless of whether an
+		// ENTITY decl preceded them: <!DOCTYPE x SYSTEM "..."> and
+		// <!ENTITY x PUBLIC "..." "..."> are both rejected (B2-03).
+		for _, kw := range []struct {
+			word string
+			roll *int
+		}{{"system", &s.systemRoll}, {"public", &s.publicRoll}} {
+			if lowerByte(c) == kw.word[*kw.roll] {
+				*kw.roll++
+				if *kw.roll == len(kw.word) {
+					s.found = true
+					*kw.roll = 0
+				}
+			} else if lowerByte(c) == kw.word[0] {
+				*kw.roll = 1
+			} else {
+				*kw.roll = 0
 			}
-		} else if lowerByte(c) == sys[0] {
-			s.systemRoll = 1
-		} else {
-			s.systemRoll = 0
 		}
 	}
 	if s.declQuote != 0 {
@@ -516,6 +573,12 @@ func (s *activeContentScanner) finishTagName() {
 }
 
 func (s *activeContentScanner) endTag() {
+	if s.tagPrev == '/' {
+		// Self-closing raw-text element (<style/> in XHTML) has no raw
+		// content; entering raw-text state would swallow following markup
+		// including <script> (B2-03).
+		s.pendingRaw = ""
+	}
 	if s.metaAttrs != nil {
 		if strings.EqualFold(strings.TrimSpace(s.metaAttrs["http-equiv"]), "refresh") {
 			s.found = true
@@ -568,6 +631,7 @@ func (s *activeContentScanner) evalAttr() {
 }
 
 func (s *activeContentScanner) stepTag(c byte) {
+	defer func() { s.tagPrev = c }()
 	switch s.phase {
 	case tagNamePhase:
 		switch {

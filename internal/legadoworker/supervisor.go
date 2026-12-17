@@ -935,6 +935,11 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 			}
 			s.stateMu.Unlock()
 		}
+		// Partial result alongside an error (ChapterBatch, B2-04): decode
+		// into out first so callers receive both the partial map and err.
+		if resp.Error != "" && out != nil && len(resp.Result) > 0 {
+			_ = json.Unmarshal(resp.Result, out)
+		}
 		if resp.Error != "" {
 			if resp.Problem != nil {
 				if resp.Problem.Code == "timeout" || resp.ErrorCode == "timeout" {

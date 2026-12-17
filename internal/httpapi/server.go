@@ -455,6 +455,9 @@ func (w *gzipResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (w *gzipResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK) // decide encoding before any compressed bytes (B2-17)
+	}
 	if w.gz != nil {
 		_ = w.gz.Flush()
 	}
@@ -486,10 +489,18 @@ func acceptsGzip(header string) bool {
 	for _, part := range strings.Split(header, ",") {
 		name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
 		if strings.EqualFold(name, "gzip") || name == "*" {
-			if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") {
-				continue
+			q := 1.0
+			for _, p := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(k, "q") {
+					if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+						q = f
+					}
+				}
 			}
-			return true
+			if q > 0 {
+				return true
+			}
 		}
 	}
 	return false

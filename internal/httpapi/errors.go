@@ -253,8 +253,12 @@ func sanitizeErrorDetail(detail string, status int) string {
 		rest := strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
 		host, _, _ := strings.Cut(rest, "/")
 		host, _, _ = strings.Cut(host, "?")
-		if host == "" || errIPPortRe.MatchString(host) {
-			return "[upstream]"
+		if i := strings.LastIndex(host, "@"); i >= 0 {
+			host = host[i+1:] // strip userinfo credentials (B2-18)
+		}
+		hostname, _, _ := strings.Cut(host, ":")
+		if host == "" || errIPPortRe.MatchString(host) || !strings.Contains(hostname, ".") {
+			return "[upstream]" // internal single-label host:port stays hidden
 		}
 		scheme := "http"
 		if strings.HasPrefix(u, "https://") {

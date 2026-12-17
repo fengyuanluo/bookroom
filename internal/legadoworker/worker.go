@@ -628,7 +628,14 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int,
 		return resp
 	}
 	if err != nil {
-		resp.Error = err.Error()
+		// Partial results (e.g. ChapterBatch) must survive the RPC boundary:
+		// attach the result alongside the error (audit2 B2-04).
+		if res != nil {
+			if raw, merr := json.Marshal(res); merr == nil {
+				resp.Result = raw
+			}
+		}
+		resp.Error = boundedWorkerDetail(err.Error(), 4096)
 		var prob *legado.UpstreamProblem
 		switch {
 		case errors.As(err, &prob):

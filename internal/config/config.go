@@ -283,8 +283,14 @@ func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "bookroom.db"
 
 func loadOrCreateSecret(path string) (string, error) {
 	for attempt := 0; attempt < 4; attempt++ {
-		if secret, err := readSecretFile(path); err == nil {
+		if secret, err := readSecretFile(path); err == nil && len(secret) >= 32 {
 			return secret, nil
+		} else if err == nil {
+			// Empty/short file: crashed first boot or lost create race (B2-22).
+			// Remove and regenerate instead of crash-looping on finish().
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return "", rmErr
+			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
@@ -340,7 +346,7 @@ func readSecretFile(path string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
 		return "", err
 	}
