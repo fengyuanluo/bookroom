@@ -1138,7 +1138,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			if err == nil && len(hits) > 0 {
 				sourcesWithHits.Add(1)
 			}
-			if err != nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) && streamCtx.Err() == nil {
+			if err != nil && errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
 				timedOut.Store(true)
 			}
 			curSearched := int(searched.Add(1))
@@ -1236,7 +1236,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 				"total":          total,
 				"searched":       int(searched.Load()),
 				"availableTotal": availableTotal,
-				"truncated":      timedOut.Load() || sourcesCapped,
+				"truncated":      timedOut.Load() || sourcesCapped || errors.Is(searchCtx.Err(), context.DeadlineExceeded),
 				"capped":         sourcesCapped,
 				"page":           page,
 				"hasMore":        int(sourcesWithHits.Load()) > 0,
