@@ -297,10 +297,19 @@ func (q *Queries) BooksByGroupNames(ctx context.Context, arg BooksByGroupNamesPa
 }
 
 const configsAtEffective = `-- name: ConfigsAtEffective :many
-SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM book_configs
-WHERE user_id = ?1
-  AND MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) = CAST(?2 AS INTEGER)
-  AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1
+    AND c.updated_at = CAST(?2 AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((?3 IS NULL AND ?4 IS NULL) OR c.book_hash = ?3 OR c.meta_hash = ?4)
+  UNION
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1
+    AND c.deleted_at = CAST(?2 AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((?3 IS NULL AND ?4 IS NULL) OR c.book_hash = ?3 OR c.meta_hash = ?4)
+)
 ORDER BY book_hash
 LIMIT ?5
 `
@@ -313,6 +322,8 @@ type ConfigsAtEffectiveParams struct {
 	Lim         int64
 }
 
+// Tie completion for rows at effective timestamp; split by indexable updated_at/deleted_at arms so
+// SQLite can use book_configs_updated / book_configs_deleted rather than a full scan.
 func (q *Queries) ConfigsAtEffective(ctx context.Context, arg ConfigsAtEffectiveParams) ([]BookConfig, error) {
 	rows, err := q.db.QueryContext(ctx, configsAtEffective,
 		arg.UserID,
@@ -732,10 +743,19 @@ func (q *Queries) LiveUserWorkFiles(ctx context.Context, arg LiveUserWorkFilesPa
 }
 
 const notesAtEffective = `-- name: NotesAtEffective :many
-SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM book_notes
-WHERE user_id = ?1
-  AND MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) = CAST(?2 AS INTEGER)
-  AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1
+    AND n.updated_at = CAST(?2 AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((?3 IS NULL AND ?4 IS NULL) OR n.book_hash = ?3 OR n.meta_hash = ?4)
+  UNION
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1
+    AND n.deleted_at = CAST(?2 AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((?3 IS NULL AND ?4 IS NULL) OR n.book_hash = ?3 OR n.meta_hash = ?4)
+)
 ORDER BY book_hash, id
 LIMIT ?5
 `
@@ -748,6 +768,7 @@ type NotesAtEffectiveParams struct {
 	Lim         int64
 }
 
+// Tie completion split by indexable updated_at/deleted_at arms (see ConfigsAtEffective).
 func (q *Queries) NotesAtEffective(ctx context.Context, arg NotesAtEffectiveParams) ([]BookNote, error) {
 	rows, err := q.db.QueryContext(ctx, notesAtEffective,
 		arg.UserID,
@@ -1056,6 +1077,7 @@ SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_positio
 SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
   SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
   WHERE c.user_id = ?1 AND c.updated_at > CAST(?2 AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
     AND ((?3 IS NULL AND ?4 IS NULL) OR c.book_hash = ?3 OR c.meta_hash = ?4)
   ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT ?5
 )
@@ -1063,6 +1085,7 @@ UNION
 SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
   SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
   WHERE c.user_id = ?1 AND c.deleted_at > CAST(?2 AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
     AND ((?3 IS NULL AND ?4 IS NULL) OR c.book_hash = ?3 OR c.meta_hash = ?4)
   ORDER BY c.deleted_at ASC, c.book_hash ASC LIMIT ?5
 )
@@ -1079,8 +1102,10 @@ type PullConfigsPageParams struct {
 	Lim    int64
 }
 
-// Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm is
-// index-bounded (book_configs_updated / book_configs_deleted) and pre-limited.
+// Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm owns
+// exactly one effective-timestamp source so a tombstone whose updated_at is small cannot crowd
+// live rows out of an arm's pre-limit (books.sql PR #18 review fix). Arm 1 owns rows where
+// updated_at >= deleted_at (or deleted_at IS NULL); arm 2 owns rows where deleted_at > updated_at.
 func (q *Queries) PullConfigsPage(ctx context.Context, arg PullConfigsPageParams) ([]BookConfig, error) {
 	rows, err := q.db.QueryContext(ctx, pullConfigsPage,
 		arg.UserID,
@@ -1195,6 +1220,7 @@ SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page,
 SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
   SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
   WHERE n.user_id = ?1 AND n.updated_at > CAST(?2 AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
     AND ((?3 IS NULL AND ?4 IS NULL) OR n.book_hash = ?3 OR n.meta_hash = ?4)
   ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT ?5
 )
@@ -1202,6 +1228,7 @@ UNION
 SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
   SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
   WHERE n.user_id = ?1 AND n.deleted_at > CAST(?2 AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
     AND ((?3 IS NULL AND ?4 IS NULL) OR n.book_hash = ?3 OR n.meta_hash = ?4)
   ORDER BY n.deleted_at ASC, n.book_hash ASC, n.id ASC LIMIT ?5
 )

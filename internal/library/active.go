@@ -83,7 +83,8 @@ func unsafeURLScheme(normalised string) bool {
 }
 
 func unsafeCSS(normalised string) bool {
-	// normalised: lower-cased, whitespace/controls removed, CSS escapes decoded.
+	// normalised: lower-cased, whitespace/controls removed, CSS escapes decoded,
+	// comments stripped, and quotes removed from url(...) values.
 	for _, p := range []string{
 		"expression(", "javascript:", "vbscript:", "-moz-binding",
 		"behavior:", "url(data:text/html", "url(data:image/svg+xml",
@@ -117,19 +118,29 @@ const (
 	tagValueUnquoted
 )
 
+type declKeyword struct {
+	word         string
+	roll         int
+	leftBoundary bool
+}
+
+var declKeywords = [2]declKeyword{{word: "system"}, {word: "public"}}
+
 type activeContentScanner struct {
 	found bool
 	state int
 
-	declPrefix []byte // bytes after "<!" while deciding comment/cdata/decl
-	declQuote  byte
-	declDepth  int  // '[' depth inside doctype subset
-	entityRoll int  // rolling match progress for "<!entity" inside decl
-	sawEntity  bool // ENTITY decl seen; external (SYSTEM/PUBLIC) ones are unsafe
-	systemRoll int
-	publicRoll int
-	commentPos int  // bytes seen in current comment (abrupt-close detection)
-	tagPrev    byte // previous byte inside current tag (self-closing detect)
+	declPrefix      []byte // bytes after "<!" while deciding comment/cdata/decl
+	declQuote       byte
+	declDepth       int            // '[' depth inside doctype subset
+	declPrevWasName bool           // previous declaration byte was a name byte (word boundary)
+	entityRoll      int            // rolling match progress for "<!entity" inside decl
+	sawEntity       bool           // inner ENTITY decl seen; external (SYSTEM/PUBLIC) ones are unsafe
+	declIsEntity    bool           // declaration began with <!ENTITY (top-level external entity)
+	declHead        []byte         // lower-case leading keyword bytes of the declaration
+	declKeywords    [2]declKeyword // rolling matchers for "system" and "public" inside decl
+	commentPos      int            // bytes seen in current comment (abrupt-close detection)
+	tagPrev         byte           // previous byte inside current tag (self-closing detect)
 
 	termPos int // rolling terminator match (comment/cdata/pi)
 
@@ -194,8 +205,11 @@ func (s *activeContentScanner) write(b []byte) {
 }
 
 func (s *activeContentScanner) writeRawText(b []byte) []byte {
-	// Search for "</rawTag" case-insensitively, feeding style content to the
-	// CSS checker on the way. Rolling match handles chunk splits.
+	// Search for "</rawTag" case-insensitively followed by a valid tag-name
+	// boundary (whitespace, '/', or '>'), feeding style content to the CSS
+	// checker on the way. Rolling match handles chunk splits. rawTag is the
+	// full lower-cased tag name (including any namespace prefix) so <dc:title>
+	// matches </dc:title> and </title> cannot close it.
 	pat := "</" + s.rawTag
 	for len(b) > 0 {
 		c := b[0]
@@ -204,12 +218,22 @@ func (s *activeContentScanner) writeRawText(b []byte) []byte {
 			s.rawMatch++
 			b = b[1:]
 			if s.rawMatch == len(pat) {
+				// Require an ASCII whitespace, '/', or '>' after the closing tag
+				// name so "</stylex" cannot exit <style> raw-text mode early.
+				if len(b) > 0 && (isSpaceByte(b[0]) || b[0] == '/' || b[0] == '>') {
+					s.rawMatch = 0
+					s.rawTag = ""
+					s.styleTail = ""
+					s.state = scanEndTag
+					s.tagName = s.tagName[:0]
+					return b
+				}
+				// Not a real closing tag: the partial match was literal content.
+				if s.rawTag == "style" {
+					s.feedStyleText([]byte(pat))
+				}
 				s.rawMatch = 0
-				s.rawTag = ""
-				s.styleTail = ""
-				s.state = scanEndTag
-				s.tagName = s.tagName[:0]
-				return b
+				continue
 			}
 			continue
 		}
@@ -249,23 +273,37 @@ func (s *activeContentScanner) writeRawText(b []byte) []byte {
 }
 
 func (s *activeContentScanner) feedStyleText(b []byte) {
-	combined := s.styleTail + normaliseCSS(string(b))
-	if unsafeCSS(combined) {
+	// Keep a bounded raw tail so CSS comments/quotes split across writes are
+	// normalised as one stream; normaliseCSS strips comments and quotes.
+	combined := s.styleTail + string(b)
+	if unsafeCSS(normaliseCSS(combined)) {
 		s.found = true
 	}
-	if len(combined) > 128 {
-		combined = combined[len(combined)-128:]
+	if len(combined) > 512 {
+		combined = combined[len(combined)-512:]
 	}
 	s.styleTail = combined
 }
 
-// normaliseCSS lower-cases, drops whitespace/controls and decodes CSS
-// backslash escapes (\6a, \00006a, \j) so obfuscated schemes compare equal.
+// normaliseCSS lower-cases, drops whitespace/controls, strips comments and
+// quote characters inside url(...) and decodes CSS backslash escapes (\6a,
+// \00006a, \j) so obfuscated schemes compare equal.
 func normaliseCSS(in string) string {
 	var out strings.Builder
 	out.Grow(len(in))
 	for i := 0; i < len(in); i++ {
 		c := in[i]
+		if c == '/' && i+1 < len(in) && in[i+1] == '*' {
+			// CSS comment: skip through */
+			i += 2
+			for i+1 < len(in) && !(in[i] == '*' && in[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(in) {
+				i++
+			}
+			continue
+		}
 		if c == '\\' && i+1 < len(in) {
 			j := i + 1
 			hex := ""
@@ -288,6 +326,10 @@ func normaliseCSS(in string) string {
 			continue
 		}
 		if c <= ' ' || c == 0x7f {
+			continue
+		}
+		if c == '"' || c == '\'' {
+			// Strip quotes so url("data:...")/url('data:...') normalises identically.
 			continue
 		}
 		out.WriteByte(lowerByte(c))
@@ -329,11 +371,13 @@ func (s *activeContentScanner) step(c byte) {
 		case c == '!':
 			s.state = scanDecl
 			s.declPrefix = s.declPrefix[:0]
+			s.declHead = s.declHead[:0]
 			s.declQuote = 0
 			s.declDepth = 0
 			s.entityRoll = 0
 			s.sawEntity = false
-			s.systemRoll = 0
+			s.declIsEntity = false
+			s.declKeywords = [2]declKeyword{{word: "system"}, {word: "public"}}
 		case c == '?':
 			s.state = scanPI
 			s.piBuf = s.piBuf[:0]
@@ -462,6 +506,14 @@ func (s *activeContentScanner) stepStyleCDATA(c byte) {
 }
 
 func (s *activeContentScanner) stepDecl(c byte) {
+	// Track the leading keyword so a top-level <!ENTITY ... PUBLIC/SYSTEM ...>
+	// is rejected while <!DOCTYPE ... PUBLIC ...> stays allowed.
+	if len(s.declHead) < len("entity") {
+		s.declHead = append(s.declHead, lowerByte(c))
+		if string(s.declHead) == "entity" {
+			s.declIsEntity = true
+		}
+	}
 	// Decide comment / CDATA from the prefix after "<!".
 	if len(s.declPrefix) < 7 {
 		s.declPrefix = append(s.declPrefix, c)
@@ -478,18 +530,21 @@ func (s *activeContentScanner) stepDecl(c byte) {
 			return
 		}
 		if !strings.HasPrefix("--", p) && !strings.HasPrefix("[CDATA[", p) {
-			// Ordinary declaration (DOCTYPE etc.): fall through to decl body.
+			// Ordinary declaration (DOCTYPE/ENTITY etc.): fall through to decl body.
 			s.declPrefix = append(s.declPrefix, 0) // mark decided
 		} else {
 			return
 		}
 	}
 	// Internal ENTITY declarations (e.g. nbsp) are legitimate; external
-	// entities (SYSTEM/PUBLIC) are XXE and are rejected. A custom entity
-	// used inside a URL attribute is rejected at attribute evaluation,
-	// since its expansion could be a javascript: URL.
+	// entities (SYSTEM/PUBLIC) are XXE and are rejected. Standard EPUB 2
+	// XHTML/NCX/SVG DOCTYPEs carry PUBLIC identifiers and must remain allowed,
+	// while <!DOCTYPE ... SYSTEM "..."> and any <!ENTITY ... SYSTEM/PUBLIC>
+	// remain rejected (B2-03). Keywords are matched as whole words so
+	// 'filesystem' or 'publication' do not false-positive.
 	const pat = "<!entity"
-	if lowerByte(c) == pat[s.entityRoll] {
+	low := lowerByte(c)
+	if low == pat[s.entityRoll] {
 		s.entityRoll++
 		if s.entityRoll == len(pat) {
 			s.sawEntity = true
@@ -501,25 +556,42 @@ func (s *activeContentScanner) stepDecl(c byte) {
 		s.entityRoll = 0
 	}
 	if s.declQuote == 0 {
-		// External DTD/entity references are XXE regardless of whether an
-		// ENTITY decl preceded them: <!DOCTYPE x SYSTEM "..."> and
-		// <!ENTITY x PUBLIC "..." "..."> are both rejected (B2-03).
-		for _, kw := range []struct {
-			word string
-			roll *int
-		}{{"system", &s.systemRoll}, {"public", &s.publicRoll}} {
-			if lowerByte(c) == kw.word[*kw.roll] {
-				*kw.roll++
-				if *kw.roll == len(kw.word) {
-					s.found = true
-					*kw.roll = 0
+		if !isNameByte(c) {
+			s.declPrevWasName = false
+		}
+		prevWasName := s.declPrevWasName
+		for i := range s.declKeywords {
+			kw := &s.declKeywords[i]
+			if low == kw.word[kw.roll] {
+				kw.roll++
+				if kw.roll == 1 {
+					// Record whether this keyword started on a word boundary.
+					kw.leftBoundary = !prevWasName
 				}
-			} else if lowerByte(c) == kw.word[0] {
-				*kw.roll = 1
+				if kw.roll == len(kw.word) {
+					kw.roll = 0
+					if kw.word == "public" && !s.sawEntity && !s.declIsEntity {
+						// Standard DOCTYPE PUBLIC declaration is allowed.
+						continue
+					}
+					if kw.word == "system" && !kw.leftBoundary {
+						// 'filesystem' must not match.
+						continue
+					}
+					s.found = true
+				}
+			} else if low == kw.word[0] {
+				if prevWasName {
+					kw.roll = 0
+				} else {
+					kw.roll = 1
+					kw.leftBoundary = true
+				}
 			} else {
-				*kw.roll = 0
+				kw.roll = 0
 			}
 		}
+		s.declPrevWasName = isNameByte(c)
 	}
 	if s.declQuote != 0 {
 		if c == s.declQuote {
@@ -559,15 +631,24 @@ func (s *activeContentScanner) checkPI() {
 }
 
 func (s *activeContentScanner) finishTagName() {
-	name := localName(string(s.tagName))
+	full := string(s.tagName)
+	name := localName(full)
+	// Namespaced tags such as <dc:title> in OPF/XHTML are ordinary XML
+	// elements, not HTML raw-text elements. Keep the full raw name for
+	// closing-tag matching when entering raw-text mode so <style> still
+	// matches "</style" and <dc:title> is not treated as <title>.
 	if bannedActiveTags[name] {
 		s.found = true
 	}
 	switch name {
 	case "style", "title", "textarea", "xmp", "noembed", "noframes", "plaintext":
-		s.pendingRaw = name
+		if strings.ContainsRune(full, ':') {
+			// Namespaced non-HTML element: do not enter HTML raw-text mode.
+			break
+		}
+		s.pendingRaw = full
 	}
-	if name == "meta" {
+	if name == "meta" && !strings.ContainsRune(full, ':') {
 		s.metaAttrs = map[string]string{}
 	}
 }

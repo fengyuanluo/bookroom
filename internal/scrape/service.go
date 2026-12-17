@@ -1995,6 +1995,7 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	done := make(chan struct{}, autoFillWorkers)
 	active := 0
+	var wg sync.WaitGroup
 	for {
 		for active < autoFillWorkers {
 			job, ok := s.claimDueJob(ctx)
@@ -2002,16 +2003,20 @@ func (s *Service) Run(ctx context.Context) {
 				break
 			}
 			active++
-			go func() {
+			wg.Add(1)
+			go func(job db.ScrapeJob) {
+				defer wg.Done()
 				defer func() { done <- struct{}{} }()
 				s.processSafely(ctx, job)
-			}()
+			}(job)
 		}
 		if ctx.Err() != nil {
+			wg.Wait()
 			return
 		}
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return
 		case <-done:
 			active--
@@ -2033,6 +2038,22 @@ func (s *Service) processSafely(ctx context.Context, job db.ScrapeJob) {
 func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	status, err := s.autoFill(ctx, job.WorkID)
 	now := time.Now()
+	// Clean shutdown: a worker interrupted mid-autoFill must return its claimed
+	// 'running' job to 'pending' immediately (without attempt/backoff) using a
+	// detached short timeout, otherwise it sits stranded until the 10m lease.
+	if ctx.Err() != nil && err != nil {
+		upd := db.UpdateScrapeJobParams{
+			WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
+			Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
+			LastError: job.LastError, UpdatedAt: now.UnixMilli(),
+		}
+		resCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if uerr := s.st.WQ.UpdateScrapeJob(resCtx, upd); uerr != nil {
+			s.log.Error("scrape: requeue job on shutdown", "work_id", job.WorkID, "err", uerr)
+		}
+		return
+	}
 	upd := db.UpdateScrapeJobParams{WorkID: job.WorkID, Status: status, Attempts: job.Attempts, NextRunAt: job.NextRunAt, UpdatedAt: now.UnixMilli()}
 	var qe *PauseError
 	switch {
@@ -2053,7 +2074,13 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 			upd.NextRunAt = now.Add(time.Duration(math.Pow(2, float64(upd.Attempts))) * 5 * time.Minute).UnixMilli()
 		}
 	}
-	if err := s.st.WQ.UpdateScrapeJob(ctx, upd); err != nil && ctx.Err() == nil {
+	writeCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	if err := s.st.WQ.UpdateScrapeJob(writeCtx, upd); err != nil && writeCtx.Err() == nil {
 		s.log.Error("scrape: update job", "work_id", job.WorkID, "err", err)
 	}
 	if err != nil && qe == nil {

@@ -878,7 +878,9 @@ func (s *Service) count(ctx context.Context, userID string, lib, user *filter, u
 		return s.countUncached(ctx, userID, lib, user, unshelved)
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%v|%q|%v|%q|%v", userID, unshelved, lib.where, lib.args, user.where, user.args)
+	fmt.Fprintf(h, "%s|%v|%q|%q|", userID, unshelved, lib.where, user.where)
+	hashQueryArgs(h, lib.args)
+	hashQueryArgs(h, user.args)
 	key := hex.EncodeToString(h.Sum(nil))
 	now := time.Now()
 	s.cache.mu.Lock()
@@ -914,6 +916,18 @@ func (s *Service) count(ctx context.Context, userID string, lib, user *filter, u
 		return 0, err
 	}
 	return val.(int), nil
+}
+
+// hashQueryArgs serialises query arguments with type and length prefixes so
+// slice joins cannot collide (e.g. ["a b","c"] vs ["a","b c"]).
+func hashQueryArgs(h interface{ Write([]byte) (int, error) }, args []any) {
+	_, _ = h.Write([]byte(fmt.Sprintf("%d|", len(args))))
+	for _, a := range args {
+		v := fmt.Sprint(a)
+		_, _ = h.Write([]byte(fmt.Sprintf("%T|%d|", a, len(v))))
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
 }
 
 func (s *Service) countUncached(ctx context.Context, userID string, lib, user *filter, unshelved bool) (int, error) {

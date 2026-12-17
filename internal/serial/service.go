@@ -7,6 +7,7 @@
 package serial
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -518,12 +519,12 @@ func (s *Service) AppendChapters(
 	defer unlock()
 
 	// Load existing work metadata & immutable cached chapters from local SQLite.
-	var title, authorsJSON, desc, tagsJSON string
+	var title, authorsJSON, desc, tagsJSON, coverFile string
 	err := s.st.R.QueryRowContext(ctx, `
-SELECT w.title, w.authors, w.description, w.tags
+SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, '')
 FROM works w
 JOIN serial_sources s ON s.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON)
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IngestResult{}, errors.New("serial: work is not an EPUB3 serial")
 	}
@@ -535,6 +536,7 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON)
 	_ = json.Unmarshal([]byte(authorsJSON), &authors)
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
+	coverBytes, coverMIME := s.loadWorkCover(coverFile)
 
 	// Aggregate first so budgets are enforced before streaming anything.
 	var existingCount, existingMaxIdx int
@@ -573,6 +575,7 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 			Identifier: identifier, Title: title, Author: author,
 			Description: desc, Language: "zh-CN", Tags: tags,
+			CoverBytes: coverBytes, CoverMIME: coverMIME,
 		}, func() (packager.EPUBChapter, bool, error) {
 			if rows.Next() {
 				var idx int
@@ -709,18 +712,19 @@ func (s *Service) RebuildAllChapters(ctx context.Context, workID string, allChap
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
 
-	var title, authorsJSON, desc, tagsJSON string
+	var title, authorsJSON, desc, tagsJSON, coverFile string
 	if err := s.st.R.QueryRowContext(ctx, `
-SELECT w.title, w.authors, w.description, w.tags
+SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, '')
 FROM works w
 JOIN serial_sources ss ON ss.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON); err != nil {
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile); err != nil {
 		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
 	}
 	var authors, tags []string
 	_ = json.Unmarshal([]byte(authorsJSON), &authors)
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
+	coverBytes, coverMIME := s.loadWorkCover(coverFile)
 
 	if err := validateChapterInputs(ctx, allChapters, 0, 0); err != nil {
 		return IngestResult{}, err
@@ -733,6 +737,7 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON); err != ni
 		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 			Identifier: identifier, Title: title, Author: author,
 			Description: desc, Language: "zh-CN", Tags: tags,
+			CoverBytes: coverBytes, CoverMIME: coverMIME,
 		}, func() (packager.EPUBChapter, bool, error) {
 			if i >= len(allChapters) {
 				return packager.EPUBChapter{}, false, nil
@@ -887,8 +892,14 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 	}
 	cleanupTmp := func() { _ = os.Remove(tmpPath) }
 	h256 := sha256.New()
-	cw := &cappedHashWriter{w: tmp, h: h256, limit: MaxSerialFileBytes}
+	buf := bufio.NewWriterSize(tmp, 64<<10)
+	cw := &cappedHashWriter{w: buf, h: h256, limit: MaxSerialFileBytes}
 	if err := build(cw); err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return "", "", "", 0, false, err
+	}
+	if err := buf.Flush(); err != nil {
 		_ = tmp.Close()
 		cleanupTmp()
 		return "", "", "", 0, false, err
@@ -1063,6 +1074,30 @@ func (s *Service) prepareCoverFile(workID string, data []byte, mime string) (cov
 		return "", "", false, err
 	}
 	return coverFile, coverHash, published, nil
+}
+
+// loadWorkCover reads the existing work cover image so incremental serial
+// rebuilds keep the cover embedded in the EPUB. Missing/oversized files are
+// ignored (no cover).
+func (s *Service) loadWorkCover(coverFile string) ([]byte, string) {
+	if coverFile == "" {
+		return nil, ""
+	}
+	data, err := os.ReadFile(s.coverPath(coverFile))
+	if err != nil || len(data) == 0 || len(data) > packager.MaxCoverBytes {
+		return nil, ""
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(coverFile), "."))
+	mime := "image/jpeg"
+	switch ext {
+	case "png":
+		mime = "image/png"
+	case "gif":
+		mime = "image/gif"
+	case "webp":
+		mime = "image/webp"
+	}
+	return data, mime
 }
 
 func coverFileExt(mime string, data []byte) string {

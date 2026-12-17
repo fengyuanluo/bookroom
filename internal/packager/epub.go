@@ -319,22 +319,33 @@ func normalizeCoverMIME(mime string) (string, string) {
 }
 
 func buildTitlePageXHTML(meta EPUBMeta) []byte {
+	lang := cleanXMLText(meta.Language)
+	title := cleanXMLText(meta.Title)
+	author := cleanXMLText(meta.Author)
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n<!DOCTYPE html>\n")
-	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="` + html.EscapeString(meta.Language) + `">` + "\n")
-	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(meta.Title) + `</title><link rel="stylesheet" type="text/css" href="styles/book.css"/></head>` + "\n")
+	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="` + html.EscapeString(lang) + `">` + "\n")
+	b.WriteString(`<head><meta charset="utf-8"/><title>` + html.EscapeString(title) + `</title><link rel="stylesheet" type="text/css" href="styles/book.css"/></head>` + "\n")
 	b.WriteString(`<body><div class="title-page">` + "\n")
-	b.WriteString(`<h1>` + html.EscapeString(meta.Title) + `</h1>` + "\n")
-	if meta.Author != "" {
-		b.WriteString(`<p class="author">` + html.EscapeString(meta.Author) + `</p>` + "\n")
+	b.WriteString(`<h1>` + html.EscapeString(title) + `</h1>` + "\n")
+	if author != "" {
+		b.WriteString(`<p class="author">` + html.EscapeString(author) + `</p>` + "\n")
 	}
 	if len(meta.Tags) > 0 {
-		b.WriteString(`<p class="tags">` + html.EscapeString(strings.Join(meta.Tags, " · ")) + `</p>` + "\n")
+		tags := make([]string, 0, len(meta.Tags))
+		for _, t := range meta.Tags {
+			if t = cleanXMLText(t); t != "" {
+				tags = append(tags, t)
+			}
+		}
+		if len(tags) > 0 {
+			b.WriteString(`<p class="tags">` + html.EscapeString(strings.Join(tags, " · ")) + `</p>` + "\n")
+		}
 	}
 	if desc := normalizeParagraphs(meta.Description); len(desc) > 0 {
 		b.WriteString(`<div class="synopsis">` + "\n")
 		for _, p := range desc {
-			b.WriteString(`<p>` + html.EscapeString(p) + `</p>` + "\n")
+			b.WriteString(`<p>` + html.EscapeString(cleanXMLText(p)) + `</p>` + "\n")
 		}
 		b.WriteString(`</div>` + "\n")
 	}
@@ -345,12 +356,12 @@ func buildTitlePageXHTML(meta EPUBMeta) []byte {
 func buildNavXHTML(meta EPUBMeta, chapters []EPUBChapter) []byte {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n<!DOCTYPE html>\n")
-	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="` + html.EscapeString(meta.Language) + `">` + "\n")
+	b.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="` + html.EscapeString(cleanXMLText(meta.Language)) + `">` + "\n")
 	b.WriteString(`<head><meta charset="utf-8"/><title>目录</title></head><body>` + "\n")
 	b.WriteString(`<nav epub:type="toc" id="toc"><h1>目录</h1><ol>` + "\n")
-	b.WriteString(`<li><a href="title.xhtml">` + html.EscapeString(meta.Title) + `</a></li>` + "\n")
+	b.WriteString(`<li><a href="title.xhtml">` + html.EscapeString(cleanXMLText(meta.Title)) + `</a></li>` + "\n")
 	for _, ch := range chapters {
-		b.WriteString(`<li><a href="` + ChapterFilename(ch.Index) + `">` + html.EscapeString(ch.Title) + `</a></li>` + "\n")
+		b.WriteString(`<li><a href="` + ChapterFilename(ch.Index) + `">` + html.EscapeString(cleanXMLText(ch.Title)) + `</a></li>` + "\n")
 	}
 	b.WriteString(`</ol></nav></body></html>` + "\n")
 	return []byte(b.String())

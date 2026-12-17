@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -162,6 +163,100 @@ func TestValidateAndParseEPUB(t *testing.T) {
 	cancel()
 	_, err = ValidateAndParse(ctx, p, EPUB, "book.epub")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// PR #18 review fix: standard EPUB 2.0.1 / NCX / SVG DOCTYPEs with PUBLIC
+// identifiers are valid and must be accepted; namespaced <dc:title> in
+// OPF/XHTML must not enter HTML raw-text mode and swallow subsequent markup;
+// CSS comment/quote obfuscations must still be rejected.
+func TestValidateEPUBStandardDOCTYPEAndNamespacedTags(t *testing.T) {
+	opf := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<!DOCTYPE package PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">` +
+		`<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">` +
+		`<metadata><dc:title>T</dc:title><dc:creator>A</dc:creator></metadata>` +
+		`<manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>` +
+		`<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/></manifest>` +
+		`<spine toc="ncx"><itemref idref="c1"/></spine></package>`
+	xhtml := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">` +
+		`<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch</title></head><body>` +
+		`<p>filesystem publication system tests with the word system in prose</p>` +
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>` +
+		`</body></html>`
+	ncx := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">` +
+		`<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><head><meta name="dtb:uid" content="x"/></head>` +
+		`<docTitle><text>T</text></docTitle><navMap><navPoint id="n1" playOrder="1"><navLabel><text>C</text></navLabel><content src="c1.xhtml"/></navPoint></navMap></ncx>`
+	svg := `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">` +
+		`<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>`
+	p := buildTestEPUB(t, opf, map[string]string{
+		"OEBPS/c1.xhtml":  xhtml,
+		"OEBPS/toc.ncx":   ncx,
+		"OEBPS/cover.svg": svg,
+	})
+	require.NoError(t, ValidateBookFile(p, EPUB))
+	assert.False(t, containsActiveHTMLScript([]byte(xhtml)), "EPUB2 XHTML PUBLIC doctype must be safe")
+	assert.False(t, containsActiveHTMLScript([]byte(ncx)), "NCX PUBLIC doctype must be safe")
+
+	// Namespaced <dc:title> must not trap scanner in raw-text mode: a script
+	// after it must still be detected.
+	namespacedBypass := `<?xml version="1.0"?><package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata>` +
+		`<dc:title>T</dc:title><script>alert(1)</script></metadata></package>`
+	assert.True(t, containsActiveHTMLScript([]byte(namespacedBypass)),
+		"<script> after namespaced <dc:title> must be detected")
+
+	// Standard EPUB2 with nested <dc:title> and later markup remains clean.
+	namespacedClean := `<?xml version="1.0"?><package xmlns:dc="http://purl.org/dc/elements/1.1/"><metadata>` +
+		`<dc:title>T</dc:title></metadata><manifest><item id="c1" href="c1.xhtml"/></manifest></package>`
+	assert.False(t, containsActiveHTMLScript([]byte(namespacedClean)))
+}
+
+func TestActiveScannerCSSCommentAndQuoteBypasses(t *testing.T) {
+	bad := []string{
+		`<html><head><style>p{background:url("data:image/svg+xml;base64,PHN2Zz4=")}</style></head></html>`,
+		`<html><head><style>p{background:url('data:image/svg+xml;base64,PHN2Zz4=')}</style></head></html>`,
+		`<html><body><p style="behavior/*x*/:url(evil.htc)">x</p></body></html>`,
+		`<html><head><style>p{background:u/*x*/rl(javascript:alert(1))}</style></head></html>`,
+		`<html><head><style>p{width:ex/*x*/pression(alert(1))}</style></head></html>`,
+		`<html><head><style/><p style="behavior:url(evil.htc)">x</p></head></html>`,
+	}
+	for _, s := range bad {
+		if !containsActiveHTMLScript([]byte(s)) {
+			t.Errorf("CSS bypass not detected: %q", s)
+		}
+		sc := newActiveContentScanner()
+		for i := range len(s) {
+			sc.write([]byte{s[i]})
+		}
+		if !sc.active() {
+			t.Errorf("CSS bypass not detected bytewise: %q", s)
+		}
+	}
+	// "</stylex" must not exit <style> raw-text early: the following text stays
+	// CSS (inert), while a real "</style>" boundary followed by <script> is caught.
+	falseClose := `<html><head><style>p{color:red}</stylex><script>alert(1)</script></style></head></html>`
+	if containsActiveHTMLScript([]byte(falseClose)) {
+		t.Errorf("</stylex> must not prematurely close <style>")
+	}
+	realClose := `<html><head><style>p{color:red}</style><script>alert(1)</script></head></html>`
+	if !containsActiveHTMLScript([]byte(realClose)) {
+		t.Errorf("real </style> followed by <script> must be detected")
+	}
+	spaceClose := `<html><head><style>p{color:red}</style ><script>alert(1)</script></head></html>`
+	if !containsActiveHTMLScript([]byte(spaceClose)) {
+		t.Errorf("</style > followed by <script> must be detected")
+	}
+	// Legitimate CSS remains safe.
+	good := []string{
+		`<html><head><style>p{background:url(data:image/png;base64,AAAA)}</style></head></html>`,
+		`<html><head><style>p{color:red}/* normal comment */ h1{font-size:2em}</style></head></html>`,
+	}
+	for _, s := range good {
+		if containsActiveHTMLScript([]byte(s)) {
+			t.Errorf("false positive on safe CSS: %q", s)
+		}
+	}
 }
 
 // FBZ (zipped FB2) and CBZ SVG pages get the same active-content scan.

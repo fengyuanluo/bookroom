@@ -230,12 +230,15 @@ WHERE n2.user_id = sqlc.arg(user_id) AND n2.deleted_at > sqlc.arg(since)
 ORDER BY updated_at DESC;
 
 -- name: PullConfigsPage :many
--- Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm is
--- index-bounded (book_configs_updated / book_configs_deleted) and pre-limited.
+-- Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm owns
+-- exactly one effective-timestamp source so a tombstone whose updated_at is small cannot crowd
+-- live rows out of an arm's pre-limit (books.sql PR #18 review fix). Arm 1 owns rows where
+-- updated_at >= deleted_at (or deleted_at IS NULL); arm 2 owns rows where deleted_at > updated_at.
 SELECT * FROM (
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.updated_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
 )
@@ -243,6 +246,7 @@ UNION
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.deleted_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
 )
@@ -251,10 +255,21 @@ ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash AS
 LIMIT sqlc.arg(lim);
 
 -- name: ConfigsAtEffective :many
-SELECT * FROM book_configs
-WHERE user_id = sqlc.arg(user_id)
-  AND MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) = CAST(sqlc.arg(effective_at) AS INTEGER)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
+-- Tie completion for rows at effective timestamp; split by indexable updated_at/deleted_at arms so
+-- SQLite can use book_configs_updated / book_configs_deleted rather than a full scan.
+SELECT * FROM (
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id)
+    AND c.updated_at = CAST(sqlc.arg(effective_at) AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+  UNION
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id)
+    AND c.deleted_at = CAST(sqlc.arg(effective_at) AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+)
 ORDER BY book_hash
 LIMIT sqlc.arg(lim);
 
@@ -263,6 +278,7 @@ SELECT * FROM (
 SELECT * FROM (
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
@@ -270,6 +286,7 @@ UNION
 SELECT * FROM (
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.deleted_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
@@ -278,10 +295,20 @@ ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash AS
 LIMIT sqlc.arg(lim);
 
 -- name: NotesAtEffective :many
-SELECT * FROM book_notes
-WHERE user_id = sqlc.arg(user_id)
-  AND MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) = CAST(sqlc.arg(effective_at) AS INTEGER)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
+-- Tie completion split by indexable updated_at/deleted_at arms (see ConfigsAtEffective).
+SELECT * FROM (
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id)
+    AND n.updated_at = CAST(sqlc.arg(effective_at) AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+  UNION
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id)
+    AND n.deleted_at = CAST(sqlc.arg(effective_at) AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+)
 ORDER BY book_hash, id
 LIMIT sqlc.arg(lim);
 

@@ -9,7 +9,6 @@ CREATE INDEX IF NOT EXISTS stat_pages_book_hash ON stat_pages (book_hash);
 CREATE INDEX IF NOT EXISTS user_work_states_progress_book_hash
   ON user_work_states (progress_book_hash) WHERE progress_book_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS user_work_states_work ON user_work_states (work_id, user_id);
-CREATE INDEX IF NOT EXISTS kosync_links_book_hash ON kosync_links (book_hash);
 CREATE INDEX IF NOT EXISTS stat_books_deleted ON stat_books (user_id, deleted_at, book_hash)
   WHERE deleted_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS files_stored_created ON files (user_id, stored, created_at, file_key);

@@ -83,21 +83,38 @@ func completePullTie[T any](rows, extra []T, limit int, tsOf func(T) int64, keyO
 	for _, r := range rows {
 		seen[keyOf(r)] = true
 	}
+	capHit := false
 	for _, r := range extra {
-		if !seen[keyOf(r)] && len(rows) < limit+maxPullTieExtra {
-			rows = append(rows, r)
-			seen[keyOf(r)] = true
+		k := keyOf(r)
+		if seen[k] {
+			continue
 		}
+		if len(rows) >= limit+maxPullTieExtra {
+			// An unseen tie row could not be merged: the trailing tie group
+			// exceeds the completion cap (audit2 B2-07).
+			capHit = true
+			continue
+		}
+		rows = append(rows, r)
+		seen[k] = true
 	}
-	if len(extra) <= limit+maxPullTieExtra {
-		return rows, nil // tie group fully included
+	if !capHit {
+		return rows, nil // every fetched tie row was merged
+	}
+	if len(rows) == 0 {
+		return fetchAll()
 	}
 	trailing := tsOf(rows[len(rows)-1])
 	cut := len(rows)
 	for cut > 0 && tsOf(rows[cut-1]) == trailing {
 		cut--
 	}
-	if cut > 0 {
+	// Withholding the over-cap trailing group is only safe when the returned
+	// page still has >= limit rows: clients treat len < limit as the last
+	// page and would otherwise stop before ever fetching the withheld group.
+	// If the withhold would leave a short page, fetch the whole tie group
+	// (correctness over the materialization cap on this pathological page).
+	if cut >= limit {
 		return rows[:cut], nil
 	}
 	return fetchAll()
@@ -315,9 +332,13 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 	}
 	byHash := map[string]db.StatBook{}
 	order := []string{}
+	maxLiveUpdated := since
 	for _, b := range statBooks {
 		byHash[b.BookHash] = b
 		order = append(order, b.BookHash)
+		if b.UpdatedAt > maxLiveUpdated {
+			maxLiveUpdated = b.UpdatedAt
+		}
 	}
 	// Cross-device reading stats deletion (Readest v0.12.26, #7494/#7664): flag every page event of a deleted
 	// book whose start_time*1000 < deleted_at. F-17: deletions are fetched bounded —
@@ -338,6 +359,14 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 					return
 				}
 				order = append(order, d.BookHash)
+			}
+			// A tombstone whose updated_at is newer than any live stat_book on
+			// this page must not advance the client's strict >cursor past
+			// unpulled stat_books updates (audit review fix). Keep its
+			// deleted_at so deletion propagates, but cap updated_at at the
+			// page's live cursor.
+			if d.UpdatedAt > maxLiveUpdated {
+				d.UpdatedAt = maxLiveUpdated
 			}
 			byHash[d.BookHash] = d
 		}

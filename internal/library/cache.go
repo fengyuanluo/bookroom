@@ -81,12 +81,14 @@ func (s *Service) doFlight(ctx context.Context, key string, load func(context.Co
 	s.cache.mu.Unlock()
 
 	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer func() {
+		cancel()
+		s.cache.mu.Lock()
+		delete(s.cache.flights, key)
+		s.cache.mu.Unlock()
+		close(call.done)
+	}()
 	call.val, call.err = load(loadCtx)
-	cancel()
-	s.cache.mu.Lock()
-	delete(s.cache.flights, key)
-	s.cache.mu.Unlock()
-	close(call.done)
 	return call.val, call.err
 }
 

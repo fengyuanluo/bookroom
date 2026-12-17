@@ -335,3 +335,51 @@ func TestClaimDueJobOnceAndStaleLease(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, workID, job.WorkID)
 }
+
+// PR #18 review fix: Run must wait for spawned workers on shutdown, and a
+// worker interrupted mid-autoFill must return its claimed 'running' job to
+// 'pending' immediately (without attempt/backoff) using a detached context.
+func TestRunGracefulShutdownRequeuesClaimedJob(t *testing.T) {
+	st, lib, dir := openScrapeTestEnv(t, true)
+	ctx := context.Background()
+	const isbn = "9780765382030"
+	ep := testutil.WriteEPUB(t, dir, "shutdown.epub", testutil.EPUB{Title: "Dune", Author: "Frank Herbert", ISBN: isbn})
+	bk, _, err := lib.IngestFile(ctx, ep, library.IngestOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, bk.WorkId)
+	workID := *bk.WorkId
+
+	started := make(chan struct{})
+	slow := &stubProvider{
+		id: "slowprov", workType: model.WorkTypePublished,
+		search: func(pCtx context.Context, _ Query) ([]Candidate, error) {
+			close(started)
+			<-pCtx.Done()
+			return nil, pCtx.Err()
+		},
+		get: func(context.Context, string) (Candidate, error) { return Candidate{}, ErrNotFound },
+	}
+	svc := New(st, lib, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)), slow)
+	now := time.Now()
+	_, err = st.W.ExecContext(ctx,
+		`INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at) VALUES (?,'pending',0,?,'',?)
+		 ON CONFLICT(work_id) DO UPDATE SET status='pending', attempts=0, next_run_at=excluded.next_run_at, updated_at=excluded.updated_at`,
+		workID, now.UnixMilli(), now.UnixMilli())
+	require.NoError(t, err)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		svc.Run(runCtx)
+		close(runDone)
+	}()
+	<-started
+	cancel()
+	<-runDone
+
+	job, err := st.Q.GetScrapeJob(ctx, workID)
+	require.NoError(t, err)
+	assert.Equal(t, string(model.ScrapeJobPending), job.Status, "shutdown must return claimed running job to pending")
+	assert.Equal(t, int64(0), job.Attempts, "shutdown requeue must not increment attempts")
+	assert.LessOrEqual(t, job.NextRunAt, time.Now().UnixMilli(), "requeued job must be immediately due")
+}
