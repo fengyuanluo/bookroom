@@ -355,6 +355,10 @@ func formatBoundedScriptErr(v any) string {
 	default:
 		raw = fmt.Sprint(x)
 	}
+	// regexp2 timeout errors embed the whole input; strip it (B2-27).
+	if i := strings.Index(raw, " on input `"); i >= 0 {
+		raw = raw[:i] + " on input [redacted]"
+	}
 	if len(raw) > maxScriptErrorBytes*4 {
 		raw = truncateUTF8Bytes(raw, maxScriptErrorBytes*4)
 	}
