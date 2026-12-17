@@ -232,8 +232,11 @@ var safeAllocGuardProgram = goja.MustCompile("safe_alloc_guards.js", `
         var len = Number(this && this.length) || 0;
         if (len + arguments.length > maxArrayLen) throw rangeErr("Array.prototype." + name + " length limit exceeded");
         // Charge in batches of 64 to avoid a Go call per push in legit loops.
+        // Charge at the *last* slot of each 64-element batch (len%64==63),
+        // never at len=0, so creating many small arrays in a loop does not
+        // charge 32 KiB per new array.
         if (arguments.length > 64) recordAlloc(arguments.length * 512);
-        else if (arguments.length > 0 && (len & 63) === 0) recordAlloc(64 * 512);
+        else if (arguments.length > 0 && (len & 63) === 63) recordAlloc(64 * 512);
         return orig.apply(this, arguments);
       },
       writable: false, configurable: false

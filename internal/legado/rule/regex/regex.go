@@ -249,29 +249,44 @@ func (p compiledPattern) Replace(input, replacement string, firstOnly bool) (str
 	}
 	outCap := replaceOutputCap(len(input))
 	if p.std != nil {
-		locs := p.std.FindAllStringSubmatchIndex(input, -1)
-		if len(locs) == 0 {
-			return input, nil
-		}
+		// Replacement is literal on the std path. FindStringSubmatchIndex
+		// for firstOnly, else incremental ReplaceAllStringFunc bounded by
+		// outCap without materializing FindAllStringSubmatchIndex.
 		if firstOnly {
-			locs = locs[:1]
-		}
-		var b strings.Builder
-		last := 0
-		for _, loc := range locs {
-			expanded := p.std.ExpandString(nil, escapeLiteralDollar(replacement), input, loc)
-			if b.Len()+(loc[0]-last)+len(expanded) > outCap {
+			loc := p.std.FindStringSubmatchIndex(input)
+			if loc == nil {
+				return input, nil
+			}
+			if len(input)-loc[1]+loc[0]+len(replacement) > outCap {
 				return input, ErrReplaceTooLarge
 			}
-			b.WriteString(input[last:loc[0]])
-			b.Write(expanded)
-			last = loc[1]
+			return input[:loc[0]] + replacement + input[loc[1]:], nil
 		}
-		b.WriteString(input[last:])
-		if b.Len() > outCap {
+		var tooLarge bool
+		var out string
+		outLen := len(input)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if r == ErrReplaceTooLarge {
+						tooLarge = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			out = p.std.ReplaceAllStringFunc(input, func(match string) string {
+				outLen += len(replacement) - len(match)
+				if outLen < 0 || outLen > outCap {
+					panic(ErrReplaceTooLarge)
+				}
+				return replacement
+			})
+		}()
+		if tooLarge {
 			return input, ErrReplaceTooLarge
 		}
-		return b.String(), nil
+		return out, nil
 	}
 	estimated := len(input)
 	count := -1

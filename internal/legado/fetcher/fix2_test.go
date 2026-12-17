@@ -53,6 +53,75 @@ func TestFix2ByteBudget(t *testing.T) {
 	}
 }
 
+// F-04: known Content-Length reserves only that much, chunked starts small,
+// and resizing/releasing keeps the budget consistent.
+func TestFix2ByteBudgetKnownContentLengthAndResize(t *testing.T) {
+	if got := KnownBodyReservationSize(10<<20, 128); got != 128 {
+		t.Fatalf("known small length reservation = %d, want 128", got)
+	}
+	if got := KnownBodyReservationSize(10<<20, -1); got != initialUnknownBodyReservation {
+		t.Fatalf("unknown length reservation = %d, want %d", got, initialUnknownBodyReservation)
+	}
+	b := newByteBudget(1024)
+	ctx := context.Background()
+	res, err := b.AcquireReservation(ctx, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Resize(ctx, 300); err != nil {
+		t.Fatal(err)
+	}
+	if b.Used() != 300 {
+		t.Fatalf("used=%d want 300", b.Used())
+	}
+	if err := res.Resize(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if b.Used() != 100 {
+		t.Fatalf("used=%d want 100", b.Used())
+	}
+	res.Release()
+	if b.Used() != 0 {
+		t.Fatalf("used=%d want 0", b.Used())
+	}
+}
+
+// F-04: a small reservation must not wait behind a large queued waiter when
+// enough budget exists.
+func TestFix2ByteBudgetSmallBypassesLargeWaiter(t *testing.T) {
+	b := newByteBudget(100)
+	ctx := context.Background()
+	rel50, err := b.acquire(ctx, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel50()
+	// Start a large waiter that cannot fit while 50 is held.
+	largeCh := make(chan func(), 1)
+	go func() {
+		if rel, err := b.acquire(ctx, 80); err == nil {
+			largeCh <- rel
+		}
+	}()
+	// Give the waiter time to register.
+	time.Sleep(30 * time.Millisecond)
+	// A small request (<= smallBodyReservation) fitting in remaining 50
+	// should bypass the large waiter.
+	rel, err := b.acquire(ctx, 20)
+	if err != nil {
+		t.Fatalf("small acquire blocked behind large waiter: %v", err)
+	}
+	rel()
+	// Release the 50 so the queued large waiter can proceed and exit.
+	rel50()
+	select {
+	case relLarge := <-largeCh:
+		relLarge()
+	case <-time.After(time.Second):
+		t.Fatal("large waiter was not granted after release")
+	}
+}
+
 // F-46: Set-Cookie without Domain is host-only, not eTLD+1.
 func TestFix2CookieManagerHostOnlyDefault(t *testing.T) {
 	m := &CookieManager{session: NewSessionCookieStore()}

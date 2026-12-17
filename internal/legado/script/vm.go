@@ -520,6 +520,10 @@ func (ps *PageSession) evalRawWithBindings(ctx context.Context, script string, b
 		// must not force a full VM + jsLib rebuild for the next element.
 		if isTaintingScriptError(err) {
 			ps.tainted = true
+			if ps.vm != nil {
+				untrackFetchResponses(ps.vm)
+				untrackSelectionTokens(ps.vm)
+			}
 			ps.vm = nil
 		}
 		return nil, err

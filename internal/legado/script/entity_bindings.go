@@ -26,7 +26,9 @@ func (r *Runtime) prepareBindingValue(vm *goja.Runtime, runCtx evalContext, key 
 		return NewInfoMapJSObject(vm, runCtx.ctx, im)
 	}
 	if sel, ok := value.(*goquery.Selection); ok && sel != nil {
-		return newSelectionBinding(vm, sel)
+		b, token := newSelectionBindingTracked(vm, sel)
+		trackSelectionTokenForVM(vm, token)
+		return b
 	}
 	if key == "result" {
 		reflected := reflect.ValueOf(value)
@@ -235,7 +237,9 @@ func (r *Runtime) scriptGetElementsAt(ctx context.Context, vm *goja.Runtime, inp
 	out := make([]any, 0, len(elements))
 	for _, element := range elements {
 		if sel, ok := element.(*goquery.Selection); ok {
-			out = append(out, newSelectionBinding(vm, sel))
+			b, token := newSelectionBindingTracked(vm, sel)
+			trackSelectionTokenForVM(vm, token)
+			out = append(out, b)
 			continue
 		}
 		out = append(out, element)

@@ -265,12 +265,15 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 		bodyLimit = req.MaxBodyBytes
 	}
 	// F-04: reserve global body budget before reading/decoding so
-	// concurrent fetches cannot collectively exceed it.
-	releaseBody, err := sharedBodyBudget.acquire(ctx, bodyLimit)
+	// concurrent fetches cannot collectively exceed it. Avoid reserving the
+	// full 10 MiB limit for tiny responses when Content-Length is known,
+	// and use a modest opening reservation for chunked bodies.
+	initialReservation := KnownBodyReservationSize(bodyLimit, resp.ContentLength)
+	res, err := sharedBodyBudget.AcquireReservation(ctx, initialReservation)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseBody()
+	defer res.Release()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
 	if err != nil {
 		return nil, err
@@ -278,14 +281,29 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 	if int64(len(rawBody)) > bodyLimit {
 		return nil, errResponseTooLarge
 	}
+	if err := res.Resize(ctx, int64(len(rawBody))); err != nil {
+		return nil, err
+	}
 
 	respBody := rawBody
 	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") || hasGzipMagic(rawBody) {
+		// Gzip can expand up to bodyLimit; reserve that bound before decoding
+		// so concurrent decompression stays within the global budget.
+		if err := res.Resize(ctx, bodyLimit); err != nil {
+			return nil, err
+		}
 		decoded, err := decodeGzipBounded(rawBody, bodyLimit)
 		if err != nil {
 			return nil, err
 		}
 		respBody = decoded
+	}
+	// Keep the reservation sized to the decoded body during charset decode.
+	if int64(len(respBody)) > bodyLimit {
+		return nil, errResponseTooLarge
+	}
+	if err := res.Resize(ctx, int64(len(respBody))); err != nil {
+		return nil, err
 	}
 
 	if !req.EncodeBodyAsHex {
@@ -299,6 +317,9 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 		}
 	} else {
 		respBody = []byte(hex.EncodeToString(respBody))
+	}
+	if err := res.Resize(ctx, int64(len(respBody))); err != nil {
+		return nil, err
 	}
 
 	if !req.AllowNonSuccess && !(req.AllowNotModified && resp.StatusCode == http.StatusNotModified) {
