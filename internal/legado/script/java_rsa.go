@@ -137,6 +137,9 @@ func (a *asymmetricCryptoCompat) encryptBytes(plain []byte, usePub bool) ([]byte
 	if a.pub == nil {
 		return nil, errors.New("rsa public key not set")
 	}
+	if err := checkRSAPublicKey(a.pub); err != nil {
+		return nil, err
+	}
 	if a.isOAEP() {
 		return rsa.EncryptOAEP(a.oaepHash(), rand.Reader, a.pub, plain, nil)
 	}
@@ -246,6 +249,9 @@ func (s *rsaSignCompat) sign() ([]byte, error) {
 	if s.priv == nil {
 		return nil, errors.New("private key not set")
 	}
+	if err := checkRSAPublicKey(&s.priv.PublicKey); err != nil {
+		return nil, err
+	}
 	h, sum, err := s.hashAlg()
 	if err != nil {
 		return nil, err
@@ -277,17 +283,44 @@ func decodeKeyDER(raw any) []byte {
 	return bytesFromJS(raw)
 }
 
+// maxRSABits bounds RSA work JS can trigger synchronously: a huge modulus
+// makes sign/decrypt occupy a worker slot far beyond the JS timeout, which
+// cannot interrupt native crypto (F-46).
+const maxRSABits = 4096
+
+func checkRSAPublicKey(pub *rsa.PublicKey) error {
+	if pub == nil || pub.N == nil {
+		return errors.New("invalid RSA public key")
+	}
+	if bits := pub.N.BitLen(); bits > maxRSABits {
+		return fmt.Errorf("rsa modulus %d bits exceeds %d bit limit", bits, maxRSABits)
+	}
+	if pub.E < 3 || pub.E > 1<<31-1 || pub.E%2 == 0 {
+		return errors.New("invalid RSA public exponent")
+	}
+	return nil
+}
+
 func parseRSAPublicKey(raw any) (*rsa.PublicKey, error) {
 	der := decodeKeyDER(raw)
 	if len(der) == 0 {
 		return nil, errors.New("empty public key")
 	}
+	if len(der) > 16<<10 {
+		return nil, errors.New("RSA public key too large")
+	}
 	if pubAny, err := x509.ParsePKIXPublicKey(der); err == nil {
 		if pub, ok := pubAny.(*rsa.PublicKey); ok {
+			if err := checkRSAPublicKey(pub); err != nil {
+				return nil, err
+			}
 			return pub, nil
 		}
 	}
 	if pub, err := x509.ParsePKCS1PublicKey(der); err == nil {
+		if err := checkRSAPublicKey(pub); err != nil {
+			return nil, err
+		}
 		return pub, nil
 	}
 	return nil, errors.New("invalid RSA public key")
@@ -298,12 +331,26 @@ func parseRSAPrivateKey(raw any) (*rsa.PrivateKey, error) {
 	if len(der) == 0 {
 		return nil, errors.New("empty private key")
 	}
-	if priv, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+	if len(der) > 32<<10 {
+		return nil, errors.New("RSA private key too large")
+	}
+	check := func(priv *rsa.PrivateKey) (*rsa.PrivateKey, error) {
+		if err := checkRSAPublicKey(&priv.PublicKey); err != nil {
+			return nil, err
+		}
+		for _, prime := range priv.Primes {
+			if prime == nil || prime.BitLen() > maxRSABits {
+				return nil, errors.New("rsa prime exceeds bit limit")
+			}
+		}
 		return priv, nil
+	}
+	if priv, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return check(priv)
 	}
 	if privAny, err := x509.ParsePKCS8PrivateKey(der); err == nil {
 		if priv, ok := privAny.(*rsa.PrivateKey); ok {
-			return priv, nil
+			return check(priv)
 		}
 	}
 	return nil, errors.New("invalid RSA private key")

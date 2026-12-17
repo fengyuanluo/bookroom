@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"bookroom/internal/apperr"
@@ -64,7 +65,10 @@ func appendTokenMatchClause(lib *filter, tok string) {
 
 func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	if q := strings.TrimSpace(lq.Q); q != "" {
-		tokens := strings.Fields(q)
+		// F-16: bound LIKE expansion — at most 8 tokens (longest first, most selective),
+		// dropping 1-char ASCII tokens in multi-token queries (near-zero selectivity).
+		tokens := boundedSearchTokens(q)
+		q = strings.Join(tokens, " ")
 		if lq.precisionEnabled() && len(tokens) > 1 {
 			sorted := slices.Clone(tokens)
 			slices.SortFunc(sorted, func(a, b string) int {
@@ -87,6 +91,9 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 	}
 	addTag(lq.Tag)
 	for _, t := range lq.Tags {
+		if len(tags) >= 32 {
+			break
+		}
 		addTag(t)
 	}
 	for _, t := range tags {
@@ -118,6 +125,30 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 		user.add("u.reading_status != '' AND u.reading_status = ?", lq.Status)
 	}
 	return lib, user, unshelved
+}
+
+const maxSearchTokens = 8
+
+func boundedSearchTokens(q string) []string {
+	tokens := strings.Fields(q)
+	if len(tokens) > 1 {
+		kept := tokens[:0]
+		for _, tok := range tokens {
+			if len(tok) == 1 && tok[0] < 0x80 {
+				continue
+			}
+			kept = append(kept, tok)
+		}
+		if len(kept) > 0 {
+			tokens = kept
+		}
+	}
+	if len(tokens) > maxSearchTokens {
+		sorted := slices.Clone(tokens)
+		slices.SortFunc(sorted, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+		tokens = sorted[:maxSearchTokens]
+	}
+	return tokens
 }
 
 func buildRelevancePreFilterArms(rawQuery string) []filter {
@@ -216,12 +247,18 @@ func (s *Service) loadWorksWithStateOrdered(ctx context.Context, userID string, 
 	const batch = 500
 	for i := 0; i < len(workIDs); i += batch {
 		chunk := workIDs[i:min(i+batch, len(workIDs))]
-		placeholders := strings.Repeat("?,", len(chunk))
+		// F-43: pad IN arity to a power-of-two bucket (repeating the last id is a
+		// no-op for IN) so the prepared-statement cache sees O(log n) SQL shapes.
+		arity := 1
+		for arity < len(chunk) {
+			arity *= 2
+		}
+		placeholders := strings.Repeat("?,", arity)
 		placeholders = placeholders[:len(placeholders)-1]
-		args := make([]any, 0, 1+len(chunk))
+		args := make([]any, 0, 1+arity)
 		args = append(args, userID)
-		for _, id := range chunk {
-			args = append(args, id)
+		for i := range arity {
+			args = append(args, chunk[min(i, len(chunk)-1)])
 		}
 		query := `SELECT ` + workUserSelectCols + workUserJoin + ` WHERE w.id IN (` + placeholders + `)`
 		rows, err := s.st.QueryRead(ctx, query, args...)
@@ -568,98 +605,96 @@ func (s *Service) ExploreFacets(ctx context.Context, userID string) (ExploreFace
 	}
 	s.cache.mu.Unlock()
 
-	facets, err := s.loadExploreFacets(ctx, userID)
+	val, err := s.doFlight(ctx, "facets:"+userID+":"+itoa(version), func(loadCtx context.Context) (any, error) {
+		facets, err := s.loadExploreFacets(loadCtx, userID)
+		if err != nil {
+			return nil, err
+		}
+		stored := cloneExploreFacets(facets)
+		s.cache.mu.Lock()
+		if s.cache.facets == nil {
+			s.cache.facets = make(map[string]facetsCacheEntry)
+		}
+		if len(s.cache.facets) >= 256 {
+			for k, entry := range s.cache.facets {
+				if !now.Before(entry.expires) {
+					delete(s.cache.facets, k)
+				}
+			}
+			if len(s.cache.facets) >= 256 {
+				clear(s.cache.facets)
+			}
+		}
+		s.cache.facets[userID] = facetsCacheEntry{version: version, expires: time.Now().Add(cacheTTL), facets: stored}
+		s.cache.mu.Unlock()
+		return facets, nil
+	})
 	if err != nil {
 		return ExploreFacets{}, err
 	}
-	stored := cloneExploreFacets(facets)
-	s.cache.mu.Lock()
-	if s.cache.facets == nil {
-		s.cache.facets = make(map[string]facetsCacheEntry)
-	}
-	if len(s.cache.facets) >= 256 {
-		for k, entry := range s.cache.facets {
-			if !now.Before(entry.expires) {
-				delete(s.cache.facets, k)
-			}
-		}
-		if len(s.cache.facets) >= 256 {
-			clear(s.cache.facets)
-		}
-	}
-	s.cache.facets[userID] = facetsCacheEntry{version: version, expires: now.Add(cacheTTL), facets: stored}
-	s.cache.mu.Unlock()
-	return facets, nil
+	return cloneExploreFacets(val.(ExploreFacets)), nil
 }
 
 func (s *Service) loadExploreFacets(ctx context.Context, userID string) (ExploreFacets, error) {
-	shelves, err := s.Shelves(ctx, userID)
-	if err != nil {
-		return ExploreFacets{}, err
-	}
-	tags, err := s.Tags(ctx)
-	if err != nil {
-		return ExploreFacets{}, err
-	}
+	// F-34: the five facet aggregates are independent; run them concurrently on the
+	// read pool instead of serially (shelves + tags + 3 GROUP BYs).
 	facets := ExploreFacets{
-		Shelves:   shelves,
-		Tags:      tags,
 		Formats:   map[string]int{},
 		WorkTypes: map[string]int{},
 		Statuses:  map[string]int{},
 	}
-
-	wtRows, err := s.st.R.QueryContext(ctx, `SELECT work_type, COUNT(*) FROM works GROUP BY work_type`)
-	if err != nil {
-		return ExploreFacets{}, err
+	var wg sync.WaitGroup
+	errs := make([]error, 5)
+	run := func(i int, fn func() error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = fn()
+		}()
 	}
-	defer wtRows.Close()
-	for wtRows.Next() {
-		var wt string
-		var cnt int
-		if err := wtRows.Scan(&wt, &cnt); err != nil {
-			return ExploreFacets{}, err
-		}
-		facets.WorkTypes[wt] += cnt
-	}
-	if err := wtRows.Err(); err != nil {
-		return ExploreFacets{}, err
-	}
-
-	fmtRows, err := s.st.R.QueryContext(ctx, `SELECT format, COUNT(DISTINCT work_id) FROM library_books WHERE superseded_at IS NULL GROUP BY format`)
-	if err != nil {
-		return ExploreFacets{}, err
-	}
-	defer fmtRows.Close()
-	for fmtRows.Next() {
-		var f string
-		var cnt int
-		if err := fmtRows.Scan(&f, &cnt); err != nil {
-			return ExploreFacets{}, err
-		}
-		facets.Formats[f] += cnt
-	}
-	if err := fmtRows.Err(); err != nil {
-		return ExploreFacets{}, err
-	}
-
-	if userID != "" {
-		statusRows, err := s.st.R.QueryContext(ctx, `SELECT reading_status, COUNT(*) FROM user_work_states
-			WHERE user_id = ? AND reading_status != ''
-			GROUP BY reading_status`, userID)
+	run(0, func() error {
+		var err error
+		facets.Shelves, err = s.Shelves(ctx, userID)
+		return err
+	})
+	run(1, func() error {
+		var err error
+		facets.Tags, err = s.Tags(ctx)
+		return err
+	})
+	countMap := func(query string, args []any, dst map[string]int) error {
+		rows, err := s.st.R.QueryContext(ctx, query, args...)
 		if err != nil {
-			return ExploreFacets{}, err
+			return err
 		}
-		defer statusRows.Close()
-		for statusRows.Next() {
-			var st string
+		defer rows.Close()
+		for rows.Next() {
+			var k string
 			var cnt int
-			if err := statusRows.Scan(&st, &cnt); err != nil {
-				return ExploreFacets{}, err
+			if err := rows.Scan(&k, &cnt); err != nil {
+				return err
 			}
-			facets.Statuses[st] += cnt
+			dst[k] += cnt
 		}
-		if err := statusRows.Err(); err != nil {
+		return rows.Err()
+	}
+	run(2, func() error {
+		return countMap(`SELECT work_type, COUNT(*) FROM works GROUP BY work_type`, nil, facets.WorkTypes)
+	})
+	run(3, func() error {
+		return countMap(`SELECT format, COUNT(DISTINCT work_id) FROM library_books WHERE superseded_at IS NULL GROUP BY format`, nil, facets.Formats)
+	})
+	run(4, func() error {
+		if userID == "" {
+			return nil
+		}
+		return countMap(`SELECT reading_status, COUNT(*) FROM user_work_states
+			WHERE user_id = ? AND reading_status != ''
+			GROUP BY reading_status`, []any{userID}, facets.Statuses)
+	})
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return ExploreFacets{}, err
 		}
 	}

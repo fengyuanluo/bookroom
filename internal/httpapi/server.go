@@ -3,11 +3,17 @@
 package httpapi
 
 import (
+	"bytes"
+	"compress/gzip"
+	"container/list"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net"
@@ -15,6 +21,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -26,7 +33,6 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/getkin/kin-openapi/routers"
-	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/requestid"
 	"github.com/gin-gonic/gin"
 	ginmiddleware "github.com/oapi-codegen/gin-middleware"
@@ -95,6 +101,10 @@ type Server struct {
 	kindsGroup     singleflight.Group
 	authLimiter    *authRateLimiter
 	kindsCache     exploreKindsCache
+	bodyBudget     *bodyBudget
+	bodyBudgetMu   sync.Mutex
+	preAuthSem     chan struct{}
+	openapiETag    string
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)
@@ -152,7 +162,11 @@ func New(d Deps) (*Server, error) {
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
 		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
 		importWaiters: map[string]*importCallWaiter{},
+		bodyBudget:    newBodyBudget(bodyBudgetLimit(d.Cfg)),
+		preAuthSem:    make(chan struct{}, preAuthMaxConcurrent),
 	}
+	sum := sha256.Sum256(openapiJSON)
+	s.openapiETag = `"` + hex.EncodeToString(sum[:16]) + `"`
 	for path, item := range spec.Paths.Map() {
 		ginPath := toGinPath(path)
 		for method, op := range item.Operations() {
@@ -228,11 +242,15 @@ func (s *Server) Handler() http.Handler {
 	reqLogger := slog.New(redactQueryHandler{next: s.Log.Handler()})
 	r.Use(s.recovery, requestid.New(), captureBaseResponseWriter, sloggin.NewWithConfig(reqLogger, sloggin.Config{
 		WithRequestID: true, DefaultLevel: slog.LevelInfo, ClientErrorLevel: slog.LevelWarn, ServerErrorLevel: slog.LevelError,
-		Filters: []sloggin.Filter{sloggin.IgnorePath("/healthz")},
-	}), restoreResponseUnwrap)
-	r.Use(cors.New(s.corsConfig()), s.authenticate, s.limitBody, s.validator())
+		Filters: []sloggin.Filter{sloggin.IgnorePath("/healthz"), s.requestLogFilter},
+	}), restoreResponseUnwrap, s.gzipMiddleware, s.etagMiddleware)
+	r.Use(s.corsMiddleware, s.authenticate, s.limitBody, s.validator())
 	strict := api.NewStrictHandlerWithOptions(s, nil, api.StrictGinServerOptions{
 		RequestErrorHandlerFunc: func(c *gin.Context, err error) {
+			if bodyBudgetExceeded(c) || errors.Is(err, errBodyBudgetExceeded) {
+				s.renderError(c, bodyBudgetError())
+				return
+			}
 			var mbe *http.MaxBytesError
 			if errors.As(err, &mbe) {
 				s.renderError(c, apperr.TooLarge("request body too large"))
@@ -242,11 +260,15 @@ func (s *Server) Handler() http.Handler {
 		},
 		HandlerErrorFunc: s.renderError,
 		ResponseErrorHandlerFunc: func(c *gin.Context, err error) {
-			s.Log.Warn("response write failed", "path", c.Request.URL.Path, "err", err)
+			s.Log.Warn("response write failed", "path", canonicalPath(c), "err", err)
 		},
 	})
 	api.RegisterHandlersWithOptions(r, strict, api.GinServerOptions{
 		ErrorHandler: func(c *gin.Context, err error, status int) {
+			if bodyBudgetExceeded(c) || errors.Is(err, errBodyBudgetExceeded) {
+				s.renderError(c, bodyBudgetError())
+				return
+			}
 			var mbe *http.MaxBytesError
 			if errors.As(err, &mbe) {
 				s.renderError(c, apperr.TooLarge("request body too large"))
@@ -257,6 +279,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	// Register retired v1 410 routes (all discover/legado/serial endpoints are OpenAPI-generated above).
 	s.registerRetiredRoutes(r)
+	s.validateRouteSecurity(r)
 	// Pure API server: BOOKROOM_WEB_DIR static hosting removed (Web runs in standalone Next.js container).
 	return r
 }
@@ -268,21 +291,332 @@ func (s *Server) importFetcher() *ImportFetcher {
 	return NewImportFetcher(ImportFetchOptions{})
 }
 
-func (s *Server) corsConfig() cors.Config {
-	c := cors.Config{
-		AllowMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"},
-		AllowHeaders: []string{"Authorization", "Content-Type", "Accept", "Range", "apikey", "x-auth-user", "x-auth-key",
-			"x-notion-token", "X-Upstream-Authorization", "X-Request-ID"},
-		ExposeHeaders: []string{"Content-Length", "Content-Range", "Content-Disposition", "ETag", "X-Content-Length",
-			"X-Proxy-Upstream-Status", "Retry-After", "RateLimit", "RateLimit-Policy", "X-Request-ID"},
-		MaxAge: 12 * time.Hour,
+// corsMiddleware implements CORS with a same-origin default (F-49): no configured origins means no
+// cross-origin access at all. "*" must be configured explicitly to allow every origin. Credentials
+// are never allowed cross-origin (the API authenticates with bearer/device keys, not cookies).
+func (s *Server) corsMiddleware(c *gin.Context) {
+	origin := strings.TrimSpace(c.GetHeader("Origin"))
+	if origin == "" {
+		c.Next()
+		return
 	}
-	if slices.Contains(s.Cfg.CORSOrigins, "*") || len(s.Cfg.CORSOrigins) == 0 {
-		c.AllowAllOrigins = true
-	} else {
-		c.AllowOrigins = s.Cfg.CORSOrigins
+	allowed, wildcard := s.corsOriginAllowed(origin)
+	isPreflight := c.Request.Method == http.MethodOptions && c.GetHeader("Access-Control-Request-Method") != ""
+	if allowed {
+		c.Header("Vary", "Origin")
+		if wildcard {
+			c.Header("Access-Control-Allow-Origin", "*")
+		} else {
+			c.Header("Access-Control-Allow-Origin", origin)
+		}
+		c.Header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Content-Disposition, ETag, X-Content-Length, X-Proxy-Upstream-Status, Retry-After, RateLimit, RateLimit-Policy, X-Request-ID")
+		if isPreflight {
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Range, apikey, x-auth-user, x-auth-key, x-notion-token, X-Upstream-Authorization, X-Request-ID")
+			c.Header("Access-Control-Max-Age", "43200")
+		}
 	}
-	return c
+	if isPreflight {
+		c.AbortWithStatus(http.StatusNoContent)
+		return
+	}
+	c.Next()
+}
+
+func (s *Server) corsOriginAllowed(origin string) (allowed, wildcard bool) {
+	if s.Cfg == nil {
+		return false, false
+	}
+	for _, o := range s.Cfg.CORSOrigins {
+		o = strings.TrimSpace(o)
+		if o == "*" {
+			return true, true
+		}
+		if strings.EqualFold(o, origin) {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// retiredRoutes are the hand-written 410 endpoints. They are the only registered routes without an
+// OpenAPI security entry, and authenticate must let them through to their 410 handler (F-50).
+var retiredRoutes = map[string]bool{
+	"GET /api/opds/proxy": true, "HEAD /api/opds/proxy": true,
+	"POST /api/kosync": true, "POST /api/bookorbit": true, "POST /api/grimmory": true,
+	"POST /api/hardcover/graphql": true,
+	"POST /api/notion/:s1":        true, "GET /api/notion/:s1/:s2": true,
+	"PATCH /api/notion/:s1/:s2": true, "DELETE /api/notion/:s1/:s2": true,
+	"GET /api/notion/:s1/:s2/:s3": true, "POST /api/notion/:s1/:s2/:s3": true,
+	"PATCH /api/notion/:s1/:s2/:s3":               true,
+	"POST /api/search-source/proxy":               true,
+	"GET /api/v1/search-sources/recommendations":  true,
+	"POST /api/v1/search-sources/:sourceId/token": true,
+}
+
+// validateRouteSecurity fails startup when a registered route has no security entry and is not an
+// explicitly retired route, so spec/handler drift can never silently become an open endpoint (F-50).
+func (s *Server) validateRouteSecurity(r *gin.Engine) {
+	for _, route := range r.Routes() {
+		key := route.Method + " " + route.Path
+		if _, ok := s.security[key]; ok || retiredRoutes[key] {
+			continue
+		}
+		panic("httpapi: route " + key + " has no OpenAPI security entry; refusing to serve it unauthenticated")
+	}
+}
+
+// requestLogFilter keeps routine successful reads out of the Info log (F-53): cover walls and
+// catalog polling would otherwise write one synchronous log line per request. Errors, writes and
+// auth traffic are always logged; everything is logged when Debug is enabled.
+func (s *Server) requestLogFilter(c *gin.Context) bool {
+	if s.Log != nil && s.Log.Enabled(c.Request.Context(), slog.LevelDebug) {
+		return true
+	}
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		return true
+	}
+	status := c.Writer.Status()
+	if status < 200 || status >= 400 {
+		return true
+	}
+	switch canonicalPath(c) {
+	case "/api/v1/books/:hash/cover", "/opds/books/:hash/cover", "/openapi.json",
+		"/api/v1/discover/cover", "/api/v1/explore/catalog", "/api/v1/discover/catalog":
+		return false
+	}
+	return true
+}
+
+// ── gzip + ETag (F-53) ──
+
+type gzipResponseWriter struct {
+	gin.ResponseWriter
+	gz          *gzip.Writer
+	decided     bool
+	compress    bool
+	wroteHeader bool
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *gzipResponseWriter) decide() {
+	if w.decided {
+		return
+	}
+	w.decided = true
+	h := w.Header()
+	ct := strings.ToLower(h.Get("Content-Type"))
+	if h.Get("Content-Encoding") != "" || h.Get("Content-Range") != "" ||
+		strings.HasPrefix(ct, "text/event-stream") {
+		return
+	}
+	switch {
+	case strings.HasPrefix(ct, "application/json"), strings.HasPrefix(ct, "application/problem+json"),
+		strings.HasPrefix(ct, "text/"), strings.Contains(ct, "xml"), strings.Contains(ct, "javascript"):
+		w.compress = true
+		h.Del("Content-Length")
+		h.Set("Content-Encoding", "gzip")
+		h.Add("Vary", "Accept-Encoding")
+		w.gz = gzip.NewWriter(w.ResponseWriter)
+	}
+}
+
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if code >= 200 && code != http.StatusNoContent && code != http.StatusNotModified {
+		w.decide()
+	}
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *gzipResponseWriter) WriteHeaderNow() {
+	if !w.wroteHeader {
+		w.WriteHeader(w.Status())
+	}
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.compress && w.gz != nil {
+		return w.gz.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// WriteString and ReadFrom must not bypass compression via the embedded writer.
+func (w *gzipResponseWriter) WriteString(str string) (int, error) {
+	return w.Write([]byte(str))
+}
+
+func (w *gzipResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{w}, r)
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK) // decide encoding before any compressed bytes (B2-17)
+	}
+	if w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	w.ResponseWriter.Flush()
+}
+
+func (w *gzipResponseWriter) close() {
+	if w.gz != nil {
+		_ = w.gz.Close()
+		w.gz = nil
+	}
+}
+
+// gzipMiddleware compresses textual responses (catalog, OPDS feeds, openapi.json, JSON lists)
+// when the client accepts it. SSE, ranges and already-encoded/binary bodies pass through.
+func (s *Server) gzipMiddleware(c *gin.Context) {
+	if c.Request.Method == http.MethodHead || c.GetHeader("Range") != "" ||
+		!acceptsGzip(c.GetHeader("Accept-Encoding")) {
+		c.Next()
+		return
+	}
+	gw := &gzipResponseWriter{ResponseWriter: c.Writer}
+	c.Writer = gw
+	defer gw.close()
+	c.Next()
+}
+
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if strings.EqualFold(name, "gzip") || name == "*" {
+			q := 1.0
+			for _, p := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(k, "q") {
+					if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+						q = f
+					}
+				}
+			}
+			if q > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// etagCapture buffers a small GET response so it can carry a strong ETag and answer
+// If-None-Match with 304. Bodies over the cap flush through untouched.
+type etagCapture struct {
+	gin.ResponseWriter
+	buf     bytes.Buffer
+	status  int
+	flushed bool
+}
+
+const etagMaxBodyBytes = 4 << 20
+
+func (w *etagCapture) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *etagCapture) WriteHeader(code int)        { w.status = code }
+func (w *etagCapture) WriteHeaderNow() {
+	if !w.flushed {
+		w.flush()
+	}
+}
+func (w *etagCapture) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	if w.flushed {
+		return w.ResponseWriter.Write(b)
+	}
+	if w.buf.Len()+len(b) > etagMaxBodyBytes {
+		w.flush()
+		return w.ResponseWriter.Write(b)
+	}
+	return w.buf.Write(b)
+}
+func (w *etagCapture) WriteString(str string) (int, error) {
+	return w.Write([]byte(str))
+}
+
+func (w *etagCapture) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(struct{ io.Writer }{w}, r)
+}
+
+func (w *etagCapture) Flush() {
+	w.flush()
+	w.ResponseWriter.Flush()
+}
+func (w *etagCapture) flush() {
+	if w.flushed {
+		return
+	}
+	w.flushed = true
+	if w.status != 0 {
+		w.ResponseWriter.WriteHeader(w.status)
+	}
+	if w.buf.Len() > 0 {
+		_, _ = w.ResponseWriter.Write(w.buf.Bytes())
+		w.buf.Reset()
+	}
+}
+
+func etagRoute(cp string) bool {
+	switch cp {
+	case "/openapi.json", "/opds", "/opds/books", "/opds/shelves", "/opds/tags", "/opds/search",
+		"/opds/opensearch.xml", "/api/v1/explore/catalog", "/api/v1/discover/catalog",
+		"/api/v1/metadata/providers", "/api/v1/sources":
+		return true
+	}
+	return false
+}
+
+func (s *Server) etagMiddleware(c *gin.Context) {
+	if c.Request.Method != http.MethodGet || !etagRoute(canonicalPath(c)) {
+		c.Next()
+		return
+	}
+	capw := &etagCapture{ResponseWriter: c.Writer}
+	c.Writer = capw
+	c.Next()
+	if capw.flushed {
+		return
+	}
+	body := capw.buf.Bytes()
+	status := capw.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if status != http.StatusOK || len(body) == 0 || capw.Header().Get("ETag") != "" {
+		capw.flush()
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	capw.Header().Set("ETag", etag)
+	capw.Header().Add("Vary", "Accept-Encoding")
+	if ifNoneMatch(c.GetHeader("If-None-Match"), etag) {
+		capw.Header().Del("Content-Length")
+		capw.Header().Del("Content-Type")
+		capw.ResponseWriter.WriteHeader(http.StatusNotModified)
+		return
+	}
+	capw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	capw.flush()
+}
+
+func ifNoneMatch(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		p = strings.TrimPrefix(p, "W/")
+		if p == "*" || p == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func canonicalPath(c *gin.Context) string {
@@ -359,34 +693,294 @@ func (s *Server) InvalidateDiscoverKindsCache() {
 	s.kindsCache.clear()
 }
 
-// limitBody bounds request bodies: uploads up to the configured maximum, everything else to 32 MiB
-// (Readest pushes up to ~8 MB of books in one sync).
+// Body tiers (foundation contract, F-02/F-52). Zero Config values fall back to the defaults so a
+// Config built directly (tests, embeddings) gets the same ceilings as one loaded from the env.
+func bodyLimitOr(v, def int64) int64 {
+	if v <= 0 {
+		return def
+	}
+	return v
+}
+
+func (s *Server) authBodyLimit() int64 {
+	if s.Cfg == nil {
+		return 16384
+	}
+	return bodyLimitOr(s.Cfg.BodyLimitAuthBytes, 16384)
+}
+func (s *Server) jsonBodyLimit() int64 {
+	if s.Cfg == nil {
+		return 1048576
+	}
+	return bodyLimitOr(s.Cfg.BodyLimitJSONBytes, 1048576)
+}
+func (s *Server) syncBodyLimit() int64 {
+	if s.Cfg == nil {
+		return 16777216
+	}
+	return bodyLimitOr(s.Cfg.BodyLimitSyncBytes, 16777216)
+}
+func (s *Server) importBodyLimit() int64 {
+	if s.Cfg == nil {
+		return 33554432
+	}
+	return bodyLimitOr(s.Cfg.BodyLimitImportBytes, 33554432)
+}
+func bodyBudgetLimit(cfg *config.Config) int64 {
+	if cfg == nil {
+		return 268435456
+	}
+	return bodyLimitOr(cfg.GlobalBodyBudgetBytes, 268435456)
+}
+func (s *Server) maxUpload() int64 {
+	if s.Cfg == nil || s.Cfg.MaxUpload <= 0 {
+		return 2147483648
+	}
+	return s.Cfg.MaxUpload
+}
+
+// isPreAuthRoute reports the credential endpoints that get the smallest body tier and a bounded
+// concurrency slot, so unauthenticated traffic cannot amplify memory (F-02).
+func isPreAuthRoute(method, cp string) bool {
+	switch cp {
+	case "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout",
+		"/auth/v1/token", "/kosync/users/create":
+		return method == http.MethodPost
+	}
+	return false
+}
+
+func isAuthTierRoute(method, cp string) bool {
+	if isPreAuthRoute(method, cp) {
+		return true
+	}
+	switch cp {
+	case "/api/v1/me/password", "/api/v1/users/:userId/password":
+		return method == http.MethodPut
+	case "/api/v1/users", "/api/v1/devices":
+		return method == http.MethodPost
+	case "/auth/v1/logout":
+		return method == http.MethodPost
+	}
+	return false
+}
+
+func isSyncTierRoute(cp string) bool {
+	switch cp {
+	case "/api/sync", "/api/sync/vocabulary", "/api/sync/replicas", "/api/sync/replica-keys",
+		"/api/storage/upload", "/api/storage/download", "/api/storage/list", "/api/storage/delete",
+		"/kosync/syncs/progress":
+		return true
+	}
+	return false
+}
+
+func isImportTierRoute(method, cp string) bool {
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch {
+		return false
+	}
+	switch cp {
+	case "/api/v1/legado/sources/import/preview", "/api/v1/legado/sources/import/commit",
+		"/api/v1/legado/replace-rules/import/preview", "/api/v1/legado/replace-rules/import/commit",
+		"/api/v1/legado/sources", "/api/v1/legado/sources/:sourceId",
+		"/api/v1/legado/replace-rules", "/api/v1/legado/replace-rules/:ruleId",
+		"/api/v1/legado/rule-subs":
+		return true
+	}
+	return false
+}
+
+const preAuthMaxConcurrent = 64
+
+// bodyBudget is the global in-flight request-body byte budget (F-02). Known Content-Lengths are
+// reserved before a byte is read; unknown lengths are charged as they stream in. Admission is
+// non-blocking: over budget is an immediate retryable 429, never an unbounded queue.
+type bodyBudget struct {
+	limit int64
+	used  atomic.Int64
+}
+
+func newBodyBudget(limit int64) *bodyBudget {
+	if limit <= 0 {
+		limit = 268435456
+	}
+	return &bodyBudget{limit: limit}
+}
+
+// reserve charges n bytes (capped at the whole budget so one legitimately large request can still
+// proceed on an idle server) and reports whether admission was granted.
+func (b *bodyBudget) reserve(n int64) (int64, bool) {
+	if n <= 0 {
+		return 0, true
+	}
+	if n > b.limit {
+		n = b.limit
+	}
+	for {
+		used := b.used.Load()
+		if used+n > b.limit {
+			return 0, false
+		}
+		if b.used.CompareAndSwap(used, used+n) {
+			return n, true
+		}
+	}
+}
+
+func (b *bodyBudget) release(n int64) {
+	if n > 0 {
+		b.used.Add(-n)
+	}
+}
+
+const bodyBudgetCtxKey = "bookroom.bodyBudgetExceeded"
+
+// budgetReader charges streamed body bytes against the global budget as they are read.
+// capTotal, when > 0, caps cumulative bytes reserved (uploads stream to disk, so their
+// reservation is bounded by the import tier even when the transfer is larger).
+type budgetReader struct {
+	rc       io.ReadCloser
+	budget   *bodyBudget
+	charged  *atomic.Int64
+	exceeded *atomic.Bool
+	capTotal int64
+}
+
+func (r *budgetReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 {
+		charge := int64(n)
+		if r.capTotal > 0 {
+			if remaining := r.capTotal - r.charged.Load(); remaining <= 0 {
+				// Upload already reserved its capped share; stream the rest uncounted.
+				return n, err
+			} else if charge > remaining {
+				charge = remaining
+			}
+		}
+		if got, ok := r.budget.reserve(charge); ok {
+			r.charged.Add(got)
+		} else {
+			r.exceeded.Store(true)
+			return 0, errBodyBudgetExceeded
+		}
+	}
+	return n, err
+}
+
+func (r *budgetReader) Close() error { return r.rc.Close() }
+
+var errBodyBudgetExceeded = errors.New("global request body budget exceeded")
+
+func bodyBudgetError() *apperr.Error {
+	ae := apperr.New(http.StatusTooManyRequests, "rate-limited", "server busy: too many request bodies in flight; retry shortly")
+	ae.Header = http.Header{"Retry-After": {"2"}}
+	return ae
+}
+
+// limitBody bounds request bodies by route tier, admits them against the global byte budget and
+// caps pre-auth concurrency (F-02/F-52). Uploads stream under BOOKROOM_MAX_UPLOAD_BYTES.
 func (s *Server) limitBody(c *gin.Context) {
 	cp := canonicalPath(c)
-	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(c.Request.Method, cp)
+	method := c.Request.Method
+	isUpload := strings.HasPrefix(cp, "/api/storage/objects/") || isBookUpload(method, cp)
 	isLongOp := isUpload || cp == "/api/v1/books/import" || cp == "/api/v1/discover/search" || cp == "/api/v1/discover/import" ||
 		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
 		cp == "/api/v1/legado/rule-subs/:subId/refresh" ||
 		cp == "/api/v1/legado/sources/check" ||
-		isBookDownload(c.Request.Method, cp)
-	if isLongOp {
+		isBookDownload(method, cp)
+	if isLongOp && (method == http.MethodGet || method == http.MethodHead || method == http.MethodPost || method == http.MethodPut) {
 		rc := http.NewResponseController(c.Writer)
 		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
 		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
 	}
-	if c.Request.Body != nil {
-		limit := int64(32 << 20)
-		if isUpload {
-			limit = s.Cfg.MaxUpload + 1<<20
-		}
-		flag := &atomic.Bool{}
-		c.Set(maxBytesCtxKey, flag)
-		c.Request.Body = &trackedMaxBytesReader{
-			rc:       http.MaxBytesReader(c.Writer, c.Request.Body, limit),
-			tooLarge: flag,
+	if isPreAuthRoute(method, cp) && s.preAuthSem != nil {
+		select {
+		case s.preAuthSem <- struct{}{}:
+			defer func() { <-s.preAuthSem }()
+		default:
+			c.Header("Connection", "close")
+			s.renderError(c, bodyBudgetError())
+			c.Abort()
+			return
 		}
 	}
+	if c.Request.Body == nil || c.Request.ContentLength == 0 {
+		c.Next()
+		return
+	}
+	var limit int64
+	switch {
+	case isUpload:
+		limit = s.maxUpload() + 1<<20
+	case isPutBookCover(method, cp):
+		limit = 10<<20 + 64<<10 // spec: cover images up to 10 MiB
+	case isAuthTierRoute(method, cp):
+		limit = s.authBodyLimit()
+	case isSyncTierRoute(cp):
+		limit = s.syncBodyLimit()
+	case isImportTierRoute(method, cp):
+		limit = s.importBodyLimit()
+	default:
+		limit = s.jsonBodyLimit()
+	}
+	// A declared length over the tier ceiling is rejected before reading a byte.
+	if c.Request.ContentLength > limit {
+		c.Header("Connection", "close")
+		s.renderError(c, apperr.TooLarge("request body too large"))
+		c.Abort()
+		return
+	}
+	budget := s.getBodyBudget()
+	exceeded := &atomic.Bool{}
+	c.Set(bodyBudgetCtxKey, exceeded)
+	charged := &atomic.Int64{}
+	if c.Request.ContentLength > 0 {
+		// Reserve up front. Uploads stream to disk, so cap their reservation at the import tier:
+		// the budget bounds memory pressure, not total transfer size.
+		reserve := c.Request.ContentLength
+		if isUpload && reserve > s.importBodyLimit() {
+			reserve = s.importBodyLimit()
+		}
+		got, ok := budget.reserve(reserve)
+		if !ok {
+			c.Header("Connection", "close")
+			s.renderError(c, bodyBudgetError())
+			c.Abort()
+			return
+		}
+		charged.Store(got)
+		defer budget.release(charged.Load())
+	} else {
+		defer func() { budget.release(charged.Load()) }()
+	}
+	flag := &atomic.Bool{}
+	c.Set(maxBytesCtxKey, flag)
+	body := &trackedMaxBytesReader{
+		rc:       http.MaxBytesReader(c.Writer, c.Request.Body, limit),
+		tooLarge: flag,
+	}
+	if c.Request.ContentLength < 0 {
+		br := &budgetReader{rc: body, budget: budget, charged: charged, exceeded: exceeded}
+		if isUpload {
+			br.capTotal = s.importBodyLimit()
+		}
+		c.Request.Body = br
+	} else {
+		c.Request.Body = body
+	}
 	c.Next()
+}
+
+// getBodyBudget returns the process-wide body budget, lazily initializing it so struct-literal
+// Servers in tests are safe under concurrent requests.
+func (s *Server) getBodyBudget() *bodyBudget {
+	s.bodyBudgetMu.Lock()
+	defer s.bodyBudgetMu.Unlock()
+	if s.bodyBudget == nil {
+		s.bodyBudget = newBodyBudget(bodyBudgetLimit(s.Cfg))
+	}
+	return s.bodyBudget
 }
 
 func isBookUpload(method, cp string) bool {
@@ -423,6 +1017,11 @@ func (s *Server) validator() gin.HandlerFunc {
 			MultiError:         false,
 		},
 		ErrorHandler: func(c *gin.Context, message string, status int) {
+			if bodyBudgetExceeded(c) {
+				s.renderError(c, bodyBudgetError())
+				c.Abort()
+				return
+			}
 			if flagVal, ok := c.Get(maxBytesCtxKey); ok {
 				if flag, ok := flagVal.(*atomic.Bool); ok && flag.Load() {
 					s.renderError(c, apperr.TooLarge("request body too large"))
@@ -451,8 +1050,12 @@ func (s *Server) validator() gin.HandlerFunc {
 			return
 		}
 		cp := canonicalPath(c)
+		// Auth-tier endpoints are decoded once by the strict handler under a 16 KiB ceiling with
+		// explicit field-length checks; running the validator there would buffer the body a
+		// second time for no extra safety (F-02).
 		if !strings.HasPrefix(cp, "/api/v1/") ||
 			strings.HasPrefix(cp, "/api/v1/search-sources/") ||
+			isAuthTierRoute(c.Request.Method, cp) ||
 			isBookUpload(c.Request.Method, cp) || isPutBookCover(c.Request.Method, cp) {
 			c.Next()
 			return
@@ -488,7 +1091,7 @@ func (s *Server) recovery(c *gin.Context) {
 			if err, ok := r.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 				panic(r)
 			}
-			s.Log.Error("panic", "path", c.Request.URL.Path, "panic", r)
+			s.Log.Error("panic", "path", canonicalPath(c), "panic", r)
 			s.renderError(c, errors.New("internal error"))
 			c.Abort()
 		}
@@ -501,10 +1104,27 @@ func (s *Server) recovery(c *gin.Context) {
 func (s *Server) authenticate(c *gin.Context) {
 	fp := c.FullPath()
 	if fp == "" {
+		// No route matched: Gin answers 404/405 and no handler runs, so there is nothing to guard.
 		return
 	}
-	reqs := s.security[c.Request.Method+" "+fp]
+	reqs, known := s.security[c.Request.Method+" "+fp]
+	if !known {
+		if retiredRoutes[c.Request.Method+" "+fp] {
+			return
+		}
+		// Fail closed (F-50): a registered route without a security entry is a spec/handler
+		// drift bug, never a public endpoint.
+		s.Log.Error("route without security entry blocked", "method", c.Request.Method, "route", fp)
+		s.renderError(c, apperr.Unauthorized("Not authenticated"))
+		c.Abort()
+		return
+	}
 	if len(reqs) == 0 {
+		// Explicitly public in the spec (security: []). Signed storage objects still have to
+		// belong to a live account whose credentials have not changed since issuance (F-48).
+		if fp == "/api/storage/objects/:token" {
+			s.checkStorageGrantAccount(c)
+		}
 		return
 	}
 	var lastErr error
@@ -527,6 +1147,55 @@ func (s *Server) authenticate(c *gin.Context) {
 	}
 	s.renderError(c, lastErr)
 	c.Abort()
+}
+
+func bodyBudgetExceeded(c *gin.Context) bool {
+	if v, ok := c.Get(bodyBudgetCtxKey); ok {
+		if flag, ok := v.(*atomic.Bool); ok {
+			return flag.Load()
+		}
+	}
+	return false
+}
+
+// checkStorageGrantAccount rejects signed storage URLs whose account was deleted or whose
+// credentials changed (password reset / RevokeAll bump users.updated_at) after the URL was issued.
+// The grant claims are read unverified here only to find the account: a forged token still fails
+// signature verification in the storage service, and a token naming a live unchanged account gains
+// nothing from passing this check. The durable fix is a token_version claim in the grant itself
+// (cross-group request: internal/readest/storage.go sign/verify).
+func (s *Server) checkStorageGrantAccount(c *gin.Context) {
+	if s.Auth == nil {
+		return
+	}
+	token := c.Param("token")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return // malformed: the storage service answers 403
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return
+	}
+	var claims struct {
+		Subject  string `json:"sub"`
+		IssuedAt int64  `json:"iat"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil || claims.Subject == "" {
+		return
+	}
+	u, err := s.Auth.User(c.Request.Context(), claims.Subject)
+	if err != nil {
+		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
+		c.Abort()
+		return
+	}
+	// iat has one-second granularity; only reject when the credential change is unambiguously
+	// after the issuance second.
+	if claims.IssuedAt > 0 && u.UpdatedAt.UnixMilli() > (claims.IssuedAt+1)*1000 {
+		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
+		c.Abort()
+	}
 }
 
 func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth.User, string, error) {
@@ -568,17 +1237,21 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 			keyBucket := "kosync:key:" + shortHashKey(rawKey)
 			userHeader := strings.ToLower(strings.TrimSpace(c.GetHeader("x-auth-user")))
 			if c.FullPath() == "/kosync/users/auth" {
-				if retryAfter, ok := s.authLimiter.allowTwo(ipKey, 15, 2*time.Second, "kosync:user:"+userHeader, 10, 3*time.Second); !ok {
+				if retryAfter, ok := s.authLimiter.allowTwo(ipKey, 15, 2*time.Second, "kosync:user:"+shortHashKey(userHeader), 10, 3*time.Second); !ok {
 					return user, "", rateLimitedError(retryAfter)
 				}
-			} else if retryAfter, ok := s.authLimiter.peekTwo(ipKey, 12, 5*time.Second, keyBucket, 8, 5*time.Second); !ok {
-				return user, "", rateLimitedError(retryAfter)
+			} else {
+				retryAfter, refund, ok := s.authLimiter.reserveTwo(ipKey, 30, 5*time.Second, keyBucket, 20, 5*time.Second)
+				if !ok {
+					return user, "", rateLimitedError(retryAfter)
+				}
+				defer func() {
+					if err == nil {
+						refund()
+					}
+				}()
 			}
 			u, err = s.Auth.UserByDeviceKeyMD5(ctx, rawKey)
-			if err != nil {
-				s.authLimiter.penalize(ipKey, 12, 5*time.Second)
-				s.authLimiter.penalize(keyBucket, 8, 5*time.Second)
-			}
 		case "kosyncUser":
 			if name := c.GetHeader("x-auth-user"); name == "" || strings.Contains(name, ":") {
 				return user, "", apperr.Unauthorized("Unauthorized")
@@ -590,14 +1263,14 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 				return user, "", apperr.Unauthorized("credentials required")
 			}
 			ipKey := "basic:ip:" + c.ClientIP()
-			acctKey := "basic:acct:" + strings.ToLower(strings.TrimSpace(name))
-			if retryAfter, ok := s.authLimiter.peekTwo(ipKey, 12, 5*time.Second, acctKey, 8, 5*time.Second); !ok {
+			acctKey := "basic:acct:" + shortHashKey(strings.ToLower(strings.TrimSpace(name)))
+			retryAfter, refund, ok := s.authLimiter.reserveTwo(ipKey, 30, 5*time.Second, acctKey, 20, 5*time.Second)
+			if !ok {
 				return user, "", rateLimitedError(retryAfter)
 			}
 			u, err = s.Auth.Basic(ctx, name, pass)
-			if err != nil {
-				s.authLimiter.penalize(ipKey, 12, 5*time.Second)
-				s.authLimiter.penalize(acctKey, 8, 5*time.Second)
+			if err == nil {
+				refund()
 			}
 		default:
 			return user, "", apperr.Unauthorized("unsupported security scheme " + scheme)
@@ -752,7 +1425,12 @@ func validPort(p string) bool {
 	return err == nil && n >= 1 && n <= 65535
 }
 
-// ── Log query redaction (SEC-002) ──
+// ── Log redaction (SEC-002, F-28) ──
+//
+// Request logs must never carry credentials: signed capability tokens live in the URL path
+// (/api/storage/objects/<jwt>), access tokens ride in the query, and error strings can embed
+// upstream URLs. The handler below rewrites path/query/params/referer and any err/url attribute
+// before the record reaches the real handler.
 
 type redactQueryHandler struct {
 	next slog.Handler
@@ -765,94 +1443,223 @@ func (h redactQueryHandler) Enabled(ctx context.Context, level slog.Level) bool 
 func (h redactQueryHandler) Handle(ctx context.Context, r slog.Record) error {
 	clone := slog.NewRecord(r.Time, r.Level, r.Message, r.PC)
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "request" && a.Value.Kind() == slog.KindGroup {
-			attrs := a.Value.Group()
-			rewritten := make([]slog.Attr, len(attrs))
-			for i, sub := range attrs {
-				switch sub.Key {
-				case "query":
-					rewritten[i] = slog.String("query", redactRawQuery(sub.Value.String()))
-				case "referer":
-					rewritten[i] = slog.String("referer", redactURLQuery(sub.Value.String()))
-				default:
-					rewritten[i] = sub
-				}
-			}
-			clone.AddAttrs(slog.Attr{Key: "request", Value: slog.GroupValue(rewritten...)})
-			return true
-		}
-		clone.AddAttrs(a)
+		clone.AddAttrs(redactAttr(a))
 		return true
 	})
 	return h.next.Handle(ctx, clone)
 }
 
 func (h redactQueryHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return redactQueryHandler{next: h.next.WithAttrs(attrs)}
+	redacted := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		redacted[i] = redactAttr(a)
+	}
+	return redactQueryHandler{next: h.next.WithAttrs(redacted)}
 }
 
 func (h redactQueryHandler) WithGroup(name string) slog.Handler {
 	return redactQueryHandler{next: h.next.WithGroup(name)}
 }
 
-func redactURLQuery(raw string) string {
+func redactAttr(a slog.Attr) slog.Attr {
+	if a.Value.Kind() == slog.KindGroup {
+		attrs := a.Value.Group()
+		rewritten := make([]slog.Attr, len(attrs))
+		for i, sub := range attrs {
+			rewritten[i] = redactAttr(sub)
+		}
+		return slog.Attr{Key: a.Key, Value: slog.GroupValue(rewritten...)}
+	}
+	switch strings.ToLower(a.Key) {
+	case "path", "route":
+		return slog.String(a.Key, redactPath(a.Value.String()))
+	case "query":
+		return slog.String(a.Key, redactRawQuery(a.Value.String()))
+	case "referer", "referrer", "url":
+		return slog.String(a.Key, redactURL(a.Value.String()))
+	case "params":
+		if m, ok := a.Value.Any().(map[string]string); ok {
+			out := make(map[string]string, len(m))
+			for k, v := range m {
+				if isSensitiveKey(k) || looksLikeToken(v) {
+					out[k] = "[REDACTED]"
+				} else {
+					out[k] = v
+				}
+			}
+			return slog.Any(a.Key, out)
+		}
+		return a
+	case "err", "error", "panic":
+		return slog.String(a.Key, redactSensitiveText(a.Value.String()))
+	case "authorization", "cookie", "password", "token", "access_token", "refresh_token",
+		"x-auth-key", "apikey", "secret":
+		return slog.String(a.Key, "[REDACTED]")
+	}
+	return a
+}
+
+func isSensitiveKey(k string) bool {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "token", "access_token", "refresh_token", "auth", "authorization", "cookie",
+		"password", "secret", "key", "x-auth-key", "apikey", "api_key", "headers", "signature", "sig":
+		return true
+	}
+	return false
+}
+
+// looksLikeToken reports whether a path segment or param value is a credential-shaped string: a
+// JWT, or a long high-entropy base64url/hex run. Book hashes (32 hex) and UUIDs stay readable.
+func looksLikeToken(v string) bool {
+	if len(v) >= 40 && strings.Count(v, ".") == 2 {
+		return true // JWT-shaped
+	}
+	if len(v) < 48 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+// redactPath masks credential segments of a URL path, keeping the route shape for debugging.
+func redactPath(p string) string {
+	if p == "" {
+		return p
+	}
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if i > 0 && segs[i-1] == "objects" && strings.Contains(p, "/api/storage/objects/") {
+			segs[i] = "[REDACTED]"
+			continue
+		}
+		if dec, err := url.PathUnescape(seg); err == nil {
+			seg = dec
+		}
+		if looksLikeToken(seg) {
+			segs[i] = "[REDACTED]"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+func redactURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	base, q, ok := strings.Cut(raw, "?")
+	base = redactPath(base)
 	if !ok {
-		return raw
+		return base
 	}
 	return base + "?" + redactRawQuery(q)
 }
 
+// redactRawQuery keeps only whitelisted harmless values; every other value is masked, so new
+// token-bearing parameters are safe by default (F-28).
 func redactRawQuery(raw string) string {
 	if raw == "" {
 		return ""
 	}
 	parts := strings.Split(raw, "&")
 	for i, part := range parts {
-		k, _, hasEq := strings.Cut(part, "=")
+		k, v, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
+		}
 		decKey, err := url.QueryUnescape(k)
 		if err != nil {
 			decKey = k
 		}
-		switch strings.ToLower(strings.TrimSpace(decKey)) {
-		case "access_token", "refresh_token", "auth", "headers":
-			if hasEq {
-				parts[i] = k + "=[REDACTED]"
-			}
+		if !queryValueLoggable(strings.ToLower(strings.TrimSpace(decKey)), v) {
+			parts[i] = k + "=[REDACTED]"
 		}
 	}
 	return strings.Join(parts, "&")
 }
 
-// ── Token-bucket auth rate limiter (SEC-004, SRV-HTTP-009, SRV-SYNC-009) ──
+func queryValueLoggable(key, value string) bool {
+	switch key {
+	case "limit", "offset", "page", "per_page", "v", "version", "format", "sort", "order", "grant_type", "scope":
+	default:
+		return false
+	}
+	if len(value) > 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ',') {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	jwtLikeRe     = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	storageObjRe  = regexp.MustCompile(`/api/storage/objects/[^/\s"'?]+`)
+	bearerRe      = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]+=*`)
+	querySecretRe = regexp.MustCompile(`(?i)(access_token|refresh_token|token|password|secret|api_?key|signature)=[^&\s"']+`)
+)
+
+// redactSensitiveText scrubs credential-shaped substrings from free-form log text (errors).
+func redactSensitiveText(msg string) string {
+	msg = jwtLikeRe.ReplaceAllString(msg, "[REDACTED]")
+	msg = storageObjRe.ReplaceAllString(msg, "/api/storage/objects/[REDACTED]")
+	msg = bearerRe.ReplaceAllString(msg, "Bearer [REDACTED]")
+	msg = querySecretRe.ReplaceAllString(msg, "$1=[REDACTED]")
+	return msg
+}
+
+// ── Token-bucket auth rate limiter (SEC-004, SRV-HTTP-009, SRV-SYNC-009, F-02/F-31) ──
+//
+// Sharded so one hot key cannot serialize all authentication, LRU-evicted in O(1) instead of a
+// full-table scan under a global lock, and key-length capped so an attacker-controlled username
+// can never become a megabyte-sized map key. Buckets that are currently penalized (tokens below
+// capacity) are never evicted to make room: churning fresh keys cannot reset a victim's bucket.
 
 type tokenBucket struct {
+	key      string
 	tokens   float64
+	capacity float64
 	lastFill time.Time
 	lastSeen time.Time
+	elem     *list.Element
 }
 
 const (
 	authLimiterMaxEntries = 16384
+	authLimiterShards     = 64
 	authLimiterSweepEvery = time.Minute
 	authLimiterStaleAfter = 15 * time.Minute
+	authLimiterMaxKeyLen  = 96
 )
 
+type authLimiterShard struct {
+	mu      sync.Mutex
+	buckets map[string]*tokenBucket
+	lru     *list.List // front = most recently used; Value is *tokenBucket
+}
+
 type authRateLimiter struct {
-	mu        sync.Mutex
-	buckets   map[string]*tokenBucket
+	shards    [authLimiterShards]authLimiterShard
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 	closeOnce sync.Once
 }
 
 func newAuthRateLimiter() *authRateLimiter {
-	l := &authRateLimiter{
-		buckets: make(map[string]*tokenBucket),
-		stopCh:  make(chan struct{}), doneCh: make(chan struct{}),
+	l := &authRateLimiter{stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]*tokenBucket)
+		l.shards[i].lru = list.New()
 	}
 	go l.sweepLoop()
 	runtime.SetFinalizer(l, func(l *authRateLimiter) { l.Close() })
@@ -878,71 +1685,212 @@ func (l *authRateLimiter) sweepLoop() {
 		case <-l.stopCh:
 			return
 		case now := <-ticker.C:
-			l.mu.Lock()
-			l.sweepLocked(now)
-			l.mu.Unlock()
+			for i := range l.shards {
+				sh := &l.shards[i]
+				sh.mu.Lock()
+				for k, b := range sh.buckets {
+					if now.Sub(b.lastSeen) > authLimiterStaleAfter {
+						sh.lru.Remove(b.elem)
+						delete(sh.buckets, k)
+					}
+				}
+				sh.mu.Unlock()
+			}
 		}
 	}
 }
 
-func (l *authRateLimiter) allowTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	b1 := l.getLocked(k1, cap1, refill1, now)
-	b2 := l.getLocked(k2, cap2, refill2, now)
-	if b1.tokens < 1 || b2.tokens < 1 {
-		return max(retrySecondsFor(b1, refill1), retrySecondsFor(b2, refill2)), false
+// normalizeLimiterKey bounds key bytes regardless of caller discipline (F-02).
+func normalizeLimiterKey(k string) string {
+	if len(k) <= authLimiterMaxKeyLen {
+		return k
 	}
-	b1.tokens -= 1
-	b2.tokens -= 1
+	prefix := k
+	if i := strings.LastIndex(k, ":"); i >= 0 && i < 32 {
+		prefix = k[:i+1]
+	} else {
+		prefix = ""
+	}
+	return prefix + shortHashKey(k)
+}
+
+func (l *authRateLimiter) shardIndex(k string) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(k))
+	return int(h.Sum32() % authLimiterShards)
+}
+
+// lockTwo locks the shards for two normalized keys in index order and returns the unlock func.
+func (l *authRateLimiter) lockTwo(k1, k2 string) func() {
+	i, j := l.shardIndex(k1), l.shardIndex(k2)
+	if i == j {
+		l.shards[i].mu.Lock()
+		return l.shards[i].mu.Unlock
+	}
+	if i > j {
+		i, j = j, i
+	}
+	l.shards[i].mu.Lock()
+	l.shards[j].mu.Lock()
+	return func() {
+		l.shards[j].mu.Unlock()
+		l.shards[i].mu.Unlock()
+	}
+}
+
+// bucketLocked returns the bucket for a normalized key; the caller holds the shard lock. It
+// returns nil when create is false and no bucket exists, or when the shard is full of penalized
+// buckets and no idle bucket can be evicted.
+func (l *authRateLimiter) bucketLocked(k string, capacity float64, refill time.Duration, now time.Time, create bool) *tokenBucket {
+	sh := &l.shards[l.shardIndex(k)]
+	if b, ok := sh.buckets[k]; ok {
+		refillBucket(b, capacity, refill, now)
+		b.capacity = capacity
+		b.lastSeen = now
+		sh.lru.MoveToFront(b.elem)
+		return b
+	}
+	if !create {
+		return nil
+	}
+	perShard := authLimiterMaxEntries / authLimiterShards
+	if len(sh.buckets) >= perShard && !sh.evictIdleLocked(now) {
+		return nil
+	}
+	b := &tokenBucket{key: k, tokens: capacity, capacity: capacity, lastFill: now, lastSeen: now}
+	b.elem = sh.lru.PushFront(b)
+	sh.buckets[k] = b
+	return b
+}
+
+// evictIdleLocked removes the least-recently-used bucket that is not currently penalized. The scan
+// from the LRU tail is bounded, so admission stays O(1)-ish even under churn.
+func (sh *authLimiterShard) evictIdleLocked(now time.Time) bool {
+	checked := 0
+	for e := sh.lru.Back(); e != nil && checked < 32; e = e.Prev() {
+		checked++
+		b := e.Value.(*tokenBucket)
+		if b.tokens >= b.capacity-0.001 || now.Sub(b.lastSeen) > authLimiterStaleAfter {
+			sh.lru.Remove(e)
+			delete(sh.buckets, b.key)
+			return true
+		}
+	}
+	return false
+}
+
+func (l *authRateLimiter) adjust(k string, capacity float64, refill time.Duration, delta float64) {
+	k = normalizeLimiterKey(k)
+	sh := &l.shards[l.shardIndex(k)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	b := l.bucketLocked(k, capacity, refill, time.Now(), delta < 0)
+	if b == nil {
+		return
+	}
+	b.tokens = min(capacity, max(0, b.tokens+delta))
+}
+
+// allowTwo consumes one token from both buckets or neither, atomically. The second bucket is not
+// created when the first already denies, so a rate-limited IP cannot mint account buckets (F-02).
+func (l *authRateLimiter) allowTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
+	k1, k2 = normalizeLimiterKey(k1), normalizeLimiterKey(k2)
+	unlock := l.lockTwo(k1, k2)
+	defer unlock()
+	now := time.Now()
+	b1 := l.bucketLocked(k1, cap1, refill1, now, true)
+	if b1 == nil {
+		return 5, false
+	}
+	if b1.tokens < 1 {
+		return retrySecondsForTokens(b1.tokens, refill1), false
+	}
+	b2 := l.bucketLocked(k2, cap2, refill2, now, true)
+	if b2 == nil {
+		return 5, false
+	}
+	if b2.tokens < 1 {
+		return retrySecondsForTokens(b2.tokens, refill2), false
+	}
+	b1.tokens--
+	b2.tokens--
 	return 0, true
 }
 
-func (l *authRateLimiter) peekTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// reserveTwo pre-consumes both buckets and returns a refund for the success path. Unlike the old
+// peek-then-penalize, concurrent failures cannot all slip past an empty bucket check (F-31):
+// every in-flight attempt holds a token, and only success gives it back.
+func (l *authRateLimiter) reserveTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, func(), bool) {
+	retry, ok := l.allowTwo(k1, cap1, refill1, k2, cap2, refill2)
+	if !ok {
+		return retry, nil, false
+	}
+	var once sync.Once
+	return 0, func() {
+		once.Do(func() {
+			l.adjust(k1, cap1, refill1, 1)
+			l.adjust(k2, cap2, refill2, 1)
+		})
+	}, true
+}
+
+// checkTwo reports whether both buckets currently hold a token, without creating buckets or
+// consuming. Used before credential checks whose failures are penalized afterwards.
+func (l *authRateLimiter) checkTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
+	k1, k2 = normalizeLimiterKey(k1), normalizeLimiterKey(k2)
+	unlock := l.lockTwo(k1, k2)
+	defer unlock()
 	now := time.Now()
-	b1 := l.getLocked(k1, cap1, refill1, now)
-	b2 := l.getLocked(k2, cap2, refill2, now)
-	if b1.tokens < 1 || b2.tokens < 1 {
-		return max(retrySecondsFor(b1, refill1), retrySecondsFor(b2, refill2)), false
+	if b := l.bucketLocked(k1, cap1, refill1, now, false); b != nil && b.tokens < 1 {
+		return retrySecondsForTokens(b.tokens, refill1), false
+	}
+	if b := l.bucketLocked(k2, cap2, refill2, now, false); b != nil && b.tokens < 1 {
+		return retrySecondsForTokens(b.tokens, refill2), false
+	}
+	return 0, true
+}
+
+// size returns the total number of live buckets across shards (tests/metrics).
+func (l *authRateLimiter) size() int {
+	n := 0
+	for i := range l.shards {
+		l.shards[i].mu.Lock()
+		n += len(l.shards[i].buckets)
+		l.shards[i].mu.Unlock()
+	}
+	return n
+}
+
+// peekTwo is kept for callers that only need admission state; it creates buckets like the old
+// implementation but consumes nothing. Credential paths use reserveTwo instead (F-31).
+func (l *authRateLimiter) peekTwo(k1 string, cap1 float64, refill1 time.Duration, k2 string, cap2 float64, refill2 time.Duration) (int, bool) {
+	k1, k2 = normalizeLimiterKey(k1), normalizeLimiterKey(k2)
+	unlock := l.lockTwo(k1, k2)
+	defer unlock()
+	now := time.Now()
+	b1 := l.bucketLocked(k1, cap1, refill1, now, true)
+	b2 := l.bucketLocked(k2, cap2, refill2, now, true)
+	if b1 == nil || b2 == nil {
+		return 5, false
+	}
+	if b1.tokens < 1 {
+		return retrySecondsForTokens(b1.tokens, refill1), false
+	}
+	if b2.tokens < 1 {
+		return retrySecondsForTokens(b2.tokens, refill2), false
 	}
 	return 0, true
 }
 
 func (l *authRateLimiter) penalize(k string, capacity float64, refill time.Duration) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	b := l.getLocked(k, capacity, refill, now)
-	if b.tokens >= 1 {
-		b.tokens -= 1
-	} else {
-		b.tokens = 0
-	}
+	l.adjust(k, capacity, refill, -1)
 }
 
-func (l *authRateLimiter) getLocked(k string, capacity float64, refill time.Duration, now time.Time) *tokenBucket {
-	b, ok := l.buckets[k]
-	if !ok {
-		if len(l.buckets) >= authLimiterMaxEntries {
-			l.evictOldestLocked()
-		}
-		b = &tokenBucket{tokens: capacity, lastFill: now, lastSeen: now}
-		l.buckets[k] = b
-		return b
-	}
-	refillBucket(b, capacity, refill, now)
-	b.lastSeen = now
-	return b
-}
-
-func retrySecondsFor(b *tokenBucket, refill time.Duration) int {
-	if b.tokens >= 1 || refill <= 0 {
+func retrySecondsForTokens(tokens float64, refill time.Duration) int {
+	if tokens >= 1 || refill <= 0 {
 		return 0
 	}
-	need := 1 - b.tokens
+	need := 1 - tokens
 	secs := int((need * refill.Seconds()) + 0.999)
 	return max(1, secs)
 }
@@ -957,30 +1905,6 @@ func refillBucket(b *tokenBucket, capacity float64, refill time.Duration, now ti
 	}
 	b.tokens = min(capacity, b.tokens+elapsed.Seconds()/refill.Seconds())
 	b.lastFill = now
-}
-
-func (l *authRateLimiter) sweepLocked(now time.Time) {
-	for k, b := range l.buckets {
-		if now.Sub(b.lastSeen) > authLimiterStaleAfter {
-			delete(l.buckets, k)
-		}
-	}
-}
-
-func (l *authRateLimiter) evictOldestLocked() {
-	var (
-		oldestKey  string
-		oldestSeen time.Time
-	)
-	for k, b := range l.buckets {
-		if oldestKey == "" || b.lastSeen.Before(oldestSeen) {
-			oldestKey = k
-			oldestSeen = b.lastSeen
-		}
-	}
-	if oldestKey != "" {
-		delete(l.buckets, oldestKey)
-	}
 }
 
 func shortHashKey(s string) string {

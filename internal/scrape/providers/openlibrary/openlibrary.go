@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"bookroom/internal/model"
 	"bookroom/internal/scrape"
@@ -479,7 +480,17 @@ func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candi
 		}
 	}
 	if len(c.Authors) == 0 {
-		for _, key := range filterWorkAuthorKeys(w.Authors) {
+		// Bounded-parallel author fetches (max 10 authors, 3 in flight),
+		// preserving order: serial fetches at burst-limited rates ate the
+		// whole per-provider budget (F-37).
+		keys := filterWorkAuthorKeys(w.Authors)
+		if len(keys) > 10 {
+			keys = keys[:10]
+		}
+		names := make([]string, len(keys))
+		sem := make(chan struct{}, 3)
+		var wg sync.WaitGroup
+		for i, key := range keys {
 			authorID, ok := strings.CutPrefix(key, "/authors/")
 			if !ok {
 				continue
@@ -488,11 +499,27 @@ func (o *Provider) fetchWork(ctx context.Context, workID string, c *scrape.Candi
 			if err != nil {
 				continue
 			}
-			var author struct {
-				Name string `json:"name"`
-			}
-			if err := o.c.GetJSON(ctx, o.Base+"/authors/"+safeAuthorID+".json", nil, &author); err == nil && author.Name != "" {
-				c.Authors = append(c.Authors, author.Name)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				var author struct {
+					Name string `json:"name"`
+				}
+				if err := o.c.GetJSON(ctx, o.Base+"/authors/"+safeAuthorID+".json", nil, &author); err == nil {
+					names[i] = author.Name
+				}
+			}()
+		}
+		wg.Wait()
+		for _, name := range names {
+			if name != "" {
+				c.Authors = append(c.Authors, name)
 			}
 		}
 	}

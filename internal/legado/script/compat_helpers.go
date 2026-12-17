@@ -2,6 +2,8 @@ package script
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -432,10 +434,29 @@ func stripSourceSuffix(raw string) string {
 	return raw
 }
 
-// NormalizeSourceKey strips Legado #/##/＃ URL suffixes for stable cache,
-// rate-limit, and script source keys across engine and bindings.
+// NormalizeSourceKey strips Legado #/##/＃ URL suffixes. It is ONLY for
+// rate-limit grouping and the JS-visible source.key, where Legado semantics
+// group suffix variants together. It must never namespace caches or other
+// per-source state: an attacker source whose URL is a victim URL plus
+// "#anything" would share the victim namespace (F-23).
 func NormalizeSourceKey(raw string) string {
 	return stripSourceSuffix(strings.TrimSpace(raw))
+}
+
+// SourceNamespaceKey returns the isolation namespace for per-source state
+// (JS cache/cacheFile/importScript, temp vars, chapter cache, InfoMap).
+// It prefers the stable SourceID and otherwise hashes the FULL source URL
+// including any # suffix, so suffix variants never collide (F-23).
+func SourceNamespaceKey(sourceID, rawURL string) string {
+	if id := strings.TrimSpace(sourceID); id != "" {
+		return "id:" + id
+	}
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "url:" + hex.EncodeToString(sum[:])
 }
 
 func firstInt(values []int) int {

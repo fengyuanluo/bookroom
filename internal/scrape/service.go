@@ -204,9 +204,25 @@ type Service struct {
 	entries  []*providerEntry
 	envFn    func(string) string
 	interval time.Duration
+	httpMu   sync.RWMutex
 	http     *http.Client
 	wake     chan struct{}
 	log      *slog.Logger
+
+	// Runtime bounds/caches (F-12/F-13), lazily initialised so struct-literal
+	// construction in tests keeps working.
+	runtimeMu        sync.Mutex
+	sem              chan struct{}
+	generations      map[string]uint64
+	searchCache      map[string]*searchCacheEntry
+	searchInflight   map[string]*searchCall
+	searchCacheBytes int
+	getCache         map[string]*getCacheEntry
+	getInflight      map[string]*getCall
+	getCacheBytes    int
+	coverCache       map[string]*coverCacheEntry
+	coverInflight    map[string]*coverCall
+	coverCacheBytes  int
 
 	// Optional budget overrides used by tests; zero values fall back to package constants.
 	searchTotalBudgetOverride    time.Duration
@@ -373,8 +389,19 @@ func (s *Service) snapshotEntry(id string) (*providerEntry, bool) {
 // SetCoverHTTPClient overrides the HTTP client used to download candidate covers (intended for tests).
 func (s *Service) SetCoverHTTPClient(c *http.Client) {
 	if c != nil {
+		s.httpMu.Lock()
 		s.http = c
+		s.httpMu.Unlock()
 	}
+}
+
+func (s *Service) coverHTTPClient() *http.Client {
+	s.httpMu.RLock()
+	defer s.httpMu.RUnlock()
+	if s.http != nil {
+		return s.http
+	}
+	return newCoverClient()
 }
 
 // newCoverClient returns an SSRF-hardened HTTP client for cover image downloads: dial-time IP checks
@@ -422,6 +449,12 @@ func (s *Service) recordError(ctx context.Context, id string, err error, secrets
 		return
 	}
 	msg := normalizeErrorSummary(RedactString(err.Error(), secrets...), maxLastErrorLen)
+	s.mu.RLock()
+	if e, ok := s.findEntryLocked(id); ok && e.lastError == msg {
+		s.mu.RUnlock()
+		return // identical error already persisted; skip the DB write (F-13)
+	}
+	s.mu.RUnlock()
 	if dbErr := s.st.WQ.SetProviderLastError(ctx, db.SetProviderLastErrorParams{
 		Provider: id, LastError: msg, UpdatedAt: time.Now().UnixMilli(),
 	}); dbErr != nil {
@@ -711,12 +744,27 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 		return model.MetadataProviderInfo{}, apperr.Conflict(fmt.Sprintf("%s requires credentials (%s) before it can be enabled", id, strings.Join(entry.desc.AuthEnvVars, ", ")))
 	}
 
+	// A priority-only change must not rebuild the provider: rebuilding used
+	// to discard limiter debt, pause windows, failure counts and OAuth
+	// tokens (F-38).
+	runtimeChanged := !equalBoolPtr(entry.enabledOverride, nextEnabled) ||
+		!equalFloatPtr(entry.rateLimitOverride, nextRate) ||
+		!maps.Equal(entry.settings, nextSettings)
 	var nextProv Provider
-	if entry.factory != nil {
+	if entry.factory != nil && runtimeChanged {
 		var err error
 		nextProv, err = entry.factory(entry.buildRuntimeConfig(nextEnabled, nextRate, nextSettings))
 		if err != nil {
 			return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
+		}
+		if adopter, ok := nextProv.(RuntimeStateAdopter); ok {
+			rate := entry.effectiveRateLimit()
+			if nextRate != nil && *nextRate > 0 {
+				rate = *nextRate
+			}
+			adopter.AdoptRuntimeStateFrom(entry.provider, rate)
+		} else if closer, ok := entry.provider.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
 		}
 	}
 
@@ -746,7 +794,7 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 	// Validate/apply non-factory Configurable providers before persisting, restoring the old config on persist failure.
 	var cfg Configurable
 	oldRC := entry.buildRuntimeConfig(entry.enabledOverride, entry.rateLimitOverride, entry.settings)
-	if nextProv == nil {
+	if nextProv == nil && runtimeChanged {
 		if c, ok := liveEntry.provider.(Configurable); ok {
 			if err := c.Configure(entry.buildRuntimeConfig(nextEnabled, nextRate, nextSettings)); err != nil {
 				return model.MetadataProviderInfo{}, apperr.BadRequest(err.Error())
@@ -791,6 +839,9 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 			row, hasRow = r, true
 		}
 	}
+	if runtimeChanged {
+		s.bumpGeneration(id)
+	}
 	updated, ok := s.snapshotEntry(id)
 	if !ok {
 		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
@@ -798,24 +849,44 @@ func (s *Service) UpdateProvider(ctx context.Context, id string, req model.Updat
 	return updated.toAPI(row, hasRow), nil
 }
 
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // ReorderProviders sets sequential priorities (10, 20, ...) for the given provider IDs.
 func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]model.MetadataProviderInfo, error) {
 	if len(ids) == 0 {
 		return nil, apperr.BadRequest("providerIds must not be empty")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Serialise config mutations, but never hold s.mu across DB work:
+	// Search snapshots would stall behind the write (F-13).
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 
 	seen := make(map[string]bool, len(ids))
+	s.mu.RLock()
 	for _, id := range ids {
 		if id == "" || seen[id] {
+			s.mu.RUnlock()
 			return nil, apperr.BadRequest("duplicate or empty provider id: " + id)
 		}
 		if _, ok := s.findEntryLocked(id); !ok {
+			s.mu.RUnlock()
 			return nil, apperr.BadRequest("unknown provider " + id)
 		}
 		seen[id] = true
 	}
+	s.mu.RUnlock()
 
 	now := time.Now().UnixMilli()
 	if s.st != nil {
@@ -834,6 +905,7 @@ func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]model.M
 		}
 	}
 
+	s.mu.Lock()
 	for i, id := range ids {
 		if e, ok := s.findEntryLocked(id); ok {
 			p := (i + 1) * 10
@@ -841,22 +913,17 @@ func (s *Service) ReorderProviders(ctx context.Context, ids []string) ([]model.M
 		}
 	}
 	s.sortEntriesLocked()
+	s.mu.Unlock()
 
-	states := s.loadStatesMap(ctx)
-	out := make([]model.MetadataProviderInfo, 0, len(s.entries))
-	for _, e := range s.entries {
-		row, hasRow := states[e.desc.ID]
-		out = append(out, e.toAPI(row, hasRow))
-	}
-	return out, nil
+	return s.Providers(ctx), nil
 }
 
 // ClearPause clears any persisted and in-memory pause/cooldown state for provider id.
 func (s *Service) ClearPause(ctx context.Context, id string) (model.MetadataProviderInfo, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
 
-	entry, ok := s.findEntryLocked(id)
+	entry, ok := s.snapshotEntry(id)
 	if !ok {
 		return model.MetadataProviderInfo{}, apperr.NotFound("unknown provider " + id)
 	}
@@ -871,7 +938,12 @@ func (s *Service) ClearPause(ctx context.Context, id string) (model.MetadataProv
 	if pr, ok := entry.provider.(PauseResetter); ok {
 		pr.ResetPause()
 	}
-	entry.lastError = ""
+	s.mu.Lock()
+	if live, ok := s.findEntryLocked(id); ok {
+		live.lastError = ""
+	}
+	s.mu.Unlock()
+	s.bumpGeneration(id)
 
 	var row db.ProviderState
 	var hasRow bool
@@ -880,7 +952,8 @@ func (s *Service) ClearPause(ctx context.Context, id string) (model.MetadataProv
 			row, hasRow = r, true
 		}
 	}
-	return entry.toAPI(row, hasRow), nil
+	updated, _ := s.snapshotEntry(id)
+	return updated.toAPI(row, hasRow), nil
 }
 
 // TestProvider runs a non-mutating diagnostic probe against provider id (without writing library or state).
@@ -944,25 +1017,28 @@ func (s *Service) TestProvider(ctx context.Context, id string, req model.TestMet
 		}, nil
 	}
 
+	// Probe the live provider (F-38): an isolated factory instance had a
+	// fresh limiter and no pause window, so diagnostics could hammer an
+	// upstream that production traffic was correctly avoiding. The probe
+	// context makes the client respect live limiter/pause while forbidding
+	// any mutation of that state, and the global semaphore bounds probes
+	// like any other provider call.
 	probeProv := entry.provider
-	if entry.factory != nil {
-		isolated, err := entry.factory(entry.buildRuntimeConfig(entry.enabledOverride, entry.rateLimitOverride, entry.settings))
-		if err != nil {
-			return model.TestMetadataProviderResponse{}, apperr.BadRequest(err.Error())
-		}
-		probeProv = isolated
-	} else if isolator, ok := probeProv.(interface{ SnapshotProbePause() func() }); ok {
-		// Without a factory the live provider instance is probed; snapshot and restore its in-memory
-		// HTTPClient pause window so diagnostic failures never affect production traffic.
-		restore := isolator.SnapshotProbePause()
-		defer restore()
-	}
-
-	testCtx, cancel := context.WithTimeout(ctx, perProviderTest)
+	testCtx, cancel := context.WithTimeout(WithProbe(ctx), perProviderTest)
 	defer cancel()
+	release, err := s.acquireProviderCall(testCtx)
+	if err != nil {
+		return model.TestMetadataProviderResponse{
+			ProviderId: id,
+			Ok:         false,
+			Diagnosis:  classifyDiagnosis(err, secrets...),
+		}, nil
+	}
+	defer release()
 
 	start := time.Now()
 	cands, err := s.callProviderSearchSafely(testCtx, probeProv, id, q, secrets...)
+	cands = sanitizeCandidates(cands)
 	if err != nil {
 		return model.TestMetadataProviderResponse{
 			ProviderId: id,
@@ -988,6 +1064,7 @@ func (s *Service) TestProvider(ctx context.Context, id string, req model.TestMet
 	fetchDetail := req.FetchDetail == nil || *req.FetchDetail
 	if fetchDetail && top.ProviderID != "" {
 		full, gerr := s.callProviderGetSafely(testCtx, probeProv, id, top.ProviderID, secrets...)
+		full = sanitizeCandidate(full)
 		if gerr != nil {
 			diag := classifyDiagnosis(gerr, secrets...)
 			hint := "Search returned candidates, but Get(" + top.ProviderID + ") failed"
@@ -1121,7 +1198,9 @@ func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, sec
 	req.Header.Set("User-Agent", "BookRoom")
 	applyCoverHeaders(req, p, parsed)
 
-	resp, err := s.http.Do(req)
+	coverCtx, coverCancel := context.WithTimeout(ctx, coverFetchTimeout)
+	defer coverCancel()
+	resp, err := s.coverHTTPClient().Do(req.WithContext(coverCtx))
 	if err != nil {
 		res.Error = new(RedactString(err.Error(), secrets...))
 		return res
@@ -1132,12 +1211,17 @@ func (s *Service) probeCover(ctx context.Context, p Provider, rawURL string, sec
 		res.ContentType = new(ct)
 	}
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		res.Error = new(fmt.Sprintf("HTTP %d", resp.StatusCode))
 		return res
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
 	if err != nil {
 		res.Error = new(RedactString(err.Error(), secrets...))
+		return res
+	}
+	if len(b) > maxCoverBytes {
+		res.Error = new("cover exceeds size limit")
 		return res
 	}
 	n := len(b)
@@ -1297,6 +1381,7 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 		scored      []scoredCandidate
 		errList     = slices.Clone(res.Errors)
 		finished    = make([]bool, totalTasks)
+		timedOut    = make([]bool, totalTasks)
 		searchEnded bool
 		wg          sync.WaitGroup
 	)
@@ -1326,39 +1411,88 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 				secrets := task.entry.secrets()
 				panicErr := fmt.Errorf("%s: panic: %v", task.entry.desc.ID, r)
 				mu.Lock()
-				defer mu.Unlock()
-				if searchEnded {
+				ended := searchEnded
+				mu.Unlock()
+				if ended {
 					return
 				}
 				s.recordError(searchCtx, task.entry.desc.ID, panicErr, secrets...)
-				errList = append(errList, model.ProviderError{
-					Provider: task.entry.desc.ID,
-					Message:  normalizeErrorSummary(RedactString(panicErr.Error(), secrets...), maxLastErrorLen),
-				})
+				mu.Lock()
+				if !searchEnded {
+					errList = append(errList, model.ProviderError{
+						Provider: task.entry.desc.ID,
+						Message:  normalizeErrorSummary(RedactString(panicErr.Error(), secrets...), maxLastErrorLen),
+					})
+				}
+				mu.Unlock()
 			}
 		}()
 
+		if searchCtx.Err() != nil {
+			// Dispatched only because a worker freed up at the deadline:
+			// it never really ran, so report it as not scheduled.
+			mu.Lock()
+			if !searchEnded {
+				errList = append(errList, model.ProviderError{
+					Provider: task.entry.desc.ID,
+					Message:  "not_scheduled: search budget exhausted before provider could be dispatched",
+				})
+			}
+			mu.Unlock()
+			return
+		}
 		pCtx, cancel := context.WithTimeout(searchCtx, perProvTimeout)
 		defer cancel()
 
-		found, err := task.entry.provider.Search(pCtx, task.query)
+		// Global semaphore + singleflight cache inside; candidates are
+		// already count/field-capped before scoring (F-13/F-37).
+		found, err := s.providerSearchCached(pCtx, task.entry, task.query, perProvTimeout)
 		secrets := task.entry.secrets()
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			// Budget exhaustion is not a provider failure: if the whole
+			// search ended, the final synthesis reports the timeout; a
+			// per-provider timeout is reported here without persisting it
+			// as last_error.
+			if searchCtx.Err() != nil {
+				mu.Lock()
+				timedOut[task.rank] = true
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			if !searchEnded {
+				errList = append(errList, model.ProviderError{
+					Provider: task.entry.desc.ID,
+					Message:  fmt.Sprintf("timeout: provider exceeded %s per-provider search budget", perProvTimeout),
+				})
+			}
+			mu.Unlock()
+			return
+		}
 		if err != nil {
 			err = RedactError(err, secrets...)
 			mu.Lock()
-			defer mu.Unlock()
-			if searchEnded {
+			ended := searchEnded
+			mu.Unlock()
+			if ended {
 				return
 			}
+			// providerError persists pause/last_error: keep that DB work
+			// outside the result mutex (F-13).
 			pe := providerError(searchCtx, s, task.entry.desc.ID, err, secrets...)
-			errList = append(errList, pe)
+			mu.Lock()
+			if !searchEnded {
+				errList = append(errList, pe)
+			}
+			mu.Unlock()
 			return
 		}
 		mu.Lock()
-		if !searchEnded {
+		ended := searchEnded
+		mu.Unlock()
+		if !ended {
 			s.clearError(searchCtx, task.entry.desc.ID)
 		}
-		mu.Unlock()
 
 		prio := task.entry.effectivePriority()
 		supportsISBN := task.entry.desc.Capabilities.ISBN
@@ -1392,12 +1526,20 @@ func (s *Service) Search(ctx context.Context, hash string, mq model.MetadataQuer
 		}()
 	}
 
+	// Stop dispatching when too little budget remains for a provider to do
+	// useful work; late dispatches at the deadline only produced racy
+	// timeout/not_scheduled accounting.
+	dispatchWindow := totalTimeout - min(perProvTimeout/2, totalTimeout/4)
+	dispatchTimer := time.NewTimer(dispatchWindow)
+	defer dispatchTimer.Stop()
 	dispatchedCount := 0
 dispatchLoop:
 	for _, t := range tasks {
 		select {
 		case taskCh <- t:
 			dispatchedCount++
+		case <-dispatchTimer.C:
+			break dispatchLoop
 		case <-searchCtx.Done():
 			break dispatchLoop
 		}
@@ -1441,7 +1583,7 @@ dispatchLoop:
 	searchEnded = true
 	searchCancel()
 	for i := range dispatchedCount {
-		if !finished[i] {
+		if !finished[i] || timedOut[i] {
 			errList = append(errList, model.ProviderError{
 				Provider: tasks[i].entry.desc.ID,
 				Message:  fmt.Sprintf("timeout: provider exceeded %s per-provider search budget", perProvTimeout),
@@ -1533,7 +1675,7 @@ func (s *Service) Apply(ctx context.Context, userID, hash string, req model.Appl
 		return model.Book{}, rateLimitedError(&PauseError{Provider: entry.desc.ID, RetryAt: until})
 	}
 	getCtx, getCancel := context.WithTimeout(ctx, s.effectivePerProviderAutoFill())
-	c, err := entry.provider.Get(getCtx, req.ProviderId)
+	c, err := s.providerGetCached(getCtx, entry, req.ProviderId, s.effectivePerProviderAutoFill())
 	getCancel()
 	secrets := entry.secrets()
 	if errors.Is(err, ErrNotFound) {
@@ -1589,12 +1731,84 @@ func applyCoverHeaders(req *http.Request, p Provider, u *url.URL) {
 	}
 }
 
-// fetchCover downloads a cover image (<=10 MiB); failures just mean no cover.
+// fetchCover downloads a cover image (<=10 MiB) with a short deadline, a
+// byte-bounded URL cache and singleflight dedup; oversized bodies are
+// rejected rather than silently truncated (F-13). Failures mean no cover.
 func (s *Service) fetchCover(ctx context.Context, p Provider, u string) ([]byte, string) {
 	parsed, err := url.Parse(u)
 	if err != nil || !validCoverURL(parsed) {
 		return nil, ""
 	}
+	providerID := ""
+	if p != nil {
+		providerID = p.ID()
+	}
+	key := providerID + "\x00" + parsed.String()
+	s.runtimeMu.Lock()
+	if s.coverCache == nil {
+		s.coverCache = map[string]*coverCacheEntry{}
+		s.coverInflight = map[string]*coverCall{}
+	}
+	if ent, ok := s.coverCache[key]; ok && time.Now().Before(ent.expires) {
+		data, ext := slices.Clone(ent.data), ent.ext
+		s.runtimeMu.Unlock()
+		return data, ext
+	}
+	if call, ok := s.coverInflight[key]; ok {
+		s.runtimeMu.Unlock()
+		select {
+		case <-call.done:
+			return slices.Clone(call.data), call.ext
+		case <-ctx.Done():
+			return nil, ""
+		}
+	}
+	call := &coverCall{done: make(chan struct{})}
+	s.coverInflight[key] = call
+	s.runtimeMu.Unlock()
+
+	go func() {
+		leaderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), coverFetchTimeout)
+		defer cancel()
+		data, ext := s.fetchCoverUncached(leaderCtx, p, parsed)
+		call.data, call.ext = data, ext
+		s.runtimeMu.Lock()
+		delete(s.coverInflight, key)
+		if len(data) > 0 {
+			if old, ok := s.coverCache[key]; ok {
+				s.coverCacheBytes -= len(old.data)
+			}
+			s.coverCache[key] = &coverCacheEntry{data: slices.Clone(data), ext: ext, expires: time.Now().Add(coverCacheTTL)}
+			s.coverCacheBytes += len(data)
+			for len(s.coverCache) > maxCoverCacheEntries || s.coverCacheBytes > maxCoverCacheBytes {
+				evicted := false
+				for k, ent := range s.coverCache {
+					if k == key {
+						continue
+					}
+					s.coverCacheBytes -= len(ent.data)
+					delete(s.coverCache, k)
+					evicted = true
+					break
+				}
+				if !evicted {
+					break
+				}
+			}
+		}
+		s.runtimeMu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return slices.Clone(call.data), call.ext
+	case <-ctx.Done():
+		return nil, ""
+	}
+}
+
+func (s *Service) fetchCoverUncached(ctx context.Context, p Provider, parsed *url.URL) ([]byte, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, ""
@@ -1602,16 +1816,17 @@ func (s *Service) fetchCover(ctx context.Context, p Provider, u string) ([]byte,
 	req.Header.Set("User-Agent", "BookRoom")
 	applyCoverHeaders(req, p, parsed)
 
-	resp, err := s.http.Do(req)
+	resp, err := s.coverHTTPClient().Do(req)
 	if err != nil {
 		return nil, ""
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil, ""
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
-	if err != nil {
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxCoverBytes+1))
+	if err != nil || len(b) > maxCoverBytes {
 		return nil, ""
 	}
 	ext := library.SniffImage(b)
@@ -1634,6 +1849,14 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (model.ScrapeJob, er
 	now := time.Now()
 	if s.st != nil {
 		existing, getErr := s.st.Q.GetScrapeJob(ctx, workID)
+		if getErr == nil && existing.Status == scrapeJobRunning &&
+			now.Sub(time.UnixMilli(existing.UpdatedAt)) < scrapeJobLease {
+			// Already being filled by a worker; do not reset it to pending
+			// and duplicate the work (F-12). Internal "running" is reported
+			// as pending.
+			nextRun := time.UnixMilli(existing.NextRunAt)
+			return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &nextRun}, nil
+		}
 		if getErr == nil {
 			updatedAt := time.UnixMilli(existing.UpdatedAt)
 			if (existing.Status == string(model.ScrapeJobFailed) || existing.Attempts >= maxAttempts) && now.Sub(updatedAt) < enqueueFailedCooldown {
@@ -1645,7 +1868,7 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (model.ScrapeJob, er
 					return model.ScrapeJob{
 						Hash:      hash,
 						WorkId:    &workID,
-						Status:    model.ScrapeJobStatus(existing.Status),
+						Status:    scrapeJobStatusForAPI(existing.Status),
 						NextRunAt: &nextRun,
 					}, nil
 				}
@@ -1686,30 +1909,119 @@ func rateLimitedError(qe *PauseError) *apperr.Error {
 
 // Wake makes the worker look for due jobs now.
 func (s *Service) Wake() {
+	s.runtimeMu.Lock()
+	wake := s.wake
+	s.runtimeMu.Unlock()
 	select {
-	case s.wake <- struct{}{}:
+	case wake <- struct{}{}:
 	default:
 	}
 }
 
-// Run processes due jobs until ctx ends.
-func (s *Service) Run(ctx context.Context) {
-	for {
-		job, err := s.st.Q.NextDueScrapeJob(ctx, time.Now().UnixMilli())
-		if err == nil {
-			s.processSafely(ctx, job)
-		} else if !store.IsNotFound(err) && ctx.Err() == nil {
-			s.log.Error("scrape: next job", "err", err)
+const (
+	autoFillWorkers  = 6
+	scrapeJobRunning = "running" // internal claim state, reported as pending
+	scrapeJobLease   = 10 * time.Minute
+)
+
+func scrapeJobStatusForAPI(status string) model.ScrapeJobStatus {
+	if status == scrapeJobRunning {
+		return model.ScrapeJobPending
+	}
+	return model.ScrapeJobStatus(status)
+}
+
+// claimDueJob atomically claims one due job (pending and due, or a stale
+// running lease left by a crashed worker) so pool workers never process the
+// same job twice (F-12).
+func (s *Service) claimDueJob(ctx context.Context) (db.ScrapeJob, bool) {
+	if s.st == nil {
+		return db.ScrapeJob{}, false
+	}
+	now := time.Now()
+	staleBefore := now.Add(-scrapeJobLease).UnixMilli()
+	rows, err := s.st.R.QueryContext(ctx, `
+		SELECT work_id, status, attempts, next_run_at, last_error, updated_at
+		FROM scrape_jobs
+		WHERE (status = 'pending' AND next_run_at <= ?)
+		   OR (status = 'running' AND updated_at <= ?)
+		ORDER BY next_run_at LIMIT 16`, now.UnixMilli(), staleBefore)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.Error("scrape: claim query", "err", err)
 		}
-		wait := s.interval
+		return db.ScrapeJob{}, false
+	}
+	var candidates []db.ScrapeJob
+	for rows.Next() {
+		var job db.ScrapeJob
+		if err := rows.Scan(&job.WorkID, &job.Status, &job.Attempts, &job.NextRunAt, &job.LastError, &job.UpdatedAt); err == nil {
+			candidates = append(candidates, job)
+		}
+	}
+	_ = rows.Close()
+	for _, job := range candidates {
+		res, err := s.st.W.ExecContext(ctx, `
+			UPDATE scrape_jobs SET status = 'running', updated_at = ?
+			WHERE work_id = ? AND ((status = 'pending' AND next_run_at <= ?)
+			   OR (status = 'running' AND updated_at <= ?))`,
+			now.UnixMilli(), job.WorkID, now.UnixMilli(), staleBefore)
 		if err != nil {
-			wait = time.Minute // idle: poll rarely, Enqueue wakes us
+			continue
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			job.Status = scrapeJobRunning
+			job.UpdatedAt = now.UnixMilli()
+			return job, true
+		}
+	}
+	return db.ScrapeJob{}, false
+}
+
+// Run processes due jobs with a bounded worker pool until ctx ends. Jobs are
+// parallel across books (provider cascade stays serial within one book for
+// priority/exact-match semantics), and there is no fixed sleep while work is
+// due: BOOKROOM_SCRAPE_INTERVAL is only the idle poll interval (F-12).
+func (s *Service) Run(ctx context.Context) {
+	s.runtimeMu.Lock()
+	if s.wake == nil {
+		s.wake = make(chan struct{}, 1)
+	}
+	wake := s.wake
+	s.runtimeMu.Unlock()
+	idle := s.interval
+	if idle <= 0 {
+		idle = 2 * time.Second
+	}
+	done := make(chan struct{}, autoFillWorkers)
+	active := 0
+	var wg sync.WaitGroup
+	for {
+		for active < autoFillWorkers {
+			job, ok := s.claimDueJob(ctx)
+			if !ok {
+				break
+			}
+			active++
+			wg.Add(1)
+			go func(job db.ScrapeJob) {
+				defer wg.Done()
+				defer func() { done <- struct{}{} }()
+				s.processSafely(ctx, job)
+			}(job)
+		}
+		if ctx.Err() != nil {
+			wg.Wait()
+			return
 		}
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return
-		case <-s.wake:
-		case <-time.After(wait):
+		case <-done:
+			active--
+		case <-wake:
+		case <-time.After(idle):
 		}
 	}
 }
@@ -1726,6 +2038,22 @@ func (s *Service) processSafely(ctx context.Context, job db.ScrapeJob) {
 func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	status, err := s.autoFill(ctx, job.WorkID)
 	now := time.Now()
+	// Clean shutdown: a worker interrupted mid-autoFill must return its claimed
+	// 'running' job to 'pending' immediately (without attempt/backoff) using a
+	// detached short timeout, otherwise it sits stranded until the 10m lease.
+	if ctx.Err() != nil && err != nil {
+		upd := db.UpdateScrapeJobParams{
+			WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
+			Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
+			LastError: job.LastError, UpdatedAt: now.UnixMilli(),
+		}
+		resCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if uerr := s.st.WQ.UpdateScrapeJob(resCtx, upd); uerr != nil {
+			s.log.Error("scrape: requeue job on shutdown", "work_id", job.WorkID, "err", uerr)
+		}
+		return
+	}
 	upd := db.UpdateScrapeJobParams{WorkID: job.WorkID, Status: status, Attempts: job.Attempts, NextRunAt: job.NextRunAt, UpdatedAt: now.UnixMilli()}
 	var qe *PauseError
 	switch {
@@ -1746,7 +2074,13 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 			upd.NextRunAt = now.Add(time.Duration(math.Pow(2, float64(upd.Attempts))) * 5 * time.Minute).UnixMilli()
 		}
 	}
-	if err := s.st.WQ.UpdateScrapeJob(ctx, upd); err != nil && ctx.Err() == nil {
+	writeCtx := ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+	}
+	if err := s.st.WQ.UpdateScrapeJob(writeCtx, upd); err != nil && writeCtx.Err() == nil {
 		s.log.Error("scrape: update job", "work_id", job.WorkID, "err", err)
 	}
 	if err != nil && qe == nil {
@@ -1915,7 +2249,7 @@ func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID stri
 
 // fillFrom asks one source and applies its first exact match; done reports whether something matched.
 func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
-	cands, err := e.provider.Search(ctx, q)
+	cands, err := s.providerSearchCached(ctx, e, q, s.effectivePerProviderAutoFill())
 	if err != nil {
 		return false, err
 	}
@@ -1923,7 +2257,7 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		if !exactMatch(&cands[i], q, webnovel) {
 			continue
 		}
-		full, err := e.provider.Get(ctx, cands[i].ProviderID)
+		full, err := s.providerGetCached(ctx, e, cands[i].ProviderID, s.effectivePerProviderAutoFill())
 		if err != nil {
 			return false, err
 		}
@@ -1945,8 +2279,16 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		if full.Publisher == "" && cands[i].Publisher != "" {
 			full.Publisher = cands[i].Publisher
 		}
+		// A timed-out/abandoned fill must not apply late (F-12/F-38): the
+		// next provider may already be writing this work.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if !hasCover && full.CoverURL != "" {
 			full.Cover, full.CoverExt = s.fetchCover(ctx, e.provider, full.CoverURL)
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, e.desc.ID+":"+full.ProviderID); err != nil {
 			return false, err
@@ -1986,7 +2328,8 @@ func normalize(s string) string {
 
 // similarity is the Dice coefficient of character bigrams with containment support for short CJK titles.
 func similarity(a, b string) float64 {
-	a, b = normalize(a), normalize(b)
+	// Bound bigram construction on pathological fields (F-37).
+	a, b = truncateRunes(normalize(a), 512), truncateRunes(normalize(b), 512)
 	if a == "" || b == "" {
 		return 0
 	}
@@ -2054,7 +2397,7 @@ func scoreWithRank(c *Candidate, q Query, supportsISBN bool, rank, total int) in
 		s += 15
 	} else {
 		best := 0.0
-		for _, a := range c.Authors {
+		for _, a := range c.Authors[:min(len(c.Authors), 10)] {
 			best = math.Max(best, authorSimilarity(a, q.Author))
 		}
 		s += 15 * best

@@ -2,7 +2,9 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -449,17 +451,40 @@ func (s *Service) List(ctx context.Context, userID string, lq ListQuery) (model.
 
 	lib, user, unshelved := buildListFilters(lq)
 
-	total, err := s.count(ctx, userID, &lib, &user, unshelved)
-	if err != nil {
-		return model.BookPage{}, err
-	}
-	if total == 0 {
-		return model.BookPage{Items: []model.Book{}, Total: 0}, nil
-	}
 	if hasQuery && lq.precisionEnabled() {
+		total, err := s.count(ctx, userID, &lib, &user, unshelved)
+		if err != nil {
+			return model.BookPage{}, err
+		}
+		if total == 0 {
+			return model.BookPage{Items: []model.Book{}, Total: 0}, nil
+		}
 		return s.listKeysetPrecision(ctx, userID, lq, cur, key, keyset, &lib, &user, total)
 	}
-	return s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, total, false)
+	// F-35: COUNT and the page query are independent; run them concurrently on the
+	// read pool instead of serializing 2 full predicate scans.
+	type countResult struct {
+		n   int
+		err error
+	}
+	countCh := make(chan countResult, 1)
+	go func() {
+		n, err := s.count(ctx, userID, &lib, &user, unshelved)
+		countCh <- countResult{n, err}
+	}()
+	page, pageErr := s.listKeyset(ctx, userID, lq, cur, key, keyset, &lib, &user, 0, false)
+	cr := <-countCh
+	if pageErr != nil {
+		return model.BookPage{}, pageErr
+	}
+	if cr.err != nil {
+		return model.BookPage{}, cr.err
+	}
+	page.Total = cr.n
+	if page.Items == nil {
+		page.Items = []model.Book{}
+	}
+	return page, nil
 }
 
 func (s *Service) listKeyset(ctx context.Context, userID string, lq ListQuery, cur cursor, key sortKey, keyset bool, lib, user *filter, total int, rankPage bool) (model.BookPage, error) {
@@ -846,6 +871,66 @@ func compareASCIIFold(a, b string) int {
 //   - library filters alone count `works` directly;
 //   - only "unshelved" requires the LEFT JOIN.
 func (s *Service) count(ctx context.Context, userID string, lib, user *filter, unshelved bool) (int, error) {
+	// F-16/F-35: exact totals are cached per (filter, data_version) and coalesced,
+	// so paging through a search does not re-scan LIKE predicates for COUNT each page.
+	version, ok := s.cacheVersion(ctx)
+	if !ok {
+		return s.countUncached(ctx, userID, lib, user, unshelved)
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%v|%q|%q|", userID, unshelved, lib.where, user.where)
+	hashQueryArgs(h, lib.args)
+	hashQueryArgs(h, user.args)
+	key := hex.EncodeToString(h.Sum(nil))
+	now := time.Now()
+	s.cache.mu.Lock()
+	if entry, hit := s.cache.counts[key]; hit && entry.version == version && now.Before(entry.expires) {
+		s.cache.mu.Unlock()
+		return entry.n, nil
+	}
+	s.cache.mu.Unlock()
+	val, err := s.doFlight(ctx, "count:"+key+":"+itoa(version), func(loadCtx context.Context) (any, error) {
+		n, err := s.countUncached(loadCtx, userID, lib, user, unshelved)
+		if err != nil {
+			return nil, err
+		}
+		s.cache.mu.Lock()
+		if s.cache.counts == nil {
+			s.cache.counts = make(map[string]countCacheEntry)
+		}
+		if len(s.cache.counts) >= 256 {
+			for k, entry := range s.cache.counts {
+				if !now.Before(entry.expires) || entry.version != version {
+					delete(s.cache.counts, k)
+				}
+			}
+			if len(s.cache.counts) >= 256 {
+				clear(s.cache.counts)
+			}
+		}
+		s.cache.counts[key] = countCacheEntry{version: version, expires: time.Now().Add(cacheTTL), n: n}
+		s.cache.mu.Unlock()
+		return n, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return val.(int), nil
+}
+
+// hashQueryArgs serialises query arguments with type and length prefixes so
+// slice joins cannot collide (e.g. ["a b","c"] vs ["a","b c"]).
+func hashQueryArgs(h interface{ Write([]byte) (int, error) }, args []any) {
+	_, _ = h.Write([]byte(fmt.Sprintf("%d|", len(args))))
+	for _, a := range args {
+		v := fmt.Sprint(a)
+		_, _ = h.Write([]byte(fmt.Sprintf("%T|%d|", a, len(v))))
+		_, _ = h.Write([]byte(v))
+		_, _ = h.Write([]byte{0})
+	}
+}
+
+func (s *Service) countUncached(ctx context.Context, userID string, lib, user *filter, unshelved bool) (int, error) {
 	var n int
 	switch {
 	case unshelved:
@@ -1230,15 +1315,20 @@ func (s *Service) Tags(ctx context.Context) ([]model.TagCount, error) {
 	}
 	s.cache.mu.Unlock()
 
-	tags, err := s.loadTags(ctx)
+	val, err := s.doFlight(ctx, "tags:"+itoa(version), func(loadCtx context.Context) (any, error) {
+		tags, err := s.loadTags(loadCtx)
+		if err != nil {
+			return nil, err
+		}
+		s.cache.mu.Lock()
+		s.cache.tags = &tagsCacheEntry{version: version, expires: time.Now().Add(cacheTTL), tags: cloneTags(tags)}
+		s.cache.mu.Unlock()
+		return tags, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	stored := cloneTags(tags)
-	s.cache.mu.Lock()
-	s.cache.tags = &tagsCacheEntry{version: version, expires: now.Add(cacheTTL), tags: stored}
-	s.cache.mu.Unlock()
-	return tags, nil
+	return cloneTags(val.([]model.TagCount)), nil
 }
 
 func (s *Service) loadTags(ctx context.Context) ([]model.TagCount, error) {

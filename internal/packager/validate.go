@@ -38,12 +38,32 @@ const (
 	MD   BookFormat = "MD"
 )
 
+// Archive-validation budgets (F-18/B-20). Directly uploaded ZIP-backed books
+// (EPUB/CBZ/FBZ) obey the same declared-size/ratio ceilings as the extraction
+// path in extract.go, so a small container cannot declare a decompression bomb
+// into the shared library for downstream readers to detonate. The entry ceiling
+// is higher than extract's 4096 because a legitimate serial EPUB may hold up to
+// serial.MaxChapters (20000) chapter entries plus assets; 32768 still bounds
+// zip.NewReader's per-entry allocation far below the old 100000. Pure safety
+// ceilings stay package constants (foundation contract §1), not Config knobs.
 const (
-	MaxZipValidateEntries         = 100000
-	MaxRAREntries                 = 100000
-	MaxRARDecompressedBytes int64 = 128 << 20
+	MaxZipValidateEntries = 32768
+	MaxRAREntries         = 16384
+	// MaxRARDecompressedBytes is the actual-decompression budget for RAR walks;
+	// aligned with extract MaxArchiveBytes (512MiB) instead of the old 128MiB
+	// that contradicted it and rejected legitimate large CBRs (F-18).
+	MaxRARDecompressedBytes int64 = 512 << 20
 	MaxRARDictionaryBytes   int64 = 64 << 20
 	MaxCoverBytes                 = 10 << 20
+	// MaxZipEntryBytes caps one entry's declared uncompressed size (= extract MaxArchiveBytes).
+	MaxZipEntryBytes int64 = 512 << 20
+	// MaxZipTotalUncompressedBytes caps the declared uncompressed total (= extract 4*MaxArchiveBytes).
+	MaxZipTotalUncompressedBytes int64 = 2 << 30
+	// MaxZipCompressionRatio caps declared uncompressed/compressed per entry and in total.
+	MaxZipCompressionRatio int64 = 100
+	// zipRatioFloorBytes: ratio checks only apply above this declared size, so a
+	// small, highly compressible text chapter is not a false positive.
+	zipRatioFloorBytes int64 = 4 << 20
 )
 
 var formatByExt = map[string]BookFormat{
@@ -149,22 +169,14 @@ func ValidateBookReaderAtContext(ctx context.Context, r io.ReaderAt, size int64,
 		if err != nil {
 			return apperr.Unsupported("invalid EPUB archive")
 		}
-		if len(zr.File) > MaxZipValidateEntries {
-			return apperr.Unsupported("EPUB archive has too many entries")
+		if err := ValidateZipEntries(ctx, zr, size); err != nil {
+			return err
 		}
 		hasContainer := false
 		for _, entry := range zr.File {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if entry.Flags&0x1 != 0 {
-				return apperr.New(422, "archive_encrypted", "EPUB archive contains encrypted entries")
-			}
-			if err := validateArchivePath(entry.Name); err != nil {
-				return apperr.Unsupported("invalid EPUB archive entry path")
-			}
 			if entry.Name == "META-INF/container.xml" && !entry.FileInfo().IsDir() {
 				hasContainer = true
+				break
 			}
 		}
 		if !hasContainer {
@@ -172,19 +184,11 @@ func ValidateBookReaderAtContext(ctx context.Context, r io.ReaderAt, size int64,
 		}
 	case CBZ, FBZ:
 		zr, err := zip.NewReader(r, size)
-		if err != nil || len(zr.File) == 0 || len(zr.File) > MaxZipValidateEntries {
+		if err != nil || len(zr.File) == 0 {
 			return apperr.Unsupported("invalid ZIP ebook archive")
 		}
-		for _, entry := range zr.File {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if entry.Flags&0x1 != 0 {
-				return apperr.New(422, "archive_encrypted", "ZIP archive contains encrypted entries")
-			}
-			if err := validateArchivePath(entry.Name); err != nil {
-				return apperr.Unsupported("invalid ZIP archive entry path")
-			}
+		if err := ValidateZipEntries(ctx, zr, size); err != nil {
+			return err
 		}
 	case PDF:
 		if !bytes.Contains(head, []byte("%PDF-")) {
@@ -205,6 +209,64 @@ func ValidateBookReaderAtContext(ctx context.Context, r io.ReaderAt, size int64,
 		}
 	default:
 		return apperr.Unsupported("unsupported book format: " + string(format))
+	}
+	return nil
+}
+
+// ValidateZipEntries enforces the shared ZIP budget on an already-open archive:
+// entry count, per-entry and total declared uncompressed size, per-entry and
+// total compression ratio, encrypted entries, symlink/non-regular entries,
+// duplicate names and path traversal. archiveSize is the container size in
+// bytes (0 disables the total-ratio check). It only reads central-directory
+// metadata, checks ctx per entry, and is shared by packager validation and
+// library deep inspection so an ingest opens the ZIP once (F-18).
+func ValidateZipEntries(ctx context.Context, zr *zip.Reader, archiveSize int64) error {
+	if len(zr.File) > MaxZipValidateEntries {
+		return apperr.Unsupported("archive has too many entries")
+	}
+	seen := make(map[string]struct{}, len(zr.File))
+	var totalUncompressed int64
+	for _, entry := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Flags&0x1 != 0 {
+			return apperr.New(422, "archive_encrypted", "archive contains encrypted entries")
+		}
+		if err := validateArchivePath(entry.Name); err != nil {
+			return apperr.Unsupported("invalid archive entry path")
+		}
+		if _, dup := seen[entry.Name]; dup {
+			return apperr.Unsupported("archive contains duplicate entry names")
+		}
+		seen[entry.Name] = struct{}{}
+		mode := entry.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return errArchiveBomb("archive contains symlink entry")
+		}
+		if mode&(os.ModeDevice|os.ModeNamedPipe|os.ModeSocket|os.ModeCharDevice) != 0 {
+			return errArchiveBomb("archive contains non-regular entry")
+		}
+		if entry.FileInfo().IsDir() {
+			continue
+		}
+		if entry.UncompressedSize64 > uint64(MaxZipEntryBytes) {
+			return errArchiveBomb("archive entry exceeds max allowed size")
+		}
+		entryBytes := int64(entry.UncompressedSize64)
+		if entryBytes > MaxZipTotalUncompressedBytes-totalUncompressed {
+			return errArchiveBomb("archive total declared size exceeds safety limit")
+		}
+		totalUncompressed += entryBytes
+		if entryBytes > zipRatioFloorBytes {
+			if entry.CompressedSize64 == 0 || entry.UncompressedSize64/entry.CompressedSize64 > uint64(MaxZipCompressionRatio) {
+				return errArchiveBomb("archive entry compression ratio exceeds safety limit")
+			}
+		}
+	}
+	if archiveSize > 0 && totalUncompressed > zipRatioFloorBytes &&
+		totalUncompressed/archiveSize > MaxZipCompressionRatio {
+		return errArchiveBomb("archive total compression ratio exceeds safety limit")
 	}
 	return nil
 }

@@ -2,7 +2,7 @@ module bookroom
 
 go 1.26.10
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/PaesslerAG/gval v1.0.0
@@ -11,7 +11,7 @@ require (
 	github.com/alexedwards/argon2id v1.0.0
 	github.com/andybalholm/cascadia v1.3.5
 	github.com/antchfx/htmlquery v1.3.4
-	github.com/antchfx/xpath v1.3.3
+	github.com/antchfx/xpath v1.3.6
 	github.com/bodgit/sevenzip v1.6.1
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/dlclark/regexp2 v1.11.5
@@ -32,7 +32,7 @@ require (
 	github.com/samber/slog-gin v1.21.1
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/image v0.47.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.44.0
 	golang.org/x/time v0.16.0
@@ -92,7 +92,7 @@ require (
 	github.com/theory/jsonpath v0.12.3 // indirect
 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
 	github.com/ugorji/go/codec v1.3.1 // indirect
-	github.com/ulikunitz/xz v0.5.12 // indirect
+	github.com/ulikunitz/xz v0.5.15 // indirect
 	github.com/xdg-go/stringprep v1.0.4 // indirect
 	go.mongodb.org/mongo-driver/v2 v2.8.0 // indirect
 	go.opentelemetry.io/otel v1.47.0 // indirect
@@ -102,7 +102,7 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	go4.org v0.0.0-20200411211856-f5505b9728dd // indirect
 	golang.org/x/arch v0.29.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/tools v0.53.0 // indirect

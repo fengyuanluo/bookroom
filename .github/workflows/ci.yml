@@ -23,6 +23,10 @@ jobs:
           curl -sSL https://github.com/sqlc-dev/sqlc/releases/download/v1.31.1/sqlc_1.31.1_linux_amd64.tar.gz | tar xz -C /usr/local/bin sqlc
       - name: Lint, retired-dependency drift, generated-code drift, race tests
         run: make check
+      # F-47: reachable-vulnerability scan. Pinned tool version; bump with
+      # dependabot/manual review, never @latest in CI.
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   # Optional on-demand live network corpus pass-rate job (never blocks hermetic PR CI).
   legado-live-corpus:
@@ -43,6 +47,9 @@ jobs:
   api-compat:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,8 +57,10 @@ jobs:
       - name: Base spec
         run: git show origin/${{ github.base_ref }}:api/openapi.yaml > .base-openapi.yaml
       # Pinned to the stable v0 release tag rather than @main.
+      # review: false skips the PR comment so fork PRs (read-only token) never emit a 403 warning.
       - uses: oasdiff/oasdiff-action/breaking@v0
         with:
           base: .base-openapi.yaml
           revision: api/openapi.yaml
           fail-on: ERR
+          review: false

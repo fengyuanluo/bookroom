@@ -140,12 +140,16 @@ func isRootComicInfo(name string) bool {
 	return strings.EqualFold(path.Clean(strings.TrimLeft(name, "/")), "ComicInfo.xml")
 }
 
-func parseCBZ(filePath string) (Metadata, error) {
+func parseCBZ(ctx context.Context, filePath string) (Metadata, error) {
 	zr, err := zip.OpenReader(filePath)
 	if err != nil {
 		return Metadata{}, err
 	}
 	defer zr.Close()
+	return parseCBZZip(ctx, &zr.Reader)
+}
+
+func parseCBZZip(ctx context.Context, zr *zip.Reader) (Metadata, error) {
 	if len(zr.File) > maxZIPEntries {
 		return Metadata{}, errors.New("too many zip entries")
 	}
@@ -158,6 +162,9 @@ func parseCBZ(filePath string) (Metadata, error) {
 	}
 	var pages []zipPage
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return m, err
+		}
 		if f.FileInfo().IsDir() || hiddenEntry(f.Name) {
 			continue
 		}
@@ -253,14 +260,25 @@ var (
 )
 
 type rarBudgetReader struct {
+	ctx       context.Context
 	r         io.Reader
 	remaining *int64
 	read      int64
 }
 
 func (b *rarBudgetReader) Read(p []byte) (int, error) {
+	if b.ctx != nil {
+		if err := b.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	if *b.remaining <= 0 {
-		return 0, errRARBudgetExceeded
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, errRARBudgetExceeded
+		}
+		return 0, err
 	}
 	if int64(len(p)) > *b.remaining {
 		p = p[:*b.remaining]
@@ -271,6 +289,12 @@ func (b *rarBudgetReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// walkRAR walks a RAR/CBR archive once with three independent budgets (F-18):
+// entry count, declared sizes (per-entry, total and ratio — counted for every
+// entry, not just solid/first as before, so a non-solid bomb cannot slip past
+// validation into the shared library), and actual decompressed bytes read or
+// discarded for solid/unknown-size entries. ctx is honoured per entry and per
+// read.
 func walkRAR(ctx context.Context, filePath string, fn func(*rardecode.FileHeader, io.Reader) error) error {
 	rc, err := rardecode.OpenReader(filePath, rardecode.MaxDictionarySize(64<<20))
 	if err != nil {
@@ -279,7 +303,7 @@ func walkRAR(ctx context.Context, filePath string, fn func(*rardecode.FileHeader
 	defer rc.Close()
 	entries := 0
 	budget := int64(maxRARDecompressedBytes)
-	var firstEntryUnread int64
+	var declaredTotal int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -295,35 +319,40 @@ func walkRAR(ctx context.Context, filePath string, fn func(*rardecode.FileHeader
 		if entries > maxRAREntries {
 			return errTooManyRAREntries
 		}
-		if entries == 2 && h.Solid && firstEntryUnread > 0 {
-			budget -= firstEntryUnread
-			if budget < 0 {
+		if h.Mode()&os.ModeSymlink != 0 {
+			return errRARBudgetExceeded
+		}
+		if !h.IsDir && !h.UnKnownSize {
+			if h.UnPackedSize < 0 || h.UnPackedSize > 512<<20 {
+				return errRARBudgetExceeded
+			}
+			declaredTotal += h.UnPackedSize
+			if declaredTotal > 2<<30 {
+				return errRARBudgetExceeded
+			}
+			if h.UnPackedSize > 4<<20 && (h.PackedSize == 0 || h.UnPackedSize/h.PackedSize > 100) {
 				return errRARBudgetExceeded
 			}
 		}
-		br := &rarBudgetReader{r: rc, remaining: &budget}
-		if err := fn(h, br); err != nil {
-			return err
+		br := &rarBudgetReader{ctx: ctx, r: rc, remaining: &budget}
+		if fn != nil {
+			if err := fn(h, br); err != nil {
+				return err
+			}
 		}
-		if !h.IsDir && (h.Solid || entries == 1) {
-			if h.UnKnownSize {
-				n, derr := io.CopyN(io.Discard, rc, budget+1)
-				budget -= n
-				if budget < 0 {
+		// Solid entries must be decompressed to reach the next header, and
+		// unknown-size entries must be read to find their end; both count
+		// against the actual-decompression budget. Non-solid known-size
+		// entries are skipped by seeking and only count as declared above.
+		if !h.IsDir && (h.Solid || h.UnKnownSize) {
+			if _, derr := io.Copy(io.Discard, br); derr != nil {
+				if errors.Is(derr, errRARBudgetExceeded) {
 					return errRARBudgetExceeded
 				}
-				if derr != nil && !errors.Is(derr, io.EOF) {
-					return derr
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
 				}
-			} else if unread := max(int64(0), h.UnPackedSize-br.read); unread > 0 {
-				if unread > budget {
-					return errRARBudgetExceeded
-				}
-				if h.Solid {
-					budget -= unread
-				} else if entries == 1 {
-					firstEntryUnread = unread
-				}
+				return derr
 			}
 		}
 	}

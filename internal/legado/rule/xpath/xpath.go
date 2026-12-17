@@ -23,9 +23,20 @@ type compiledXPath struct {
 	err  error
 }
 
-var xpathCompileCache = lru.New[string, compiledXPath](xpathCompileCacheSize)
+var xpathCompileCache = lru.NewWithLimits[string, compiledXPath](xpathCompileCacheSize, 4<<20, func(k string, _ compiledXPath) int64 {
+	return int64(len(k))*4 + 256
+})
+
+const (
+	maxXPathBytes    = 8 << 10
+	maxXPathResults  = 20000
+	maxXPathTextByte = 16 << 20
+)
 
 func compileXPath(rule string) (func(*html.Node) any, error) {
+	if len(rule) > maxXPathBytes {
+		return nil, fmt.Errorf("%w: xpath exceeds %d bytes", ErrRuleParse, maxXPathBytes)
+	}
 	res := xpathCompileCache.GetOrCompute(rule, func() compiledXPath {
 		expr, err := antxpath.Compile(rule)
 		if err != nil {
@@ -110,7 +121,11 @@ func (a *Adapter) stringStep(rule string) ([]string, error) {
 	switch typed := val.(type) {
 	case *antxpath.NodeIterator:
 		var out []string
+		total := 0
 		for typed.MoveNext() {
+			if len(out) >= maxXPathResults || total > maxXPathTextByte {
+				break
+			}
 			nav, ok := typed.Current().(*htmlquery.NodeNavigator)
 			if !ok || nav == nil {
 				continue
@@ -120,6 +135,7 @@ func (a *Adapter) stringStep(rule string) ([]string, error) {
 				continue
 			}
 			if value := extractNodeString(node); value != "" {
+				total += len(value)
 				out = append(out, value)
 			}
 		}

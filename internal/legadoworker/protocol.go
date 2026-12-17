@@ -8,14 +8,41 @@ package legadoworker
 import (
 	"encoding/json"
 	"errors"
+	"time"
 
 	"bookroom/internal/legado"
 )
 
 var (
-	ErrWorkerKilledOOM = errors.New("legado-worker killed by RSS watchdog / OOM guard")
-	ErrWorkerCrashed   = errors.New("legado-worker exited unexpectedly")
+	ErrWorkerKilledOOM  = errors.New("legado-worker killed by RSS watchdog / OOM guard")
+	ErrWorkerCrashed    = errors.New("legado-worker exited unexpectedly")
+	ErrWorkerBusy       = errors.New("legado-worker at capacity")
+	ErrWorkerClosed     = errors.New("legado-worker supervisor is closed")
+	ErrRequestTooLarge  = errors.New("legado-worker request exceeds frame limit")
+	ErrResponseTooLarge = errors.New("legado-worker response exceeds frame limit")
 )
+
+// methodTimeout is the hard per-RPC budget shared by parent and worker. The parent
+// starts this clock before admission queueing and transmits the resulting deadline
+// (DeadlineUnixMs) so queueing time counts against the budget on both sides.
+func methodTimeout(method string) time.Duration {
+	switch method {
+	case "ping":
+		return 10 * time.Second
+	case "probe_domain":
+		return 3 * time.Second
+	case "fetch_rule_sub":
+		return 60 * time.Second
+	case "chapter_batch":
+		return 300 * time.Second // align with engine chapterBatchBudget (F-32)
+	default:
+		return 120 * time.Second
+	}
+}
+
+func isPriorityMethod(method string) bool {
+	return method == "ping" || method == "probe_domain"
+}
 
 type rpcRequest struct {
 	ID             string             `json:"id"`
@@ -33,6 +60,9 @@ type rpcRequest struct {
 	InfoMap        map[string]string  `json:"infoMap,omitempty"`
 	RuleSub        *legado.RuleSub    `json:"ruleSub,omitempty"`
 	Trusted        bool               `json:"trusted,omitempty"`
+	// DeadlineUnixMs is the caller's absolute deadline (queueing included).
+	// Zero means the worker applies methodTimeout from receipt.
+	DeadlineUnixMs int64 `json:"deadlineUnixMs,omitempty"`
 }
 
 // ProbeDomainResult is the structured reply for the lightweight probe_domain RPC.

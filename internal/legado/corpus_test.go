@@ -627,12 +627,12 @@ function doLogin() {
 		assert.Equal(t, "image/png", cov.ContentType)
 		assert.Equal(t, pngHeader, cov.Data)
 
-		// Negative control: without coverDecodeJs, raw bytes are NOT PNG.
+		// Negative control: without coverDecodeJs, raw bytes are NOT a bitmap
+		// and FetchCover rejects them (F-45 bitmap-only covers).
 		noDecodeSrc := *src
 		noDecodeSrc.CoverDecodeJS = ""
-		rawCov, err := eng.FetchCover(ctx, &noDecodeSrc, srv.URL+"/cover/xor")
-		require.NoError(t, err)
-		assert.NotEqual(t, pngHeader, rawCov.Data)
+		_, err = eng.FetchCover(ctx, &noDecodeSrc, srv.URL+"/cover/xor")
+		require.Error(t, err)
 	})
 
 	runCase("7_webview_rejected_422", func(t *testing.T) {

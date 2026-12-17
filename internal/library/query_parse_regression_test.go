@@ -223,7 +223,7 @@ func TestParseCBZComicInfoEdgeCasesAndRARBudget(t *testing.T) {
 	require.NoError(t, zw.Close())
 
 	cbzPath := testutil.WriteFile(t, t.TempDir(), "comic.cbz", buf.Bytes())
-	m, err := parseCBZ(cbzPath)
+	m, err := parseCBZ(context.Background(), cbzPath)
 	require.NoError(t, err)
 	assert.Equal(t, "Root Title", m.Title)
 	assert.Equal(t, []string{"Artist"}, m.Authors)

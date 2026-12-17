@@ -221,7 +221,7 @@ func TestPhase0EndToEndVerticalSlice(t *testing.T) {
 	_ = rGone.Body.Close()
 
 	// 4. Create & refresh RuleSub pointing at whitelisted BookRoom-Search /sources.json?token=.
-	subPayload := fmt.Sprintf(`{"name":"BookRoom-Search","url":"%s/sources.json?token=%s","type":0}`, searchSrv.URL, consumerTok)
+	subPayload := fmt.Sprintf(`{"name":"BookRoom-Search","url":"%s/sources.json?token=%s","type":0,"isTrusted":true}`, searchSrv.URL, consumerTok) // F-24: trust must be explicit, never inferred from host
 	rSub := doAuth(http.MethodPost, "/api/v1/legado/rule-subs", subPayload)
 	require.Equal(t, http.StatusCreated, rSub.StatusCode)
 	var subObj struct {

@@ -36,7 +36,28 @@ type compileResult struct {
 	err     error
 }
 
-var patternCache = lru.New[string, compileResult](patternCacheSize)
+var patternCache = lru.NewWithLimits[string, compileResult](patternCacheSize, 4<<20, func(k string, _ compileResult) int64 {
+	return int64(len(k))*4 + 256
+})
+
+const (
+	maxPatternBytes     = 64 << 10
+	maxReplaceOutBytes  = 16 << 20
+	maxReplacementBytes = 64 << 10
+)
+
+var ErrReplaceTooLarge = errors.New("regex replacement output exceeds limit")
+
+func replaceOutputCap(inputLen int) int {
+	capBytes := inputLen*4 + (64 << 10)
+	if capBytes > maxReplaceOutBytes {
+		capBytes = maxReplaceOutBytes
+	}
+	if capBytes < inputLen {
+		capBytes = inputLen
+	}
+	return capBytes
+}
 
 func New(maxInputBytes int) *Adapter {
 	return &Adapter{maxInputBytes: maxInputBytes, maxMatches: defaultMaxRegexMatches}
@@ -129,7 +150,7 @@ func (a *Adapter) findAllStringSubmatch(re compiledPattern, input string) ([][]s
 		locs := re.std.FindAllStringSubmatchIndex(input, maxMatches)
 		out := make([][]string, 0, len(locs))
 		for i, loc := range locs {
-			if i&255 == 0 && ctx != nil {
+			if i&63 == 0 && ctx != nil {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
@@ -154,7 +175,7 @@ func (a *Adapter) findAllStringSubmatch(re compiledPattern, input string) ([][]s
 		if len(out) >= maxMatches {
 			break
 		}
-		if len(out)&255 == 0 && ctx != nil {
+		if len(out)&63 == 0 && ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -174,6 +195,13 @@ func Replace(input, pattern, replacement string, firstOnly bool) (string, error)
 	if err != nil {
 		if firstOnly {
 			return input, nil
+		}
+		if len(replacement) > maxReplacementBytes {
+			return input, ErrReplaceTooLarge
+		}
+		count := strings.Count(input, pattern)
+		if pattern != "" && len(input)+count*(len(replacement)-len(pattern)) > replaceOutputCap(len(input)) {
+			return input, ErrReplaceTooLarge
 		}
 		return strings.ReplaceAll(input, pattern, replacement), nil
 	}
@@ -198,6 +226,9 @@ func normalizeGroups(groups []string) []string {
 }
 
 func compilePattern(pattern string) (compiledPattern, error) {
+	if len(pattern) > maxPatternBytes {
+		return compiledPattern{}, ErrInvalidPattern
+	}
 	result := patternCache.GetOrCompute(pattern, func() compileResult {
 		if re, err := regexp.Compile(pattern); err == nil {
 			return compileResult{pattern: compiledPattern{std: re}}
@@ -213,27 +244,134 @@ func compilePattern(pattern string) (compiledPattern, error) {
 }
 
 func (p compiledPattern) Replace(input, replacement string, firstOnly bool) (string, error) {
-	if p.std != nil {
-		if !firstOnly {
-			return p.std.ReplaceAllString(input, escapeLiteralDollar(replacement)), nil
-		}
-		if p.std.FindStringIndex(input) == nil {
-			return input, nil
-		}
-		return p.replaceFirstStd(input, replacement), nil
+	if len(replacement) > maxReplacementBytes {
+		return input, ErrReplaceTooLarge
 	}
-	if !firstOnly {
-		out, err := p.re2.Replace(input, replacement, 0, -1)
-		if err != nil {
-			return input, err
+	outCap := replaceOutputCap(len(input))
+	if p.std != nil {
+		// Replacement is literal on the std path. FindStringSubmatchIndex
+		// for firstOnly, else incremental ReplaceAllStringFunc bounded by
+		// outCap without materializing FindAllStringSubmatchIndex.
+		if firstOnly {
+			loc := p.std.FindStringSubmatchIndex(input)
+			if loc == nil {
+				return input, nil
+			}
+			if len(input)-loc[1]+loc[0]+len(replacement) > outCap {
+				return input, ErrReplaceTooLarge
+			}
+			return input[:loc[0]] + replacement + input[loc[1]:], nil
+		}
+		var tooLarge bool
+		var out string
+		outLen := len(input)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if r == ErrReplaceTooLarge {
+						tooLarge = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			out = p.std.ReplaceAllStringFunc(input, func(match string) string {
+				outLen += len(replacement) - len(match)
+				if outLen < 0 || outLen > outCap {
+					panic(ErrReplaceTooLarge)
+				}
+				return replacement
+			})
+		}()
+		if tooLarge {
+			return input, ErrReplaceTooLarge
 		}
 		return out, nil
 	}
-	out, err := p.re2.Replace(input, replacement, 0, 1)
+	estimated := len(input)
+	count := -1
+	if firstOnly {
+		count = 1
+	}
+	var panicErr error
+	out, err := func() (out string, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				if recovered == ErrReplaceTooLarge {
+					panicErr = ErrReplaceTooLarge
+					return
+				}
+				panic(recovered)
+			}
+		}()
+		return p.re2.ReplaceFunc(input, func(match regexp2.Match) string {
+			// regexp2 expands $refs itself only in Replace; in
+			// ReplaceFunc we must expand. Reuse the same $-expansion
+			// the std path gets via ExpandString semantics for $1/${1}.
+			expanded := expandReplacement(match, replacement)
+			estimated += len(expanded) - len(match.String())
+			if estimated > outCap {
+				panic(ErrReplaceTooLarge)
+			}
+			return expanded
+		}, 0, count)
+	}()
+	if panicErr != nil {
+		return input, panicErr
+	}
 	if err != nil {
 		return input, err
 	}
+	if len(out) > outCap {
+		return input, ErrReplaceTooLarge
+	}
 	return out, nil
+}
+
+func expandReplacement(match regexp2.Match, replacement string) string {
+	if !strings.Contains(replacement, "$") {
+		return replacement
+	}
+	var b strings.Builder
+	for i := 0; i < len(replacement); i++ {
+		if replacement[i] != '$' || i+1 >= len(replacement) {
+			b.WriteByte(replacement[i])
+			continue
+		}
+		next := replacement[i+1]
+		switch {
+		case next == '$':
+			b.WriteByte('$')
+			i++
+		case next == '&':
+			b.WriteString(match.String())
+			i++
+		case next >= '0' && next <= '9':
+			num, j := 0, i+1
+			for j < len(replacement) && replacement[j] >= '0' && replacement[j] <= '9' {
+				num = num*10 + int(replacement[j]-'0')
+				j++
+			}
+			if group := match.GroupByNumber(num); group != nil {
+				b.WriteString(group.String())
+			}
+			i = j - 1
+		case next == '{':
+			end := strings.IndexByte(replacement[i+2:], '}')
+			if end < 0 {
+				b.WriteByte('$')
+				continue
+			}
+			name := replacement[i+2 : i+2+end]
+			if group := match.GroupByName(name); group != nil {
+				b.WriteString(group.String())
+			}
+			i = i + 2 + end
+		default:
+			b.WriteByte('$')
+		}
+	}
+	return b.String()
 }
 
 func (p compiledPattern) replaceFirstStd(text, replacement string) string {

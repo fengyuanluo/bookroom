@@ -49,6 +49,19 @@ func (b *MemoryBudget) Used() int64 {
 	return b.used
 }
 
+// Remaining returns uncharged bytes, or -1 when unlimited.
+func (b *MemoryBudget) Remaining() int64 {
+	if b == nil || b.limit <= 0 {
+		return -1
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rem := b.limit - b.used; rem > 0 {
+		return rem
+	}
+	return 0
+}
+
 // Acquire reserves n bytes, returning ErrScriptFailed+ErrMemoryBudget when the
 // limit would be exceeded. The reservation must be released with Release.
 func (b *MemoryBudget) Acquire(n int64) error {

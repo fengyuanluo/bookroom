@@ -37,13 +37,18 @@ var (
 
 const sourceRuleCacheSize = 1024
 
-var sourceRuleCache = lru.New[sourceRuleCacheKey, []sourceRule](sourceRuleCacheSize)
+var sourceRuleCache = lru.NewWithLimits[sourceRuleCacheKey, []sourceRule](sourceRuleCacheSize, 4<<20, func(k sourceRuleCacheKey, v []sourceRule) int64 {
+	return int64(len(k.rule))*2 + int64(len(v))*256
+})
 
 type sourceRuleCacheKey struct {
 	rule string
 }
 
 func splitSourceRules(rule string) []sourceRule {
+	if len(rule) > 64<<10 {
+		return parseSourceRules(rule) // oversized rules are never retained
+	}
 	return sourceRuleCache.GetOrCompute(sourceRuleCacheKey{rule: rule}, func() []sourceRule {
 		return parseSourceRules(rule)
 	})

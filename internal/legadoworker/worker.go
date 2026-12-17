@@ -29,7 +29,9 @@ const (
 	defaultMaxWorkerConcurrency = 32
 	minWorkerConcurrency        = 16
 	maxWorkerConcurrency        = 64
-	maxRPCFrameBytes            = 24 << 20 // strictly below supervisor's 32 MiB scanner buffer
+	maxRPCFrameBytes            = 24 << 20 // strictly below supervisor's scanner buffer
+	priorityQueueCap            = 16       // ping/probe lane, matches parent priority admission
+	workerWriteTimeoutOut       = 15 * time.Second
 )
 
 // clampWorkerConcurrency normalizes BOOKROOM_LEGADO_MAX_CONCURRENCY into [16, 64], defaulting to 32.
@@ -46,181 +48,498 @@ func clampWorkerConcurrency(n int) int {
 	}
 }
 
+// workerJob is one queued or running RPC. queued is guarded by jobQueue.mu.
+type workerJob struct {
+	req      rpcRequest
+	ctx      context.Context
+	cancel   context.CancelFunc
+	priority bool
+	queued   bool
+}
+
+// jobQueue is the worker's bounded two-lane queue (F-06): ping/probe jump the
+// normal lane, a full lane rejects immediately with worker_busy, and cancelling
+// a still-queued job removes it so it never occupies a slot. Deadlines were
+// fixed at receipt (queueing counts), so expired jobs are dropped at pop time.
+type jobQueue struct {
+	mu          sync.Mutex
+	cond        *sync.Cond
+	normal      []*workerJob
+	priority    []*workerJob
+	normalCap   int
+	priorityCap int
+	inFlight    map[string]*workerJob
+	closed      bool
+}
+
+func newJobQueue(normalCap, priorityCap int) *jobQueue {
+	q := &jobQueue{
+		normalCap:   normalCap,
+		priorityCap: priorityCap,
+		inFlight:    make(map[string]*workerJob),
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+// push enqueues a normal job or reports busy when the lane is full / closed.
+func (q *jobQueue) push(job *workerJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || len(q.normal) >= q.normalCap {
+		return false
+	}
+	q.normal = append(q.normal, job)
+	job.queued = true
+	q.inFlight[job.req.ID] = job
+	q.cond.Signal()
+	return true
+}
+
+// registerPriority tracks a priority job that runs on its own bounded
+// goroutine instead of waiting for a pool executor: ping/probe must answer
+// even when every executor is busy with long tasks (F-06).
+func (q *jobQueue) registerPriority(job *workerJob) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || len(q.priority) >= q.priorityCap {
+		return false
+	}
+	q.priority = append(q.priority, job)
+	job.queued = false
+	q.inFlight[job.req.ID] = job
+	return true
+}
+
+// pop blocks until a normal job is available or the queue is closed/drained.
+func (q *jobQueue) pop() (*workerJob, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.normal) == 0 {
+		if q.closed {
+			return nil, false
+		}
+		q.cond.Wait()
+	}
+	job := q.normal[0]
+	copy(q.normal, q.normal[1:])
+	q.normal[len(q.normal)-1] = nil
+	q.normal = q.normal[:len(q.normal)-1]
+	job.queued = false
+	return job, true
+}
+
+// cancel removes a queued job (returning it so the caller can answer canceled)
+// or cancels a running job's context. Unknown IDs are a no-op.
+func (q *jobQueue) cancel(id string) (removed *workerJob) {
+	q.mu.Lock()
+	job, ok := q.inFlight[id]
+	if !ok {
+		q.mu.Unlock()
+		return nil
+	}
+	if job.queued {
+		for i, j := range q.normal {
+			if j == job {
+				copy(q.normal[i:], q.normal[i+1:])
+				q.normal[len(q.normal)-1] = nil
+				q.normal = q.normal[:len(q.normal)-1]
+				break
+			}
+		}
+		job.queued = false
+		delete(q.inFlight, id)
+		q.mu.Unlock()
+		job.cancel()
+		return job
+	}
+	q.mu.Unlock()
+	job.cancel()
+	return nil
+}
+
+func (q *jobQueue) finish(id string) {
+	q.mu.Lock()
+	delete(q.inFlight, id)
+	for i, j := range q.priority {
+		if j.req.ID == id {
+			copy(q.priority[i:], q.priority[i+1:])
+			q.priority[len(q.priority)-1] = nil
+			q.priority = q.priority[:len(q.priority)-1]
+			break
+		}
+	}
+	q.mu.Unlock()
+}
+
+// close rejects new jobs, cancels everything in flight, and wakes all workers.
+// Queued jobs are still popped so each caller gets a canceled reply.
+func (q *jobQueue) close() {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
+	q.closed = true
+	jobs := make([]*workerJob, 0, len(q.inFlight))
+	for _, j := range q.inFlight {
+		jobs = append(jobs, j)
+	}
+	q.cond.Broadcast()
+	q.mu.Unlock()
+	for _, j := range jobs {
+		j.cancel()
+	}
+}
+
+// responseWriter is the single goroutine writing worker stdout (F-06): the
+// stdin scanner loop never blocks on a congested stdout pipe, so cancel frames
+// are always read. The queue is bounded by the maximum in-flight responses.
+type responseWriter struct {
+	ch       chan []byte
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	done     chan struct{}
+	err      error
+}
+
+func newResponseWriter(capacity int) *responseWriter {
+	return &responseWriter{ch: make(chan []byte, capacity), stopCh: make(chan struct{}), done: make(chan struct{})}
+}
+
+// stop ends the writer after draining already-queued frames. The frame
+// channel itself is never closed, so a late send can never panic.
+func (w *responseWriter) stop() {
+	w.stopOnce.Do(func() { close(w.stopCh) })
+}
+
+func (w *responseWriter) run(out io.Writer) {
+	defer close(w.done)
+	for {
+		var frame []byte
+		select {
+		case frame = <-w.ch:
+		case <-w.stopCh:
+			// Drain queued frames, then exit.
+			for {
+				select {
+				case frame = <-w.ch:
+					if err := w.writeFrame(out, frame); err != nil {
+						w.err = err
+						return
+					}
+				default:
+					return
+				}
+			}
+		}
+		if err := w.writeFrame(out, frame); err != nil {
+			w.err = err
+			return
+		}
+	}
+}
+
+func (w *responseWriter) writeFrame(out io.Writer, frame []byte) error {
+	if dl, ok := out.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Now().Add(workerWriteTimeoutOut))
+	}
+	_, err := writeAll(out, frame)
+	if dl, ok := out.(writeDeadliner); ok {
+		_ = dl.SetWriteDeadline(time.Time{})
+	}
+	return err
+}
+
+// send queues a response, blocking only the calling worker goroutine (never the
+// scanner). It gives up when the writer has died or ctx is done.
+func (w *responseWriter) send(ctx context.Context, frame []byte) bool {
+	select {
+	case w.ch <- frame:
+		return true
+	case <-w.done:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// trySend is for scanner-generated replies (busy/expired/bad_request): it never
+// blocks, so cancel frames keep being read even when stdout is congested.
+func (w *responseWriter) trySend(frame []byte) bool {
+	select {
+	case w.ch <- frame:
+		return true
+	default:
+		return false
+	}
+}
+
+// marshalResponseFrame builds one NDJSON response frame. The already-marshaled
+// Result is spliced in raw instead of being re-scanned/re-compacted by a second
+// envelope Marshal (F-06). Oversize results become a small error frame.
+func marshalResponseFrame(resp rpcResponse, pid int) []byte {
+	if len(resp.Result) > maxRPCFrameBytes {
+		resp = rpcResponse{
+			ID:        resp.ID,
+			Error:     fmt.Sprintf("worker response size %d exceeds %d byte frame limit", len(resp.Result), maxRPCFrameBytes),
+			ErrorCode: "response_too_large",
+			WorkerPID: pid,
+		}
+	}
+	result := resp.Result
+	resp.Result = nil
+	data, err := json.Marshal(resp)
+	if err != nil {
+		data, _ = json.Marshal(rpcResponse{
+			ID:        resp.ID,
+			Error:     "worker marshal error: " + err.Error(),
+			ErrorCode: "worker_error",
+			WorkerPID: pid,
+		})
+		return append(data, '\n')
+	}
+	if len(result) == 0 {
+		return append(data, '\n')
+	}
+	if len(data)+len(result)+16 > maxRPCFrameBytes {
+		data, _ = json.Marshal(rpcResponse{
+			ID:        resp.ID,
+			Error:     fmt.Sprintf("worker response size %d exceeds %d byte frame limit", len(data)+len(result), maxRPCFrameBytes),
+			ErrorCode: "response_too_large",
+			WorkerPID: pid,
+		})
+		return append(data, '\n')
+	}
+	// data is a JSON object; splice ,"result":<raw> before the closing brace.
+	frame := make([]byte, 0, len(data)+len(result)+16)
+	frame = append(frame, data[:len(data)-1]...)
+	frame = append(frame, `,"result":`...)
+	frame = append(frame, result...)
+	frame = append(frame, '}', '\n')
+	return frame
+}
+
 // RunWorker executes the multiplexed stdio NDJSON JSON-RPC worker loop invoked by
 // `bookroom legado-worker`. Incoming requests run on a bounded worker pool (maxConcurrency,
-// clamped 16..64) fed by a bounded job queue with per-request cancellation via `method: "cancel"`
+// clamped 16..64) fed by a bounded two-lane queue with per-request cancellation via `method: "cancel"`
 // so one slow source never stalls or kills sibling requests and overload never piles up goroutines.
+// Cancelling ctx wakes the loop even while it is idle-blocked on stdin (F-19).
 func RunWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcurrency int) error {
+	return runWorker(ctx, trustedHosts, memLimitMiB, maxConcurrency, os.Stdin, os.Stdout)
+}
+
+func runWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcurrency int, in io.Reader, out io.Writer) error {
 	memLimitMiB = clampWorkerMemLimit(memLimitMiB)
 	debug.SetMemoryLimit(int64(memLimitMiB) << 20)
 	debug.SetGCPercent(50)
+	applyWorkerRlimits()
 	// Ensure kernel OOM-killer always targets the worker before main bookroom process.
 	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("1000\n"), 0o644)
 
 	eng := legado.NewEngine(trustedHosts)
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64<<10), 32<<20)
 	pid := os.Getpid()
-
-	var writeMu sync.Mutex
-	sendResp := func(resp rpcResponse) {
-		data, err := json.Marshal(resp)
-		if err != nil {
-			data, _ = json.Marshal(rpcResponse{
-				ID:        resp.ID,
-				Error:     "worker marshal error: " + err.Error(),
-				ErrorCode: "worker_error",
-				WorkerPID: pid,
-			})
-		} else if len(data) > maxRPCFrameBytes {
-			data, _ = json.Marshal(rpcResponse{
-				ID:        resp.ID,
-				Error:     fmt.Sprintf("worker response size %d exceeds %d byte frame limit", len(data), maxRPCFrameBytes),
-				ErrorCode: "response_too_large",
-				WorkerPID: pid,
-			})
-		}
-		data = append(data, '\n')
-		writeMu.Lock()
-		_, _ = os.Stdout.Write(data)
-		writeMu.Unlock()
-	}
-
-	type workerJob struct {
-		req    rpcRequest
-		ctx    context.Context
-		cancel context.CancelFunc
-	}
 	maxConc := clampWorkerConcurrency(maxConcurrency)
-	jobs := make(chan workerJob, maxConc*2)
-	var cancelMu sync.Mutex
-	inFlight := make(map[string]context.CancelFunc)
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	writer := newResponseWriter(4*maxConc + 64)
+	go writer.run(out)
+	sendResp := func(resp rpcResponse) {
+		writer.send(runCtx, marshalResponseFrame(resp, pid))
+	}
+	trySendResp := func(resp rpcResponse) bool {
+		return writer.trySend(marshalResponseFrame(resp, pid))
+	}
+
+	// Normal lane holds every parent-admitted job (3*maxConc) so priority jobs
+	// occupying executors cannot push admitted normal jobs into worker_busy.
+	queue := newJobQueue(3*maxConc, priorityQueueCap)
 	var workersWG sync.WaitGroup
+	runJob := func(job *workerJob) {
+		defer job.cancel()
+		defer queue.finish(job.req.ID)
+		defer func() {
+			if rec := recover(); rec != nil {
+				sendResp(rpcResponse{
+					ID:        job.req.ID,
+					Error:     fmt.Sprintf("legado worker request panic: %v", rec),
+					ErrorCode: "worker_panic",
+					WorkerPID: pid,
+				})
+			}
+		}()
+		if job.ctx.Err() != nil {
+			sendResp(rpcResponse{ID: job.req.ID, Error: job.ctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
+			return
+		}
+		r := job.req
+		var beforeCookies, beforeVars map[string]string
+		if r.Source != nil {
+			r.Source.Cookies = maps.Clone(r.State.Cookies)
+			r.Source.Variables = maps.Clone(r.State.Variables)
+			beforeCookies = maps.Clone(r.State.Cookies)
+			beforeVars = maps.Clone(r.State.Variables)
+		}
+		resp := handleRPC(job.ctx, eng, r, pid, trustedHosts, out)
+		if r.Source != nil {
+			if delta := computeStateDelta(beforeCookies, beforeVars, r.Source); delta != nil {
+				resp.State = delta
+			}
+		}
+		sendResp(resp)
+	}
 	for range maxConc {
 		workersWG.Add(1)
 		go func() {
 			defer workersWG.Done()
-			for job := range jobs {
-				func() {
-					defer job.cancel()
-					defer func() {
-						cancelMu.Lock()
-						delete(inFlight, job.req.ID)
-						cancelMu.Unlock()
-					}()
-					defer func() {
-						if rec := recover(); rec != nil {
-							sendResp(rpcResponse{
-								ID:        job.req.ID,
-								Error:     fmt.Sprintf("legado worker request panic: %v", rec),
-								ErrorCode: "worker_panic",
-								WorkerPID: pid,
-							})
-						}
-					}()
-					if job.ctx.Err() != nil {
-						sendResp(rpcResponse{ID: job.req.ID, Error: job.ctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
-						return
-					}
-					r := job.req
-					var beforeCookies, beforeVars map[string]string
-					if r.Source != nil {
-						r.Source.Cookies = maps.Clone(r.State.Cookies)
-						r.Source.Variables = maps.Clone(r.State.Variables)
-						beforeCookies = maps.Clone(r.State.Cookies)
-						beforeVars = maps.Clone(r.State.Variables)
-					}
-					resp := handleRPC(job.ctx, eng, r, pid, trustedHosts)
-					if r.Source != nil {
-						if delta := computeStateDelta(beforeCookies, beforeVars, r.Source); delta != nil {
-							resp.State = delta
-						}
-					}
-					sendResp(resp)
-				}()
+			for {
+				job, ok := queue.pop()
+				if !ok {
+					return
+				}
+				runJob(job)
 			}
 		}()
 	}
-
-	var stopOnce sync.Once
 	stopWorkers := func() {
-		stopOnce.Do(func() {
-			cancelMu.Lock()
-			for _, fn := range inFlight {
-				fn()
-			}
-			cancelMu.Unlock()
-			close(jobs)
-			workersWG.Wait()
-		})
+		queue.close()
+		done := make(chan struct{})
+		go func() { workersWG.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			// A job ignoring ctx must not hang shutdown forever (F-19);
+			// this process is exiting anyway.
+		}
+		writer.stop()
+		select {
+		case <-writer.done:
+		case <-time.After(time.Second):
+		}
 	}
-	defer stopWorkers()
 
-	for scanner.Scan() {
+	// Scanner runs in its own goroutine so ctx cancellation wakes an idle
+	// worker blocked on stdin instead of relying on SIGKILL (F-19).
+	type scanLine struct {
+		text string
+		err  error
+		eof  bool
+	}
+	lineCh := make(chan scanLine, 1)
+	go func() {
+		scanner := bufio.NewScanner(in)
+		scanner.Buffer(make([]byte, 64<<10), maxRPCFrameBytes+(64<<10))
+		for scanner.Scan() {
+			lineCh <- scanLine{text: scanner.Text()}
+		}
+		lineCh <- scanLine{err: scanner.Err(), eof: true}
+	}()
+
+	for {
 		select {
 		case <-ctx.Done():
+			runCancel()
+			stopWorkers()
 			return nil
-		default:
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var req rpcRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			sendResp(rpcResponse{Error: "invalid rpc json: " + err.Error(), ErrorCode: "bad_request", WorkerPID: pid})
-			continue
-		}
-		if req.Method == "cancel" {
-			targetID := req.CancelID
-			if targetID == "" {
-				targetID = req.ID
+		case <-writer.done:
+			// Stdout is broken/desynchronized: exit so the parent respawns.
+			runCancel()
+			stopWorkers()
+			if writer.err != nil {
+				return fmt.Errorf("legado worker stdout: %w", writer.err)
 			}
-			cancelMu.Lock()
-			if fn, ok := inFlight[targetID]; ok {
-				fn()
+			return errors.New("legado worker stdout closed")
+		case sl := <-lineCh:
+			if sl.eof {
+				// EOF or scanner error (incl. oversize frame): drain and exit.
+				runCancel()
+				stopWorkers()
+				if sl.err != nil && !errors.Is(sl.err, io.EOF) {
+					return sl.err
+				}
+				return nil
 			}
-			cancelMu.Unlock()
-			continue
-		}
+			line := strings.TrimSpace(sl.text)
+			if line == "" {
+				continue
+			}
+			if len(line) > maxRPCFrameBytes {
+				runCancel()
+				stopWorkers()
+				return fmt.Errorf("legado worker request frame %d bytes exceeds %d byte limit", len(line), maxRPCFrameBytes)
+			}
+			var req rpcRequest
+			if err := json.Unmarshal([]byte(line), &req); err != nil {
+				if !trySendResp(rpcResponse{Error: "invalid rpc json: " + err.Error(), ErrorCode: "bad_request", WorkerPID: pid}) {
+					runCancel()
+					stopWorkers()
+					return errors.New("legado worker response queue full")
+				}
+				continue
+			}
+			if req.Method == "cancel" {
+				targetID := req.CancelID
+				if targetID == "" {
+					targetID = req.ID
+				}
+				if removed := queue.cancel(targetID); removed != nil {
+					// Queued job removed: answer immediately, slot already freed.
+					trySendResp(rpcResponse{ID: removed.req.ID, Error: context.Canceled.Error(), ErrorCode: "canceled", WorkerPID: pid})
+				}
+				continue
+			}
 
-		reqCtx, reqCancel := context.WithCancel(ctx)
-		cancelMu.Lock()
-		inFlight[req.ID] = reqCancel
-		cancelMu.Unlock()
-		select {
-		case jobs <- workerJob{req: req, ctx: reqCtx, cancel: reqCancel}:
-		default:
-			cancelMu.Lock()
-			delete(inFlight, req.ID)
-			cancelMu.Unlock()
-			reqCancel()
-			sendResp(rpcResponse{
-				ID:        req.ID,
-				Error:     "legado worker at capacity",
-				ErrorCode: "worker_busy",
-				WorkerPID: pid,
-			})
+			// Deadline fixed at receipt: parent deadline (queueing included)
+			// capped by the method budget. Expired jobs never enqueue (F-06).
+			deadline := time.Now().Add(methodTimeout(req.Method))
+			if req.DeadlineUnixMs > 0 {
+				if parentDeadline := time.UnixMilli(req.DeadlineUnixMs); parentDeadline.Before(deadline) {
+					deadline = parentDeadline
+				}
+			}
+			if !deadline.After(time.Now()) {
+				trySendResp(rpcResponse{ID: req.ID, Error: context.DeadlineExceeded.Error(), ErrorCode: "timeout", WorkerPID: pid})
+				continue
+			}
+			reqCtx, reqCancel := context.WithDeadline(runCtx, deadline)
+			job := &workerJob{req: req, ctx: reqCtx, cancel: reqCancel, priority: isPriorityMethod(req.Method)}
+			accepted := false
+			if job.priority {
+				accepted = queue.registerPriority(job)
+				if accepted {
+					workersWG.Add(1)
+					go func() {
+						defer workersWG.Done()
+						runJob(job)
+					}()
+				}
+			} else {
+				accepted = queue.push(job)
+			}
+			if !accepted {
+				reqCancel()
+				if !trySendResp(rpcResponse{
+					ID:        req.ID,
+					Error:     "legado worker at capacity",
+					ErrorCode: "worker_busy",
+					WorkerPID: pid,
+				}) {
+					runCancel()
+					stopWorkers()
+					return errors.New("legado worker response queue full")
+				}
+			}
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	return nil
 }
 
-func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int, trustedHosts []string) rpcResponse {
+func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int, trustedHosts []string, rawOut io.Writer) rpcResponse {
 	resp := rpcResponse{ID: req.ID, WorkerPID: pid}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		timeout := 120 * time.Second
-		switch req.Method {
-		case "fetch_rule_sub":
-			timeout = 60 * time.Second
-		case "probe_domain":
-			timeout = 3 * time.Second
-		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeout(ctx, methodTimeout(req.Method))
 		defer cancel()
 	}
 	var (
@@ -301,9 +620,9 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int,
 			// instead of hanging when a corrupted/oversized stdout frame exceeds 32 MiB.
 			chunk := []byte(strings.Repeat("Z", 1<<20))
 			for i := 0; i < 33; i++ {
-				_, _ = os.Stdout.Write(chunk)
+				_, _ = rawOut.Write(chunk)
 			}
-			_, _ = os.Stdout.Write([]byte("\n"))
+			_, _ = rawOut.Write([]byte("\n"))
 			select {}
 		}
 		resp.Error = "unknown method " + req.Method
@@ -315,7 +634,14 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int,
 		return resp
 	}
 	if err != nil {
-		resp.Error = err.Error()
+		// Partial results (e.g. ChapterBatch) must survive the RPC boundary:
+		// attach the result alongside the error (audit2 B2-04).
+		if res != nil {
+			if raw, merr := json.Marshal(res); merr == nil {
+				resp.Result = raw
+			}
+		}
+		resp.Error = boundedWorkerDetail(err.Error(), 4096)
 		var prob *legado.UpstreamProblem
 		switch {
 		case errors.As(err, &prob):

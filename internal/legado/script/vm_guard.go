@@ -16,7 +16,9 @@ import (
 
 	"github.com/dop251/goja"
 
+	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/platform/redact"
+	"bookroom/internal/legado/rule"
 )
 
 const (
@@ -34,13 +36,16 @@ type vmGuardEntry struct {
 }
 
 type vmGuardState struct {
-	mu            sync.Mutex
-	ctx           context.Context
-	deadline      time.Time
-	allocBytes    int64
-	maxAlloc      int64
-	budget        *MemoryBudget
-	budgetCharged int64
+	mu              sync.Mutex
+	ctx             context.Context
+	deadline        time.Time
+	allocBytes      int64
+	maxAlloc        int64
+	budget          *MemoryBudget
+	budgetCharged   int64
+	boundBook       *domain.Book              // host-side book pointer, never exposed to JS (F-46)
+	fetchObjects    map[*goja.Object]struct{} // response objects registered by this VM's evals
+	selectionTokens map[string]struct{}       // registry tokens created by this VM's bindings
 }
 
 const vmGuardShardCount = 32
@@ -93,16 +98,37 @@ func getOrCreateVMGuardState(vm *goja.Runtime) *vmGuardState {
 	}) {
 		sh := vmGuardShardFor(k.addr)
 		sh.mu.Lock()
+		var cleaned *vmGuardState
 		if entry, ok := sh.entries[k.addr]; ok && entry.id == k.id {
+			cleaned = entry.state
 			delete(sh.entries, k.addr)
 		}
 		sh.mu.Unlock()
+		if cleaned != nil {
+			cleaned.releaseRegistries()
+		}
 	}, struct {
 		addr uintptr
 		id   uint64
 	}{addr: addr, id: id})
 
 	return st
+}
+
+// releaseRegistries drops any live registry entries owned by this VM.
+func (s *vmGuardState) releaseRegistries() {
+	s.mu.Lock()
+	objs := s.fetchObjects
+	s.fetchObjects = nil
+	tokens := s.selectionTokens
+	s.selectionTokens = nil
+	s.mu.Unlock()
+	for obj := range objs {
+		unregisterFetchResponse(obj)
+	}
+	for token := range tokens {
+		rule.UnregisterSelectionToken(token)
+	}
 }
 
 func getVMGuardState(vm *goja.Runtime) *vmGuardState {
@@ -120,6 +146,151 @@ func getVMGuardState(vm *goja.Runtime) *vmGuardState {
 	return nil
 }
 
+// --- Process heap watchdog (F-04 backstop) ---
+// Goja has no per-VM heap limit and plain JS allocation (object/array
+// growth) cannot be fully charged through recordAlloc. One shared
+// watchdog samples process heap while any VM executes; if heap grows far
+// beyond the baseline captured when execution started, it interrupts the
+// active VMs with ErrMemoryBudget instead of letting the supervisor
+// SIGKILL the whole worker (which fails every in-flight RPC). Collateral
+// interruption of co-resident evals is deliberate: it is strictly better
+// than process death, and only triggers at heap levels that would
+// otherwise approach the RSS hard limit.
+const (
+	heapWatchdogInterval  = 20 * time.Millisecond
+	heapWatchdogGrowthCap = 160 << 20 // growth above execution baseline
+	heapWatchdogFloor     = 256 << 20 // never interrupt below this heap size
+)
+
+var heapWatchdog = struct {
+	sync.Mutex
+	active   map[*goja.Runtime]int // refcount: nested executions share a VM
+	baseline uint64
+	running  bool
+}{active: map[*goja.Runtime]int{}}
+
+func heapLimitFor(baseline uint64) uint64 {
+	limit := baseline + heapWatchdogGrowthCap
+	if limit < heapWatchdogFloor {
+		limit = heapWatchdogFloor
+	}
+	return limit
+}
+
+func heapWatchdogEnter(vm *goja.Runtime) {
+	if vm == nil {
+		return
+	}
+	heapWatchdog.Lock()
+	if len(heapWatchdog.active) == 0 {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		heapWatchdog.baseline = ms.HeapAlloc
+	}
+	heapWatchdog.active[vm]++
+	start := !heapWatchdog.running
+	heapWatchdog.running = true
+	heapWatchdog.Unlock()
+	if start {
+		go heapWatchdogLoop()
+	}
+}
+
+func heapWatchdogExit(vm *goja.Runtime) {
+	heapWatchdog.Lock()
+	if heapWatchdog.active[vm] <= 1 {
+		delete(heapWatchdog.active, vm)
+	} else {
+		heapWatchdog.active[vm]--
+	}
+	heapWatchdog.Unlock()
+}
+
+func heapWatchdogLoop() {
+	ticker := time.NewTicker(heapWatchdogInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		heapWatchdog.Lock()
+		if len(heapWatchdog.active) == 0 {
+			heapWatchdog.running = false
+			heapWatchdog.Unlock()
+			return
+		}
+		baseline := heapWatchdog.baseline
+		vms := make([]*goja.Runtime, 0, len(heapWatchdog.active))
+		for vm := range heapWatchdog.active {
+			vms = append(vms, vm)
+		}
+		heapWatchdog.Unlock()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		if ms.HeapAlloc > heapLimitFor(baseline) {
+			err := fmt.Errorf("%w: %w: process heap %d bytes exceeds watchdog limit %d", ErrScriptFailed, ErrMemoryBudget, ms.HeapAlloc, heapLimitFor(baseline))
+			for _, vm := range vms {
+				vm.Interrupt(err)
+			}
+			// Re-baseline so a heap that stays high (retained caches)
+			// does not interrupt every subsequent eval forever; the
+			// next growth spurt is what matters.
+			heapWatchdog.Lock()
+			heapWatchdog.baseline = ms.HeapAlloc
+			heapWatchdog.Unlock()
+		}
+	}
+}
+
+// trackFetchResponse records obj against vm's guard state. When the outermost
+// execution ends, all tracked objects are unregistered from the global registry
+// so dead VMs are not pinned; nested executions share the outer scope.
+func trackFetchResponse(vm *goja.Runtime, obj *goja.Object) {
+	if vm == nil || obj == nil {
+		return
+	}
+	st := getOrCreateVMGuardState(vm)
+	st.mu.Lock()
+	if st.fetchObjects == nil {
+		st.fetchObjects = make(map[*goja.Object]struct{})
+	}
+	st.fetchObjects[obj] = struct{}{}
+	st.mu.Unlock()
+}
+
+// untrackSelectionTokens unregisters all selection tokens recorded for a VM.
+// Called when an eval (outermost execution) or PageSession ends.
+func untrackSelectionTokens(vm *goja.Runtime) {
+	if vm == nil {
+		return
+	}
+	st := getVMGuardState(vm)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	tokens := st.selectionTokens
+	st.selectionTokens = nil
+	st.mu.Unlock()
+	for tok := range tokens {
+		rule.UnregisterSelectionToken(tok)
+	}
+}
+
+func untrackFetchResponses(vm *goja.Runtime) {
+	if vm == nil {
+		return
+	}
+	st := getVMGuardState(vm)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	objs := st.fetchObjects
+	st.fetchObjects = nil
+	st.mu.Unlock()
+	for obj := range objs {
+		unregisterFetchResponse(obj)
+	}
+}
+
 // BeginVMExecution binds ctx and resets the per-execution cumulative allocation counter on vm.
 // Callers should defer the returned cleanup function.
 func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
@@ -131,6 +302,7 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 		}
 	}
 	budget := memoryBudgetFromContext(ctx)
+	heapWatchdogEnter(vm)
 	st.mu.Lock()
 	prevCtx := st.ctx
 	prevDeadline := st.deadline
@@ -146,6 +318,7 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 	st.mu.Unlock()
 
 	return func() {
+		heapWatchdogExit(vm)
 		st.mu.Lock()
 		var release int64
 		if prevCtx == nil {
@@ -159,6 +332,10 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 			st.allocBytes = 0
 		}
 		st.mu.Unlock()
+		if prevCtx == nil {
+			untrackFetchResponses(vm)
+			untrackSelectionTokens(vm)
+		}
 		if budget != nil && release > 0 {
 			budget.Release(release)
 		}
@@ -257,6 +434,10 @@ func formatBoundedScriptErr(v any) string {
 		raw = x.Error()
 	default:
 		raw = fmt.Sprint(x)
+	}
+	// regexp2 timeout errors embed the whole input; strip it (B2-27).
+	if i := strings.Index(raw, " on input `"); i >= 0 {
+		raw = raw[:i] + " on input [redacted]"
 	}
 	if len(raw) > maxScriptErrorBytes*4 {
 		raw = truncateUTF8Bytes(raw, maxScriptErrorBytes*4)

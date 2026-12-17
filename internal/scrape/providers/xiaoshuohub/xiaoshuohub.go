@@ -108,6 +108,20 @@ func New(enabled bool, base, key, secret string) *Provider {
 	return p
 }
 
+// AdoptRuntimeStateFrom carries HTTP client state plus the OAuth token
+// across a factory rebuild when credentials and base are unchanged (F-38).
+func (x *Provider) AdoptRuntimeStateFrom(old scrape.Provider, rateLimit float64) {
+	x.BaseProvider.AdoptRuntimeStateFrom(old, rateLimit)
+	if o, ok := old.(*Provider); ok && o.Key == x.Key && o.Secret == x.Secret && o.Base == x.Base {
+		o.mu.Lock()
+		token, expires := o.token, o.expires
+		o.mu.Unlock()
+		x.mu.Lock()
+		x.token, x.expires = token, expires
+		x.mu.Unlock()
+	}
+}
+
 func (x *Provider) Enabled() (bool, string) {
 	if ok, reason := x.BaseProvider.Enabled(); !ok {
 		return ok, reason
@@ -128,10 +142,14 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 		return h, nil
 	}
 
-	v, err, _ := x.sf.Do("oauth-token", func() (any, error) {
+	// DoChan + detached leader (F-38/F-41): waiters respect their own ctx
+	// and a leader cancellation does not fail every waiter.
+	ch := x.sf.DoChan("oauth-token", func() (any, error) {
 		if tok := x.currentTokenIfFresh(); tok != "" {
 			return tok, nil
 		}
+		leaderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
 		req, err := http.NewRequest(http.MethodPost, x.Base+"/authorization/token", strings.NewReader("grant_type=client_credentials"))
 		if err != nil {
 			return "", err
@@ -142,7 +160,7 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 			AccessToken string `json:"access_token"`
 			ExpiresIn   int    `json:"expires_in"`
 		}
-		if err := x.c.DecodeJSON(ctx, req, &tok); err != nil {
+		if err := x.c.DecodeJSON(leaderCtx, req, &tok); err != nil {
 			return "", err
 		}
 		if tok.AccessToken == "" {
@@ -157,8 +175,15 @@ func (x *Provider) header(ctx context.Context) (http.Header, error) {
 		x.mu.Unlock()
 		return tok.AccessToken, nil
 	})
-	if err != nil {
-		return nil, err
+	var v any
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		v = res.Val
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	tok, _ := v.(string)
 	if tok == "" {

@@ -231,7 +231,7 @@ func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions
 		if totalUncompressed > uint64(opts.MaxBytes)*4 {
 			return ExtractResult{}, nil, errArchiveBomb("archive total declared size exceeds safety limit")
 		}
-		if f.CompressedSize64 > 0 && int64(f.UncompressedSize64/f.CompressedSize64) > opts.MaxRatio {
+		if f.UncompressedSize64 > uint64(zipRatioFloorBytes) && (f.CompressedSize64 == 0 || int64(f.UncompressedSize64/f.CompressedSize64) > opts.MaxRatio) {
 			return ExtractResult{}, nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
 		}
 		if c, ok := scoreBookCandidate(idx, f.Name, int64(f.UncompressedSize64)); ok {
@@ -296,14 +296,14 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 		if totalUncompressed > uint64(opts.MaxBytes)*4 {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive total declared size exceeds safety limit")
 		}
-		if archiveSize > 0 && opts.MaxRatio > 0 && int64(sz/uint64(archiveSize)) > opts.MaxRatio {
+		if archiveSize > 0 && opts.MaxRatio > 0 && sz > uint64(zipRatioFloorBytes) && int64(sz/uint64(archiveSize)) > opts.MaxRatio {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive entry compression ratio exceeds safety limit")
 		}
 		if c, ok := scoreBookCandidate(idx, f.Name, int64(sz)); ok {
 			candidates = append(candidates, c)
 		}
 	}
-	if archiveSize > 0 && opts.MaxRatio > 0 && int64(totalUncompressed/uint64(archiveSize)) > opts.MaxRatio {
+	if archiveSize > 0 && opts.MaxRatio > 0 && totalUncompressed > uint64(zipRatioFloorBytes) && int64(totalUncompressed/uint64(archiveSize)) > opts.MaxRatio {
 		return ExtractResult{}, nil, errArchiveBomb("7z archive total compression ratio exceeds safety limit")
 	}
 
@@ -436,9 +436,13 @@ func extractRARWithSink(ctx context.Context, openRAR func() (*rardecode.Reader, 
 
 func boundedEntryMaxRead(maxBytes, packedSize, maxRatio int64) int64 {
 	maxRead := maxBytes
-	if packedSize > 0 {
+	if packedSize > 0 && maxRatio > 0 && packedSize <= maxBytes/maxRatio {
 		ratioCap := packedSize * maxRatio
-		if ratioCap > 0 && ratioCap < maxRead {
+		// Small highly-compressible entries get the same floor as validation.
+		if ratioCap < zipRatioFloorBytes {
+			ratioCap = zipRatioFloorBytes
+		}
+		if ratioCap < maxRead {
 			maxRead = ratioCap
 		}
 	}
@@ -490,7 +494,7 @@ func scanRARCandidatesReader(ctx context.Context, rr *rardecode.Reader, opts Ext
 			if totalUncompressed > opts.MaxBytes*4 {
 				return nil, errArchiveBomb("archive total declared size exceeds safety limit")
 			}
-			if hdr.PackedSize > 0 && hdr.UnPackedSize/hdr.PackedSize > opts.MaxRatio {
+			if hdr.UnPackedSize > zipRatioFloorBytes && (hdr.PackedSize == 0 || hdr.UnPackedSize/hdr.PackedSize > opts.MaxRatio) {
 				return nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
 			}
 			if hdr.Solid {

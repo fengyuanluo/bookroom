@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -266,6 +267,65 @@ func (r *Repo) UpdateRespondTime(ctx context.Context, sourceID string, ms int64)
 
 const bookVarKeyPrefix = "bookVar:"
 
+// Persisted source-state bounds (F-29). JS could previously write
+// unbounded variables/cookies, bloating the DB and every worker RPC that
+// carries source state. Limits are enforced at the persistence boundary
+// (and in the JS binding layer); oversized delta entries are skipped and
+// legacy bloated maps are pruned deterministically, keeping known
+// login/info keys first.
+const (
+	maxStateVariables     = 256
+	maxStateVariableKey   = 256
+	maxStateVariableValue = 256 << 10 // explore InfoMap envelope ceiling
+	maxStateVariablesJSON = 512 << 10
+	maxStateCookies       = 64
+	maxStateCookieKey     = 255
+	maxStateCookieValue   = 16 << 10
+	maxStateCookiesJSON   = 64 << 10
+	maxBookVarValue       = 64 << 10
+	maxBookVarURL         = 4 << 10
+)
+
+func boundStateMap(in map[string]string, maxEntries, maxKey, maxValue, maxTotal int, priority func(string) bool) map[string]string {
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		pi, pj := priority != nil && priority(keys[i]), priority != nil && priority(keys[j])
+		if pi != pj {
+			return pi
+		}
+		return keys[i] < keys[j]
+	})
+	out := make(map[string]string, len(in))
+	total := 2
+	for _, k := range keys {
+		v := in[k]
+		if k == "" || len(k) > maxKey || len(v) > maxValue {
+			continue
+		}
+		if len(out) >= maxEntries {
+			break
+		}
+		entry := len(k) + len(v) + 8
+		if total+entry > maxTotal {
+			continue
+		}
+		total += entry
+		out[k] = v
+	}
+	return out
+}
+
+func isPriorityStateVariable(k string) bool {
+	switch k {
+	case "sourceVariable", "loginHeader", "loginInfo", "exploreInfoMap":
+		return true
+	}
+	return strings.HasPrefix(k, "v_")
+}
+
 // UpdateSourceState merges per-key runtime cookies and variables transactionally into SQLite,
 // storing per-book variables (`bookVar:*`) in the bounded `legado_book_vars` table (LRU capped
 // at MaxBookVarsPerSource) so concurrent source requests never overwrite each other's updates
@@ -298,7 +358,7 @@ func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, delta Sou
 		delete(cookies, k)
 	}
 	for k, v := range delta.Cookies {
-		if k != "" {
+		if k != "" && len(k) <= maxStateCookieKey && len(v) <= maxStateCookieValue {
 			cookies[k] = v
 		}
 	}
@@ -313,7 +373,7 @@ func (r *Repo) UpdateSourceState(ctx context.Context, sourceID string, delta Sou
 		if strings.HasPrefix(k, bookVarKeyPrefix) {
 			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
 			delete(vars, k)
-			if bookURL != "" {
+			if bookURL != "" && len(bookURL) <= maxBookVarURL && len(v) <= maxBookVarValue {
 				if _, e := tx.ExecContext(ctx, `
 INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
 VALUES (?, ?, ?, ?)
@@ -342,7 +402,7 @@ ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=
 		}
 		if strings.HasPrefix(k, bookVarKeyPrefix) {
 			bookURL := strings.TrimPrefix(k, bookVarKeyPrefix)
-			if bookURL != "" {
+			if bookURL != "" && len(bookURL) <= maxBookVarURL && len(v) <= maxBookVarValue {
 				if _, e := tx.ExecContext(ctx, `
 INSERT INTO legado_book_vars (source_id, book_url, value, updated_at)
 VALUES (?, ?, ?, ?)
@@ -355,8 +415,12 @@ ON CONFLICT(source_id, book_url) DO UPDATE SET value=excluded.value, updated_at=
 			}
 			continue
 		}
-		vars[k] = v
+		if len(k) <= maxStateVariableKey && len(v) <= maxStateVariableValue {
+			vars[k] = v
+		}
 	}
+	vars = boundStateMap(vars, maxStateVariables, maxStateVariableKey, maxStateVariableValue, maxStateVariablesJSON, isPriorityStateVariable)
+	cookies = boundStateMap(cookies, maxStateCookies, maxStateCookieKey, maxStateCookieValue, maxStateCookiesJSON, nil)
 
 	if bookVarsTouched {
 		if _, e := tx.ExecContext(ctx, `
@@ -899,6 +963,17 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	if sub.URL == "" {
 		return RuleSub{}, errors.New("legado: rule sub url is required")
 	}
+	parsedSubURL, perr := url.Parse(sub.URL)
+	if perr != nil || parsedSubURL.Host == "" || parsedSubURL.User != nil ||
+		(parsedSubURL.Scheme != "http" && parsedSubURL.Scheme != "https") {
+		return RuleSub{}, errors.New("legado: rule sub url must be an http(s) URL without userinfo")
+	}
+	if sub.IsTrusted && parsedSubURL.Scheme != "https" && !r.IsURLTrusted(sub.URL) {
+		// Trusted feeds must be https, except operator trusted-host internal
+		// feeds (e.g. http://bookroom-search:8080) which are the intended
+		// deployment形态 (F-24).
+		return RuleSub{}, errors.New("legado: trusted rule sub url must be https or a trusted host")
+	}
 	if sub.Name == "" {
 		sub.Name = sub.URL
 	}
@@ -906,6 +981,11 @@ func (r *Repo) UpsertRuleSub(ctx context.Context, sub RuleSub) (RuleSub, error) 
 	defaultEnabled := true
 	if sub.DefaultEnabled != nil {
 		defaultEnabled = *sub.DefaultEnabled
+	} else if sub.AutoUpdate && parsedSubURL.Scheme != "https" && !r.IsURLTrusted(sub.URL) {
+		// Plain-http auto-updating feeds are unauthenticated supply chain:
+		// new sources from them start disabled unless admin explicitly
+		// opts in via defaultEnabled=true (F-24).
+		defaultEnabled = false
 	}
 	sub.DefaultEnabled = &defaultEnabled
 	sub.IsTrusted = sub.IsTrusted && r.IsURLTrusted(sub.URL)
@@ -948,6 +1028,13 @@ WHERE id = ?`,
 				sub.SourceURL, boolToInt(sub.IsTrusted), boolToInt(defaultEnabled),
 				etag, bodySHA, lastErr, failCnt, nextRetry, now, sub.ID); err != nil {
 				return RuleSub{}, err
+			}
+			if !sub.IsTrusted || sub.URL != existing.URL {
+				// Trust revoked or feed moved: child sources lose trusted
+				// status immediately, not at next refresh (F-24残留).
+				if err := r.downgradeSubSourceTrust(ctx, sub.ID); err != nil {
+					return RuleSub{}, err
+				}
 			}
 			saved, err := r.getRuleSub(ctx, sub.ID)
 			if err != nil || saved == nil {
@@ -1128,7 +1215,8 @@ WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 0`, id, id)
 			deletedSources = int64(delCnt)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET sub_id = '' WHERE sub_id = ?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET sub_id = '', is_trusted = 0,
+		raw_json = json_set(raw_json, '$.isTrusted', json('false')) WHERE sub_id = ?`, id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM legado_rule_sub_conflicts WHERE sub_id = ?`, id); err != nil {
@@ -1144,6 +1232,59 @@ WHERE sub_id = ? AND origin_sub_id = ? AND enabled = 0`, id, id)
 		_ = r.st.CheckpointWALTruncate(ctx)
 	}
 	return deletedSources, nil
+}
+
+// downgradeSubSourceTrust clears persisted is_trusted for every source owned
+// by subID (column + raw_json), so residual trust cannot outlive the
+// subscription state that granted it (F-24).
+func (r *Repo) downgradeSubSourceTrust(ctx context.Context, subID string) error {
+	_, err := r.st.W.ExecContext(ctx, `UPDATE legado_sources SET is_trusted = 0,
+		raw_json = json_set(raw_json, '$.isTrusted', json('false'))
+		WHERE sub_id = ? AND is_trusted = 1`, subID)
+	return err
+}
+
+// reconcileSubSourceTrust downgrades (never upgrades) child sources whose
+// persisted trust no longer matches effectiveSub + current trusted hosts.
+// Used on 304 / unchanged-body refresh paths that otherwise skip re-import.
+func (r *Repo) reconcileSubSourceTrust(ctx context.Context, effectiveSub RuleSub) error {
+	rows, err := r.st.R.QueryContext(ctx,
+		`SELECT source_id, book_source_url FROM legado_sources WHERE sub_id = ? AND is_trusted = 1`, effectiveSub.ID)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var id, bookURL string
+		if err := rows.Scan(&id, &bookURL); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if !effectiveSub.IsTrusted || !r.IsURLTrusted(bookURL) {
+			stale = append(stale, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for start := 0; start < len(stale); start += ruleSubChunkSize {
+		batch := stale[start:min(start+ruleSubChunkSize, len(stale))]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(batch))
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		if _, err := r.st.W.ExecContext(ctx, `UPDATE legado_sources SET is_trusted = 0,
+			raw_json = json_set(raw_json, '$.isTrusted', json('false'))
+			WHERE source_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Repo) recordRuleSubFailure(ctx context.Context, subID string, prevFailCount int, cause error) {
@@ -1304,10 +1445,13 @@ func (r *Repo) RefreshRuleSubConditionalWithOptions(
 		finalETag = sub.ETag
 	}
 	if fetchRes.NotModified {
+		if err := r.reconcileSubSourceTrust(ctx, effectiveSub); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
 		if _, err := r.st.W.ExecContext(ctx, `
 UPDATE legado_rule_subs
-SET update_ts = ?, etag = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
-WHERE id = ?`, now, finalETag, now, sub.ID); err != nil {
+SET update_ts = ?, etag = ?, is_trusted = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, boolToInt(effectiveSub.IsTrusted), now, sub.ID); err != nil {
 			return RuleSubRefreshResult{}, err
 		}
 		return RuleSubRefreshResult{NotModified: true}, nil
@@ -1317,10 +1461,13 @@ WHERE id = ?`, now, finalETag, now, sub.ID); err != nil {
 	sum := sha256.Sum256(raw)
 	bodySHA := hex.EncodeToString(sum[:])
 	if !opts.PruneRemoved && bodySHA != "" && bodySHA == sub.BodySHA256 && sub.Update > 0 && effectiveSub.IsTrusted == sub.IsTrusted && sub.FailCount == 0 {
+		if err := r.reconcileSubSourceTrust(ctx, effectiveSub); err != nil {
+			return RuleSubRefreshResult{}, err
+		}
 		if _, err := r.st.W.ExecContext(ctx, `
 UPDATE legado_rule_subs
-SET update_ts = ?, etag = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
-WHERE id = ?`, now, finalETag, now, sub.ID); err != nil {
+SET update_ts = ?, etag = ?, is_trusted = ?, last_error = '', fail_count = 0, next_retry_at = 0, updated_at = ?
+WHERE id = ?`, now, finalETag, boolToInt(effectiveSub.IsTrusted), now, sub.ID); err != nil {
 			return RuleSubRefreshResult{}, err
 		}
 		return RuleSubRefreshResult{NotModified: true}, nil
@@ -1590,6 +1737,12 @@ func (r *Repo) applyRuleSubSourceChunk(
 		if err := pruneStaleSubConflictsForSub(ctx, tx, subID, keptURLs); err != nil {
 			return err
 		}
+		// Sources that disappeared from the feed lose trusted status even
+		// though enabled orphans are kept/reported (F-24): trust was granted
+		// by feed membership, not permanently.
+		if err := downgradeOrphanSubTrust(ctx, tx, subID, keptURLs); err != nil {
+			return err
+		}
 		// Report (never delete) enabled sources that disappeared from the feed.
 		orphaned, oerr := listEnabledOrphanIDs(ctx, tx, subID, keptURLs)
 		if oerr != nil {
@@ -1819,6 +1972,49 @@ func deleteSourcesAndVarsByID(ctx context.Context, tx *sql.Tx, ids []string) (in
 		}
 	}
 	return totalDeleted, nil
+}
+
+// downgradeOrphanSubTrust clears is_trusted for sub-owned sources absent
+// from keptURLs, in bounded chunks.
+func downgradeOrphanSubTrust(ctx context.Context, tx *sql.Tx, subID string, keptURLs map[string]struct{}) error {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT source_id, book_source_url FROM legado_sources WHERE sub_id = ? AND origin_sub_id = ? AND is_trusted = 1`,
+		subID, subID)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for rows.Next() {
+		var id, bookURL string
+		if err := rows.Scan(&id, &bookURL); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if _, keep := keptURLs[bookURL]; !keep {
+			stale = append(stale, id)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for start := 0; start < len(stale); start += ruleSubChunkSize {
+		batch := stale[start:min(start+ruleSubChunkSize, len(stale))]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(batch))
+		for _, id := range batch {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE legado_sources SET is_trusted = 0,
+			raw_json = json_set(raw_json, '$.isTrusted', json('false'))
+			WHERE source_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // listEnabledOrphanIDs returns sources owned by subID that are still enabled but absent from

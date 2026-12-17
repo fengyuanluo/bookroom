@@ -7,7 +7,77 @@ package db
 
 import (
 	"context"
+	"strings"
 )
+
+const batchDeleteStatBooks = `-- name: BatchDeleteStatBooks :exec
+INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
+SELECT ?1, json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.title'),
+  json_extract(j.value, '$.authors'), ?2, ?2
+FROM json_each(?3) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash) DO UPDATE SET
+  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE stat_books.title END,
+  authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE stat_books.authors END,
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+`
+
+type BatchDeleteStatBooksParams struct {
+	UserID string
+	Now    int64
+	Items  interface{}
+}
+
+func (q *Queries) BatchDeleteStatBooks(ctx context.Context, arg BatchDeleteStatBooksParams) error {
+	_, err := q.db.ExecContext(ctx, batchDeleteStatBooks, arg.UserID, arg.Now, arg.Items)
+	return err
+}
+
+const batchUpsertStatBooks = `-- name: BatchUpsertStatBooks :exec
+INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at)
+SELECT ?1, json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.title'),
+  json_extract(j.value, '$.authors'), ?2
+FROM json_each(?3) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash) DO UPDATE SET
+  title = excluded.title, authors = excluded.authors, updated_at = excluded.updated_at
+`
+
+type BatchUpsertStatBooksParams struct {
+	UserID string
+	Now    int64
+	Items  interface{}
+}
+
+func (q *Queries) BatchUpsertStatBooks(ctx context.Context, arg BatchUpsertStatBooksParams) error {
+	_, err := q.db.ExecContext(ctx, batchUpsertStatBooks, arg.UserID, arg.Now, arg.Items)
+	return err
+}
+
+const batchUpsertStatPages = `-- name: BatchUpsertStatPages :exec
+INSERT INTO stat_pages (user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at)
+SELECT ?1, json_extract(j.value, '$.book_hash'), json_extract(j.value, '$.page'),
+  json_extract(j.value, '$.start_time'), json_extract(j.value, '$.duration'),
+  json_extract(j.value, '$.total_pages'), json_extract(j.value, '$.ext'), ?2,
+  json_extract(j.value, '$.deleted_at')
+FROM json_each(?3) AS j
+WHERE true
+ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
+  duration = excluded.duration, total_pages = excluded.total_pages, ext = COALESCE(excluded.ext, stat_pages.ext),
+  updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
+WHERE excluded.deleted_at IS NOT NULL OR (stat_pages.deleted_at IS NULL AND excluded.duration > stat_pages.duration)
+`
+
+type BatchUpsertStatPagesParams struct {
+	UserID string
+	Now    int64
+	Items  interface{}
+}
+
+func (q *Queries) BatchUpsertStatPages(ctx context.Context, arg BatchUpsertStatPagesParams) error {
+	_, err := q.db.ExecContext(ctx, batchUpsertStatPages, arg.UserID, arg.Now, arg.Items)
+	return err
+}
 
 const deleteStatBook = `-- name: DeleteStatBook :exec
 INSERT INTO stat_books (user_id, book_hash, title, authors, updated_at, deleted_at)
@@ -38,12 +108,72 @@ func (q *Queries) DeleteStatBook(ctx context.Context, arg DeleteStatBookParams) 
 	return err
 }
 
-const deletedStatBooks = `-- name: DeletedStatBooks :many
-SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books WHERE user_id = ? AND deleted_at IS NOT NULL ORDER BY book_hash
+const deletedStatBooksByHashes = `-- name: DeletedStatBooksByHashes :many
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books
+WHERE user_id = ?1 AND deleted_at IS NOT NULL AND book_hash IN (/*SLICE:hashes*/?)
 `
 
-func (q *Queries) DeletedStatBooks(ctx context.Context, userID string) ([]StatBook, error) {
-	rows, err := q.db.QueryContext(ctx, deletedStatBooks, userID)
+type DeletedStatBooksByHashesParams struct {
+	UserID string
+	Hashes []string
+}
+
+func (q *Queries) DeletedStatBooksByHashes(ctx context.Context, arg DeletedStatBooksByHashesParams) ([]StatBook, error) {
+	query := deletedStatBooksByHashes
+	var queryParams []interface{}
+	queryParams = append(queryParams, arg.UserID)
+	if len(arg.Hashes) > 0 {
+		for _, v := range arg.Hashes {
+			queryParams = append(queryParams, v)
+		}
+		query = strings.Replace(query, "/*SLICE:hashes*/?", strings.Repeat(",?", len(arg.Hashes))[1:], 1)
+	} else {
+		query = strings.Replace(query, "/*SLICE:hashes*/?", "NULL", 1)
+	}
+	rows, err := q.db.QueryContext(ctx, query, queryParams...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatBook{}
+	for rows.Next() {
+		var i StatBook
+		if err := rows.Scan(
+			&i.UserID,
+			&i.BookHash,
+			&i.Title,
+			&i.Authors,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const deletedStatBooksSince = `-- name: DeletedStatBooksSince :many
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books
+WHERE user_id = ?1 AND deleted_at IS NOT NULL AND deleted_at > CAST(?2 AS INTEGER)
+ORDER BY deleted_at ASC, book_hash ASC
+LIMIT ?3
+`
+
+type DeletedStatBooksSinceParams struct {
+	UserID string
+	Since  int64
+	Lim    int64
+}
+
+func (q *Queries) DeletedStatBooksSince(ctx context.Context, arg DeletedStatBooksSinceParams) ([]StatBook, error) {
+	rows, err := q.db.QueryContext(ctx, deletedStatBooksSince, arg.UserID, arg.Since, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +213,48 @@ type PullStatBooksParams struct {
 
 func (q *Queries) PullStatBooks(ctx context.Context, arg PullStatBooksParams) ([]StatBook, error) {
 	rows, err := q.db.QueryContext(ctx, pullStatBooks, arg.UserID, arg.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatBook{}
+	for rows.Next() {
+		var i StatBook
+		if err := rows.Scan(
+			&i.UserID,
+			&i.BookHash,
+			&i.Title,
+			&i.Authors,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pullStatBooksPage = `-- name: PullStatBooksPage :many
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books WHERE user_id = ?1 AND updated_at > ?2
+ORDER BY updated_at ASC, book_hash ASC
+LIMIT ?3
+`
+
+type PullStatBooksPageParams struct {
+	UserID string
+	Since  int64
+	Lim    int64
+}
+
+func (q *Queries) PullStatBooksPage(ctx context.Context, arg PullStatBooksPageParams) ([]StatBook, error) {
+	rows, err := q.db.QueryContext(ctx, pullStatBooksPage, arg.UserID, arg.Since, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +486,48 @@ func (q *Queries) StatBooksAgg(ctx context.Context, arg StatBooksAggParams) ([]S
 	return items, nil
 }
 
+const statBooksAtUpdatedAt = `-- name: StatBooksAtUpdatedAt :many
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books WHERE user_id = ?1 AND updated_at = ?2
+ORDER BY book_hash
+LIMIT ?3
+`
+
+type StatBooksAtUpdatedAtParams struct {
+	UserID    string
+	UpdatedAt int64
+	Lim       int64
+}
+
+func (q *Queries) StatBooksAtUpdatedAt(ctx context.Context, arg StatBooksAtUpdatedAtParams) ([]StatBook, error) {
+	rows, err := q.db.QueryContext(ctx, statBooksAtUpdatedAt, arg.UserID, arg.UpdatedAt, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatBook{}
+	for rows.Next() {
+		var i StatBook
+		if err := rows.Scan(
+			&i.UserID,
+			&i.BookHash,
+			&i.Title,
+			&i.Authors,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const statDailyAgg = `-- name: StatDailyAgg :many
 SELECT
   CAST(((p.start_time + ?1 + 8640000000) / 86400) - 100000 AS INTEGER) AS day_num,
@@ -374,16 +588,24 @@ const statPagesAt = `-- name: StatPagesAt :many
 SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM stat_pages
 WHERE user_id = ?1 AND updated_at = ?2
   AND (?3 IS NULL OR book_hash = ?3)
+ORDER BY book_hash, page, start_time
+LIMIT ?4
 `
 
 type StatPagesAtParams struct {
 	UserID    string
 	UpdatedAt int64
 	Book      interface{}
+	Lim       int64
 }
 
 func (q *Queries) StatPagesAt(ctx context.Context, arg StatPagesAtParams) ([]StatPage, error) {
-	rows, err := q.db.QueryContext(ctx, statPagesAt, arg.UserID, arg.UpdatedAt, arg.Book)
+	rows, err := q.db.QueryContext(ctx, statPagesAt,
+		arg.UserID,
+		arg.UpdatedAt,
+		arg.Book,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}

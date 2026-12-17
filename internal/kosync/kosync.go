@@ -82,6 +82,15 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 	now := time.Now()
 	nowMs := now.UnixMilli()
 	resultStamp := nowMs
+	// F-36: identical repeat pushes (KOReader polls) short-circuit. Non-XPointer
+	// repeats are answered from the read pool without taking the writer at all.
+	if !strings.HasPrefix(in.Progress, readestPositionScope) {
+		if prev, err := s.st.Q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document}); err == nil &&
+			prev.Progress == in.Progress && prev.Percentage == in.Percentage &&
+			prev.Device == in.Device && prev.DeviceID == deref(in.DeviceId) {
+			return model.KosyncPutResult{Document: in.Document, Timestamp: prev.Timestamp / 1000}, nil
+		}
+	}
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
 		prev, prevErr := q.GetKosyncProgress(ctx, db.GetKosyncProgressParams{UserID: userID, Document: in.Document})
 		hasPrev := prevErr == nil
@@ -161,6 +170,13 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 			}
 		}
 
+		// F-36: XPointer repeat already mirrored into book_configs: no writes, no
+		// clock bump, no cache invalidation.
+		if hasPrev && isSame && prev.Progress == in.Progress && prev.Percentage == in.Percentage &&
+			bookHash != "" && hasCfg && cfg.DeletedAt == nil && cfg.Xpointer != nil && *cfg.Xpointer == in.Progress {
+			resultStamp = prev.Timestamp
+			return nil
+		}
 		resultStamp = stamp
 		if err := q.UpsertKosyncProgress(ctx, db.UpsertKosyncProgressParams{
 			UserID: userID, Document: in.Document, Progress: in.Progress, Percentage: in.Percentage,

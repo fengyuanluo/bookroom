@@ -6,6 +6,7 @@
 package store
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"embed"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -33,8 +35,9 @@ type Store struct {
 	Q  *db.Queries // queries on the read pool
 	WQ *db.Queries // queries on the write pool, outside a transaction
 
-	stmtMu    sync.RWMutex
-	readStmts map[string]*sql.Stmt
+	stmtMu    sync.Mutex
+	readStmts map[string]*list.Element
+	stmtLRU   *list.List // front = most recently used; values are *readStmtEntry
 	closed    bool
 
 	// versionDB is a dedicated single-connection handle used only for PRAGMA data_version.
@@ -45,34 +48,35 @@ type Store struct {
 
 const maxReadStmtCache = 256
 
-// QueryRead executes query against the read pool using a bounded prepared-statement
-// cache (up to maxReadStmtCache unique SQL shapes) so hot dynamic list/search queries
-// skip repeated SQLite SQL parsing overhead.
+type readStmtEntry struct {
+	query string
+	stmt  *sql.Stmt
+}
+
+// QueryRead executes query against the read pool using a bounded LRU prepared-
+// statement cache (F-43): when full, the least-recently-used statement is evicted
+// and closed instead of permanently refusing new (hot) queries, which the previous
+// fill-once cache allowed varying IN-arity shapes to do.
 func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	if s == nil || s.R == nil {
 		return nil, errors.New("store: read pool unavailable")
 	}
-	s.stmtMu.RLock()
+	s.stmtMu.Lock()
 	if s.closed {
-		s.stmtMu.RUnlock()
+		s.stmtMu.Unlock()
 		return s.R.QueryContext(ctx, query, args...)
 	}
-	stmt := s.readStmts[query]
-	if stmt != nil {
-		// Keep the read lock across QueryContext so Close cannot close the statement between
-		// lookup and execution; fall back to the pool on any residual closed-statement race.
+	if el, ok := s.readStmts[query]; ok {
+		s.stmtLRU.MoveToFront(el)
+		stmt := el.Value.(*readStmtEntry).stmt
+		s.stmtMu.Unlock()
 		rows, err := stmt.QueryContext(ctx, args...)
-		s.stmtMu.RUnlock()
 		if err != nil && isClosedStmtError(err) {
 			return s.R.QueryContext(ctx, query, args...)
 		}
 		return rows, err
 	}
-	full := len(s.readStmts) >= maxReadStmtCache
-	s.stmtMu.RUnlock()
-	if full {
-		return s.R.QueryContext(ctx, query, args...)
-	}
+	s.stmtMu.Unlock()
 
 	prepared, err := s.R.PrepareContext(ctx, query)
 	if err != nil {
@@ -85,22 +89,40 @@ func (s *Store) QueryRead(ctx context.Context, query string, args ...any) (*sql.
 		_ = prepared.Close()
 		return s.R.QueryContext(ctx, query, args...)
 	}
-	if s.readStmts[query] != nil {
-		s.stmtMu.Unlock()
-		_ = prepared.Close()
-		return s.QueryRead(ctx, query, args...)
+	if s.readStmts == nil {
+		s.readStmts = make(map[string]*list.Element, 32)
+		s.stmtLRU = list.New()
 	}
-	if len(s.readStmts) >= maxReadStmtCache {
+	if el, ok := s.readStmts[query]; ok {
+		stmt := el.Value.(*readStmtEntry).stmt
+		s.stmtLRU.MoveToFront(el)
 		s.stmtMu.Unlock()
 		_ = prepared.Close()
+		rows, err := stmt.QueryContext(ctx, args...)
+		if err != nil && isClosedStmtError(err) {
+			return s.R.QueryContext(ctx, query, args...)
+		}
+		return rows, err
+	}
+	el := s.stmtLRU.PushFront(&readStmtEntry{query: query, stmt: prepared})
+	s.readStmts[query] = el
+	var evicted []*sql.Stmt
+	for s.stmtLRU.Len() > maxReadStmtCache {
+		back := s.stmtLRU.Back()
+		entry := back.Value.(*readStmtEntry)
+		delete(s.readStmts, entry.query)
+		s.stmtLRU.Remove(back)
+		evicted = append(evicted, entry.stmt)
+	}
+	s.stmtMu.Unlock()
+	for _, stmt := range evicted {
+		_ = stmt.Close()
+	}
+	rows, err := prepared.QueryContext(ctx, args...)
+	if err != nil && isClosedStmtError(err) {
 		return s.R.QueryContext(ctx, query, args...)
 	}
-	if s.readStmts == nil {
-		s.readStmts = make(map[string]*sql.Stmt, 32)
-	}
-	s.readStmts[query] = prepared
-	s.stmtMu.Unlock()
-	return s.QueryRead(ctx, query, args...)
+	return rows, err
 }
 
 func isClosedStmtError(err error) bool {
@@ -109,24 +131,34 @@ func isClosedStmtError(err error) bool {
 
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
 func Open(ctx context.Context, path string) (*Store, error) {
-	pragmas := url.Values{}
-	for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)", "cache_size(-8000)", "journal_size_limit(16777216)"} {
-		pragmas.Add("_pragma", p)
+	// F-43: page cache is per-connection. The single writer keeps 8MiB; each read
+	// connection gets 2MiB (16 readers previously pinned ~128MiB of page cache).
+	mkPragmas := func(cacheKiB int) url.Values {
+		v := url.Values{}
+		for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)",
+			fmt.Sprintf("cache_size(-%d)", cacheKiB), "journal_size_limit(16777216)"} {
+			v.Add("_pragma", p)
+		}
+		return v
 	}
+	pragmas := mkPragmas(8000)
 	w, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode()+"&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
 	w.SetMaxOpenConns(1)
 	w.SetMaxIdleConns(1)
-	r, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode())
+	r, err := sql.Open("sqlite", "file:"+path+"?"+mkPragmas(2000).Encode())
 	if err != nil {
 		_ = w.Close()
 		return nil, err
 	}
 	maxRead := min(16, max(4, runtime.NumCPU()))
 	r.SetMaxOpenConns(maxRead)
-	r.SetMaxIdleConns(maxRead)
+	// Idle read connections are recycled so their page caches do not stay pinned.
+	r.SetMaxIdleConns(min(4, maxRead))
+	r.SetConnMaxIdleTime(5 * time.Minute)
+	r.SetConnMaxLifetime(30 * time.Minute)
 	s := &Store{R: r, W: w, Q: db.New(r), WQ: db.New(w)}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
@@ -147,6 +179,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	// PRAGMA data_version is per-connection: a pool would hand out different
+	// epochs for the same DB state and version-keyed caches could stale-hit
+	// (audit2 B2-01). Keep exactly one connection; the pragma is cheap.
 	vdb.SetMaxOpenConns(1)
 	vdb.SetMaxIdleConns(1)
 	s.versionDB = vdb
@@ -169,7 +204,9 @@ func (s *Store) DataVersion(ctx context.Context) (int64, error) {
 
 // Backup writes a consistent copy of the database to path (VACUUM INTO), safe while the server runs.
 func (s *Store) Backup(ctx context.Context, path string) error {
-	_, err := s.W.ExecContext(ctx, "VACUUM INTO ?", path)
+	// F-43: VACUUM INTO only reads the source; running it on the read pool keeps
+	// the single writer free for application writes during the copy.
+	_, err := s.R.ExecContext(ctx, "VACUUM INTO ?", path)
 	return err
 }
 
@@ -203,8 +240,14 @@ func (s *Store) migrate(ctx context.Context) error {
 func (s *Store) Close() error {
 	s.stmtMu.Lock()
 	s.closed = true
-	stmts := s.readStmts
+	var stmts []*sql.Stmt
+	if s.stmtLRU != nil {
+		for el := s.stmtLRU.Front(); el != nil; el = el.Next() {
+			stmts = append(stmts, el.Value.(*readStmtEntry).stmt)
+		}
+	}
 	s.readStmts = nil
+	s.stmtLRU = nil
 	s.stmtMu.Unlock()
 
 	errs := make([]error, 0, len(stmts)+3)
@@ -222,10 +265,11 @@ func (s *Store) Close() error {
 
 // CheckpointWALTruncate folds WAL frames into the main DB and truncates the WAL file.
 func (s *Store) CheckpointWALTruncate(ctx context.Context) error {
-	if s == nil || s.W == nil {
+	if s == nil || s.R == nil {
 		return nil
 	}
-	_, err := s.W.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	// Checkpointing does not need the writer connection (F-43).
+	_, err := s.R.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return err
 }
 

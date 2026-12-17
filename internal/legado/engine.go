@@ -39,7 +39,7 @@ const (
 	contentPaginationBudget   = 2 * time.Minute
 	chapterBatchBudget        = 5 * time.Minute
 	defaultEngineMemoryBudget = 256 << 20
-	engineProgramCacheSize    = 4096
+	engineProgramCacheSize    = 1024 // byte-weighted cap is the real bound (F-10)
 )
 
 var (
@@ -56,6 +56,7 @@ type Engine struct {
 	trustedHosts         []string
 	allowLoopbackForTest bool
 	cache                *script.NamespacedCache
+	fileCache            *script.FileCache
 	budget               *script.MemoryBudget
 	programCache         *script.ProgramCache
 	rewriteCache         *script.RewriteCache
@@ -77,6 +78,7 @@ func NewEngine(trustedHosts []string) *Engine {
 	e := &Engine{
 		trustedHosts: append([]string(nil), trustedHosts...),
 		cache:        script.NewNamespacedCache(),
+		fileCache:    script.NewFileCache(""), // Engine-scoped: putFile/getFile hit across operations, retained bytes bounded once (F-04)
 		budget:       script.NewMemoryBudget(defaultEngineMemoryBudget),
 		programCache: script.NewProgramCacheWithRewrite(engineProgramCacheSize, rewriteCache),
 		rewriteCache: rewriteCache,
@@ -347,6 +349,11 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 			}
 		}
 	}
+	if f.src != nil && f.src.IsTrusted && req.TrustedOrigin == "" {
+		// Per-source获信 origin binding (F-44): trusted exception only on the
+		// source's own origin, never other trusted hosts.
+		req.TrustedOrigin = f.src.BookSourceURL
+	}
 	// For trusted sources, allow non-2xx so we can decode structured RFC 9457 application/problem+json errors.
 	wantProblemDecode := f.src != nil && f.src.IsTrusted && !req.AllowNonSuccess
 	if wantProblemDecode {
@@ -412,6 +419,8 @@ type sourceRuntime struct {
 	fetcher               *sourceFetcher
 	rt                    *script.Runtime
 	ps                    *script.PageSession
+	mainJSMu              sync.Mutex
+	mainJSLoaded          bool
 }
 
 func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRuntime, error) {
@@ -478,18 +487,19 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 		extraHdrs:  extraHdrs,
 	}
 
-	infoMap := e.infoMapStore.GetFor(ctx, src.BookSourceURL, vars)
+	infoMap := e.infoMapStore.GetFor(ctx, script.SourceNamespaceKey(src.SourceID, src.BookSourceURL), vars)
 
 	baseURL := sourceBaseURL(snapshot.BookSourceURL)
 	rt := script.NewRuntime(script.Policy{
 		AllowLog:     true,
 		Timeout:      defaultJSTimeout,
-		SourceKey:    script.NormalizeSourceKey(snapshot.BookSourceURL),
+		SourceKey:    snapshot.BookSourceURL, // full URL: Runtime derives F-23 namespace; rate-limit strips separately
 		BaseURL:      baseURL,
 		Fetcher:      sf,
 		Source:       dsrc,
 		Cookie:       sessCookies,
 		Cache:        e.cache,
+		FileCache:    e.fileCache,
 		Variables:    vars,
 		InfoMap:      infoMap,
 		MemoryBudget: e.budget,
@@ -780,6 +790,15 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 	resp, err := e.fetchURLResponseWithRuntime(ctx, sr, sub.URL, limit, ruleSubHTTPTimeout, extraHeaders, allowNotModified)
 	if err != nil {
 		return RuleSubFetchResult{}, err
+	}
+	if (sub.IsTrusted || sub.AutoUpdate) && resp.URL != "" {
+		// Trusted/auto-updating feeds must not silently move origin or
+		// downgrade https->http via redirect (F-24).
+		if origin, oerr := url.Parse(strings.TrimSpace(sub.URL)); oerr == nil {
+			if final, ferr := url.Parse(resp.URL); ferr == nil && final.Host != "" && !netutil.SameOrigin(origin, final) {
+				return RuleSubFetchResult{}, fmt.Errorf("legado: rule sub redirect changed origin from %s to %s", netutil.SanitizeURL(sub.URL), netutil.SanitizeURL(resp.URL))
+			}
+		}
 	}
 	respETag := strings.TrimSpace(resp.Headers.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
@@ -1493,7 +1512,21 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 	return strings.TrimSpace(text), nil
 }
 
+const (
+	chapterBatchChunkSize   = 100
+	chapterBatchWorkers     = 4
+	chapterBatchMaxOutBytes = 24 << 20
+)
+
+// ErrChapterBatchTooLarge reports that the batch output cap was reached;
+// the returned map holds the chapters fetched before the cap (F-32).
+var ErrChapterBatchTooLarge = errors.New("legado: chapter batch output exceeds size limit")
+
 // ChapterBatch fetches multiple chapters, invoking mainJs getContents(chapters, book) when available.
+// Chapters are deduplicated by URL, MainJS is called in bounded chunks, the
+// fallback fetches with a bounded worker pool (one runtime per worker), and
+// partial results are returned alongside per-chapter errors instead of
+// discarding the whole batch on the first failure (F-32).
 func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL string, chapters []Chapter, bookOpt ...*BookInfo) (map[string]string, error) {
 	if src == nil || len(chapters) == 0 {
 		return map[string]string{}, nil
@@ -1504,74 +1537,186 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	} else if bookURL != "" {
 		book = &BookInfo{BookURL: bookURL}
 	}
-	sr, err := e.openRuntime(ctx, src)
-	if err != nil {
-		return nil, err
+	// Deduplicate by URL: duplicate entries share one fetch and one map slot
+	// instead of overwriting each other.
+	uniq := make([]Chapter, 0, len(chapters))
+	seen := make(map[string]bool, len(chapters))
+	for _, ch := range chapters {
+		if ch.URL == "" || seen[ch.URL] {
+			continue
+		}
+		seen[ch.URL] = true
+		uniq = append(uniq, ch)
 	}
-	defer sr.Close(ctx)
+	chapters = uniq
+
+	batchCtx, cancel := context.WithTimeout(ctx, chapterBatchBudget)
+	defer cancel()
+
+	out := make(map[string]string, len(chapters))
+	outBytes := 0
+	add := func(url, text string) bool {
+		if text == "" || out[url] != "" {
+			return true
+		}
+		if outBytes+len(text) > chapterBatchMaxOutBytes {
+			return false
+		}
+		out[url] = text
+		outBytes += len(text)
+		return true
+	}
 
 	if strings.TrimSpace(src.MainJS) != "" {
-		bookArg := sr.buildMainJSBookArg(ctx, book, "")
-		chArgs := make([]map[string]any, 0, len(chapters))
-		for _, ch := range chapters {
-			chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
-		}
-		for _, fnName := range []string{"getContents", "getContentBatch"} {
-			raw, berr := sr.callMainJSOptional(script.WithStage(ctx, "content"), fnName, chArgs, bookArg)
-			if berr != nil {
-				continue
-			}
-			out := make(map[string]string, len(chapters))
-			if raw != "" {
-				var byURL map[string]string
-				if json.Unmarshal([]byte(raw), &byURL) == nil {
-					for k, v := range byURL {
-						if v != "" {
-							out[k] = v
+		sr, err := e.openRuntime(batchCtx, src)
+		if err == nil {
+			var batchTooLarge bool
+			bookArg := sr.buildMainJSBookArg(batchCtx, book, "")
+			for start := 0; start < len(chapters); start += chapterBatchChunkSize {
+				chunk := chapters[start:min(start+chapterBatchChunkSize, len(chapters))]
+				chArgs := make([]map[string]any, 0, len(chunk))
+				for _, ch := range chunk {
+					chArgs = append(chArgs, map[string]any{"index": ch.Index, "title": ch.Title, "url": ch.URL})
+				}
+				for _, fnName := range []string{"getContents", "getContentBatch"} {
+					before := len(out)
+					raw, berr := sr.callMainJSOptional(script.WithStage(batchCtx, "content"), fnName, chArgs, bookArg)
+					if berr != nil || raw == "" {
+						continue
+					}
+					var byURL map[string]string
+					if json.Unmarshal([]byte(raw), &byURL) == nil {
+						for _, ch := range chunk {
+							if !add(ch.URL, byURL[ch.URL]) {
+								batchTooLarge = true
+								break
+							}
+						}
+					} else {
+						var arr []string
+						// Array form is positional: accept only an exact-length
+						// array for this chunk, otherwise a source returning the
+						// whole book per chunk would misalign chapters (B2-05).
+						if json.Unmarshal([]byte(raw), &arr) == nil && len(arr) == len(chunk) {
+							for i, text := range arr {
+								if i < len(chunk) && !add(chunk[i].URL, text) {
+									batchTooLarge = true
+									break
+								}
+							}
 						}
 					}
-				} else {
-					var arr []string
-					if json.Unmarshal([]byte(raw), &arr) == nil {
-						for i, text := range arr {
-							if i < len(chapters) && text != "" {
-								out[chapters[i].URL] = text
+					if batchTooLarge {
+						break
+					}
+					if len(out) > before {
+						break
+					}
+				}
+				if batchTooLarge {
+					break
+				}
+				// Merge any chapter text populated via java.cacheContent(url, text).
+				// Namespace key must match the JS cache isolation (F-23);
+				// chunk loop + add() cap from F-32.
+				sourceKey := script.SourceNamespaceKey(src.SourceID, src.BookSourceURL)
+				for _, ch := range chunk {
+					if out[ch.URL] == "" {
+						if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
+							if !add(ch.URL, cached) {
+								batchTooLarge = true
+								break
 							}
 						}
 					}
 				}
-			}
-			// Merge any chapter text populated via java.cacheContent(url, text).
-			sourceKey := script.NormalizeSourceKey(src.BookSourceURL)
-			for _, ch := range chapters {
-				if out[ch.URL] == "" {
-					if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
-						out[ch.URL] = cached
-					}
+				if batchTooLarge {
+					break
 				}
 			}
-			if len(out) > 0 {
-				return out, nil
+			// Close BEFORE spawning fallback workers and releasing the
+			// PageSession VM / globalVMSem slot held for MainJS evaluation.
+			sr.Close(ctx)
+			if batchTooLarge {
+				return out, ErrChapterBatchTooLarge
 			}
 		}
 	}
 
-	batchCtx, cancel := context.WithTimeout(ctx, chapterBatchBudget)
-	defer cancel()
-	out := make(map[string]string, len(chapters))
+	// Fallback: bounded parallel fetch, one runtime per worker (a runtime's
+	// JS session is not safe to share concurrently). Only chapters missing
+	// from MainJS batch output are fetched here; MainJS may implement some
+	// chunks and leave others (or only define getContent) for per-chapter fetch.
+	type job struct {
+		idx int
+		ch  Chapter
+	}
+	var missing []int
 	for i, ch := range chapters {
-		if err := batchCtx.Err(); err != nil {
-			return nil, err
+		if out[ch.URL] == "" {
+			missing = append(missing, i)
 		}
-		nextURL := ""
-		if i+1 < len(chapters) {
-			nextURL = chapters[i+1].URL
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	jobs := make(chan job)
+	var mu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	workers := min(chapterBatchWorkers, len(missing))
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sr, err := e.openRuntime(batchCtx, src)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+				for range jobs {
+				}
+				return
+			}
+			defer sr.Close(ctx)
+			for j := range jobs {
+				if err := batchCtx.Err(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					continue
+				}
+				nextURL := ""
+				if j.idx+1 < len(chapters) {
+					nextURL = chapters[j.idx+1].URL
+				}
+				txt, err := e.chapterWithRuntime(batchCtx, sr, j.ch.URL, nextURL, book)
+				mu.Lock()
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", j.ch.URL, err))
+				} else if !add(j.ch.URL, txt) {
+					errs = append(errs, ErrChapterBatchTooLarge)
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, i := range missing {
+		ch := chapters[i]
+		select {
+		case jobs <- job{idx: i, ch: ch}:
+		case <-batchCtx.Done():
+			mu.Lock()
+			errs = append(errs, batchCtx.Err())
+			mu.Unlock()
+			goto drained
 		}
-		txt, err := e.chapterWithRuntime(batchCtx, sr, ch.URL, nextURL, book)
-		if err != nil {
-			return nil, err
-		}
-		out[ch.URL] = txt
+	}
+drained:
+	close(jobs)
+	wg.Wait()
+	if len(errs) > 0 {
+		return out, errors.Join(errs...)
 	}
 	return out, nil
 }
@@ -1707,7 +1852,12 @@ func (e *Engine) RunLoginAction(ctx context.Context, src *BookSource, infoMap ma
 	if code != "" {
 		execCode := stripJSWrapper(code)
 		if strings.TrimSpace(src.MainJS) != "" {
-			execCode = src.MainJS + "\n" + execCode
+			sr.mainJSMu.Lock()
+			err := sr.ensureMainJS(script.WithStage(ctx, "login"))
+			sr.mainJSMu.Unlock()
+			if err != nil {
+				return LoginActionResult{}, err
+			}
 		}
 		val, err := sr.ps.EvalWithBindings(script.WithStage(ctx, "login"), execCode, script.Bindings{
 			"source":  sr.dsrc,
@@ -1777,6 +1927,21 @@ func (e *Engine) evalRuleSubJSWithRuntime(ctx context.Context, sr *sourceRuntime
 	return scriptValToString(val), nil
 }
 
+// sniffBitmapContentType identifies jpg/png/gif/webp by magic bytes.
+func sniffBitmapContentType(b []byte) (string, bool) {
+	switch {
+	case len(b) >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF:
+		return "image/jpeg", true
+	case len(b) >= 8 && string(b[:8]) == "\x89PNG\r\n\x1a\n":
+		return "image/png", true
+	case len(b) >= 4 && string(b[:4]) == "GIF8":
+		return "image/gif", true
+	case len(b) > 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "WEBP":
+		return "image/webp", true
+	}
+	return "", false
+}
+
 // FetchCover downloads a cover image via the SSRF-guarded fetcher and optionally runs coverDecodeJs.
 func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL string) (CoverResult, error) {
 	if src == nil {
@@ -1801,7 +1966,6 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 		return CoverResult{}, mapScriptError(err)
 	}
 	data := resp.Body
-	ct := resp.Headers.Get("Content-Type")
 
 	if decodeJS := strings.TrimSpace(src.CoverDecodeJS); decodeJS != "" {
 		decoded, derr := e.decodeCoverWithJS(ctx, sr, src, coverURL, data)
@@ -1810,13 +1974,14 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 		}
 		if len(decoded) > 0 {
 			data = decoded
-			ct = http.DetectContentType(data)
 		}
 	}
-	if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
-		if detected := http.DetectContentType(data); strings.HasPrefix(detected, "image/") || ct == "" {
-			ct = detected
-		}
+	// Bitmap only (F-45): never pass through upstream Content-Type. HTML/SVG
+	// (script-bearing) covers are rejected; the canonical type comes from
+	// magic bytes, not the upstream header.
+	ct, ok := sniffBitmapContentType(data)
+	if !ok {
+		return CoverResult{}, fmt.Errorf("legado: cover is not a supported bitmap image")
 	}
 	return CoverResult{Data: data, ContentType: ct}, nil
 }
@@ -2049,68 +2214,90 @@ func (sr *sourceRuntime) renderTemplateURL(ctx context.Context, rawTemplate, sta
 	return strings.TrimSpace(out), nil
 }
 
-// callMainJS invokes an exported function from Legado-MD3 / Legado-E `mainJs` inside the full Goja sandbox.
-func (sr *sourceRuntime) callMainJS(ctx context.Context, fnName string, callArgs ...any) (string, error) {
-	argLiterals := make([]string, 0, len(callArgs))
-	for _, a := range callArgs {
-		b, err := json.Marshal(a)
-		if err != nil {
+// mainJSFunctionNames are captured into a host-visible table after the
+// single MainJS evaluation per PageSession (F-10).
+var mainJSFunctionNames = []string{
+	"search", "getExplore", "explore", "getBookInfo", "getChapters",
+	"getContent", "getContents", "getContentBatch", "loginUi", "doLogin",
+	"login", "getLoginInfo",
+}
+
+const mainJSMissingMarker = "__brs_mainjs_missing"
+
+// ensureMainJS evaluates MainJS exactly once per PageSession and captures
+// its exported functions. Previously every call re-spliced the whole
+// MainJS (50KB-1MB) plus JSON arg literals into a fresh wrapper, so the
+// compile cache always missed and top-level code re-ran per chapter.
+// Caller must hold mainJSMu.
+func (sr *sourceRuntime) ensureMainJS(ctx context.Context) error {
+	if sr.mainJSLoaded {
+		return nil
+	}
+	var capture strings.Builder
+	capture.WriteString(sr.src.MainJS)
+	capture.WriteString("\n;var __brsMainJS=(function(){var __t={};")
+	for _, name := range mainJSFunctionNames {
+		fmt.Fprintf(&capture, "try{if(typeof %s===\"function\"){__t[%q]=%s;}}catch(e){}", name, name, name)
+	}
+	capture.WriteString("return __t;})();")
+	if _, err := sr.ps.EvalWithBindings(ctx, capture.String(), script.Bindings{
+		"source":  sr.dsrc,
+		"baseUrl": sr.baseURL,
+	}); err != nil {
+		sr.mainJSLoaded = false
+		return mapScriptError(err)
+	}
+	sr.mainJSLoaded = true
+	return nil
+}
+
+func (sr *sourceRuntime) callMainJSMode(ctx context.Context, fnName string, optional bool, callArgs []any) (string, error) {
+	sr.mainJSMu.Lock()
+	defer sr.mainJSMu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := sr.ensureMainJS(ctx); err != nil {
 			return "", err
 		}
-		argLiterals = append(argLiterals, string(b))
-	}
-	wrapper := fmt.Sprintf(`
-%s
-(function() {
-  if (typeof %s !== "function") {
-    throw new Error("mainJs missing required function: %s");
-  }
-  var __r = %s(%s);
+		missing := fmt.Sprintf("throw new Error(%q);", "mainJs missing required function: "+fnName)
+		if optional {
+			missing = `return "";`
+		}
+		wrapper := fmt.Sprintf(`(function(){
+  var __t = (typeof __brsMainJS !== "undefined") ? __brsMainJS : null;
+  if (!__t) throw new Error(%q);
+  var __f = __t[%q];
+  if (typeof __f !== "function") { %s }
+  var __r = __f.apply(null, __brsMainArgs);
   if (__r === null || __r === undefined) return "";
   if (typeof __r === "string") return __r;
   return JSON.stringify(__r);
-})();
-`, sr.src.MainJS, fnName, fnName, fnName, strings.Join(argLiterals, ", "))
-
-	val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
-		"source":  sr.dsrc,
-		"baseUrl": sr.baseURL,
-	})
-	if err != nil {
-		return "", mapScriptError(err)
+})();`, mainJSMissingMarker, fnName, missing)
+		val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
+			"source":        sr.dsrc,
+			"baseUrl":       sr.baseURL,
+			"__brsMainArgs": callArgs,
+		})
+		if err != nil {
+			if attempt == 0 && strings.Contains(err.Error(), mainJSMissingMarker) {
+				// VM was discarded (taint) after MainJS load: reload once.
+				sr.mainJSLoaded = false
+				continue
+			}
+			return "", mapScriptError(err)
+		}
+		return scriptValToString(val), nil
 	}
-	return scriptValToString(val), nil
+	return "", fmt.Errorf("mainJs %s: function table unavailable", fnName)
+}
+
+// callMainJS invokes an exported function from Legado-MD3 / Legado-E `mainJs` inside the full Goja sandbox.
+func (sr *sourceRuntime) callMainJS(ctx context.Context, fnName string, callArgs ...any) (string, error) {
+	return sr.callMainJSMode(ctx, fnName, false, callArgs)
 }
 
 // callMainJSOptional invokes an optional mainJs function (returning "", nil if not defined).
 func (sr *sourceRuntime) callMainJSOptional(ctx context.Context, fnName string, callArgs ...any) (string, error) {
-	argLiterals := make([]string, 0, len(callArgs))
-	for _, a := range callArgs {
-		b, err := json.Marshal(a)
-		if err != nil {
-			return "", err
-		}
-		argLiterals = append(argLiterals, string(b))
-	}
-	wrapper := fmt.Sprintf(`
-%s
-(function() {
-  if (typeof %s !== "function") return "";
-  var __r = %s(%s);
-  if (__r === null || __r === undefined) return "";
-  if (typeof __r === "string") return __r;
-  return JSON.stringify(__r);
-})();
-`, sr.src.MainJS, fnName, fnName, strings.Join(argLiterals, ", "))
-
-	val, err := sr.ps.EvalWithBindings(ctx, wrapper, script.Bindings{
-		"source":  sr.dsrc,
-		"baseUrl": sr.baseURL,
-	})
-	if err != nil {
-		return "", mapScriptError(err)
-	}
-	return scriptValToString(val), nil
+	return sr.callMainJSMode(ctx, fnName, true, callArgs)
 }
 
 func (sr *sourceRuntime) callMainJSList(ctx context.Context, fnName string, params map[string]any) ([]SearchBook, error) {

@@ -76,7 +76,9 @@ type evaluableResult struct {
 	err  error
 }
 
-var evaluableCache = lru.New[string, evaluableResult](evaluableCacheSize)
+var evaluableCache = lru.NewWithLimits[string, evaluableResult](evaluableCacheSize, 4<<20, func(k string, _ evaluableResult) int64 {
+	return int64(len(k))*4 + 256
+})
 
 func compilePath(path string) (gval.Evaluable, error) {
 	result := evaluableCache.GetOrCompute(path, func() evaluableResult {

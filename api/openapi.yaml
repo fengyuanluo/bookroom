@@ -164,7 +164,7 @@ paths:
       tags: [auth]
       operationId: changePassword
       summary: Change the current user's password
-      description: Revokes every refresh token of the user.
+      description: Revokes every refresh token and device key of the user. Rate-limited per user and IP.
       requestBody:
         required: true
         content:
@@ -3025,6 +3025,7 @@ components:
       required: [name]
       properties:
         name: {type: string, minLength: 1, maxLength: 100}
+        currentPassword: {type: string, maxLength: 1024, description: 'Step-up confirmation. Required unless the access token was issued within the last 10 minutes (recent password login); a supplied password is always verified.'}
     DeviceCreated:
       type: object
       required: [device, key, kosyncUsername]

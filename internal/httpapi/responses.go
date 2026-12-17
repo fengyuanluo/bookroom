@@ -49,6 +49,12 @@ func (f fileResponse) write(w http.ResponseWriter) error {
 	}
 	h := w.Header()
 	h.Set("Content-Type", f.file.MIME)
+	h.Set("X-Content-Type-Options", "nosniff")
+	if !f.attachment {
+		// Inline file/cover/storage responses must never execute as a
+		// same-origin document (F-45).
+		h.Set("Content-Security-Policy", "sandbox")
+	}
 	if f.etag != "" {
 		h.Set("ETag", `"`+f.etag+`"`)
 	}

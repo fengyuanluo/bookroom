@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,10 +32,25 @@ type Config struct {
 	AdminUser     string `env:"ADMIN_USER"`     // bootstrap admin created on first start when no user exists
 	AdminPassword string `env:"ADMIN_PASSWORD"` // password of the bootstrap admin
 
-	CORSOrigins []string `env:"CORS_ORIGINS" envDefault:"*" envSeparator:","`
+	// CORSOrigins is empty by default (same-origin only, F-49). Set explicit origins, or "*" to opt
+	// back into allowing every origin.
+	CORSOrigins []string `env:"CORS_ORIGINS" envSeparator:","`
 	MaxUpload   int64    `env:"MAX_UPLOAD_BYTES" envDefault:"2147483648"`
-	LogLevel    string   `env:"LOG_LEVEL" envDefault:"info"`
-	LogFormat   string   `env:"LOG_FORMAT" envDefault:"text"`
+
+	// Per-route request body ceilings (F-02/F-52) and the global in-flight body budget. The HTTP
+	// layer falls back to these defaults when a Config is built directly with zero values.
+	BodyLimitAuthBytes    int64 `env:"BODY_LIMIT_AUTH_BYTES" envDefault:"16384"`
+	BodyLimitJSONBytes    int64 `env:"BODY_LIMIT_JSON_BYTES" envDefault:"1048576"`
+	BodyLimitSyncBytes    int64 `env:"BODY_LIMIT_SYNC_BYTES" envDefault:"16777216"`
+	BodyLimitImportBytes  int64 `env:"BODY_LIMIT_IMPORT_BYTES" envDefault:"33554432"`
+	GlobalBodyBudgetBytes int64 `env:"GLOBAL_BODY_BUDGET_BYTES" envDefault:"268435456"`
+
+	// Long-task admission ceilings (foundation contract; enforced by the long-task owners).
+	LongTaskGlobalConcurrency  int           `env:"LONG_TASK_GLOBAL_CONCURRENCY" envDefault:"8"`
+	LongTaskPerUserConcurrency int           `env:"LONG_TASK_PER_USER_CONCURRENCY" envDefault:"2"`
+	LegadoCheckTotalBudget     time.Duration `env:"LEGADO_CHECK_TOTAL_BUDGET" envDefault:"30m"`
+	LogLevel                   string        `env:"LOG_LEVEL" envDefault:"info"`
+	LogFormat                  string        `env:"LOG_FORMAT" envDefault:"text"`
 
 	TrustedSourceHosts  []string      `env:"TRUSTED_SOURCE_HOSTS" envSeparator:","` // operator-whitelisted internal hosts (e.g. bookroom-search:8080)
 	LegadoMemLimitMiB   int           `env:"LEGADO_MEM_LIMIT_MIB" envDefault:"384"`
@@ -90,7 +107,33 @@ func (c *Config) finish() error {
 	if err := os.MkdirAll(c.DataDir, 0o750); err != nil {
 		return fmt.Errorf("config: data dir: %w", err)
 	}
-	c.PublicURL = strings.TrimRight(c.PublicURL, "/")
+	c.PublicURL = strings.TrimRight(strings.TrimSpace(c.PublicURL), "/")
+	if c.PublicURL != "" {
+		if err := validatePublicURL(c.PublicURL); err != nil {
+			return err
+		}
+	}
+	if err := c.normalizeCORSOrigins(); err != nil {
+		return err
+	}
+	c.AccessTTL = clampDuration(c.AccessTTL, time.Hour, time.Minute, 7*24*time.Hour)
+	c.RefreshTTL = clampDuration(c.RefreshTTL, 720*time.Hour, time.Hour, 365*24*time.Hour)
+	if c.RefreshTTL < c.AccessTTL {
+		c.RefreshTTL = c.AccessTTL
+	}
+	c.BodyLimitAuthBytes = clampInt64(c.BodyLimitAuthBytes, 16384, 1024, 1<<20)
+	c.BodyLimitJSONBytes = clampInt64(c.BodyLimitJSONBytes, 1048576, 16384, 16<<20)
+	c.BodyLimitSyncBytes = clampInt64(c.BodyLimitSyncBytes, 16777216, 1<<20, 64<<20)
+	c.BodyLimitImportBytes = clampInt64(c.BodyLimitImportBytes, 33554432, 1<<20, 128<<20)
+	c.GlobalBodyBudgetBytes = clampInt64(c.GlobalBodyBudgetBytes, 268435456, 16<<20, 4<<30)
+	c.LongTaskGlobalConcurrency = clampInt(c.LongTaskGlobalConcurrency, 8, 1, 64)
+	c.LongTaskPerUserConcurrency = clampInt(c.LongTaskPerUserConcurrency, 2, 1, 16)
+	if c.LongTaskPerUserConcurrency > c.LongTaskGlobalConcurrency {
+		c.LongTaskPerUserConcurrency = c.LongTaskGlobalConcurrency
+	}
+	c.LegadoCheckTotalBudget = clampDuration(c.LegadoCheckTotalBudget, 30*time.Minute, 10*time.Second, 4*time.Hour)
+	c.ScrapeInterval = clampDuration(c.ScrapeInterval, 2*time.Second, 100*time.Millisecond, time.Hour)
+	c.ImportHeaderTimeout = clampDuration(c.ImportHeaderTimeout, 120*time.Second, time.Second, 10*time.Minute)
 	if c.JWTSecret == "" {
 		secret, err := loadOrCreateSecret(filepath.Join(c.DataDir, "jwt.key"))
 		if err != nil {
@@ -117,6 +160,10 @@ func (c *Config) finish() error {
 	if c.MaxUpload <= 0 {
 		return errors.New("config: BOOKROOM_MAX_UPLOAD_BYTES must be positive")
 	}
+	// Cap so MaxUpload+overhead arithmetic in the HTTP layer can never overflow int64 (F-52).
+	if c.MaxUpload > maxUploadBytesCap {
+		c.MaxUpload = maxUploadBytesCap
+	}
 	c.DiscoverImportConcurrency = clampInt(c.DiscoverImportConcurrency, defaultDiscoverImportConcurrency, 1, maxDiscoverImportConcurrency)
 	c.LegadoMaxConcurrency = clampInt(c.LegadoMaxConcurrency, defaultLegadoMaxConcurrency, minLegadoMaxConcurrency, maxLegadoMaxConcurrency)
 	c.LegadoMemLimitMiB = clampInt(c.LegadoMemLimitMiB, defaultLegadoMemLimitMiB, minLegadoMemLimitMiB, maxLegadoMemLimitMiB)
@@ -129,12 +176,8 @@ func (c *Config) finish() error {
 	if c.DiscoverSearchMaxSources < 0 {
 		c.DiscoverSearchMaxSources = 0
 	}
-	if c.DiscoverSearchTimeout <= 0 {
-		c.DiscoverSearchTimeout = defaultDiscoverSearchTimeout
-	}
-	if c.DiscoverSearchPerSourceTimeout <= 0 {
-		c.DiscoverSearchPerSourceTimeout = defaultDiscoverSearchPerSourceTimeout
-	}
+	c.DiscoverSearchTimeout = clampDuration(c.DiscoverSearchTimeout, defaultDiscoverSearchTimeout, time.Second, 2*time.Hour)
+	c.DiscoverSearchPerSourceTimeout = clampDuration(c.DiscoverSearchPerSourceTimeout, defaultDiscoverSearchPerSourceTimeout, time.Second, 10*time.Minute)
 	c.DiscoverSearchConcurrency = clampInt(c.DiscoverSearchConcurrency, defaultDiscoverSearchConcurrency, 1, maxDiscoverSearchConcurrency)
 	return nil
 }
@@ -175,22 +218,137 @@ func clampInt(v, def, lo, hi int) int {
 	return v
 }
 
+const maxUploadBytesCap int64 = 16 << 30
+
+// clampInt64 maps non-positive values to def and otherwise clamps into [lo, hi].
+func clampInt64(v, def, lo, hi int64) int64 {
+	if v <= 0 {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// clampDuration maps non-positive values to def and otherwise clamps into [lo, hi].
+func clampDuration(v, def, lo, hi time.Duration) time.Duration {
+	if v <= 0 {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func validatePublicURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return fmt.Errorf("config: BOOKROOM_PUBLIC_URL %q must be an http(s) origin without userinfo, path, query or fragment", raw)
+	}
+	return nil
+}
+
+func (c *Config) normalizeCORSOrigins() error {
+	out := c.CORSOrigins[:0]
+	for _, raw := range c.CORSOrigins {
+		origin := strings.TrimSpace(raw)
+		if origin == "" {
+			continue
+		}
+		if origin != "*" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+				u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+				return fmt.Errorf("config: BOOKROOM_CORS_ORIGINS entry %q must be \"*\" or an http(s) origin", raw)
+			}
+			origin = u.Scheme + "://" + u.Host
+		}
+		out = append(out, origin)
+	}
+	c.CORSOrigins = out
+	return nil
+}
+
 // DBPath is the SQLite database file.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "bookroom.db") }
 
 func loadOrCreateSecret(path string) (string, error) {
-	if b, err := os.ReadFile(path); err == nil {
-		return strings.TrimSpace(string(b)), nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	for attempt := 0; attempt < 4; attempt++ {
+		if secret, err := readSecretFile(path); err == nil && len(secret) >= 32 {
+			return secret, nil
+		} else if err == nil {
+			// Empty/short file: crashed first boot or lost create race (B2-22).
+			// Remove and regenerate instead of crash-looping on finish().
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return "", rmErr
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return "", err
+		}
+		secret := hex.EncodeToString(buf)
+		// O_EXCL: two first-boot processes must not overwrite each other's secret (F-52).
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue // lost the race; read the winner's secret
+		}
+		if err != nil {
+			return "", fmt.Errorf("config: write %s: %w", path, err)
+		}
+		if _, err := f.WriteString(secret + "\n"); err != nil {
+			f.Close()
+			return "", fmt.Errorf("config: write %s: %w", path, err)
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return "", fmt.Errorf("config: write %s: %w", path, err)
+		}
+		if err := f.Close(); err != nil {
+			return "", fmt.Errorf("config: write %s: %w", path, err)
+		}
+		return secret, nil
+	}
+	return "", fmt.Errorf("config: secret file %s kept changing during first boot", path)
+}
+
+// readSecretFile refuses symlinks and non-regular files and repairs over-broad permissions, so a
+// planted link cannot redirect the JWT/storage secret to an attacker-chosen file (F-52).
+func readSecretFile(path string) (string, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
 		return "", err
 	}
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("config: secret file %s is a symlink; refusing to follow it", path)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("config: secret file %s is not a regular file", path)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return "", fmt.Errorf("config: tighten permissions on %s: %w", path, err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
 		return "", err
 	}
-	secret := hex.EncodeToString(buf)
-	if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
-		return "", fmt.Errorf("config: write %s: %w", path, err)
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return "", err
 	}
-	return secret, nil
+	return strings.TrimSpace(string(b)), nil
 }

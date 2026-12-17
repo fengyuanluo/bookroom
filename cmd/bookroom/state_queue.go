@@ -72,10 +72,12 @@ func (q *sourceStateQueue) drain() map[string]legado.SourceState {
 }
 
 func (q *sourceStateQueue) flush(batch map[string]legado.SourceState) {
+	// One bounded budget for the whole batch so Close cannot wait
+	// 5s per pending source during shutdown (F-19).
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	for sourceID, delta := range batch {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err := q.repo.UpdateSourceState(ctx, sourceID, delta)
-		cancel()
 		if err != nil && q.log != nil {
 			q.log.Warn("persist legado source state failed", "sourceId", sourceID, "err", err)
 		}
@@ -91,7 +93,13 @@ func (q *sourceStateQueue) Close() {
 	q.closed = true
 	q.mu.Unlock()
 	close(q.stop)
-	<-q.done
+	select {
+	case <-q.done:
+	case <-time.After(20 * time.Second):
+		if q.log != nil {
+			q.log.Warn("source state queue did not drain within 20s; continuing shutdown")
+		}
+	}
 }
 
 // mergeSourceState composes two deltas in arrival order using UpdateSourceState's

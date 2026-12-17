@@ -42,11 +42,35 @@ func (s *Server) checkLoginRateLimit(ctx context.Context, login string) error {
 	if c := ginCtx(ctx); c != nil {
 		ip = c.ClientIP()
 	}
+	// The account bucket key is a hash, never the raw login: an unauthenticated caller must not
+	// be able to park megabyte-sized keys in the limiter (F-02).
 	acct := strings.ToLower(strings.TrimSpace(login))
-	if retryAfter, ok := s.authLimiter.allowTwo("login:ip:"+ip, 10, 2*time.Second, "login:acct:"+acct, 6, 5*time.Second); !ok {
+	if retryAfter, ok := s.authLimiter.allowTwo("login:ip:"+ip, 10, 2*time.Second, "login:acct:"+shortHashKey(acct), 6, 5*time.Second); !ok {
 		return rateLimitedError(retryAfter)
 	}
 	return nil
+}
+
+// credentialFailureLimiter bounds online guessing against an authenticated endpoint (change
+// password, device creation): failures are penalized per user and per IP (F-48).
+func (s *Server) credentialFailureCheck(ctx context.Context, scope, userID string) error {
+	ip := "unknown"
+	if c := ginCtx(ctx); c != nil {
+		ip = c.ClientIP()
+	}
+	if retryAfter, ok := s.authLimiter.checkTwo(scope+":ip:"+ip, 10, 5*time.Second, scope+":user:"+shortHashKey(userID), 6, 5*time.Second); !ok {
+		return rateLimitedError(retryAfter)
+	}
+	return nil
+}
+
+func (s *Server) credentialFailurePenalize(ctx context.Context, scope, userID string) {
+	ip := "unknown"
+	if c := ginCtx(ctx); c != nil {
+		ip = c.ClientIP()
+	}
+	s.authLimiter.penalize(scope+":ip:"+ip, 10, 5*time.Second)
+	s.authLimiter.penalize(scope+":user:"+shortHashKey(userID), 6, 5*time.Second)
 }
 
 func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) error {
@@ -62,6 +86,12 @@ func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) erro
 
 const accessCookieName = "bookroom_access"
 
+// The access cookie is consumed by the Web client's server-side middleware (ADR 0021), never by
+// this API itself: cookie-only requests stay unauthenticated here. It must therefore never travel
+// in cleartext when the deployment is HTTPS, including behind a reverse proxy that terminates TLS
+// without BOOKROOM_PUBLIC_URL / trusted proxies configured (F-49). Honoring X-Forwarded-Proto for
+// the Secure flag alone is safe: spoofing it on a plain-HTTP login only breaks the spoofer's own
+// cookie, it cannot weaken anyone else's.
 func (s *Server) isSecureCookieRequest(c *gin.Context) bool {
 	if s.Cfg != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Cfg.PublicURL)), "https://") {
 		return true
@@ -69,7 +99,7 @@ func (s *Server) isSecureCookieRequest(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
 	}
-	return s.fromTrustedProxy(c.Request.RemoteAddr) && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+	return strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
 }
 
 func (s *Server) setAccessCookie(ctx context.Context, token string, maxAgeSec int) {
@@ -105,6 +135,12 @@ func (s *Server) clearAccessCookie(ctx context.Context) {
 }
 
 func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.LoginResponseObject, error) {
+	if r.Body.Username == "" || r.Body.Password == "" {
+		return nil, apperr.BadRequest("username and password are required")
+	}
+	if len(r.Body.Username) > 256 || len(r.Body.Password) > 1024 {
+		return nil, apperr.BadRequest("username or password too long")
+	}
 	if err := s.checkLoginRateLimit(ctx, r.Body.Username); err != nil {
 		return nil, err
 	}
@@ -117,6 +153,9 @@ func (s *Server) Login(ctx context.Context, r api.LoginRequestObject) (api.Login
 }
 
 func (s *Server) RefreshToken(ctx context.Context, r api.RefreshTokenRequestObject) (api.RefreshTokenResponseObject, error) {
+	if r.Body.RefreshToken == "" || len(r.Body.RefreshToken) > 1024 {
+		return nil, apperr.BadRequest("refresh token is required (max 1024 characters)")
+	}
 	if err := s.checkRefreshRateLimit(ctx, r.Body.RefreshToken); err != nil {
 		return nil, err
 	}
@@ -149,7 +188,14 @@ func (s *Server) GetMe(ctx context.Context, _ api.GetMeRequestObject) (api.GetMe
 }
 
 func (s *Server) ChangePassword(ctx context.Context, r api.ChangePasswordRequestObject) (api.ChangePasswordResponseObject, error) {
-	if err := s.Auth.ChangePassword(rc(ctx), currentUser(ctx).ID, r.Body.CurrentPassword, r.Body.NewPassword); err != nil {
+	u := currentUser(ctx)
+	if err := s.credentialFailureCheck(ctx, "chpw", u.ID); err != nil {
+		return nil, err
+	}
+	if err := s.Auth.ChangePassword(rc(ctx), u.ID, r.Body.CurrentPassword, r.Body.NewPassword); err != nil {
+		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusBadRequest {
+			s.credentialFailurePenalize(ctx, "chpw", u.ID)
+		}
 		return nil, err
 	}
 	return api.ChangePassword204Response{}, nil
@@ -200,6 +246,22 @@ func toAPIDevice(d auth.Device) api.Device {
 	return api.Device{Id: d.ID, Name: d.Name, CreatedAt: d.CreatedAt, LastUsedAt: d.LastUsedAt}
 }
 
+func (s *Server) recentlyAuthenticated(ctx context.Context) bool {
+	c := ginCtx(ctx)
+	if c == nil {
+		return false
+	}
+	token, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+	if !ok {
+		token, ok = strings.CutPrefix(c.GetHeader("Authorization"), "bearer ")
+	}
+	if !ok {
+		return false
+	}
+	iat, ok := s.Auth.AccessIssuedAt(strings.TrimSpace(token))
+	return ok && time.Since(iat) <= stepUpWindow && time.Until(iat) <= time.Minute
+}
+
 func (s *Server) ListDevices(ctx context.Context, _ api.ListDevicesRequestObject) (api.ListDevicesResponseObject, error) {
 	ds, err := s.Auth.ListDevices(rc(ctx), currentUser(ctx).ID)
 	if err != nil {
@@ -212,8 +274,28 @@ func (s *Server) ListDevices(ctx context.Context, _ api.ListDevicesRequestObject
 	return api.ListDevices200JSONResponse(out), nil
 }
 
+// stepUpWindow is how long a password login counts as recent authentication for issuing a
+// persistent device key. Outside it, the current password is required (F-26).
+const stepUpWindow = 10 * time.Minute
+
 func (s *Server) CreateDevice(ctx context.Context, r api.CreateDeviceRequestObject) (api.CreateDeviceResponseObject, error) {
 	u := currentUser(ctx)
+	if r.Body.CurrentPassword != nil && *r.Body.CurrentPassword != "" {
+		// Only an explicit password attempt counts against the credential-guessing budget: a
+		// freshly password-authenticated session using recent-auth step-up must not inherit a
+		// wrong-password penalty.
+		if err := s.credentialFailureCheck(ctx, "device", u.ID); err != nil {
+			return nil, err
+		}
+		if err := s.Auth.VerifyCurrentPassword(rc(ctx), u.ID, *r.Body.CurrentPassword); err != nil {
+			if ae, ok := apperr.As(err); ok && ae.Status == http.StatusUnauthorized {
+				s.credentialFailurePenalize(ctx, "device", u.ID)
+			}
+			return nil, err
+		}
+	} else if !s.recentlyAuthenticated(ctx) {
+		return nil, apperr.Unauthorized("current password required to create a device key")
+	}
 	d, key, err := s.Auth.CreateDevice(rc(ctx), u.ID, r.Body.Name)
 	if err != nil {
 		return nil, err
@@ -247,6 +329,9 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 		if r.Body.Email == nil || r.Body.Password == nil {
 			return nil, apperr.BadRequest("email and password are required")
 		}
+		if len(*r.Body.Email) > 256 || len(*r.Body.Password) > 1024 {
+			return nil, apperr.BadRequest("email or password too long")
+		}
 		if err := s.checkLoginRateLimit(ctx, *r.Body.Email); err != nil {
 			return nil, err
 		}
@@ -255,7 +340,7 @@ func (s *Server) GotrueToken(ctx context.Context, r api.GotrueTokenRequestObject
 			err = apperr.BadRequest("Invalid login credentials")
 		}
 	case api.RefreshToken:
-		if r.Body.RefreshToken == nil {
+		if r.Body.RefreshToken == nil || len(*r.Body.RefreshToken) > 1024 {
 			return nil, apperr.BadRequest("refresh_token is required")
 		}
 		if err := s.checkRefreshRateLimit(ctx, *r.Body.RefreshToken); err != nil {

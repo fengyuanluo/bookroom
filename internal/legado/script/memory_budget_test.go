@@ -54,7 +54,7 @@ func TestScriptBindingsRespectMemoryBudget(t *testing.T) {
 		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
-	f := fetcher.NewHTTPFetcher(fetcher.WithTrustedHosts([]string{"127.0.0.1"}), fetcher.WithTimeout(2*time.Second))
+	f := fetcher.NewHTTPFetcher(fetcher.WithTrustedHosts([]string{strings.TrimPrefix(srv.URL, "http://")}), fetcher.WithTimeout(2*time.Second))
 
 	t.Run("java.ajax single response exceeds execution budget", func(t *testing.T) {
 		budget := script.NewMemoryBudget(128 << 10)

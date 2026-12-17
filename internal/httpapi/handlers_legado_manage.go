@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -38,15 +39,13 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 	if sourceID == "" || bookURL == "" {
 		return nil, apperr.BadRequest("source and url query parameters are required")
 	}
-	if s.Legado == nil || s.Worker == nil {
-		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
-	}
-	src, err := s.Legado.GetSource(rctx, sourceID)
+	bookURL = stripClientURLOptions(bookURL)
+	src, err := s.getEnabledSource(rctx, sourceID, false)
 	if err != nil {
 		return nil, err
 	}
-	if src == nil {
-		return nil, apperr.NotFound("book source not found")
+	if s.Worker == nil {
+		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado worker not initialized")
 	}
 	infoCtx, infoCancel := context.WithTimeout(rctx, discoverSingleCallTimeout)
 	info, err := s.Worker.BookInfo(infoCtx, src, bookURL)
@@ -403,6 +402,38 @@ type sourceCheckOptions struct {
 	TotalBudget       time.Duration
 }
 
+func legadoCheckTotalBudget() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_LEGADO_CHECK_TOTAL_BUDGET")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return min(max(d, time.Minute), 60*time.Minute)
+		}
+	}
+	return 30 * time.Minute
+}
+
+// checkWorkerCount bounds source-check workers by RPC chains, not sources:
+// when search and discovery chains run in parallel one source occupies two
+// worker slots, so the worker count is halved to keep the reserve intact
+// for interactive search/import (F-08).
+func checkWorkerCount(workerMax, requested, chains, total int) int {
+	if chains < 1 {
+		chains = 1
+	}
+	reserve := max(4, workerMax/4)
+	limit := (workerMax - reserve) / chains
+	workers := requested
+	if workers > limit {
+		workers = limit
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > total {
+		workers = total
+	}
+	return workers
+}
+
 func parseSourceCheckOptions(b *api.LegadoSourceCheckRequest) sourceCheckOptions {
 	opt := sourceCheckOptions{
 		Keyword:        "我的",
@@ -414,6 +445,11 @@ func parseSourceCheckOptions(b *api.LegadoSourceCheckRequest) sourceCheckOptions
 		CheckCategory:  true,
 		CheckContent:   true,
 		Mode:           "deep",
+		// Server-side total budget by default (F-08): omitting
+		// totalBudgetSeconds must not let 5000 sources occupy the worker
+		// pool for hours. BOOKROOM_LEGADO_CHECK_TOTAL_BUDGET (group 3 lands
+		// it in config) overrides, clamped to [1m, 60m].
+		TotalBudget: legadoCheckTotalBudget(),
 	}
 	if b == nil {
 		return opt
@@ -522,16 +558,44 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 	}
 	rctx := rc(ctx)
 	opt := parseSourceCheckOptions(r.Body)
+	if r.Body.TotalBudgetSeconds == nil || *r.Body.TotalBudgetSeconds <= 0 {
+		opt.TotalBudget = s.legadoCheckBudget()
+	}
 	sources, err := s.Legado.ListSourcesByIDs(rctx, r.Body.Ids)
+	if err != nil {
+		return nil, err
+	}
+	// Duplicate ids would check (and persist) the same source twice, with
+	// the later delta overwriting the earlier one (F-08).
+	{
+		seen := make(map[string]bool, len(sources))
+		deduped := sources[:0]
+		for _, src := range sources {
+			if seen[src.SourceID] {
+				continue
+			}
+			seen[src.SourceID] = true
+			deduped = append(deduped, src)
+		}
+		sources = deduped
+	}
+	release, err := s.acquireLongTask(rctx, currentUser(ctx).ID, longTaskWeightCheck)
 	if err != nil {
 		return nil, err
 	}
 
 	return discoverWriter(func(w http.ResponseWriter) error {
-		stream := newSSEStream(w)
-		defer stream.close()
+		defer release()
 		streamCtx, cancelStream := context.WithCancel(rctx)
 		defer cancelStream()
+		stream := newSSEStream(w)
+		defer func() {
+			if rctx.Err() != nil {
+				stream.abort()
+			} else {
+				stream.close()
+			}
+		}()
 		stopKeepalive := stream.startKeepalive(streamCtx, sseKeepAliveInterval, cancelStream)
 		defer stopKeepalive()
 		logWriteErr := func(where string, werr error) {
@@ -541,37 +605,32 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		}
 
 		total := len(sources)
-		if err := stream.event("progress", map[string]any{"done": 0, "total": total}); err != nil {
+		if err := stream.eventCtx(streamCtx, "progress", map[string]any{"done": 0, "total": total}); err != nil {
 			logWriteErr("progress", err)
 			cancelStream()
 			return nil
 		}
 
 		parent := legadoworker.WithSkipStateChange(streamCtx)
-		var checkBase context.Context
-		var cancelBudget context.CancelFunc
-		if opt.TotalBudget > 0 {
-			checkBase, cancelBudget = context.WithTimeout(parent, opt.TotalBudget)
-		} else {
-			checkBase, cancelBudget = context.WithCancel(parent)
+		if opt.TotalBudget <= 0 {
+			opt.TotalBudget = s.legadoCheckBudget()
 		}
+		checkBase, cancelBudget := context.WithTimeout(parent, opt.TotalBudget)
 		defer cancelBudget()
 
 		workerMax := s.Worker.MaxConcurrency()
-		reserve := max(4, workerMax/4)
-		workers := opt.Concurrency
-		if workers <= 0 {
-			workers = s.checkConcurrencyDefault()
+		requested := opt.Concurrency
+		if requested <= 0 {
+			requested = s.checkConcurrencyDefault()
 		}
-		if limit := workerMax - reserve; workers > limit {
-			workers = limit
+		chains := 0
+		if opt.CheckSearch {
+			chains++
 		}
-		if workers < 1 {
-			workers = 1
+		if opt.CheckDiscovery {
+			chains++
 		}
-		if workers > total {
-			workers = total
-		}
+		workers := checkWorkerCount(workerMax, requested, chains, total)
 
 		hostSem := newHostSemaphore(s.checkHostConcurrencyDefault())
 		breaker := newHostBreaker(opt.HostFailThreshold)
@@ -579,7 +638,9 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		probeDomain := func(src *legado.BookSource, origin string, pctx context.Context) (legadoworker.ProbeDomainResult, error) {
 			key := origin + "\x00" + strconv.FormatBool(src.IsTrusted)
 			ch := probeGroup.DoChan(key, func() (any, error) {
-				sfCtx, cancel := context.WithTimeout(parent, checkDomainTimeout)
+				// Detached leader ctx (F-41): one source's timeout must not
+				// poison other sources sharing this domain probe.
+				sfCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), checkDomainTimeout)
 				defer cancel()
 				res, perr := s.Worker.ProbeDomain(sfCtx, origin, src.IsTrusted)
 				return res, perr
@@ -597,7 +658,40 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		}
 
 		var doneCount, passedCount, failedCount atomic.Int32
-		results := make([]*singleCheckResult, total)
+		// Incremental persistence (F-08): results are flushed in batches as
+		// they complete instead of being held in memory until the end, so a
+		// budget expiry or disconnect keeps the work already done and a
+		// concurrent check cannot be overwritten by a stale full-run delta.
+		var failedPersist atomic.Int32
+		persistCh := make(chan singleCheckResult, 128)
+		persistDone := make(chan struct{})
+		go func() {
+			defer close(persistDone)
+			batch := make([]singleCheckResult, 0, 50)
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			flush := func() {
+				if len(batch) > 0 {
+					failedPersist.Add(int32(s.flushSourceCheckResults(batch)))
+					batch = batch[:0]
+				}
+			}
+			for {
+				select {
+				case res, ok := <-persistCh:
+					if !ok {
+						flush()
+						return
+					}
+					batch = append(batch, res)
+					if len(batch) >= 50 {
+						flush()
+					}
+				case <-ticker.C:
+					flush()
+				}
+			}
+		}()
 
 		jobs := make(chan int)
 		var wg sync.WaitGroup
@@ -634,20 +728,23 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 					if rctx.Err() != nil || stream.failed() {
 						continue
 					}
-					resCopy := res
-					results[idx] = &resCopy
+					select {
+					case persistCh <- res:
+					case <-checkBase.Done():
+						continue
+					}
 					if res.Ok {
 						passedCount.Add(1)
 					} else {
 						failedCount.Add(1)
 					}
 					doneNum := int(doneCount.Add(1))
-					if err := stream.event("result", res); err != nil {
+					if err := stream.eventCtx(streamCtx, "result", res); err != nil {
 						logWriteErr("result", err)
 						cancelStream()
 						return
 					}
-					if err := stream.event("progress", map[string]any{
+					if err := stream.eventCtx(streamCtx, "progress", map[string]any{
 						"done":       doneNum,
 						"total":      total,
 						"sourceId":   src.SourceID,
@@ -670,17 +767,13 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		}
 		close(jobs)
 		wg.Wait()
+		close(persistCh)
+		<-persistDone
 
-		var ordered []singleCheckResult
-		remaining := 0
-		for _, res := range results {
-			if res == nil {
-				remaining++
-				continue
-			}
-			ordered = append(ordered, *res)
+		remaining := total - int(doneCount.Load())
+		if remaining < 0 {
+			remaining = 0
 		}
-		failedPersist := s.flushSourceCheckResults(ordered)
 
 		if rctx.Err() == nil && !stream.failed() {
 			truncated := remaining > 0 || errors.Is(checkBase.Err(), context.DeadlineExceeded)
@@ -693,10 +786,10 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 				donePayload["truncated"] = true
 				donePayload["remaining"] = remaining
 			}
-			if failedPersist > 0 {
-				donePayload["failedPersist"] = failedPersist
+			if fp := int(failedPersist.Load()); fp > 0 {
+				donePayload["failedPersist"] = fp
 			}
-			if err := stream.event("done", donePayload); err != nil {
+			if err := stream.eventCtx(streamCtx, "done", donePayload); err != nil {
 				logWriteErr("done", err)
 				cancelStream()
 			}

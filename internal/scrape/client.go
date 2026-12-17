@@ -150,36 +150,129 @@ func NewHTTPClient(id string, perSecond float64, ua string, secrets ...string) *
 	c := &HTTPClient{
 		id:      id,
 		http:    newSafeHTTPClient(DefaultTimeout),
-		limiter: rate.NewLimiter(rate.Limit(perSecond), 1),
+		limiter: rate.NewLimiter(rate.Limit(perSecond), limiterBurst(perSecond)),
 		ua:      ua,
 	}
 	c.SetSecrets(secrets...)
 	return c
 }
 
+// limiterBurst allows a small burst so multi-call logical operations
+// (search + detail + authors) are not serialised at 1 token per interval
+// (F-37); the sustained rate is unchanged.
+func limiterBurst(perSecond float64) int {
+	if perSecond >= 1 {
+		return 3
+	}
+	return 2
+}
+
+// sharedSafeTransport is the single SSRF-guarded transport for all metadata
+// providers and cover downloads (F-39): one connection pool instead of one
+// per provider, HTTP/2 attempted, bounded per-host concurrency. The guard
+// dial control is identical for every user of this transport, so sharing it
+// does not weaken the trusted/untrusted separation (all scrape traffic is
+// untrusted).
+var sharedSafeTransport = func() *http.Transport {
+	guard := netutil.MustGuard(netutil.Policy{})
+	return &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, Control: guard.DialControl}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   4,
+		MaxConnsPerHost:       8,
+		IdleConnTimeout:       90 * time.Second,
+	}
+}()
+
 func newSafeHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	dialTimeout := min(5*time.Second, timeout)
-	tlsTimeout := min(5*time.Second, timeout)
 	guard := netutil.MustGuard(netutil.Policy{})
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: dialTimeout, Control: guard.DialControl}).DialContext,
-			TLSHandshakeTimeout:   tlsTimeout,
-			ResponseHeaderTimeout: timeout,
-			MaxIdleConns:          64,
-			MaxIdleConnsPerHost:   4,
-			IdleConnTimeout:       90 * time.Second,
-		},
+		Timeout:   timeout,
+		Transport: sharedSafeTransport,
 		CheckRedirect: netutil.RedirectPolicy{
 			MaxRedirects:               5,
 			BlockCredentialedDowngrade: true,
 			ValidateURL:                guard.ValidateURL,
 			StripHeadersOnCrossOrigin:  crossOriginStrippedHeaders,
 		}.CheckFunc(),
+	}
+}
+
+type probeContextKey struct{}
+
+// WithProbe marks ctx as a diagnostic probe: the client still respects the
+// live limiter and pause window, but probe outcomes never mutate pause or
+// consecutive-failure state (F-38).
+func WithProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, probeContextKey{}, true)
+}
+
+func isProbe(ctx context.Context) bool {
+	v, _ := ctx.Value(probeContextKey{}).(bool)
+	return v
+}
+
+// adoptStateFrom copies limiter debt, pause window, failure count, dynamic
+// secrets and the underlying http client from old into c, preserving c's
+// identity (providers hold the same *HTTPClient in two fields). The limiter
+// is retuned to perSecond without resetting its tokens (F-38).
+func (c *HTTPClient) adoptStateFrom(old *HTTPClient, perSecond float64) {
+	if old == nil || old == c {
+		return
+	}
+	old.mu.Lock()
+	limiter, until, failures := old.limiter, old.until, old.consecFailures
+	oldSecrets := slices.Clone(old.secrets)
+	oldHTTP, oldQuota := old.http, old.quota
+	old.mu.Unlock()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if limiter != nil {
+		c.limiter = limiter
+		if perSecond > 0 {
+			limiter.SetLimit(rate.Limit(perSecond))
+			limiter.SetBurst(limiterBurst(perSecond))
+		}
+	}
+	c.until = until
+	c.consecFailures = failures
+	if oldHTTP != nil {
+		c.http = oldHTTP
+	}
+	if c.quota == nil {
+		c.quota = oldQuota
+	}
+	// Keep new pinned secrets first, then carry over dynamic ones (OAuth).
+	merged := slices.Clone(c.secrets[:min(c.pinnedSecrets, len(c.secrets))])
+	for _, sec := range oldSecrets {
+		if !slices.Contains(merged, sec) {
+			merged = append(merged, sec)
+		}
+	}
+	if len(merged) > maxSecrets {
+		merged = append(merged[:c.pinnedSecrets], merged[len(merged)-(maxSecrets-c.pinnedSecrets):]...)
+	}
+	c.secrets = merged
+}
+
+// CloseIdleConnections closes idle connections unless the transport is the
+// shared pool (closing that would punish every other provider).
+func (c *HTTPClient) CloseIdleConnections() {
+	c.mu.Lock()
+	hc := c.http
+	c.mu.Unlock()
+	if hc == nil {
+		return
+	}
+	if tr, ok := hc.Transport.(*http.Transport); ok && tr != sharedSafeTransport {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -232,7 +325,14 @@ func (c *HTTPClient) SetRateLimit(perSecond float64) {
 		return
 	}
 	c.mu.Lock()
-	c.limiter = rate.NewLimiter(rate.Limit(perSecond), 1)
+	if c.limiter == nil {
+		c.limiter = rate.NewLimiter(rate.Limit(perSecond), limiterBurst(perSecond))
+	} else {
+		// Retune in place: replacing the limiter would forgive token debt
+		// on every config update (F-38).
+		c.limiter.SetLimit(rate.Limit(perSecond))
+		c.limiter.SetBurst(limiterBurst(perSecond))
+	}
 	c.mu.Unlock()
 }
 
@@ -320,22 +420,35 @@ func (c *HTTPClient) snapshotConfig() (*http.Client, *rate.Limiter, string, func
 	return c.http, c.limiter, c.ua, c.quota, secs
 }
 
+// drainAndClose reads up to snippetLimit bytes for an error snippet, then
+// drains a bounded remainder so the connection can be reused (F-39).
+func drainAndClose(resp *http.Response, snippetLimit int64) []byte {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, snippetLimit))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	return body
+}
+
+func (c *HTTPClient) pausedUntilTime() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.until
+}
+
 // Do executes req with rate limiting, pause short-circuiting, transient GET retries, secret redaction, and error classification.
 func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
 	if req == nil || !validHTTPURL(req.URL) {
 		return nil, fmt.Errorf("%s: invalid request URL", c.id)
 	}
-	c.mu.Lock()
-	until := c.until
-	c.mu.Unlock()
-	if time.Now().Before(until) {
+	probe := isProbe(ctx)
+	if until := c.pausedUntilTime(); time.Now().Before(until) {
 		return nil, &PauseError{Provider: c.id, RetryAt: until}
 	}
 
 	httpClient, limiter, ua, quotaFn, secrets := c.snapshotConfig()
-	if err := limiter.Wait(ctx); err != nil {
-		return nil, RedactError(err, secrets...)
-	}
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", ua)
 	}
@@ -358,6 +471,18 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 			case <-timer.C:
 			}
 		}
+		// Every attempt, including retries, pays a limiter token, and the
+		// pause window is rechecked after waiting: a pause that began while
+		// queued must not let the request through (F-39).
+		if until := c.pausedUntilTime(); time.Now().Before(until) {
+			return nil, &PauseError{Provider: c.id, RetryAt: until}
+		}
+		if err := limiter.Wait(ctx); err != nil {
+			return nil, RedactError(err, secrets...)
+		}
+		if until := c.pausedUntilTime(); time.Now().Before(until) {
+			return nil, &PauseError{Provider: c.id, RetryAt: until}
+		}
 		resp, err = httpClient.Do(req.WithContext(ctx))
 		if err == nil {
 			break
@@ -375,30 +500,34 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 		if isSSRFError(err) {
 			pauseDur := clampPauseDuration(jitteredDuration(unreachablePause, 0.1))
 			until := time.Now().Add(pauseDur)
-			c.mu.Lock()
-			if until.After(c.until) {
-				c.until = until
+			if !probe {
+				c.mu.Lock()
+				if until.After(c.until) {
+					c.until = until
+				}
+				c.mu.Unlock()
 			}
-			c.mu.Unlock()
 			return nil, &PauseError{
 				Provider: c.id,
 				RetryAt:  until,
 				Reason:   reason,
 			}
 		}
-		c.mu.Lock()
-		c.consecFailures++
-		failures := c.consecFailures
 		var pausedUntil time.Time
-		if failures >= transportPauseThreshold {
-			base := time.Minute << min(failures-transportPauseThreshold, 6)
-			pauseDur := clampPauseDuration(jitteredDuration(base, 0.2))
-			pausedUntil = time.Now().Add(pauseDur)
-			if pausedUntil.After(c.until) {
-				c.until = pausedUntil
+		if !probe {
+			c.mu.Lock()
+			c.consecFailures++
+			failures := c.consecFailures
+			if failures >= transportPauseThreshold {
+				base := time.Minute << min(failures-transportPauseThreshold, 6)
+				pauseDur := clampPauseDuration(jitteredDuration(base, 0.2))
+				pausedUntil = time.Now().Add(pauseDur)
+				if pausedUntil.After(c.until) {
+					c.until = pausedUntil
+				}
 			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 		if !pausedUntil.IsZero() {
 			return nil, &PauseError{
 				Provider: c.id,
@@ -409,13 +538,14 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 		return nil, RedactError(err, secrets...)
 	}
 
-	c.mu.Lock()
-	c.consecFailures = 0
-	c.mu.Unlock()
+	if !probe {
+		c.mu.Lock()
+		c.consecFailures = 0
+		c.mu.Unlock()
+	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
+		body := drainAndClose(resp, 512)
 		return nil, &AuthError{
 			Provider:   c.id,
 			StatusCode: resp.StatusCode,
@@ -424,21 +554,23 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		resp.Body.Close()
-		d := retryAfter(resp.Header.Get("Retry-After"), time.Hour)
+		retryHdr := resp.Header.Get("Retry-After")
+		drainAndClose(resp, 0)
+		d := retryAfter(retryHdr, time.Hour)
 		d = clampPauseDuration(addPositiveJitter(d, 0.1))
 		until := time.Now().Add(d)
-		c.mu.Lock()
-		if until.After(c.until) {
-			c.until = until
+		if !probe {
+			c.mu.Lock()
+			if until.After(c.until) {
+				c.until = until
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Unlock()
 		return nil, &PauseError{Provider: c.id, RetryAt: until, StatusCode: resp.StatusCode}
 	}
 
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTeapot {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+		body := drainAndClose(resp, 4096)
 		snippet := normalizeErrorSummary(RedactString(string(body), secrets...), maxErrorSnippetLen)
 		lower := strings.ToLower(snippet)
 		if strings.Contains(lower, "dailylimitexceeded") ||
@@ -447,11 +579,13 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 			d := retryAfter(resp.Header.Get("Retry-After"), time.Hour)
 			d = clampPauseDuration(addPositiveJitter(d, 0.1))
 			until := time.Now().Add(d)
-			c.mu.Lock()
-			if until.After(c.until) {
-				c.until = until
+			if !probe {
+				c.mu.Lock()
+				if until.After(c.until) {
+					c.until = until
+				}
+				c.mu.Unlock()
 			}
-			c.mu.Unlock()
 			return nil, &PauseError{
 				Provider:   c.id,
 				RetryAt:    until,
@@ -477,7 +611,7 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 		}
 	}
 
-	if quotaFn != nil && resp.StatusCode < 300 {
+	if quotaFn != nil && resp.StatusCode < 300 && !probe {
 		if t := clampRetryAt(time.Now(), quotaFn(resp)); !t.IsZero() {
 			c.mu.Lock()
 			if t.After(c.until) {
@@ -488,13 +622,12 @@ func (c *HTTPClient) Do(ctx context.Context, req *http.Request) (*http.Response,
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		resp.Body.Close()
+		drainAndClose(resp, 0)
 		return nil, ErrNotFound
 	}
 
 	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
+		body := drainAndClose(resp, 512)
 		return nil, &UpstreamError{
 			Provider:   c.id,
 			StatusCode: resp.StatusCode,
@@ -572,6 +705,9 @@ func (c *HTTPClient) GetHTML(ctx context.Context, rawURL string, header http.Hea
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// HTML is parsed from a bounded prefix: truncating an oversized page at
+	// MaxBodyBytes is safe and keeps the useful head, unlike JSON/bytes
+	// where silent truncation corrupts the payload.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
 	if err != nil {
 		return nil, RedactError(err, c.secretsSnapshot()...)
@@ -601,6 +737,9 @@ func (c *HTTPClient) GetBytes(ctx context.Context, rawURL string, header http.He
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// Bounded-prefix semantics (HTML pages): callers that need an exact
+	// payload use DecodeJSON/DecodeXML, which reject overflow, and cover
+	// downloads enforce their own strict cap.
 	b, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes))
 	if err != nil {
 		return nil, RedactError(err, c.secretsSnapshot()...)
@@ -615,7 +754,11 @@ func (c *HTTPClient) DecodeJSON(ctx context.Context, req *http.Request, v any) e
 		return err
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(io.LimitReader(resp.Body, MaxBodyBytes)).Decode(v); err != nil {
+	body, err := readBodyCapped(resp.Body)
+	if err != nil {
+		return fmt.Errorf("%s: %w", c.id, RedactError(err, c.secretsSnapshot()...))
+	}
+	if err := json.Unmarshal(body, v); err != nil {
 		return fmt.Errorf("%s: decode: %w", c.id, RedactError(err, c.secretsSnapshot()...))
 	}
 	return nil
@@ -628,10 +771,27 @@ func (c *HTTPClient) DecodeXML(ctx context.Context, req *http.Request, v any) er
 		return err
 	}
 	defer resp.Body.Close()
-	if err := xml.NewDecoder(io.LimitReader(resp.Body, MaxBodyBytes)).Decode(v); err != nil {
+	body, err := readBodyCapped(resp.Body)
+	if err != nil {
+		return fmt.Errorf("%s: %w", c.id, RedactError(err, c.secretsSnapshot()...))
+	}
+	if err := xml.Unmarshal(body, v); err != nil {
 		return fmt.Errorf("%s: decode xml: %w", c.id, RedactError(err, c.secretsSnapshot()...))
 	}
 	return nil
+}
+
+// readBodyCapped reads at most MaxBodyBytes and reports overflow instead of
+// silently truncating (F-39).
+func readBodyCapped(r io.Reader) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, MaxBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxBodyBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", MaxBodyBytes)
+	}
+	return b, nil
 }
 
 // DetectAntiBotHTML inspects an HTML body for well-known anti-bot/CAPTCHA interstitial markers.
@@ -680,8 +840,12 @@ func isSSRFError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if netutil.IsBlocked(err) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "prohibited ip") ||
+		strings.Contains(msg, "prohibited port") ||
 		strings.Contains(msg, "denied by:") ||
 		strings.Contains(msg, "invalid redirect url") ||
 		strings.Contains(msg, "too many redirects")

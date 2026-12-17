@@ -49,13 +49,32 @@ func (b *BaseProvider) ResetPause() {
 	}
 }
 
-// SnapshotProbePause captures the HTTP client's in-memory pause window and returns a restore func.
-// Diagnostic probes use it so a probe 429/transport failure cannot poison the live provider pause state.
+// SnapshotProbePause is retained for compatibility; probes now run against
+// the live client with a probe context that forbids state mutation, so no
+// snapshot/restore (and its race with real traffic) is needed (F-38).
 func (b *BaseProvider) SnapshotProbePause() func() {
-	if b.client == nil {
-		return func() {}
+	return func() {}
+}
+
+// HTTPClient exposes the shared client for state adoption.
+func (b *BaseProvider) HTTPClient() *HTTPClient { return b.client }
+
+// AdoptRuntimeStateFrom carries limiter/pause/failure/secret state from the
+// previous instance of this provider into the rebuilt one (F-38).
+func (b *BaseProvider) AdoptRuntimeStateFrom(old Provider, rateLimit float64) {
+	if b.client == nil || old == nil {
+		return
 	}
-	return b.client.snapshotPauseState()
+	if oc, ok := old.(interface{ HTTPClient() *HTTPClient }); ok {
+		b.client.adoptStateFrom(oc.HTTPClient(), rateLimit)
+	}
+}
+
+// CloseIdleConnections releases non-shared transport idle connections.
+func (b *BaseProvider) CloseIdleConnections() {
+	if b.client != nil {
+		b.client.CloseIdleConnections()
+	}
 }
 
 // Enabled reports whether the provider is enabled and returns the canonical disabled reason otherwise.

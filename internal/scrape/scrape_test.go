@@ -869,17 +869,21 @@ func TestTestProviderIsolationDoesNotPolluteLiveState(t *testing.T) {
 	require.Len(t, provs, 1)
 	assert.Nil(t, provs[0].PausedUntil)
 
-	// 2. Live Search hits 429 (pausing live client & DB), then upstream recovers -> TestProvider still succeeds!
+	// 2. Live Search hits 429 (pausing live client & DB). A different title
+	// bypasses the short-TTL search cache (F-13) so the upstream is hit.
 	status.Store(http.StatusTooManyRequests)
-	pausedRes, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{Provider: new("isoprov")})
+	pausedRes, err := svc.Search(ctx, bk.Hash, model.MetadataQuery{Provider: new("isoprov"), Title: new("Dune Messiah")})
 	require.NoError(t, err)
 	require.Len(t, pausedRes.Errors, 1)
 
+	// 3. While the live provider is paused, TestProvider must respect the
+	// pause instead of probing through it with a fresh limiter (F-38):
+	// it diagnoses RateLimited without hitting the upstream.
 	status.Store(http.StatusOK)
 	probeWhilePaused, err := svc.TestProvider(ctx, "isoprov", model.TestMetadataProviderRequest{})
 	require.NoError(t, err)
-	assert.True(t, probeWhilePaused.Ok, "isolated TestProvider must probe independently even while live provider is paused")
-	assert.Equal(t, model.ProviderDiagnosisOk, probeWhilePaused.Diagnosis.Category)
+	assert.False(t, probeWhilePaused.Ok, "TestProvider must respect the live pause window")
+	assert.Equal(t, model.ProviderDiagnosisRateLimited, probeWhilePaused.Diagnosis.Category)
 }
 
 func TestFillFromRejectsGetMismatchAndWorkTypeConflict(t *testing.T) {

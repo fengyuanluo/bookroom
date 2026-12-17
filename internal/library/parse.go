@@ -26,15 +26,21 @@ func Parse(ctx context.Context, filePath string, format Format, originalName str
 	var err error
 	switch format {
 	case EPUB:
-		m, err = parseEPUB(filePath)
+		m, err = parseEPUB(ctx, filePath)
 	case PDF:
 		m, err = parsePDF(ctx, filePath)
 	case CBZ:
-		m, err = parseCBZ(filePath)
+		m, err = parseCBZ(ctx, filePath)
 	case CBR:
 		m, err = parseCBR(ctx, filePath)
 	}
 	_ = err // a parse failure only means fewer fields; the file-name fallback below still applies
+	return finishMetadata(m, originalName)
+}
+
+// finishMetadata applies the file-name fallback and field cleaning shared by
+// Parse and ValidateAndParse.
+func finishMetadata(m Metadata, originalName string) Metadata {
 	if m.Title == "" || len(m.Authors) == 0 {
 		title, author := FilenameMetadata(originalName)
 		if m.Title == "" {

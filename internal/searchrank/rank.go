@@ -95,31 +95,151 @@ type OriginHit struct {
 }
 
 // Common high-frequency Traditional -> Simplified character folds for Chinese book titles/authors.
-var t2sReplacer = strings.NewReplacer(
-	"書", "书", "國", "国", "學", "学", "體", "体", "劍", "剑", "龍", "龙", "鳳", "凤",
-	"愛", "爱", "夢", "梦", "風", "风", "雲", "云", "飛", "飞", "無", "无", "雙", "双",
-	"戰", "战", "傳", "传", "記", "记", "錄", "录", "詭", "诡",
-	"長", "长", "開", "开", "門", "门", "關", "关", "時", "时", "間", "间", "話", "话",
-	"語", "语", "說", "说", "讀", "读", "萬", "万", "億", "亿", "與", "与", "為", "为",
-	"後", "后", "來", "来", "會", "会", "經", "经", "過", "过", "進", "进", "這", "这",
-	"點", "点", "頭", "头", "實", "实", "對", "对", "將", "将", "當", "当", "發", "发",
-	"動", "动", "機", "机", "業", "业", "華", "华", "東", "东", "義", "义", "氣", "气",
-	"師", "师", "軍", "军", "聖", "圣", "靈", "灵", "俠", "侠", "紀", "纪",
-	"蒼", "苍", "亂", "乱", "紅", "红", "樓", "楼", "殘", "残", "陽", "阳",
-	"陰", "阴", "滅", "灭", "殺", "杀", "絕", "绝", "塵", "尘", "緣", "缘",
-	"劉", "刘", "張", "张", "陳", "陈", "趙", "赵", "楊", "杨", "黃", "黄", "吳", "吴",
-	"鄭", "郑", "孫", "孙", "馬", "马", "許", "许", "鄧", "邓", "葉", "叶", "蘇", "苏",
-	"盧", "卢", "蔣", "蒋", "賈", "贾", "蕭", "萧", "韓", "韩", "馮", "冯", "謝", "谢",
-	"羅", "罗", "錢", "钱", "設", "设", "評", "评", "導", "导", "解", "解", "歸", "归",
-)
+var t2sFold = map[rune]rune{
+	'書': '书',
+	'國': '国',
+	'學': '学',
+	'體': '体',
+	'劍': '剑',
+	'龍': '龙',
+	'鳳': '凤',
+	'愛': '爱',
+	'夢': '梦',
+	'風': '风',
+	'雲': '云',
+	'飛': '飞',
+	'無': '无',
+	'雙': '双',
+	'戰': '战',
+	'傳': '传',
+	'記': '记',
+	'錄': '录',
+	'詭': '诡',
+	'長': '长',
+	'開': '开',
+	'門': '门',
+	'關': '关',
+	'時': '时',
+	'間': '间',
+	'話': '话',
+	'語': '语',
+	'說': '说',
+	'讀': '读',
+	'萬': '万',
+	'億': '亿',
+	'與': '与',
+	'為': '为',
+	'後': '后',
+	'來': '来',
+	'會': '会',
+	'經': '经',
+	'過': '过',
+	'進': '进',
+	'這': '这',
+	'點': '点',
+	'頭': '头',
+	'實': '实',
+	'對': '对',
+	'將': '将',
+	'當': '当',
+	'發': '发',
+	'動': '动',
+	'機': '机',
+	'業': '业',
+	'華': '华',
+	'東': '东',
+	'義': '义',
+	'氣': '气',
+	'師': '师',
+	'軍': '军',
+	'聖': '圣',
+	'靈': '灵',
+	'俠': '侠',
+	'紀': '纪',
+	'蒼': '苍',
+	'亂': '乱',
+	'紅': '红',
+	'樓': '楼',
+	'殘': '残',
+	'陽': '阳',
+	'陰': '阴',
+	'滅': '灭',
+	'殺': '杀',
+	'絕': '绝',
+	'塵': '尘',
+	'緣': '缘',
+	'劉': '刘',
+	'張': '张',
+	'陳': '陈',
+	'趙': '赵',
+	'楊': '杨',
+	'黃': '黄',
+	'吳': '吴',
+	'鄭': '郑',
+	'孫': '孙',
+	'馬': '马',
+	'許': '许',
+	'鄧': '邓',
+	'葉': '叶',
+	'蘇': '苏',
+	'盧': '卢',
+	'蔣': '蒋',
+	'賈': '贾',
+	'蕭': '萧',
+	'韓': '韩',
+	'馮': '冯',
+	'謝': '谢',
+	'羅': '罗',
+	'錢': '钱',
+	'設': '设',
+	'評': '评',
+	'導': '导',
+	'解': '解',
+	'歸': '归',
+}
 
 // Fold normalizes text via NFKC, lowercase, punctuation stripping, whitespace collapsing, and CJK T2S folding.
+// F-16: single pass with a no-change fast path (already-folded authors/tags return the input
+// string with zero allocations) instead of NFKC+ToLower+Replacer+Builder (up to 4 copies).
 func Fold(s string) string {
-	s = norm.NFKC.String(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
 	}
-	s = t2sReplacer.Replace(strings.ToLower(s))
+	if !norm.NFKC.IsNormalString(s) {
+		s = norm.NFKC.String(s)
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return ""
+		}
+	}
+	changed := false
+	prevSpace := false
+	for _, r := range s {
+		switch {
+		case r == ' ':
+			if prevSpace {
+				changed = true
+			}
+			prevSpace = true
+		case unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r):
+			changed = true
+			prevSpace = true
+		default:
+			prevSpace = false
+			if unicode.ToLower(r) != r {
+				changed = true
+			} else if _, ok := t2sFold[r]; ok {
+				changed = true
+			}
+		}
+		if changed {
+			break
+		}
+	}
+	if !changed {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	lastSpace := false
@@ -130,6 +250,10 @@ func Fold(s string) string {
 				lastSpace = true
 			}
 			continue
+		}
+		r = unicode.ToLower(r)
+		if v, ok := t2sFold[r]; ok {
+			r = v
 		}
 		lastSpace = false
 		b.WriteRune(r)
@@ -157,6 +281,10 @@ func Classify(query, name, author, kind string, precision bool) Tier {
 }
 
 func classifyPrepared(pq PreparedQuery, name, author, kind string, precision bool) Tier {
+	return classifyPreparedFolded(pq, name, "", author, kind, precision)
+}
+
+func classifyPreparedFolded(pq PreparedQuery, name, foldedName, author, kind string, precision bool) Tier {
 	if pq.Folded == "" && !pq.HasISBN {
 		if precision {
 			return TierNone
@@ -176,9 +304,10 @@ func classifyPrepared(pq PreparedQuery, name, author, kind string, precision boo
 		}
 	}
 	res := ScorePrepared(pq, ScoreCandidate{
-		Title:   name,
-		Authors: authors,
-		Tags:    tags,
+		Title:       name,
+		FoldedTitle: foldedName,
+		Authors:     authors,
+		Tags:        tags,
 	})
 	if res.Bucket == BucketNone {
 		if precision {
@@ -195,6 +324,7 @@ func classifyPrepared(pq PreparedQuery, name, author, kind string, precision boo
 // followed by higher origin counts.
 func MergeAndRank(query string, precision bool, candidates []Candidate) []MergedWork {
 	byKey := make(map[string]*MergedWork, len(candidates))
+	seenOrigins := make(map[string]bool, len(candidates))
 	order := make([]string, 0, len(candidates))
 	pq := PrepareQuery(query)
 
@@ -202,11 +332,12 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 		if strings.TrimSpace(c.Name) == "" {
 			continue
 		}
-		tier := classifyPrepared(pq, c.Name, c.Author, c.Kind, precision)
+		foldedName, foldedAuthor := Fold(c.Name), Fold(c.Author)
+		tier := classifyPreparedFolded(pq, c.Name, foldedName, c.Author, c.Kind, precision)
 		if tier == TierNone {
 			continue
 		}
-		key := workKeyFromFolded(Fold(c.Name), Fold(c.Author))
+		key := workKeyFromFolded(foldedName, foldedAuthor)
 		origin := OriginHit{
 			SourceID:    c.SourceID,
 			SourceName:  c.SourceName,
@@ -238,6 +369,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 				Origins:     []OriginHit{origin},
 			}
 			byKey[key] = mw
+			seenOrigins[key+"\x00"+origin.SourceID+"\x00"+origin.BookURL] = true
 			order = append(order, key)
 			continue
 		}
@@ -268,14 +400,9 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 		if existing.LastChapter == "" && c.LastChapter != "" {
 			existing.LastChapter = c.LastChapter
 		}
-		dupOrigin := false
-		for _, o := range existing.Origins {
-			if o.SourceID == origin.SourceID && o.BookURL == origin.BookURL {
-				dupOrigin = true
-				break
-			}
-		}
-		if !dupOrigin {
+		originKey := key + "\x00" + origin.SourceID + "\x00" + origin.BookURL
+		if !seenOrigins[originKey] {
+			seenOrigins[originKey] = true
 			existing.Origins = append(existing.Origins, origin)
 		}
 	}
@@ -310,7 +437,9 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 
 // ScoreCandidate carries normalized metadata fields for library relevance scoring.
 type ScoreCandidate struct {
-	Title       string
+	Title string
+	// FoldedTitle, when set, is Fold(Title) precomputed by the caller (avoids re-folding).
+	FoldedTitle string
 	Authors     []string
 	ISBN        string
 	Description string
@@ -354,9 +483,15 @@ func PrepareQuery(raw string) PreparedQuery {
 	isbn, hasISBN := NormalizeISBN(raw)
 	fields := strings.Fields(raw)
 	tokens := make([]string, 0, len(fields))
-	for _, f := range fields {
-		if ft := Fold(f); ft != "" {
-			tokens = append(tokens, ft)
+	if len(fields) == 1 {
+		if folded != "" {
+			tokens = append(tokens, folded)
+		}
+	} else {
+		for _, f := range fields {
+			if ft := Fold(f); ft != "" {
+				tokens = append(tokens, ft)
+			}
 		}
 	}
 	return PreparedQuery{
@@ -414,15 +549,18 @@ func ScorePrepared(pq PreparedQuery, c ScoreCandidate) ScoreBreakdown {
 			return ScoreBreakdown{Bucket: BucketExact, Score: 100.0}
 		}
 	}
-	fn := Fold(c.Title)
-	var validAuthors []string
+	fn := c.FoldedTitle
+	if fn == "" {
+		fn = Fold(c.Title)
+	}
+	var authorBuf [8]string
+	validAuthors := authorBuf[:0]
 	for _, a := range c.Authors {
 		fa := Fold(a)
 		if !isJunkAuthor(fa) {
 			validAuthors = append(validAuthors, fa)
 		}
 	}
-	faJoined := strings.Join(validAuthors, " ")
 	deriv := isDerivativeTitle(fn, pq.Folded)
 	shortASCII := isShortASCII(pq.Folded)
 
@@ -486,7 +624,7 @@ func ScorePrepared(pq PreparedQuery, c ScoreCandidate) ScoreBreakdown {
 
 		// 6. Multi-token conjunction across title + valid authors + tags + description/series
 		if len(pq.Tokens) > 1 {
-			haystack := fn + " " + faJoined + " " + Fold(strings.Join(c.Tags, " ")) + " " + Fold(c.Description)
+			haystack := fn + " " + strings.Join(validAuthors, " ") + " " + Fold(strings.Join(c.Tags, " ")) + " " + Fold(c.Description)
 			matchedAll := true
 			for _, tok := range pq.Tokens {
 				if !strings.Contains(haystack, tok) {

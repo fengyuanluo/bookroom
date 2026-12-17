@@ -17,15 +17,14 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"bookroom/internal/auth"
@@ -67,12 +66,12 @@ func run(args []string) error {
 		fmt.Println(usage)
 		return nil
 	case "legado-worker":
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signalContext()
 		defer stop()
 		hosts, memMiB, maxConc := legadoworker.ParseWorkerEnv()
 		return legadoworker.RunWorker(ctx, hosts, memMiB, maxConc)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	defer stop()
 	app, err := open(ctx)
 	if err != nil {
@@ -229,13 +228,21 @@ func (a *app) serve(ctx context.Context) error {
 	}()
 	defer func() {
 		bgCancel()
-		wg.Wait()
+		if !waitGroupTimeout(&wg, 5*time.Second) {
+			a.log.Warn("background goroutines did not stop within 5s; continuing shutdown")
+		}
 		a.auth.Close()
 	}()
+	// Request contexts derive from serveCtx (not the signal ctx) so shutdown
+	// can grant a short grace period, then abort long tasks explicitly (F-19).
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer serveCancel()
 	hs := &http.Server{
 		Addr:              a.cfg.Addr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return serveCtx },
 		ReadHeaderTimeout: 15 * time.Second,
+		MaxHeaderBytes:    64 << 10, // F-52: bound slow/oversized headers
 		ReadTimeout:       60 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -245,13 +252,19 @@ func (a *app) serve(ctx context.Context) error {
 	a.log.Info("bookroom listening", "addr", a.cfg.Addr, "data", a.cfg.DataDir, "version", version)
 	select {
 	case err := <-errc:
+		serveCancel()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
 		return err
 	case <-ctx.Done():
 	}
 	a.log.Info("shutting down")
-	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	return hs.Shutdown(shutdown)
+	forced, err := shutdownHTTPServer(hs, serveCancel, 5*time.Second, 20*time.Second)
+	if forced {
+		a.log.Warn("http shutdown forced after deadline; long tasks were aborted")
+	}
+	return err
 }
 
 // housekeeping removes expired refresh tokens and stale upload spools and refreshes planner statistics

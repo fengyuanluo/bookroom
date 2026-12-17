@@ -64,15 +64,20 @@ var (
 	regexAttrSelectorPattern = regexp.MustCompile(`\[\s*([A-Za-z_][-A-Za-z0-9_:.]*)\s*~=\s*((?:\\.|[^\]])+)\]`)
 	pseudoClassPattern       = regexp.MustCompile(`:(eq|gt|lt)\(\s*(-?\d+)\s*\)`)
 	selectorIndexSegmentRe   = regexp.MustCompile(`^!?-?\d+(?::-?\d*)?$|^!?-?\d+:$|^!?-?\d*:-?\d+$|^!:-?\d+$|^!:-?\d+:$`)
-	matcherCache             = lru.New[string, compiledMatcher](selectorCacheSize)
-	parsedCache              = lru.New[string, parsedSelector](selectorCacheSize)
-	regexAttrCache           = lru.New[string, regexAttrSelectors](selectorCacheSize)
+	matcherCache             = lru.NewWithLimits[string, compiledMatcher](selectorCacheSize, 4<<20, func(k string, _ compiledMatcher) int64 { return int64(len(k))*4 + 256 })
+	parsedCache              = lru.NewWithLimits[string, parsedSelector](selectorCacheSize, 4<<20, func(k string, _ parsedSelector) int64 { return int64(len(k))*2 + 256 })
+	regexAttrCache           = lru.NewWithLimits[string, regexAttrSelectors](selectorCacheSize, 2<<20, func(k string, _ regexAttrSelectors) int64 { return int64(len(k))*2 + 256 })
 	matchNothing             = cascadia.Selector(func(*html.Node) bool { return false })
 	matchAnyElement, _       = compileMatcher("*")
 	selectorKeywordSet       = []string{"text", "children"}
 )
 
+const maxSelectorBytes = 8 << 10
+
 func compileMatcher(selector string) (goquery.Matcher, error) {
+	if len(selector) > maxSelectorBytes {
+		return nil, fmt.Errorf("%w: selector exceeds %d bytes", ErrInvalidSelector, maxSelectorBytes)
+	}
 	compiled := matcherCache.GetOrCompute(selector, func() compiledMatcher {
 		m, err := cascadia.Compile(selector)
 		if err != nil {

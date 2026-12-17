@@ -511,6 +511,10 @@ func (s *Storage) Object(ctx context.Context, token string) (library.File, error
 
 // DownloadURLs signs downloads for the keys the user may read; others map to nil.
 func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []string, baseURL string) (map[string]*string, error) {
+	// F-40: ids/keys lists are capped (foundation contract: ids <= 5000 here).
+	if len(keys) > 5000 {
+		return nil, Fail(http.StatusRequestEntityTooLarge, "keys length exceeds max 5000")
+	}
 	out := make(map[string]*string, len(keys))
 	stored := map[string]bool{}
 	var own []string
@@ -599,6 +603,10 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	if p.PageSize < 1 || p.PageSize > 1000 {
 		p.PageSize = 50
 	}
+	// F-35: bound deep OFFSET; pages beyond the cap return an empty page (total
+	// is still reported) instead of scanning arbitrarily far.
+	const maxStorageOffset = 100000
+	deepPage := int64(p.Page-1)*int64(p.PageSize) > maxStorageOffset
 	col := map[string]string{"created_at": "created_at", "updated_at": "updated_at", "file_size": "file_size", "file_key": "file_key"}[p.SortBy]
 	if col == "" {
 		col = "created_at"
@@ -621,8 +629,12 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	if err := s.st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE "+where, args...).Scan(&total); err != nil {
 		return model.StorageListResponse{}, err
 	}
+	limitArg, offsetArg := p.PageSize, (p.Page-1)*p.PageSize
+	if deepPage {
+		limitArg, offsetArg = 0, 0
+	}
 	rows, err := s.st.R.QueryContext(ctx, fmt.Sprintf("SELECT user_id, file_key, book_hash, replica_kind, replica_id, file_size, stored, created_at, updated_at FROM files WHERE %s ORDER BY %s %s LIMIT ? OFFSET ?", where, col, dir),
-		append(args, p.PageSize, (p.Page-1)*p.PageSize)...)
+		append(args, limitArg, offsetArg)...)
 	if err != nil {
 		return model.StorageListResponse{}, err
 	}
@@ -694,6 +706,9 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	// Every other file of the same book or replica comes along (Readest groups them in its UI), but
 	// never past the requested page size.
 	remaining := pageSize - len(order) - len(syntheticPage)
+	if deepPage {
+		remaining = 0
+	}
 	var absorbed []db.File
 	if remaining > 0 && (len(order) > 0) {
 		seenHash, seenRep := map[string]bool{}, map[string]bool{}

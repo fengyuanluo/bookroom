@@ -20,7 +20,10 @@ const (
 	cookieCacheCapacity     = 4096
 	cookieNegativeCacheTTL  = time.Minute
 	cookieMaxHeaderLength   = 4096
-	sessionCookieMaxDomains = 2048
+	sessionCookieMaxDomains = 256
+	sessionCookieMaxPerHost = 64
+	sessionCookieMaxName    = 256
+	sessionCookieMaxValue   = 4096
 )
 
 // SessionCookieStore holds non-persistent session cookies bounded by LRU domain eviction.
@@ -64,6 +67,12 @@ func (s *SessionCookieStore) Save(domainName string, cookies []*http.Cookie) {
 		}
 	}
 	for _, cookie := range cookies {
+		if len(cookie.Name) > sessionCookieMaxName || len(cookie.Value) > sessionCookieMaxValue {
+			continue
+		}
+		if _, exists := m[cookie.Name]; !exists && len(m) >= sessionCookieMaxPerHost {
+			continue
+		}
 		m[cookie.Name] = cookie.Value
 	}
 }
@@ -89,6 +98,12 @@ func (s *SessionCookieStore) Replace(domainName string, cookies []*http.Cookie) 
 	}
 	m := make(map[string]string, len(cookies))
 	for _, cookie := range cookies {
+		if len(cookie.Name) > sessionCookieMaxName || len(cookie.Value) > sessionCookieMaxValue {
+			continue
+		}
+		if _, exists := m[cookie.Name]; !exists && len(m) >= sessionCookieMaxPerHost {
+			continue
+		}
 		m[cookie.Name] = cookie.Value
 	}
 	if elem, ok := s.items[domainName]; ok {
@@ -290,10 +305,6 @@ func (m *CookieManager) Save(ctx context.Context, rawURL string, headers http.He
 	if host == "" {
 		return nil
 	}
-	dom, err := cookieDomain(rawURL)
-	if err != nil {
-		return nil
-	}
 	cookies := (&http.Response{Header: headers}).Cookies()
 	sessionCookies := map[string][]*http.Cookie{}
 	now := time.Now()
@@ -302,7 +313,7 @@ func (m *CookieManager) Save(ctx context.Context, rawURL string, headers http.He
 		if cookieHost != "" && !domainMatch(host, cookieHost) {
 			continue
 		}
-		owner := dom
+		owner := host // F-46 host-only unless explicit Domain attr
 		if cookieHost != "" {
 			owner = cookieHost
 		}

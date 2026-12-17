@@ -2,16 +2,27 @@ package httpapi
 
 import (
 	"context"
+	"time"
 
 	"bookroom/internal/api"
 	"bookroom/internal/apperr"
 )
 
 func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadataRequestObject) (api.SearchBookMetadataResponseObject, error) {
+	releaseOp, opErr := acquireUserOp(currentUser(ctx).ID, currentUser(ctx).IsAdmin, "metadata-search", "", 5*time.Second, 1)
+	if opErr != nil {
+		return nil, opErr
+	}
+	defer releaseOp()
 	var q api.MetadataQuery
 	if r.Body != nil {
 		q = *r.Body
 	}
+	release, err := acquireLongTask(rc(ctx), currentUser(ctx).ID, longTaskWeightSearch)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	res, err := s.Scrape.Search(rc(ctx), r.Hash, apiMetadataQueryToModel(q))
 	if err != nil {
 		return nil, err
@@ -20,6 +31,11 @@ func (s *Server) SearchBookMetadata(ctx context.Context, r api.SearchBookMetadat
 }
 
 func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataRequestObject) (api.ApplyBookMetadataResponseObject, error) {
+	release, err := acquireLongTask(rc(ctx), currentUser(ctx).ID, longTaskWeightSearch)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	b, err := s.Scrape.Apply(rc(ctx), currentUser(ctx).ID, r.Hash, apiApplyMetadataRequestToModel(*r.Body))
 	if err != nil {
 		return nil, err
@@ -28,6 +44,11 @@ func (s *Server) ApplyBookMetadata(ctx context.Context, r api.ApplyBookMetadataR
 }
 
 func (s *Server) RefreshBookMetadata(ctx context.Context, r api.RefreshBookMetadataRequestObject) (api.RefreshBookMetadataResponseObject, error) {
+	releaseOp, opErr := acquireUserOp(currentUser(ctx).ID, currentUser(ctx).IsAdmin, "metadata-refresh", r.Hash, time.Minute, 0)
+	if opErr != nil {
+		return nil, opErr
+	}
+	defer releaseOp()
 	if s.Cfg != nil && !s.Cfg.ScrapeAuto {
 		return nil, apperr.Conflict("automatic metadata scraping is disabled")
 	}
