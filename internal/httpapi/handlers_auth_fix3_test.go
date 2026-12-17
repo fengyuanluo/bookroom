@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,3 +270,80 @@ func TestFix3GzipAndETag(t *testing.T) {
 	assert.Empty(t, w.Header().Get("Content-Encoding"), "SSE must not be gzipped")
 	assert.Contains(t, w.Body.String(), "data: hi")
 }
+
+// F-02/F-52: a chunked upload larger than the global body budget must not fail mid-stream with
+// 429; its reservation is capped at the import tier while the rest streams uncounted.
+func TestFix3BudgetReaderCapsUploadReservation(t *testing.T) {
+	b := newBodyBudget(64)
+	payload := bytes.Repeat([]byte("x"), 200)
+	r := &budgetReader{
+		rc:       io.NopCloser(bytes.NewReader(payload)),
+		budget:   b,
+		charged:  &atomic.Int64{},
+		exceeded: &atomic.Bool{},
+		capTotal: 16,
+	}
+	body, err := io.ReadAll(r)
+	require.NoError(t, err)
+	assert.Len(t, body, 200)
+	assert.EqualValues(t, 16, r.charged.Load(), "reservation capped at the upload tier")
+	assert.False(t, r.exceeded.Load())
+	b.release(r.charged.Load())
+	assert.EqualValues(t, 0, b.used.Load())
+}
+
+// F-02: lazy body-budget initialization on a struct-literal Server must be race-free.
+func TestFix3GetBodyBudgetConcurrentInit(t *testing.T) {
+	s := &Server{}
+	var wg sync.WaitGroup
+	got := make([]*bodyBudget, 32)
+	for i := range got {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got[i] = s.getBodyBudget()
+		}(i)
+	}
+	wg.Wait()
+	require.NotNil(t, got[0])
+	for _, b := range got {
+		assert.Same(t, got[0], b)
+	}
+}
+
+// F-02/F-52: a chunked (unknown Content-Length) upload larger than the global body budget must
+// stream through limitBody without a mid-stream 429; only the import tier is reserved.
+func TestFix3ChunkedUploadBeyondGlobalBudgetStreams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	s := &Server{Deps: Deps{Cfg: &config.Config{
+		GlobalBodyBudgetBytes: 1024,
+		BodyLimitImportBytes:  512,
+		MaxUpload:             64 << 20,
+	}}}
+	r := gin.New()
+	r.Use(s.limitBody)
+	var got int
+	r.POST("/api/v1/books", func(c *gin.Context) {
+		b, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			c.String(http.StatusInternalServerError, err.Error())
+			return
+		}
+		got = len(b)
+		c.Status(http.StatusOK)
+	})
+
+	// Force ContentLength < 0 by wrapping the body reader (no known length).
+	body := &unknownLengthReader{r: strings.NewReader(strings.Repeat("x", 4096))}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/books", body)
+	req.ContentLength = -1
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, 4096, got)
+	assert.EqualValues(t, 0, s.getBodyBudget().used.Load(), "reservation released after the request")
+}
+
+type unknownLengthReader struct{ r io.Reader }
+
+func (u *unknownLengthReader) Read(p []byte) (int, error) { return u.r.Read(p) }

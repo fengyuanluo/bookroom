@@ -682,6 +682,7 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 					if serr != nil || fullSrc == nil {
 						return
 					}
+					s.revalidateSourceTrust(warmCtx, fullSrc)
 					kinds, kerr := s.evalOrGetDynamicExploreKinds(warmCtx, fullSrc, false)
 					if kerr == nil {
 						sources[baseIdx+listIdx].Kinds = kinds
@@ -821,6 +822,13 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 	}
 	if s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "legado engine not initialized")
+	}
+	exploreURL = strings.TrimSpace(derefStr(r.Params.Url))
+	if exploreURL == "" {
+		return nil, apperr.BadRequest("url query parameter is required")
+	}
+	if err := s.validateClientExploreURL(rctx, exploreURL, src); err != nil {
+		return nil, err
 	}
 	exploreURL = stripClientURLOptions(exploreURL)
 	if exploreURL == "" {
@@ -997,7 +1005,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 
 	// Global + per-user admission before opening the stream, so overload is
 	// a clean 429 rather than N unbounded 16-way fan-outs (F-07).
-	release, err := acquireLongTask(rctx, userID, longTaskWeightSearch)
+	release, err := s.acquireLongTask(rctx, userID, longTaskWeightSearch)
 	if err != nil {
 		return nil, err
 	}
@@ -1286,7 +1294,7 @@ type importProgressFunc func(stage string, current, total int, message string)
 func (s *Server) runDiscoverImportDeduped(ctx context.Context, userID, sourceID, bookURL, format, shelf string, onProgress importProgressFunc, onWait func()) (map[string]any, error) {
 	key := strings.Join([]string{"discover-import", userID, sourceID, bookURL, format, shelf}, "\x00")
 	val, _, err := runDeduped(ctx, key, discoverImportTotalBudget, onWait, func(leaderCtx context.Context) (any, error) {
-		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightImport)
+		release, aerr := s.acquireLongTask(leaderCtx, userID, longTaskWeightImport)
 		if aerr != nil {
 			return nil, aerr
 		}
@@ -1892,7 +1900,7 @@ func (s *Server) CheckSerialWorkUpdate(ctx context.Context, r api.CheckSerialWor
 	userID := currentUser(ctx).ID
 	key := "serial-check\x00" + strings.TrimSpace(r.WorkId)
 	val, _, err := runDeduped(rc(ctx), key, serialWorkTotalTimeout, nil, func(leaderCtx context.Context) (any, error) {
-		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
+		release, aerr := s.acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
 		if aerr != nil {
 			return nil, aerr
 		}
@@ -1966,7 +1974,7 @@ func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWor
 	userID := currentUser(ctx).ID
 	key := "serial-rescrape\x00" + strings.TrimSpace(r.WorkId)
 	val, _, err := runDeduped(rc(ctx), key, serialWorkTotalTimeout, nil, func(leaderCtx context.Context) (any, error) {
-		release, aerr := acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
+		release, aerr := s.acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
 		if aerr != nil {
 			return nil, aerr
 		}

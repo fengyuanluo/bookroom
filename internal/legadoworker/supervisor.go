@@ -445,6 +445,13 @@ func (s *Supervisor) Close() {
 		case <-p.done:
 		case <-time.After(5 * time.Second):
 		}
+		// Bound the writerWG drain so a stuck pipe write cannot hang Close.
+		done := make(chan struct{})
+		go func() { p.writerWG.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
@@ -888,12 +895,27 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 	w := &writeRequest{payload: payload, done: make(chan error, 1)}
 	if err := p.enqueueWrite(w, isPriorityMethod(req.Method)); err != nil {
 		p.unregister(req.ID)
+		// terminate() may have failed the proc with a specific sentinel
+		// (ErrWorkerClosed / ErrWorkerKilledOOM) between activeProc and
+		// enqueueWrite; prefer the proc's termination reason over generic crash.
+		if resErr := procTerminationError(p, respCh); resErr != nil {
+			return p.pid, resErr
+		}
+		if s.isClosed() {
+			return p.pid, ErrWorkerClosed
+		}
 		return p.pid, err
 	}
 	select {
 	case werr := <-w.done:
 		if werr != nil {
 			p.unregister(req.ID)
+			if resErr := procTerminationError(p, respCh); resErr != nil {
+				return p.pid, resErr
+			}
+			if s.isClosed() {
+				return p.pid, ErrWorkerClosed
+			}
 			return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, werr)
 		}
 	case <-callCtx.Done():
@@ -904,12 +926,11 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 		return p.pid, callCtx.Err()
 	case <-p.done:
 		p.unregister(req.ID)
-		select {
-		case res := <-respCh:
-			if res.err != nil {
-				return p.pid, res.err
-			}
-		default:
+		if resErr := procTerminationError(p, respCh); resErr != nil {
+			return p.pid, resErr
+		}
+		if s.isClosed() {
+			return p.pid, ErrWorkerClosed
 		}
 		return p.pid, ErrWorkerCrashed
 	}
@@ -975,6 +996,24 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 	}
 }
 
+// procTerminationError converts a failed proc/pending response into the most
+// specific sentinel available (ErrWorkerClosed, ErrWorkerKilledOOM, etc.).
+func procTerminationError(p *workerProc, respCh chan workerResult) error {
+	if respCh != nil {
+		select {
+		case res := <-respCh:
+			if res.err != nil {
+				return res.err
+			}
+		default:
+		}
+	}
+	if p != nil && p.killedByRSS.Load() {
+		return ErrWorkerKilledOOM
+	}
+	return nil
+}
+
 func cloneSourceState(st legado.SourceState) legado.SourceState {
 	return legado.SourceState{
 		Cookies:          maps.Clone(st.Cookies),
@@ -1006,34 +1045,27 @@ func (s *Supervisor) Ping(ctx context.Context) (int, error) {
 	return s.call(ctx, rpcRequest{Method: "ping"}, &res)
 }
 
-func sourceState(src *legado.BookSource) legado.SourceState {
-	if src == nil {
-		return legado.SourceState{}
-	}
-	return legado.SourceState{Cookies: src.Cookies, Variables: src.Variables}
-}
-
 func (s *Supervisor) ExploreKinds(ctx context.Context, src *legado.BookSource) ([]legado.ExploreKind, error) {
 	var out []legado.ExploreKind
-	_, err := s.call(ctx, rpcRequest{Method: "explore_kinds", Source: src, State: sourceState(src)}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "explore_kinds", Source: src}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Search(ctx context.Context, src *legado.BookSource, query string, page int) ([]legado.SearchBook, error) {
 	var out []legado.SearchBook
-	_, err := s.call(ctx, rpcRequest{Method: "search", Source: src, State: sourceState(src), Query: query, Page: page}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "search", Source: src, Query: query, Page: page}, &out)
 	return out, err
 }
 
 func (s *Supervisor) Explore(ctx context.Context, src *legado.BookSource, exploreURL string, page int) ([]legado.SearchBook, error) {
 	var out []legado.SearchBook
-	_, err := s.call(ctx, rpcRequest{Method: "explore", Source: src, State: sourceState(src), URL: exploreURL, Page: page}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "explore", Source: src, URL: exploreURL, Page: page}, &out)
 	return out, err
 }
 
 func (s *Supervisor) BookInfo(ctx context.Context, src *legado.BookSource, bookURL string) (legado.BookInfo, error) {
 	var out legado.BookInfo
-	_, err := s.call(ctx, rpcRequest{Method: "book_info", Source: src, State: sourceState(src), URL: bookURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "book_info", Source: src, URL: bookURL}, &out)
 	return out, err
 }
 
@@ -1043,7 +1075,7 @@ func (s *Supervisor) Toc(ctx context.Context, src *legado.BookSource, tocURL str
 		book = bookOpt[0]
 	}
 	var out []legado.Chapter
-	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, State: sourceState(src), URL: tocURL, Book: book}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "toc", Source: src, URL: tocURL, Book: book}, &out)
 	return out, err
 }
 
@@ -1053,7 +1085,7 @@ func (s *Supervisor) Chapter(ctx context.Context, src *legado.BookSource, chapte
 		book = bookOpt[0]
 	}
 	var out string
-	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, State: sourceState(src), URL: chapterURL, NextChapterURL: nextChapterURL, Book: book}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "chapter", Source: src, URL: chapterURL, NextChapterURL: nextChapterURL, Book: book}, &out)
 	return out, err
 }
 
@@ -1063,19 +1095,19 @@ func (s *Supervisor) ChapterBatch(ctx context.Context, src *legado.BookSource, b
 		book = bookOpt[0]
 	}
 	var out map[string]string
-	_, err := s.call(ctx, rpcRequest{Method: "chapter_batch", Source: src, State: sourceState(src), URL: bookURL, Chapters: chapters, Book: book}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "chapter_batch", Source: src, URL: bookURL, Chapters: chapters, Book: book}, &out)
 	return out, err
 }
 
 func (s *Supervisor) LoginUI(ctx context.Context, src *legado.BookSource) (legado.LoginUIResult, error) {
 	var out legado.LoginUIResult
-	_, err := s.call(ctx, rpcRequest{Method: "login_ui", Source: src, State: sourceState(src)}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "login_ui", Source: src}, &out)
 	return out, err
 }
 
 func (s *Supervisor) RunLoginAction(ctx context.Context, src *legado.BookSource, infoMap map[string]string, actionJS string) (legado.LoginActionResult, error) {
 	var out legado.LoginActionResult
-	_, err := s.call(ctx, rpcRequest{Method: "login_action", Source: src, State: sourceState(src), InfoMap: infoMap, JSCode: actionJS}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "login_action", Source: src, InfoMap: infoMap, JSCode: actionJS}, &out)
 	return out, err
 }
 
@@ -1175,7 +1207,7 @@ func (s *Supervisor) ProbeDomain(ctx context.Context, rawURL string, trusted boo
 
 func (s *Supervisor) FetchCover(ctx context.Context, src *legado.BookSource, coverURL string) (legado.CoverResult, error) {
 	var out legado.CoverResult
-	_, err := s.call(ctx, rpcRequest{Method: "fetch_cover", Source: src, State: sourceState(src), URL: coverURL}, &out)
+	_, err := s.call(ctx, rpcRequest{Method: "fetch_cover", Source: src, URL: coverURL}, &out)
 	return out, err
 }
 

@@ -102,6 +102,7 @@ type Server struct {
 	authLimiter    *authRateLimiter
 	kindsCache     exploreKindsCache
 	bodyBudget     *bodyBudget
+	bodyBudgetMu   sync.Mutex
 	preAuthSem     chan struct{}
 	openapiETag    string
 }
@@ -835,17 +836,29 @@ func (b *bodyBudget) release(n int64) {
 const bodyBudgetCtxKey = "bookroom.bodyBudgetExceeded"
 
 // budgetReader charges streamed body bytes against the global budget as they are read.
+// capTotal, when > 0, caps cumulative bytes reserved (uploads stream to disk, so their
+// reservation is bounded by the import tier even when the transfer is larger).
 type budgetReader struct {
 	rc       io.ReadCloser
 	budget   *bodyBudget
 	charged  *atomic.Int64
 	exceeded *atomic.Bool
+	capTotal int64
 }
 
 func (r *budgetReader) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	if n > 0 {
-		if got, ok := r.budget.reserve(int64(n)); ok {
+		charge := int64(n)
+		if r.capTotal > 0 {
+			if remaining := r.capTotal - r.charged.Load(); remaining <= 0 {
+				// Upload already reserved its capped share; stream the rest uncounted.
+				return n, err
+			} else if charge > remaining {
+				charge = remaining
+			}
+		}
+		if got, ok := r.budget.reserve(charge); ok {
 			r.charged.Add(got)
 		} else {
 			r.exceeded.Store(true)
@@ -918,11 +931,7 @@ func (s *Server) limitBody(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	budget := s.bodyBudget
-	if budget == nil {
-		budget = newBodyBudget(bodyBudgetLimit(s.Cfg))
-		s.bodyBudget = budget
-	}
+	budget := s.getBodyBudget()
 	exceeded := &atomic.Bool{}
 	c.Set(bodyBudgetCtxKey, exceeded)
 	charged := &atomic.Int64{}
@@ -952,11 +961,26 @@ func (s *Server) limitBody(c *gin.Context) {
 		tooLarge: flag,
 	}
 	if c.Request.ContentLength < 0 {
-		c.Request.Body = &budgetReader{rc: body, budget: budget, charged: charged, exceeded: exceeded}
+		br := &budgetReader{rc: body, budget: budget, charged: charged, exceeded: exceeded}
+		if isUpload {
+			br.capTotal = s.importBodyLimit()
+		}
+		c.Request.Body = br
 	} else {
 		c.Request.Body = body
 	}
 	c.Next()
+}
+
+// getBodyBudget returns the process-wide body budget, lazily initializing it so struct-literal
+// Servers in tests are safe under concurrent requests.
+func (s *Server) getBodyBudget() *bodyBudget {
+	s.bodyBudgetMu.Lock()
+	defer s.bodyBudgetMu.Unlock()
+	if s.bodyBudget == nil {
+		s.bodyBudget = newBodyBudget(bodyBudgetLimit(s.Cfg))
+	}
+	return s.bodyBudget
 }
 
 func isBookUpload(method, cp string) bool {

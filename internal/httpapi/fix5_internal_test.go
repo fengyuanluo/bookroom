@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/config"
 )
 
 // F-07: global weighted cap and per-user cap both bound admission; excess
@@ -209,4 +210,50 @@ func TestImportFetcherSharedTransport(t *testing.T) {
 	assert.True(t, tr.ForceAttemptHTTP2)
 	assert.Equal(t, 8, tr.MaxConnsPerHost)
 	assert.Positive(t, tr.TLSHandshakeTimeout)
+}
+
+// F-07/F-41: when the leader disconnects and the only follower then leaves, the orphaned shared
+// work is cancelled instead of running until its full timeout.
+func TestDedupFollowerExitCancelsOrphanedWork(t *testing.T) {
+	g := &dedupGroup{calls: map[string]*dedupCall{}}
+	canceled := make(chan struct{})
+	fn := func(ctx context.Context) (any, error) {
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		_, _, _ = g.run(leaderCtx, "kf", time.Minute, nil, fn)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	followerCtx, cancelFollower := context.WithCancel(context.Background())
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		_, _, _ = g.run(followerCtx, "kf", time.Minute, nil, fn)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancelLeader()
+	cancelFollower()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("orphaned work was not cancelled after last waiter left")
+	}
+	<-leaderDone
+	<-followerDone
+}
+
+// F-07: Server.Cfg long-task limits are honored and clamped (perUser <= global).
+func TestServerLongTaskControllerHonorsConfig(t *testing.T) {
+	s := &Server{Deps: Deps{Cfg: &config.Config{LongTaskGlobalConcurrency: 1, LongTaskPerUserConcurrency: 5}}}
+	c := s.longTaskController()
+	assert.Equal(t, 1, c.globalCap)
+	assert.Equal(t, 1, c.perUser, "per-user cap clamped to global cap")
+	rel, err := c.Acquire(context.Background(), "cfg-user", 1)
+	require.NoError(t, err)
+	rel()
 }

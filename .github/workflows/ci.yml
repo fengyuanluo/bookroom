@@ -47,6 +47,9 @@ jobs:
   api-compat:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,8 +57,10 @@ jobs:
       - name: Base spec
         run: git show origin/${{ github.base_ref }}:api/openapi.yaml > .base-openapi.yaml
       # Pinned to the stable v0 release tag rather than @main.
+      # review: false skips the PR comment so fork PRs (read-only token) never emit a 403 warning.
       - uses: oasdiff/oasdiff-action/breaking@v0
         with:
           base: .base-openapi.yaml
           revision: api/openapi.yaml
           fail-on: ERR
+          review: false

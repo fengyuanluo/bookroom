@@ -259,10 +259,11 @@ func NewMemoryCookieStore(shared *fetcher.SessionCookieStore) *MemoryCookieStore
 }
 
 // NewScopedMemoryCookieStore creates a MemoryCookieStore restricted to the
-// exact hosts derived from allowedURLs (F-46). When allowedURLs yields no
-// hosts the store permits nothing: scoped stores default-deny. The unscoped
-// NewMemoryCookieStore remains for host-side seeding/fetch injection only
-// and is never exposed to JS directly.
+// hosts derived from allowedURLs and their sibling subdomains sharing the same
+// registrable parent domain (F-46). When allowedURLs yields no hosts the store
+// permits nothing: scoped stores default-deny. The unscoped NewMemoryCookieStore
+// remains for host-side seeding/fetch injection only and is never exposed to JS
+// directly.
 func NewScopedMemoryCookieStore(shared *fetcher.SessionCookieStore, allowedURLs ...string) *MemoryCookieStore {
 	var allowed map[string]struct{}
 	for _, raw := range allowedURLs {
@@ -290,8 +291,28 @@ func (s *MemoryCookieStore) isAllowedDomain(dom string) bool {
 	if s.allowed == nil {
 		return true // unscoped host-side store
 	}
-	_, ok := s.allowed[dom] // exact host only, no sibling subdomains
-	return ok
+	if _, ok := s.allowed[dom]; ok {
+		return true
+	}
+	// Allow sibling subdomains sharing the same registrable parent domain
+	// (e.g. www.example.com <-> api.example.com), while rejecting public
+	// suffixes themselves and unrelated domains. An allowed registrable
+	// parent (already matched above) covers its own subdomains.
+	domReg, err := publicsuffix.EffectiveTLDPlusOne(dom)
+	if err != nil || domReg == "" {
+		return false
+	}
+	for allowed := range s.allowed {
+		if allowed == dom {
+			return true
+		}
+		// Only compare registrable parents when BOTH hosts have one; a bare
+		// public suffix must never act as a shared parent.
+		if allowedReg, aerr := publicsuffix.EffectiveTLDPlusOne(allowed); aerr == nil && allowedReg == domReg {
+			return true
+		}
+	}
+	return false
 }
 
 // cookieAncestors returns host, then each parent domain down to (and
@@ -385,8 +406,11 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 		return ""
 	}
 	merged := map[string]string{}
+	// Standard cookie semantics: exact host, parent domains, and (when the
+	// scoped allowlist authorizes sibling subdomains) sibling buckets under
+	// the same registrable parent are readable. Parent buckets first so the
+	// exact host wins on name conflicts.
 	ancestors := cookieAncestors(dom)
-	// Parent buckets first so the exact host wins on name conflicts.
 	for i := len(ancestors) - 1; i >= 0; i-- {
 		if s.shared != nil {
 			for k, v := range s.shared.List(ancestors[i]) {
@@ -400,7 +424,45 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 			s.mu.Unlock()
 		}
 	}
+	if s.shared != nil {
+		for bucket, cmap := range s.shared.Domains() {
+			if bucket == dom {
+				continue
+			}
+			if !allowedSiblingOrParent(dom, bucket) {
+				continue
+			}
+			if !s.isAllowedDomain(bucket) {
+				continue
+			}
+			for k, v := range cmap {
+				if _, exists := merged[k]; !exists {
+					merged[k] = v
+				}
+			}
+		}
+	}
 	return MapToCookie(merged)
+}
+
+// allowedSiblingOrParent reports whether child host should read cookies
+// stored under candidate: candidate is a parent domain of child, or both
+// share the same registrable parent. Public suffixes (com, com.cn, co.uk)
+// themselves are never treated as registrable parents.
+func allowedSiblingOrParent(child, candidate string) bool {
+	if child == "" || candidate == "" {
+		return false
+	}
+	if candidate == child {
+		return true
+	}
+	if strings.HasSuffix(child, "."+candidate) {
+		candReg, err := publicsuffix.EffectiveTLDPlusOne(candidate)
+		return err == nil && candReg == candidate
+	}
+	childReg, cerr := publicsuffix.EffectiveTLDPlusOne(child)
+	candReg, aerr := publicsuffix.EffectiveTLDPlusOne(candidate)
+	return cerr == nil && aerr == nil && childReg != "" && childReg == candReg
 }
 
 func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
@@ -418,6 +480,19 @@ func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
 			v, ok := CookieToMap(s.cookies[ancestor])[key]
 			s.mu.Unlock()
 			if ok {
+				return v
+			}
+		}
+	}
+	if s.shared != nil {
+		for bucket, cmap := range s.shared.Domains() {
+			if bucket == dom || !allowedSiblingOrParent(dom, bucket) {
+				continue
+			}
+			if !s.isAllowedDomain(bucket) {
+				continue
+			}
+			if v, ok := cmap[key]; ok {
 				return v
 			}
 		}

@@ -38,12 +38,20 @@ func (r *Runtime) fetchReserved(ctx context.Context, runCtx evalContext, req dom
 		limit = remaining
 	}
 	req.MaxBodyBytes = limit
-	if err := runCtx.reserveHTTPBytes(limit); err != nil {
+	// Reserve a modest opening amount (at most 1 MiB) rather than the full
+	// remaining eval budget; concurrent batch tasks otherwise race on the
+	// same remaining snapshot and collectively over-charge the eval cap.
+	// Reconcile to the actual body size once the response arrives.
+	reserved := min(limit, int64(1<<20))
+	if reserved < 0 {
+		reserved = 0
+	}
+	if err := runCtx.reserveHTTPBytes(reserved); err != nil {
 		return nil, err
 	}
 	resp, err := urlrule.Fetch(ctx, r.policy.Fetcher, req, eval)
 	if err != nil || resp == nil {
-		runCtx.releaseHTTPReservation(limit)
+		runCtx.releaseHTTPReservation(reserved)
 		if err != nil && limit < maxScriptFetchBodyBytes && strings.Contains(err.Error(), "response body too large") {
 			// The body cap came from the memory budget, not the site.
 			return nil, fmt.Errorf("%w: %w: response exceeds remaining HTTP budget %d bytes", ErrScriptFailed, ErrMemoryBudget, limit)
@@ -54,12 +62,17 @@ func (r *Runtime) fetchReserved(ctx context.Context, runCtx evalContext, req dom
 	if actual > limit {
 		// Fetcher ignored MaxBodyBytes (test doubles / data URIs): charge
 		// the excess or fail rather than retaining unaccounted bytes.
-		if cerr := runCtx.chargeHTTPResponse(actual - limit); cerr != nil {
-			runCtx.releaseHTTPReservation(limit)
+		if cerr := runCtx.chargeHTTPResponse(actual - reserved); cerr != nil {
+			runCtx.releaseHTTPReservation(reserved)
 			return nil, cerr
 		}
-	} else if actual < limit {
-		runCtx.releaseHTTPReservation(limit - actual)
+	} else if actual > reserved {
+		if cerr := runCtx.chargeHTTPResponse(actual - reserved); cerr != nil {
+			runCtx.releaseHTTPReservation(reserved)
+			return nil, cerr
+		}
+	} else if actual < reserved {
+		runCtx.releaseHTTPReservation(reserved - actual)
 	}
 	return resp, nil
 }
@@ -311,6 +324,7 @@ func (r *Runtime) newScriptHTTPResponse(vm *goja.Runtime, resp *domain.FetchResp
 		}
 	})
 	registerFetchResponse(obj, resp) // host-side only; JS cannot read the Go pointer (F-46)
+	trackFetchResponse(vm, obj)
 	return obj
 }
 
@@ -348,6 +362,24 @@ func lookupFetchResponse(obj *goja.Object) *domain.FetchResponse {
 	fetchResponseRegistry.Lock()
 	defer fetchResponseRegistry.Unlock()
 	return fetchResponseRegistry.byObj[obj]
+}
+
+func unregisterFetchResponse(obj *goja.Object) {
+	if obj == nil {
+		return
+	}
+	fetchResponseRegistry.Lock()
+	defer fetchResponseRegistry.Unlock()
+	if _, ok := fetchResponseRegistry.byObj[obj]; !ok {
+		return
+	}
+	delete(fetchResponseRegistry.byObj, obj)
+	for i, o := range fetchResponseRegistry.order {
+		if o == obj {
+			fetchResponseRegistry.order = append(fetchResponseRegistry.order[:i], fetchResponseRegistry.order[i+1:]...)
+			break
+		}
+	}
 }
 
 // HTTPCheckInput wraps a response and optional fetch error for loginCheckJs evaluation.

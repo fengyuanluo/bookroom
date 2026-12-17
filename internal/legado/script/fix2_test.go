@@ -90,24 +90,26 @@ func TestFix2CacheNamespaceHashSuffixIsolation(t *testing.T) {
 	}
 }
 
-// F-46: cookie buckets are exact-host; parent-domain cookies still visible.
+// F-46: cookie buckets are per-host (no leak to unrelated domains); sibling
+// subdomains under the same registrable parent are allowed by scoped stores,
+// and parent-domain cookies remain visible.
 func TestFix2CookieExactHostBuckets(t *testing.T) {
 	shared := fetcher.NewSessionCookieStore()
-	src := &domain.BookSource{SourceID: "s", BookSourceURL: "https://sub.example.com"}
+	src := &domain.BookSource{SourceID: "s", BookSourceURL: "https://www.example.com"}
 	rt := script.NewRuntime(script.Policy{
 		Source: src, SourceKey: src.BookSourceURL, BaseURL: src.BookSourceURL,
 		Cookie: shared, Timeout: 5 * time.Second,
 	})
 	ctx := context.Background()
 	out, err := rt.Eval(ctx, `
-		cookie.setCookie("https://sub.example.com/", "tok=secret");
-		cookie.getCookie("https://other.example.com/") + "|" + cookie.getCookie("https://sub.example.com/");
+		cookie.setCookie("https://www.example.com/", "tok=secret");
+		cookie.getCookie("https://evil.example.org/") + "|" + cookie.getCookie("https://www.example.com/");
 	`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out != "|tok=secret" {
-		t.Fatalf("sibling subdomain cookie leak or own cookie lost: %q", out)
+		t.Fatalf("unrelated domain cookie leak or own cookie lost: %q", out)
 	}
 	// Legacy/parent bucket remains readable from subdomain.
 	shared.Replace("example.com", []*http.Cookie{{Name: "parent", Value: "1"}})
@@ -117,6 +119,51 @@ func TestFix2CookieExactHostBuckets(t *testing.T) {
 	}
 	if !strings.Contains(fmt.Sprint(out), "parent=1") {
 		t.Fatalf("parent-domain cookie not visible: %v", out)
+	}
+}
+
+// F-46: scoped cookie store allows sibling subdomains of the same registrable
+// parent, rejects unrelated domains and public suffixes themselves.
+func TestFix2CookieSiblingSubdomainAllowedAndPublicSuffixDenied(t *testing.T) {
+	shared := fetcher.NewSessionCookieStore()
+	src := &domain.BookSource{SourceID: "sib", BookSourceURL: "https://www.example.com"}
+	rt := script.NewRuntime(script.Policy{
+		Source: src, SourceKey: src.BookSourceURL, BaseURL: src.BookSourceURL,
+		Cookie: shared, Timeout: 5 * time.Second,
+	})
+	ctx := context.Background()
+	out, err := rt.Eval(ctx, `
+		cookie.setCookie("https://www.example.com/", "tok=abc");
+		[
+			cookie.getCookie("https://api.example.com/"),
+			cookie.getCookie("https://m.example.com/"),
+			cookie.getCookie("https://passport.example.com/"),
+			cookie.getCookie("https://evil.example.org/")
+		].join("|");
+	`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "tok=abc|tok=abc|tok=abc|" {
+		t.Fatalf("sibling subdomain handling wrong: %q", out)
+	}
+
+	// Public suffix entries must not act as shared parents. Under the PSL,
+	// `com.cn` is a public suffix so `www.com.cn` and `other.com.cn` are
+	// separate registrable domains (eTLD+1); a bare public suffix like
+	// `com.cn` itself can never be an allowed bucket.
+	psShared := fetcher.NewSessionCookieStore()
+	ps := script.NewScopedMemoryCookieStore(psShared, "https://www.com.cn")
+	ps.SetCookie("https://www.com.cn/", "pc=1")
+	if got := ps.GetCookie("https://www.com.cn/"); got == "" {
+		t.Fatal("own com.cn host cookie missing")
+	}
+	if got := ps.GetCookie("https://other.com.cn/"); got != "" {
+		t.Fatalf("unrelated registrable domain under com.cn leaked cookie: %q", got)
+	}
+	ps.SetCookie("https://com.cn/", "badsuffix=1")
+	if got := ps.GetCookie("https://www.com.cn/"); strings.Contains(got, "badsuffix") {
+		t.Fatalf("public suffix itself accepted as cookie bucket: %q", got)
 	}
 }
 
@@ -134,6 +181,32 @@ func TestFix2NoGoPointersInJS(t *testing.T) {
 	}
 	if out != "undefined|undefined" {
 		t.Fatalf("pointer leaked to JS: %v", out)
+	}
+}
+
+// F-04: creating many small arrays in a loop must not charge 32 KiB per new
+// array (the old len%64===0 boundary charged every len=0 push).
+func TestFix2ArrayPushLoopNewArraysNoBudgetBlowup(t *testing.T) {
+	rt := script.NewRuntime(script.Policy{Timeout: 10 * time.Second})
+	start := time.Now()
+	out, err := rt.Eval(context.Background(), `
+		var total = 0;
+		for (var i = 0; i < 2500; i++) {
+			var arr = [];
+			arr.push(i);
+			arr.unshift(i + 1);
+			total += arr.length;
+		}
+		total;
+	`, nil)
+	if err != nil {
+		t.Fatalf("small-array push loop tripped alloc guard: %v", err)
+	}
+	if fmt.Sprint(out) != "5000" {
+		t.Fatalf("unexpected result %v", out)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("push loop too slow: %v", elapsed)
 	}
 }
 

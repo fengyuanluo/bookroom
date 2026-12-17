@@ -35,3 +35,17 @@ func TestSSRFNetBoundOrigin(t *testing.T) {
 	_, err = g.ValidateURL("https://example.com/book")
 	require.NoError(t, err)
 }
+
+// F-44: per-source bound origin also binds the scheme — a plain trusted host is not
+// exempted on the other scheme's default port.
+func TestSSRFNetBoundOriginSchemeBinding(t *testing.T) {
+	g := ssrfnet.NewGuard(ssrfnet.Options{
+		TrustedHosts: []string{"search-a:8080"},
+		BoundOrigin:  "http://search-a:8080/c/zlib",
+	})
+	_, err := g.ValidateURL("http://search-a:8080/c/zlib/search")
+	require.NoError(t, err)
+	// Different scheme on the same host:port is not the bound origin.
+	_, err = g.ValidateURL("https://search-a:8080/c/zlib/search")
+	require.ErrorIs(t, err, ssrfnet.ErrBlocked)
+}

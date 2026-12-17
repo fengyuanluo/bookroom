@@ -45,6 +45,18 @@ func TestFix2ReplaceRulesSemanticsAndContext(t *testing.T) {
 	require.Equal(t, "a 12 foo", out, "cancelled ctx must stop rule application")
 }
 
+// F-11: streaming regex replace matches regexp.ReplaceAll semantics for
+// zero-width/empty patterns.
+func TestFix2ReplaceRulesZeroWidthSemantics(t *testing.T) {
+	regexRule := func(pattern, repl string) []legado.ReplaceRule {
+		return []legado.ReplaceRule{{IsEnabled: true, IsRegex: true, ScopeContent: true, Pattern: pattern, Replacement: repl}}
+	}
+	// Empty patterns are skipped by rule validation; zero-width non-empty
+	// patterns must still match regexp.ReplaceAll semantics.
+	require.Equal(t, "XaXcX", legado.ApplyReplaceRules("abc", regexRule("b*", "X"), false, ""))
+	require.Equal(t, "Xabc", legado.ApplyReplaceRules("abc", regexRule("^", "X"), false, ""))
+}
+
 // F-11: import bounds.
 func TestFix2ParseReplaceRulesBounds(t *testing.T) {
 	big := fmt.Sprintf(`[{"pattern":%q,"replacement":"x","isRegex":true,"isEnabled":true,"scopeContent":true}]`,

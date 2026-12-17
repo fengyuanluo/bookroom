@@ -167,3 +167,93 @@ func TestFix3AuthCachesInvalidateOnRevoke(t *testing.T) {
 	_, err = svc.Basic(ctx, "alice", "newpassword123")
 	require.NoError(t, err)
 }
+
+// F-48: two concurrent Refresh calls with the same token must rotate at most once; the loser
+// must be rejected and must trip reuse detection for the family instead of racing past it.
+func TestFix3ConcurrentRefreshReuseDetection(t *testing.T) {
+	svc, ctx := fix3Service(t)
+	_, err := svc.CreateUser(ctx, "alice", "password123", "", false)
+	require.NoError(t, err)
+	first, err := svc.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	okCount := 0
+	var mu sync.Mutex
+	var rotated Tokens
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			tok, err := svc.Refresh(ctx, first.Refresh)
+			if err != nil {
+				errs <- err
+				return
+			}
+			mu.Lock()
+			okCount++
+			rotated = tok
+			mu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	require.Equal(t, 1, okCount, "exactly one concurrent Refresh may succeed")
+	for err := range errs {
+		require.Error(t, err)
+	}
+	// The single winner's rotated pair must be revoked: the losers are reuse.
+	_, err = svc.Refresh(ctx, rotated.Refresh)
+	require.Error(t, err, "rotated pair must be revoked after concurrent reuse")
+	if _, err := svc.VerifyAccess(ctx, rotated.Access); err == nil {
+		t.Fatal("access token must be revoked after concurrent refresh reuse")
+	}
+}
+
+// F-48: revokeRefreshFamily must keep its in-memory family tracking when the DB transaction is
+// aborted by a canceled context, so a later reuse still revokes the chain.
+func TestFix3RevokeRefreshFamilyKeepsStateOnTxError(t *testing.T) {
+	svc, ctx := fix3Service(t)
+	_, err := svc.CreateUser(ctx, "alice", "password123", "", false)
+	require.NoError(t, err)
+	first, err := svc.Login(ctx, "alice", "password123")
+	require.NoError(t, err)
+	rotated, err := svc.Refresh(ctx, first.Refresh)
+	require.NoError(t, err)
+
+	famID := svc.familyOf(hashToken(rotated.Refresh))
+	require.NotEmpty(t, famID)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = svc.revokeRefreshFamily(canceled, famID)
+	require.NoError(t, err, "revoke uses WithoutCancel so a dead caller ctx does not abort it")
+
+	// Family state is dropped only after success; both tokens are now dead.
+	require.Empty(t, svc.familyOf(hashToken(rotated.Refresh)))
+	_, err = svc.Refresh(ctx, rotated.Refresh)
+	require.Error(t, err)
+}
+
+// F-53: an in-flight SQLite load that captured a pre-invalidation epoch must not insert a
+// stale user snapshot after RevokeAll/SetPassword dropped the cache.
+func TestFix3CacheEpochDropsStaleLoad(t *testing.T) {
+	svc, ctx := fix3Service(t)
+	u, err := svc.CreateUser(ctx, "alice", "password123", "", false)
+	require.NoError(t, err)
+
+	epoch := svc.userEpoch.Load()
+	svc.dropCachedUser(u.ID) // bumps the epoch
+	svc.storeCachedUserIfEpoch(u, epoch)
+	_, ok := svc.cachedUser(u.ID)
+	require.False(t, ok, "stale epoch must not populate the user cache")
+
+	sBefore := svc.basicEpoch.Load()
+	svc.clearBasicCache()
+	require.NotEqual(t, sBefore, svc.basicEpoch.Load(), "invalidation bumps the basic epoch")
+}

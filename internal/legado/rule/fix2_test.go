@@ -3,8 +3,11 @@ package rule_test
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/PuerkitoBio/goquery"
 
 	"bookroom/internal/legado/rule"
 	"bookroom/internal/legado/rule/regex"
@@ -36,6 +39,49 @@ func TestFix2XPathLengthCap(t *testing.T) {
 	}
 	if _, err := a.Strings("//" + strings.Repeat("div/", 3000) + "p"); err == nil {
 		t.Fatal("expected xpath length rejection")
+	}
+}
+
+// F-46: selection tokens are unregistered so dead DOM trees can be GC'd.
+func TestFix2SelectionRegistryUnregister(t *testing.T) {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(`<html><body><p>x</p></body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := rule.RegisterSelection(doc.Selection)
+	if token == "" {
+		t.Fatal("empty token")
+	}
+	if rule.SelectionFromToken(token) == nil {
+		t.Fatal("registered selection missing")
+	}
+	rule.UnregisterSelectionToken(token)
+	if rule.SelectionFromToken(token) != nil {
+		t.Fatal("unregistered selection still present")
+	}
+	rule.UnregisterSelectionToken(token)
+	rule.UnregisterSelectionToken("")
+	runtime.KeepAlive(doc)
+}
+
+// F-11/F-42: streaming std replace preserves regexp.ReplaceAll semantics for
+// empty and zero-width matches and firstOnly.
+func TestFix2RuleRegexReplaceZeroWidthAndFirstOnly(t *testing.T) {
+	out, err := regex.Replace("abc", "", "X", false)
+	if err != nil || out != "XaXbXcX" {
+		t.Fatalf("empty pattern replace = %q, %v", out, err)
+	}
+	out, err = regex.Replace("abc", `b*`, "X", false)
+	if err != nil || out != "XaXcX" {
+		t.Fatalf("b* replace = %q, %v", out, err)
+	}
+	out, err = regex.Replace("abc", `^`, "X", true)
+	if err != nil || out != "Xabc" {
+		t.Fatalf("^ firstOnly replace = %q, %v", out, err)
+	}
+	out, err = regex.Replace("foo bar foo", `foo`, "X", true)
+	if err != nil || out != "X bar foo" {
+		t.Fatalf("firstOnly replace = %q, %v", out, err)
 	}
 }
 

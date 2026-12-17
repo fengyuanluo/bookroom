@@ -46,7 +46,9 @@ func newElementCollection(vm *goja.Runtime, values []any) *goja.Object {
 	normalized := make([]any, 0, len(values))
 	for _, v := range values {
 		if sel, ok := v.(*goquery.Selection); ok && sel != nil {
-			normalized = append(normalized, newSelectionBinding(vm, sel))
+			b, token := newSelectionBindingTracked(vm, sel)
+			trackSelectionTokenForVM(vm, token)
+			normalized = append(normalized, b)
 		} else {
 			normalized = append(normalized, v)
 		}
@@ -129,9 +131,16 @@ func newElementCollection(vm *goja.Runtime, values []any) *goja.Object {
 }
 
 func newSelectionBinding(vm *goja.Runtime, sel *goquery.Selection) map[string]any {
+	b, token := newSelectionBindingTracked(vm, sel)
+	trackSelectionTokenForVM(vm, token)
+	return b
+}
+
+func newSelectionBindingTracked(vm *goja.Runtime, sel *goquery.Selection) (map[string]any, string) {
+	token := rule.RegisterSelection(sel)
 	var binding map[string]any
 	binding = map[string]any{
-		"__selection": rule.RegisterSelection(sel), // opaque token, not the Go pointer (F-46)
+		"__selection": token, // opaque token, not the Go pointer (F-46)
 		"select": func(r string) *goja.Object {
 			vals := make([]any, 0, sel.Find(r).Length())
 			sel.Find(r).Each(func(_ int, item *goquery.Selection) { vals = append(vals, newSelectionBinding(vm, item)) })
@@ -157,7 +166,20 @@ func newSelectionBinding(vm *goja.Runtime, sel *goquery.Selection) map[string]an
 		"html":     func() string { v, _ := sel.Html(); return v },
 		"toString": func() string { v, _ := goquery.OuterHtml(sel); return v },
 	}
-	return binding
+	return binding, token
+}
+
+func trackSelectionTokenForVM(vm *goja.Runtime, token string) {
+	if vm == nil || token == "" {
+		return
+	}
+	st := getOrCreateVMGuardState(vm)
+	st.mu.Lock()
+	if st.selectionTokens == nil {
+		st.selectionTokens = make(map[string]struct{})
+	}
+	st.selectionTokens[token] = struct{}{}
+	st.mu.Unlock()
 }
 
 func jsoupBindings(vm *goja.Runtime) map[string]any {

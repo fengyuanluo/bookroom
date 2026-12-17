@@ -2951,13 +2951,13 @@ components:
       type: object
       required: [username, password]
       properties:
-        username: {type: string, minLength: 1, maxLength: 256}
-        password: {type: string, minLength: 1, maxLength: 1024}
+        username: {type: string, minLength: 1}
+        password: {type: string, minLength: 1}
     RefreshRequest:
       type: object
       required: [refreshToken]
       properties:
-        refreshToken: {type: string, minLength: 1, maxLength: 1024}
+        refreshToken: {type: string, minLength: 1}
     TokenPair:
       type: object
       required: [accessToken, refreshToken, tokenType, expiresIn, expiresAt, user]
@@ -2989,20 +2989,20 @@ components:
       required: [username, password]
       properties:
         username: {type: string, minLength: 1, maxLength: 64, pattern: '^[^:\s]+$'}
-        password: {type: string, minLength: 8, maxLength: 1024}
-        email: {type: string, format: email, maxLength: 320}
+        password: {type: string, minLength: 8}
+        email: {type: string, format: email}
         isAdmin: {type: boolean, default: false}
     ChangePasswordRequest:
       type: object
       required: [currentPassword, newPassword]
       properties:
-        currentPassword: {type: string, maxLength: 1024}
-        newPassword: {type: string, minLength: 8, maxLength: 1024}
+        currentPassword: {type: string}
+        newPassword: {type: string, minLength: 8}
     ResetPasswordRequest:
       type: object
       required: [password]
       properties:
-        password: {type: string, minLength: 8, maxLength: 1024}
+        password: {type: string, minLength: 8}
 
     # ── devices ──
     Device:
@@ -3822,8 +3822,6 @@ components:
         - script_failed
         - partial_aborted
         - canceled
-        - method_not_allowed
-        - service_unavailable
         - not_scheduled
         - not_implemented
         - internal_error
@@ -4376,9 +4374,9 @@ components:
     GoTrueTokenRequest:
       type: object
       properties:
-        email: {type: string, maxLength: 256}
-        password: {type: string, maxLength: 1024}
-        refresh_token: {type: string, maxLength: 1024}
+        email: {type: string}
+        password: {type: string}
+        refresh_token: {type: string}
     GoTrueUser:
       type: object
       required: [id, aud, role, email]

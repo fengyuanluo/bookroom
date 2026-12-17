@@ -174,17 +174,49 @@ func (g *Guard) NewTransport() (*http.Transport, error) {
 
 	plainDialer := &net.Dialer{Timeout: g.opts.DialTimeout}
 	safeDialer := g.netGuard.Dialer()
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if g.isTrustedAddr(addr) {
-			return plainDialer.DialContext(ctx, network, addr)
+	dial := func(scheme string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if g.isTrustedAddrForScheme(addr, scheme) {
+				return plainDialer.DialContext(ctx, network, addr)
+			}
+			conn, err := safeDialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, wrapBlocked(err)
+			}
+			return conn, nil
 		}
-		conn, err := safeDialer.DialContext(ctx, network, addr)
+	}
+	// Scheme-consistent trusted binding: plain HTTP dials via DialContext (http binding,
+	// port 80 for plain-host entries), HTTPS dials via DialTLSContext (https binding,
+	// port 443), so https://trusted:80 cannot bypass dial-time IP checks.
+	tr.DialContext = dial("http")
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial("https")(ctx, network, addr)
 		if err != nil {
-			return nil, wrapBlocked(err)
+			return nil, err
 		}
-		return conn, nil
+		tlsCfg := &tls.Config{ServerName: trustedServerName(addr)}
+		if g.opts.TLSClientConfig != nil {
+			tlsCfg = g.opts.TLSClientConfig.Clone()
+			if tlsCfg.ServerName == "" {
+				tlsCfg.ServerName = trustedServerName(addr)
+			}
+		}
+		tlsConn := tls.Client(conn, tlsCfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
 	}
 	return applyHook()
+}
+
+func trustedServerName(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 // NewClient builds an *http.Client enforcing dial-time SSRF protection and safe CheckRedirect.
@@ -368,8 +400,12 @@ func (g *Guard) isTrusted(u *url.URL) bool {
 	return err == nil && netutil.SameOrigin(origin, u)
 }
 
-func (g *Guard) isTrustedAddr(addr string) bool {
-	if len(g.opts.TrustedHosts) == 0 || !g.netGuard.IsTrustedAddr(addr) {
+// isTrustedAddr reports trusted-host match without a scheme (socks proxy hop).
+func (g *Guard) isTrustedAddr(addr string) bool { return g.isTrustedAddrForScheme(addr, "") }
+
+// isTrustedAddrForScheme mirrors isTrusted with scheme-consistent port binding.
+func (g *Guard) isTrustedAddrForScheme(addr, scheme string) bool {
+	if len(g.opts.TrustedHosts) == 0 || !g.netGuard.IsTrustedAddrForScheme(addr, scheme) {
 		return false
 	}
 	if g.opts.BoundOrigin == "" {
@@ -377,6 +413,9 @@ func (g *Guard) isTrustedAddr(addr string) bool {
 	}
 	origin, err := url.Parse(g.opts.BoundOrigin)
 	if err != nil || origin.Host == "" {
+		return false
+	}
+	if scheme != "" && !strings.EqualFold(origin.Scheme, scheme) {
 		return false
 	}
 	host, port, err := net.SplitHostPort(addr)

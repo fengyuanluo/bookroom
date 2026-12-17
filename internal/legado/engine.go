@@ -1570,7 +1570,7 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	if strings.TrimSpace(src.MainJS) != "" {
 		sr, err := e.openRuntime(batchCtx, src)
 		if err == nil {
-			defer sr.Close(ctx)
+			var batchTooLarge bool
 			bookArg := sr.buildMainJSBookArg(batchCtx, book, "")
 			for start := 0; start < len(chapters); start += chapterBatchChunkSize {
 				chunk := chapters[start:min(start+chapterBatchChunkSize, len(chapters))]
@@ -1588,7 +1588,8 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 					if json.Unmarshal([]byte(raw), &byURL) == nil {
 						for _, ch := range chunk {
 							if !add(ch.URL, byURL[ch.URL]) {
-								return out, ErrChapterBatchTooLarge
+								batchTooLarge = true
+								break
 							}
 						}
 					} else {
@@ -1599,14 +1600,21 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 						if json.Unmarshal([]byte(raw), &arr) == nil && len(arr) == len(chunk) {
 							for i, text := range arr {
 								if i < len(chunk) && !add(chunk[i].URL, text) {
-									return out, ErrChapterBatchTooLarge
+									batchTooLarge = true
+									break
 								}
 							}
 						}
 					}
+					if batchTooLarge {
+						break
+					}
 					if len(out) > before {
 						break
 					}
+				}
+				if batchTooLarge {
+					break
 				}
 				// Merge any chapter text populated via java.cacheContent(url, text).
 				// Namespace key must match the JS cache isolation (F-23);
@@ -1616,29 +1624,47 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 					if out[ch.URL] == "" {
 						if cached, ok := e.cache.Get(sourceKey, "chapter_cache:"+ch.URL); ok && cached != "" {
 							if !add(ch.URL, cached) {
-								return out, ErrChapterBatchTooLarge
+								batchTooLarge = true
+								break
 							}
 						}
 					}
 				}
+				if batchTooLarge {
+					break
+				}
 			}
-			if len(out) > 0 {
-				return out, nil
+			// Close BEFORE spawning fallback workers and releasing the
+			// PageSession VM / globalVMSem slot held for MainJS evaluation.
+			sr.Close(ctx)
+			if batchTooLarge {
+				return out, ErrChapterBatchTooLarge
 			}
 		}
 	}
 
 	// Fallback: bounded parallel fetch, one runtime per worker (a runtime's
-	// JS session is not safe to share concurrently).
+	// JS session is not safe to share concurrently). Only chapters missing
+	// from MainJS batch output are fetched here; MainJS may implement some
+	// chunks and leave others (or only define getContent) for per-chapter fetch.
 	type job struct {
 		idx int
 		ch  Chapter
+	}
+	var missing []int
+	for i, ch := range chapters {
+		if out[ch.URL] == "" {
+			missing = append(missing, i)
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
 	}
 	jobs := make(chan job)
 	var mu sync.Mutex
 	var errs []error
 	var wg sync.WaitGroup
-	workers := min(chapterBatchWorkers, len(chapters))
+	workers := min(chapterBatchWorkers, len(missing))
 	for range workers {
 		wg.Add(1)
 		go func() {
@@ -1675,7 +1701,8 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 			}
 		}()
 	}
-	for i, ch := range chapters {
+	for _, i := range missing {
+		ch := chapters[i]
 		select {
 		case jobs <- job{idx: i, ch: ch}:
 		case <-batchCtx.Done():

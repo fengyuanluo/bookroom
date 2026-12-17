@@ -168,14 +168,65 @@ func acquireLongTask(ctx context.Context, userID string, weight int) (func(), er
 	return sharedLongTasks.Acquire(ctx, userID, weight)
 }
 
+// limitAdmissions caches per-limit admission controllers so a Config-driven
+// Server does not allocate a new counter on every request.
+var limitAdmissions sync.Map // uint64(global)<<32 | uint64(perUser) -> *longTaskAdmission
+
+// longTaskController returns the admission controller for this Server's config.
+// A Config with explicit limits selects (or lazily builds) a controller keyed by
+// the clamped pair; zero values fall back to the shared env-seeded controller.
+func (s *Server) longTaskController() *longTaskAdmission {
+	if s != nil && s.Cfg != nil {
+		global := s.Cfg.LongTaskGlobalConcurrency
+		perUser := s.Cfg.LongTaskPerUserConcurrency
+		if global > 0 || perUser > 0 {
+			if global <= 0 {
+				global = defaultLongTaskGlobal
+			}
+			if perUser <= 0 {
+				perUser = defaultLongTaskPerUser
+			}
+			if perUser > global {
+				perUser = global
+			}
+			key := uint64(global)<<32 | uint64(perUser)
+			if sharedLongTasks.globalCap == global && sharedLongTasks.perUser == perUser {
+				return sharedLongTasks
+			}
+			v, ok := limitAdmissions.Load(key)
+			if !ok {
+				v, _ = limitAdmissions.LoadOrStore(key, newLongTaskAdmission(global, perUser))
+			}
+			return v.(*longTaskAdmission)
+		}
+	}
+	return sharedLongTasks
+}
+
+// acquireLongTaskFor is the handler-side entry that honors Server.Cfg limits.
+func (s *Server) acquireLongTask(ctx context.Context, userID string, weight int) (func(), error) {
+	return s.longTaskController().Acquire(ctx, userID, weight)
+}
+
+// legadoCheckBudget returns the configured source-check total budget, falling
+// back to the env/default when the Server has no Config or a zero value.
+func (s *Server) legadoCheckBudget() time.Duration {
+	if s != nil && s.Cfg != nil && s.Cfg.LegadoCheckTotalBudget > 0 {
+		return s.Cfg.LegadoCheckTotalBudget
+	}
+	return legadoCheckTotalBudget()
+}
+
 // --- duplicate-work deduplication (F-07/F-41) ---
 
 // dedupCall is one in-flight execution shared by duplicate requests.
 type dedupCall struct {
-	done    chan struct{}
-	val     any
-	err     error
-	waiters int // guarded by dedupGroup.mu
+	done     chan struct{}
+	val      any
+	err      error
+	active   int // leader + followers still attached; guarded by dedupGroup.mu
+	finished bool
+	cancel   context.CancelFunc // guarded by dedupGroup.mu
 }
 
 type dedupGroup struct {
@@ -185,21 +236,33 @@ type dedupGroup struct {
 
 var sharedDedup = &dedupGroup{calls: map[string]*dedupCall{}}
 
+// dropWaiter decrements the active waiter count and cancels the shared work when
+// the last waiter (leader or follower) has gone and fn has not returned yet.
+func (g *dedupGroup) dropWaiter(c *dedupCall) {
+	g.mu.Lock()
+	if c.active > 0 {
+		c.active--
+	}
+	if c.active == 0 && !c.finished {
+		c.cancel()
+	}
+	g.mu.Unlock()
+}
+
 // run executes fn once per key among concurrent callers. The leader runs
 // with a context detached from its own request cancellation (bounded by
 // timeout) so a leader disconnect cannot poison followers (F-41); a
 // follower whose ctx ends simply stops waiting. onWait, if set, is invoked
 // for followers so SSE handlers can report that they joined an in-flight job.
+// The shared leader context is cancelled as soon as the last active waiter
+// (leader or follower) is gone, so an abandoned job never holds worker slots
+// for its full timeout budget.
 func (g *dedupGroup) run(ctx context.Context, key string, timeout time.Duration, onWait func(), fn func(context.Context) (any, error)) (any, bool, error) {
 	g.mu.Lock()
 	if c, ok := g.calls[key]; ok {
-		c.waiters++
+		c.active++
 		g.mu.Unlock()
-		defer func() {
-			g.mu.Lock()
-			c.waiters--
-			g.mu.Unlock()
-		}()
+		defer g.dropWaiter(c)
 		if onWait != nil {
 			onWait()
 		}
@@ -210,27 +273,22 @@ func (g *dedupGroup) run(ctx context.Context, key string, timeout time.Duration,
 			return nil, true, ctx.Err()
 		}
 	}
-	c := &dedupCall{done: make(chan struct{})}
+	leaderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	c := &dedupCall{done: make(chan struct{}), cancel: cancel, active: 1} // leader counts as a waiter
 	g.calls[key] = c
 	g.mu.Unlock()
-
-	leaderCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	// Cancel the shared work only when the leader leaves AND no follower is
-	// still waiting for its result; a lone leader disconnect still stops
-	// orphaned work promptly.
-	stopWatch := context.AfterFunc(ctx, func() {
-		g.mu.Lock()
-		orphaned := c.waiters == 0
-		g.mu.Unlock()
-		if orphaned {
-			cancel()
-		}
-	})
+	// A leader disconnect drops the leader's own waiter slot; if followers remain, the
+	// shared work keeps running for them, otherwise it is cancelled promptly.
+	stopWatch := context.AfterFunc(ctx, func() { g.dropWaiter(c) })
 	val, err := fn(leaderCtx)
-	stopWatch()
+	if stopWatch() {
+		// AfterFunc was prevented from running; drop the leader's slot now.
+		g.dropWaiter(c)
+	}
 	cancel()
 	c.val, c.err = val, err
 	g.mu.Lock()
+	c.finished = true
 	if g.calls[key] == c {
 		delete(g.calls, key)
 	}

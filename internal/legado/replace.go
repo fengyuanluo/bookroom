@@ -178,34 +178,37 @@ func boundedLiteralReplace(text, pattern, replacement string, outCap int) (strin
 	return strings.ReplaceAll(text, pattern, replacement), true
 }
 
-func boundedStdReplace(ctx context.Context, re *regexp.Regexp, text, replacement string, outCap int) (string, bool) {
-	locs := re.FindAllStringIndex(text, -1)
-	if len(locs) == 0 {
-		return text, true
-	}
-	outLen := len(text)
-	for _, loc := range locs {
-		outLen += len(replacement) - (loc[1] - loc[0])
-		if outLen > outCap {
-			return text, false
-		}
-	}
+func boundedStdReplace(ctx context.Context, re *regexp.Regexp, text, replacement string, outCap int) (out string, ok bool) {
 	if ctx.Err() != nil {
 		return text, false
 	}
-	var b strings.Builder
-	b.Grow(outLen)
-	last := 0
-	for i, loc := range locs {
-		if i&1023 == 0 && ctx.Err() != nil {
-			return text, false
+	// Use stdlib's incremental ReplaceAllStringFunc (no upfront
+	// FindAllStringIndex slice) and enforce outCap/ctx inside the callback.
+	// Track the exact final output length: len(text) plus per-replacement delta.
+	outLen := len(text)
+	defer func() {
+		if r := recover(); r != nil {
+			if r == errReplaceBudget {
+				out, ok = text, false
+				return
+			}
+			panic(r)
 		}
-		b.WriteString(text[last:loc[0]])
-		b.WriteString(replacement)
-		last = loc[1]
+	}()
+	out = re.ReplaceAllStringFunc(text, func(match string) string {
+		if ctx.Err() != nil {
+			panic(errReplaceBudget)
+		}
+		outLen += len(replacement) - len(match)
+		if outLen < 0 || outLen > outCap {
+			panic(errReplaceBudget)
+		}
+		return replacement
+	})
+	if ctx.Err() != nil {
+		return text, false
 	}
-	b.WriteString(text[last:])
-	return b.String(), true
+	return out, true
 }
 
 // boundedRegexp2Replace runs regexp2 replacement match-by-match via

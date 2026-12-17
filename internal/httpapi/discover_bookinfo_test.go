@@ -60,7 +60,7 @@ const zlibSourceJSON = `{
     "downloadUrls": "$.downloadUrls[*]"
   },
   "isTrusted": true,
-  "subId": "sub_test"
+  "subId": ""
 }`
 
 func seedZlibSource(t *testing.T, repo *legado.Repo, srv *httptest.Server) string {

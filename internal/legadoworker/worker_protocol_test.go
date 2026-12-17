@@ -236,6 +236,41 @@ func TestRunWorkerExpiredDeadlineAndPing(t *testing.T) {
 	}
 }
 
+// F-19/F-06: when a proc has already been terminated with a specific sentinel
+// (closed or OOM), call() surfaces that sentinel instead of ErrWorkerCrashed.
+func TestSupervisorCallPreservesTerminationSentinels(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		killed bool
+	}{
+		{name: "closed", err: ErrWorkerClosed},
+		{name: "oom", err: ErrWorkerKilledOOM, killed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &workerProc{
+				pid:        4242,
+				writeCh:    make(chan *writeRequest, 1),
+				prioCh:     make(chan *writeRequest, 1),
+				pending:    make(map[string]chan workerResult),
+				pendingCap: 4,
+				done:       make(chan struct{}),
+				stopWatch:  make(chan struct{}),
+			}
+			if tc.killed {
+				p.killedByRSS.Store(true)
+			}
+			respCh, ok := p.register("1")
+			require.True(t, ok)
+			p.failAll(tc.err)
+			if got := procTerminationError(p, respCh); !errors.Is(got, tc.err) {
+				t.Fatalf("sentinel = %v, want %v", got, tc.err)
+			}
+		})
+	}
+}
+
 // F-19: cancelling ctx wakes an idle worker blocked on stdin.
 func TestRunWorkerIdleCtxCancel(t *testing.T) {
 	inR, inW := io.Pipe()

@@ -177,11 +177,14 @@ func problemCode(ae *apperr.Error) api.ProblemCode {
 	case "rate-limited":
 		return api.ProblemCodeRateLimited
 	case "method-not-allowed":
-		return api.ProblemCodeMethodNotAllowed
+		// 405 has no dedicated ProblemCode in the v1 enum; map to the closest existing member.
+		return api.ProblemCodeBadRequest
 	case "internal":
 		return api.ProblemCodeInternalError
-	case "unavailable":
-		return api.ProblemCodeServiceUnavailable
+	case "unavailable", "service-unavailable", "worker-closed":
+		return api.ProblemCodeUpstreamError
+	case "gone":
+		return api.ProblemCodeNotFound
 	case "legado_unavailable":
 		return api.ProblemCodeSourceNotReady
 	case "ssrf-blocked":
@@ -199,7 +202,7 @@ func problemCode(ae *apperr.Error) api.ProblemCode {
 		return api.ProblemCodeUnauthorized
 	case http.StatusForbidden:
 		return api.ProblemCodeForbidden
-	case http.StatusNotFound:
+	case http.StatusNotFound, http.StatusGone:
 		return api.ProblemCodeNotFound
 	case http.StatusConflict:
 		return api.ProblemCodeConflict
@@ -214,7 +217,7 @@ func problemCode(ae *apperr.Error) api.ProblemCode {
 	case http.StatusBadGateway:
 		return api.ProblemCodeUpstreamError
 	case http.StatusServiceUnavailable:
-		return api.ProblemCodeServiceUnavailable
+		return api.ProblemCodeUpstreamError
 	case http.StatusGatewayTimeout:
 		return api.ProblemCodeTimeout
 	default:

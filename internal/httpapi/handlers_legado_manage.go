@@ -558,6 +558,9 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 	}
 	rctx := rc(ctx)
 	opt := parseSourceCheckOptions(r.Body)
+	if r.Body.TotalBudgetSeconds == nil || *r.Body.TotalBudgetSeconds <= 0 {
+		opt.TotalBudget = s.legadoCheckBudget()
+	}
 	sources, err := s.Legado.ListSourcesByIDs(rctx, r.Body.Ids)
 	if err != nil {
 		return nil, err
@@ -576,7 +579,7 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		}
 		sources = deduped
 	}
-	release, err := acquireLongTask(rctx, currentUser(ctx).ID, longTaskWeightCheck)
+	release, err := s.acquireLongTask(rctx, currentUser(ctx).ID, longTaskWeightCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +613,7 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 
 		parent := legadoworker.WithSkipStateChange(streamCtx)
 		if opt.TotalBudget <= 0 {
-			opt.TotalBudget = legadoCheckTotalBudget()
+			opt.TotalBudget = s.legadoCheckBudget()
 		}
 		checkBase, cancelBudget := context.WithTimeout(parent, opt.TotalBudget)
 		defer cancelBudget()

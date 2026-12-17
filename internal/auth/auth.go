@@ -72,12 +72,17 @@ type Service struct {
 
 	basicMu    sync.Mutex
 	basicCache map[[32]byte]basicEntry
+	// basicEpoch is bumped on every invalidation. A cache load captures it before querying SQLite
+	// and refuses to insert if it changed, so a concurrent revocation cannot be overwritten by a
+	// stale in-flight snapshot.
+	basicEpoch atomic.Uint64
 
 	// userCache backs VerifyAccess so the hot path does not hit SQLite per request (F-53). Entries
 	// are dropped on password change, RevokeAll and account deletion, so revocation stays immediate
 	// within this process; the short TTL bounds staleness from any other writer.
 	userMu    sync.Mutex
 	userCache map[string]cachedUser
+	userEpoch atomic.Uint64
 
 	// refreshTombstones remembers consumed refresh-token hashes so presenting one again is treated
 	// as token theft and revokes the whole session family (F-48). In-memory only until the store
@@ -86,6 +91,12 @@ type Service struct {
 	refreshTombstones map[string]refreshTombstone
 	refreshFamilies   map[string]*refreshFamily
 	tokenFamily       map[string]string // refresh hash -> family ID
+	// refreshing claims a refresh-token hash while its rotation transaction is in flight, so two
+	// concurrent presentations of the same token cannot both rotate it and slip past reuse
+	// detection before the tombstone is recorded. refreshWait lets waiters block until the
+	// in-flight rotation commits its tombstone.
+	refreshing  map[string]bool
+	refreshWait map[string]chan struct{}
 
 	argonWaiting atomic.Int32
 
@@ -154,6 +165,8 @@ func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, on
 		refreshTombstones: map[string]refreshTombstone{},
 		refreshFamilies:   map[string]*refreshFamily{},
 		tokenFamily:       map[string]string{},
+		refreshing:        map[string]bool{},
+		refreshWait:       map[string]chan struct{}{},
 		revokedJTIs:       map[string]time.Time{}, lastJTIPrune: now,
 		lastTouched: map[string]time.Time{},
 		argonSem:    make(chan struct{}, argon2ConcurrencyCap(MemLimitMiB())),
@@ -449,8 +462,16 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		return Tokens{}, apperr.Unauthorized("refresh token is invalid or already used")
 	}
 	hash := hashToken(refresh)
+	// Serialize rotations of the same token hash: a second concurrent presentation waits for the
+	// in-flight rotation to commit its tombstone, then retries and hits reuse detection instead of
+	// racing past it.
+	releaseClaim, err := s.claimRefresh(ctx, hash)
+	if err != nil {
+		return Tokens{}, err
+	}
+	defer releaseClaim()
 	if familyID, reused := s.refreshReuse(hash); reused {
-		_ = s.revokeRefreshFamily(ctx, familyID)
+		_ = s.revokeRefreshFamily(context.WithoutCancel(ctx), familyID)
 		return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
 	}
 	familyID := s.familyOf(hash)
@@ -461,7 +482,7 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	expired := false
 	var consumedUser string
 	var consumedExpiry time.Time
-	err := s.st.Tx(ctx, func(q *db.Queries) error {
+	err = s.st.Tx(ctx, func(q *db.Queries) error {
 		row, err := q.TakeRefreshToken(ctx, hash)
 		if store.IsNotFound(err) {
 			return apperr.Unauthorized("refresh token is invalid or already used")
@@ -487,7 +508,7 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		// A concurrent rotation may have consumed the token first and recorded its tombstone
 		// while this transaction waited; that is reuse too.
 		if famID, reused := s.refreshReuse(hash); reused {
-			_ = s.revokeRefreshFamily(ctx, famID)
+			_ = s.revokeRefreshFamily(context.WithoutCancel(ctx), famID)
 			return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
 		}
 		return Tokens{}, err
@@ -499,6 +520,51 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	return out, nil
 }
 
+// claimRefresh marks hash as being rotated in this process. A concurrent presentation of the
+// same token waits for the in-flight rotation to finish (so it observes the recorded tombstone
+// and trips reuse detection) instead of proceeding past the pre-tombstone state.
+func (s *Service) claimRefresh(ctx context.Context, hash string) (func(), error) {
+	for {
+		s.refreshMu.Lock()
+		if s.refreshing == nil {
+			s.refreshing = map[string]bool{}
+			if s.refreshWait == nil {
+				s.refreshWait = map[string]chan struct{}{}
+			}
+		}
+		if !s.refreshing[hash] {
+			s.refreshing[hash] = true
+			s.refreshMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					s.refreshMu.Lock()
+					delete(s.refreshing, hash)
+					if ch, ok := s.refreshWait[hash]; ok {
+						delete(s.refreshWait, hash)
+						close(ch)
+					}
+					s.refreshMu.Unlock()
+				})
+			}, nil
+		}
+		ch := s.refreshWait[hash]
+		if ch == nil {
+			ch = make(chan struct{})
+			if s.refreshWait == nil {
+				s.refreshWait = map[string]chan struct{}{}
+			}
+			s.refreshWait[hash] = ch
+		}
+		s.refreshMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (s *Service) familyOf(hash string) string {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
@@ -506,19 +572,19 @@ func (s *Service) familyOf(hash string) string {
 }
 
 // revokeRefreshFamily deletes every refresh token in the chain and revokes its access JTIs.
+// The in-memory family tracking is only dropped after the SQLite transaction succeeds, so a
+// canceled client context or transient DB error does not lose the chain while tokens stay live.
 func (s *Service) revokeRefreshFamily(ctx context.Context, familyID string) error {
 	if familyID == "" {
 		return nil
 	}
 	s.refreshMu.Lock()
 	fam := s.refreshFamilies[familyID]
-	delete(s.refreshFamilies, familyID)
 	var hashes []string
 	jtis := map[string]time.Time{}
 	if fam != nil {
 		for h := range fam.hashes {
 			hashes = append(hashes, h)
-			delete(s.tokenFamily, h)
 		}
 		for j, exp := range fam.jtis {
 			jtis[j] = exp
@@ -529,15 +595,16 @@ func (s *Service) revokeRefreshFamily(ctx context.Context, familyID string) erro
 		return nil
 	}
 	now := time.Now()
-	err := s.st.Tx(ctx, func(q *db.Queries) error {
+	txCtx := context.WithoutCancel(ctx)
+	err := s.st.Tx(txCtx, func(q *db.Queries) error {
 		for _, h := range hashes {
-			if _, err := q.TakeRefreshToken(ctx, h); err != nil && !store.IsNotFound(err) {
+			if _, err := q.TakeRefreshToken(txCtx, h); err != nil && !store.IsNotFound(err) {
 				return err
 			}
 		}
 		for j, exp := range jtis {
 			if exp.After(now) {
-				if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+				if err := q.InsertRevokedJTI(txCtx, db.InsertRevokedJTIParams{
 					Jti: j, ExpiresAt: exp.UnixMilli(),
 				}); err != nil {
 					return err
@@ -546,10 +613,22 @@ func (s *Service) revokeRefreshFamily(ctx context.Context, familyID string) erro
 		}
 		return nil
 	})
+	if err != nil {
+		// Keep the family registered for a later retry; revocation still applies at the DB next time.
+		return err
+	}
 	for j, exp := range jtis {
 		s.cacheRevokedJTI(j, exp)
 	}
-	return err
+	s.refreshMu.Lock()
+	if s.refreshFamilies[familyID] == fam {
+		delete(s.refreshFamilies, familyID)
+	}
+	for h := range fam.hashes {
+		delete(s.tokenFamily, h)
+	}
+	s.refreshMu.Unlock()
+	return nil
 }
 
 func (s *Service) refreshReuse(hash string) (string, bool) {
@@ -957,6 +1036,7 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 		}
 		return u, nil
 	}
+	epoch := s.userEpoch.Load()
 	u, err := s.User(ctx, sub)
 	if err != nil {
 		return User{}, apperr.Unauthorized("user no longer exists")
@@ -964,7 +1044,7 @@ func (s *Service) VerifyAccess(ctx context.Context, token string) (User, error) 
 	if int64(tvFloat) != u.TokenVersion {
 		return User{}, apperr.Unauthorized("access token has been revoked")
 	}
-	s.storeCachedUser(u)
+	s.storeCachedUserIfEpoch(u, epoch)
 	return u, nil
 }
 
@@ -981,9 +1061,13 @@ func (s *Service) cachedUser(id string) (User, bool) {
 	return e.user, true
 }
 
-func (s *Service) storeCachedUser(u User) {
+func (s *Service) storeCachedUserIfEpoch(u User, epoch uint64) {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
+	if s.userEpoch.Load() != epoch {
+		// An invalidation raced with this load; never resurrect a revoked snapshot.
+		return
+	}
 	if s.userCache == nil {
 		s.userCache = map[string]cachedUser{}
 	}
@@ -1006,6 +1090,7 @@ func (s *Service) storeCachedUser(u User) {
 
 func (s *Service) dropCachedUser(id string) {
 	s.userMu.Lock()
+	s.userEpoch.Add(1)
 	delete(s.userCache, id)
 	s.userMu.Unlock()
 }
@@ -1198,6 +1283,7 @@ func (s *Service) Basic(ctx context.Context, username, password string) (User, e
 	if ok && time.Now().Before(e.expires) {
 		return e.user, nil
 	}
+	epoch := s.basicEpoch.Load()
 	var u User
 	if row, err := s.st.Q.GetDeviceUser(ctx, DeviceKeyHash(MD5Hex(password))); err == nil && strings.EqualFold(username, row.Username) {
 		s.touchDevice(row.DeviceID)
@@ -1211,6 +1297,10 @@ func (s *Service) Basic(ctx context.Context, username, password string) (User, e
 		}
 	}
 	s.basicMu.Lock()
+	if s.basicEpoch.Load() != epoch {
+		s.basicMu.Unlock()
+		return u, nil
+	}
 	if len(s.basicCache) >= 1024 {
 		now := time.Now()
 		for k, ent := range s.basicCache {
@@ -1232,6 +1322,7 @@ func (s *Service) Basic(ctx context.Context, username, password string) (User, e
 
 func (s *Service) clearBasicCache() {
 	s.basicMu.Lock()
+	s.basicEpoch.Add(1)
 	clear(s.basicCache)
 	s.basicMu.Unlock()
 }

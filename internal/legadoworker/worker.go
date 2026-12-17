@@ -122,7 +122,9 @@ func (q *jobQueue) pop() (*workerJob, bool) {
 		q.cond.Wait()
 	}
 	job := q.normal[0]
-	q.normal = q.normal[1:]
+	copy(q.normal, q.normal[1:])
+	q.normal[len(q.normal)-1] = nil
+	q.normal = q.normal[:len(q.normal)-1]
 	job.queued = false
 	return job, true
 }
@@ -139,7 +141,9 @@ func (q *jobQueue) cancel(id string) (removed *workerJob) {
 	if job.queued {
 		for i, j := range q.normal {
 			if j == job {
-				q.normal = append(q.normal[:i], q.normal[i+1:]...)
+				copy(q.normal[i:], q.normal[i+1:])
+				q.normal[len(q.normal)-1] = nil
+				q.normal = q.normal[:len(q.normal)-1]
 				break
 			}
 		}
@@ -159,7 +163,9 @@ func (q *jobQueue) finish(id string) {
 	delete(q.inFlight, id)
 	for i, j := range q.priority {
 		if j.req.ID == id {
-			q.priority = append(q.priority[:i], q.priority[i+1:]...)
+			copy(q.priority[i:], q.priority[i+1:])
+			q.priority[len(q.priority)-1] = nil
+			q.priority = q.priority[:len(q.priority)-1]
 			break
 		}
 	}
