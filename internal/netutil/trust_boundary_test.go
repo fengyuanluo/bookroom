@@ -99,3 +99,24 @@ func TestDialContextPlainTrustedNonDefaultPortBlocked(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
+
+// F-44: scheme-consistent bindings — a plain trusted host is exempted only on its own
+// scheme's default port (http:80 / https:443), never crossed.
+func TestTrustedAddrSchemeConsistentPorts(t *testing.T) {
+	g := netutil.MustGuard(netutil.Policy{
+		AllowTrustedInternal: true,
+		TrustedHosts:         []string{"bookroom-search"},
+	})
+	require.True(t, g.IsTrustedAddrForScheme("bookroom-search:80", "http"))
+	require.True(t, g.IsTrustedAddrForScheme("bookroom-search:443", "https"))
+	require.False(t, g.IsTrustedAddrForScheme("bookroom-search:443", "http"))
+	require.False(t, g.IsTrustedAddrForScheme("bookroom-search:80", "https"))
+	// Explicit host:port entries bind exactly that port on any scheme.
+	gp := netutil.MustGuard(netutil.Policy{
+		AllowTrustedInternal: true,
+		TrustedHosts:         []string{"bookroom-search:8080"},
+	})
+	require.True(t, gp.IsTrustedAddrForScheme("bookroom-search:8080", "http"))
+	require.True(t, gp.IsTrustedAddrForScheme("bookroom-search:8080", "https"))
+	require.False(t, gp.IsTrustedAddrForScheme("bookroom-search:80", "http"))
+}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"bookroom/internal/api"
+	"bookroom/internal/apperr"
 	"bookroom/internal/legadoworker"
 )
 
@@ -38,6 +41,37 @@ func TestRenderErrorWorkerSentinels(t *testing.T) {
 		}
 		if tc.want == http.StatusTooManyRequests && rec.Header().Get("Retry-After") == "" {
 			t.Errorf("worker busy must carry Retry-After")
+		}
+		var prob struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &prob); err != nil {
+			t.Errorf("%v: problem body not JSON: %v", tc.err, err)
+		} else if prob.Code == "" {
+			t.Errorf("%v: missing problem code", tc.err)
+		}
+	}
+}
+
+// Code mapping for statuses removed from the ProblemCode enum must produce valid existing codes.
+func TestProblemCodeMappingStaysWithinEnum(t *testing.T) {
+	cases := []struct {
+		err  error
+		code string
+	}{
+		{apperr.New(http.StatusMethodNotAllowed, "method-not-allowed", "method not allowed"), string(api.ProblemCodeBadRequest)},
+		{apperr.New(http.StatusServiceUnavailable, "unavailable", "down"), string(api.ProblemCodeUpstreamError)},
+		{apperr.New(http.StatusGone, "gone", "gone"), string(api.ProblemCodeNotFound)},
+		{apperr.New(http.StatusServiceUnavailable, "worker-closed", "closed"), string(api.ProblemCodeUpstreamError)},
+	}
+	for _, tc := range cases {
+		ae, _ := apperr.As(tc.err)
+		got := problemCode(ae)
+		if string(got) != tc.code {
+			t.Errorf("%v: code=%q want %q", tc.err, got, tc.code)
+		}
+		if !got.Valid() {
+			t.Errorf("%v: code %q is not in the OpenAPI enum", tc.err, got)
 		}
 	}
 }

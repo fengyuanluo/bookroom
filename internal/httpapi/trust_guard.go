@@ -70,10 +70,9 @@ func (s *Server) revalidateSourceTrust(ctx context.Context, src *legado.BookSour
 			return
 		}
 	}
-	// Subscription row not found: deletion now clears is_trusted in the same
-	// tx (store), so a dangling sub_id here is legacy/fixture state; the
-	// trusted-host URL check above remains the entry-point defence. A
-	// one-time startup reconciliation for pre-fix rows is a cross-group item.
+	// Subscription row not found: fail closed. A dangling sub_id must never inherit the
+	// trusted flag, even if its URL happens to match an operator trusted host.
+	src.IsTrusted = false
 }
 
 // revalidateSourcesTrust is the batch form of revalidateSourceTrust for
@@ -110,7 +109,7 @@ func (s *Server) revalidateSourcesTrust(ctx context.Context, sources []legado.Bo
 			continue
 		}
 		sub, ok := subByID[src.SubID]
-		if err != nil || (ok && (!sub.IsTrusted || !s.Legado.IsURLTrusted(sub.URL))) {
+		if err != nil || !ok || !sub.IsTrusted || !s.Legado.IsURLTrusted(sub.URL) {
 			src.IsTrusted = false
 		}
 	}
@@ -121,6 +120,63 @@ func (s *Server) revalidateSourcesTrust(ctx context.Context, sources []legado.Bo
 // cover from source rules) must NOT pass through here.
 func stripClientURLOptions(raw string) string {
 	return urlrule.StripClientOptions(strings.TrimSpace(raw))
+}
+
+// allowedClientExplorePlaceholders are the static Legado placeholders a client
+// may pass in an explore URL; they are not evaluated as JavaScript.
+var allowedClientExplorePlaceholders = map[string]bool{
+	"key":                  true,
+	"page":                 true,
+	"source.key":           true,
+	"source.bookSourceUrl": true,
+}
+
+// clientExploreURLHasDynamicCode reports whether a client-supplied explore URL
+// carries JS segments (<js>, @js:) or a non-whitelisted {{expr}} template
+// expression that renderTemplateURL would evaluate in the Goja runtime.
+func clientExploreURLHasDynamicCode(raw string) bool {
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "<js>") || strings.Contains(lower, "</js>") || strings.Contains(lower, "@js:") {
+		return true
+	}
+	for {
+		i := strings.Index(raw, "{{")
+		if i < 0 {
+			return false
+		}
+		j := strings.Index(raw[i+2:], "}}")
+		if j < 0 {
+			return true // unterminated template still reaches the evaluator
+		}
+		expr := strings.TrimSpace(raw[i+2 : i+2+j])
+		if !allowedClientExplorePlaceholders[expr] {
+			return true
+		}
+		raw = raw[i+2+j+2:]
+	}
+}
+
+// validateClientExploreURL rejects client-supplied explore URLs that would
+// execute JavaScript in the worker unless the exact URL is one of the source
+// catalog's own ExploreKind URLs (which the source author authored).
+func (s *Server) validateClientExploreURL(ctx context.Context, raw string, src *legado.BookSource) error {
+	if !clientExploreURLHasDynamicCode(raw) {
+		return nil
+	}
+	if src != nil && strings.TrimSpace(src.ExploreURL) != "" {
+		kinds, isStatic := legado.ParseStaticExploreKinds(src.ExploreURL)
+		if !isStatic {
+			if dyn, err := s.evalOrGetDynamicExploreKinds(ctx, src, false); err == nil {
+				kinds = dyn
+			}
+		}
+		for _, k := range kinds {
+			if strings.TrimSpace(k.URL) == raw {
+				return nil
+			}
+		}
+	}
+	return apperr.New(http.StatusBadRequest, "invalid-request", "explore url contains dynamic expressions")
 }
 
 // coverContentType validates cover bytes as a bitmap image (F-45) and returns

@@ -81,7 +81,7 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 	u := currentUser(ctx)
 	// Upload spool/ingest is a long task: bound it globally and per user
 	// so concurrent uploads cannot saturate CPU/disk (F-07).
-	release, err := acquireLongTask(rc(ctx), u.ID, longTaskWeightImport)
+	release, err := s.acquireLongTask(rc(ctx), u.ID, longTaskWeightImport)
 	if err != nil {
 		return nil, err
 	}
@@ -299,107 +299,135 @@ func (s *Server) ImportBook(ctx context.Context, r api.ImportBookRequestObject) 
 		importSeedMetaDigest(seedMeta),
 	}, "\x00")
 	baseCtx := rc(ctx)
-	waitCtx, releaseWaiter := s.acquireImportWaiter(baseCtx, sfKey)
-	defer releaseWaiter()
 	if err := baseCtx.Err(); err != nil {
 		return nil, err
 	}
-	var isLeader atomic.Bool
-	ch := s.importGroup.DoChan(sfKey, func() (any, error) {
-		isLeader.Store(true)
-		// No Forget anywhere (F-41): singleflight removes the key itself
-		// when this leader returns. Forgetting early (last waiter gone)
-		// let a retry start a second full download mid-ingest.
-		sfCtx, cancel := context.WithTimeout(waitCtx, 30*time.Minute)
-		defer cancel()
-		release, aerr := acquireLongTask(sfCtx, u.ID, longTaskWeightImport)
-		if aerr != nil {
-			return nil, aerr
-		}
-		defer release()
-
-		resp, err := s.importFetcher().FetchBookStream(sfCtx, importFetchRequest{
-			URL:      req.Url,
-			Headers:  hdrs,
-			MaxBytes: s.Cfg.MaxUpload,
-		})
-		if err != nil {
+	var (
+		v       any
+		impErr  error
+		shared  bool
+		leaderF bool
+	)
+	// A retry can land on a singleflight call whose leader was already aborted (its waiter
+	// context canceled when the last waiter disconnected). Forget that dead call and run once
+	// more so the retry is never poisoned by an aborted leader. A live leader is never
+	// forgotten (F-41): a retry joins the in-flight import instead of starting a second copy.
+	for attempt := 0; ; attempt++ {
+		waitCtx, releaseWaiter := s.acquireImportWaiter(baseCtx, sfKey)
+		if err := baseCtx.Err(); err != nil {
+			releaseWaiter()
 			return nil, err
 		}
-		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
-		if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
-			resp.Body.Close()
-			return nil, apperr.Unsupported("upstream returned HTML instead of a book file")
-		}
-		filename, err := resolveImportFilename(
-			resp.Header.Get("Content-Disposition"),
-			deref(req.Filename),
-			resp.FinalURL,
-			string(deref(req.Format)),
-			mediaType,
-		)
-		if err != nil {
-			resp.Body.Close()
-			if ae, ok := apperr.As(err); ok && ae.Status == http.StatusBadRequest {
-				s.Log.Warn("rejected unsafe upstream import filename", "user", u.ID, "url", sanitizeLogURL(req.Url), "err", ae.Detail)
+		var isLeader atomic.Bool
+		ch := s.importGroup.DoChan(sfKey, func() (any, error) {
+			isLeader.Store(true)
+			// If the shared waiter context was canceled while this leader was running (all
+			// waiters left), detach the key so a fresh retry does not join the aborting call.
+			defer func() {
+				if waitCtx.Err() != nil {
+					s.importGroup.Forget(sfKey)
+				}
+			}()
+			sfCtx, cancel := context.WithTimeout(waitCtx, 30*time.Minute)
+			defer cancel()
+			release, aerr := s.acquireLongTask(sfCtx, u.ID, longTaskWeightImport)
+			if aerr != nil {
+				return nil, aerr
 			}
-			return nil, err
-		}
-		tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
-		resp.Body.Close()
-		if err != nil {
-			return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
-		}
-		cleanTmp := true
-		defer func() {
-			if cleanTmp {
-				os.Remove(tmp)
-			}
-		}()
+			defer release()
 
-		var seedCover []byte
-		var seedCoverExt string
-		if req.CoverUrl != nil && *req.CoverUrl != "" {
-			needCover := true
-			if h, _, herr := library.PartialMD5File(tmp); herr == nil {
-				if _, hasCover, merr := s.Lib.Metadata(sfCtx, h); merr == nil && hasCover {
-					needCover = false
+			resp, err := s.importFetcher().FetchBookStream(sfCtx, importFetchRequest{
+				URL:      req.Url,
+				Headers:  hdrs,
+				MaxBytes: s.Cfg.MaxUpload,
+			})
+			if err != nil {
+				return nil, err
+			}
+			mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+			if mediaType == "text/html" || mediaType == "application/xhtml+xml" {
+				resp.Body.Close()
+				return nil, apperr.Unsupported("upstream returned HTML instead of a book file")
+			}
+			filename, err := resolveImportFilename(
+				resp.Header.Get("Content-Disposition"),
+				deref(req.Filename),
+				resp.FinalURL,
+				string(deref(req.Format)),
+				mediaType,
+			)
+			if err != nil {
+				resp.Body.Close()
+				if ae, ok := apperr.As(err); ok && ae.Status == http.StatusBadRequest {
+					s.Log.Warn("rejected unsafe upstream import filename", "user", u.ID, "url", sanitizeLogURL(req.Url), "err", ae.Detail)
+				}
+				return nil, err
+			}
+			tmp, err := s.Lib.Spool(&upstreamStreamReader{r: resp.Body})
+			resp.Body.Close()
+			if err != nil {
+				return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
+			}
+			cleanTmp := true
+			defer func() {
+				if cleanTmp {
+					os.Remove(tmp)
+				}
+			}()
+
+			var seedCover []byte
+			var seedCoverExt string
+			if req.CoverUrl != nil && *req.CoverUrl != "" {
+				needCover := true
+				if h, _, herr := library.PartialMD5File(tmp); herr == nil {
+					if _, hasCover, merr := s.Lib.Metadata(sfCtx, h); merr == nil && hasCover {
+						needCover = false
+					}
+				}
+				if needCover {
+					seedCover, seedCoverExt = s.fetchImportCover(sfCtx, expectedHash, req.Url, *req.CoverUrl, hdrs)
 				}
 			}
-			if needCover {
-				seedCover, seedCoverExt = s.fetchImportCover(sfCtx, expectedHash, req.Url, *req.CoverUrl, hdrs)
+			cleanTmp = false
+			book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
+				AddedBy:      u.ID,
+				ExpectHash:   expectedHash,
+				WorkID:       workID,
+				SeedMetadata: seedMeta,
+				SeedCover:    seedCover,
+				SeedCoverExt: seedCoverExt,
+			})
+			if err != nil {
+				return nil, err
 			}
-		}
-		cleanTmp = false
-		book, created, err := s.Lib.IngestSpooledFile(sfCtx, tmp, filename, library.IngestOptions{
-			AddedBy:      u.ID,
-			ExpectHash:   expectedHash,
-			WorkID:       workID,
-			SeedMetadata: seedMeta,
-			SeedCover:    seedCover,
-			SeedCoverExt: seedCoverExt,
+			return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
 		})
-		if err != nil {
-			return nil, err
+		select {
+		case res := <-ch:
+			v, impErr, shared = res.Val, res.Err, res.Shared
+		case <-baseCtx.Done():
+			releaseWaiter()
+			return nil, baseCtx.Err()
 		}
-		return importResult{hash: book.Hash, created: created, claimed: &atomic.Bool{}}, nil
-	})
-	var (
-		v      any
-		shared bool
-	)
-	select {
-	case res := <-ch:
-		v, err, shared = res.Val, res.Err, res.Shared
-	case <-baseCtx.Done():
-		return nil, baseCtx.Err()
+		leaderF = isLeader.Load()
+		releaseWaiter()
+		if waitCtx.Err() != nil {
+			// The shared context died (all waiters gone): detach the key so a retry never
+			// joins the aborting singleflight call.
+			s.importGroup.Forget(sfKey)
+		}
+		if impErr == nil || attempt > 0 || baseCtx.Err() != nil || !errors.Is(impErr, context.Canceled) {
+			break
+		}
+		// Wait for the aborted call's key to clear, then retry fresh.
+		s.importGroup.Forget(sfKey)
 	}
-	if err != nil {
-		return nil, err
+	if impErr != nil {
+		return nil, impErr
 	}
 	res := v.(importResult)
-	if shared && !isLeader.Load() && seedMeta != nil {
+	if shared && !leaderF && seedMeta != nil {
 		if err := s.Lib.FillMetadata(rc(ctx), res.hash, seedMeta); err != nil {
 			return nil, err
 		}
@@ -422,8 +450,13 @@ type importCallWaiter struct {
 
 // acquireImportWaiter registers one waiter for a singleflight import key. The shared leader
 // context is canceled once the last waiter disconnects, stopping orphaned upstream fetches.
+// The waiter entry is removed only when the last waiter leaves; a retry that races the
+// aborted leader joins the dying singleflight call and retries with Forget (see ImportBook).
 func (s *Server) acquireImportWaiter(baseCtx context.Context, key string) (context.Context, func()) {
 	s.importMu.Lock()
+	if s.importWaiters == nil {
+		s.importWaiters = map[string]*importCallWaiter{}
+	}
 	w := s.importWaiters[key]
 	if w == nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 30*time.Minute)
@@ -439,10 +472,8 @@ func (s *Server) acquireImportWaiter(baseCtx context.Context, key string) (conte
 			s.importMu.Lock()
 			w.waiters--
 			if w.waiters <= 0 {
-				// Cancel orphaned work, but do NOT Forget the singleflight
-				// key here: the leader may still be spooling/ingesting and
-				// a retry must join it, not start a second copy (F-41).
-				// singleflight drops the key when the leader returns.
+				// Cancel the shared context, but do not let a fresh caller join the
+				// aborted call: drop the waiter entry once nobody is waiting.
 				w.cancel()
 				if s.importWaiters[key] == w {
 					delete(s.importWaiters, key)

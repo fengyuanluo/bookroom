@@ -280,10 +280,13 @@ const stepUpWindow = 10 * time.Minute
 
 func (s *Server) CreateDevice(ctx context.Context, r api.CreateDeviceRequestObject) (api.CreateDeviceResponseObject, error) {
 	u := currentUser(ctx)
-	if err := s.credentialFailureCheck(ctx, "device", u.ID); err != nil {
-		return nil, err
-	}
 	if r.Body.CurrentPassword != nil && *r.Body.CurrentPassword != "" {
+		// Only an explicit password attempt counts against the credential-guessing budget: a
+		// freshly password-authenticated session using recent-auth step-up must not inherit a
+		// wrong-password penalty.
+		if err := s.credentialFailureCheck(ctx, "device", u.ID); err != nil {
+			return nil, err
+		}
 		if err := s.Auth.VerifyCurrentPassword(rc(ctx), u.ID, *r.Body.CurrentPassword); err != nil {
 			if ae, ok := apperr.As(err); ok && ae.Status == http.StatusUnauthorized {
 				s.credentialFailurePenalize(ctx, "device", u.ID)

@@ -5,6 +5,7 @@ package netutil
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -288,9 +289,18 @@ func (g *Guard) IsTrustedURL(u *url.URL) bool {
 
 // IsTrustedAddr reports whether a `host:port` or host address matches TrustedHosts.
 func (g *Guard) IsTrustedAddr(addr string) bool {
+	return g.IsTrustedAddrForScheme(addr, "")
+}
+
+// IsTrustedAddrForScheme is IsTrustedAddr with scheme-consistent port binding for
+// plain-host entries: http only exempts port 80, https only exempts port 443.
+// An empty scheme keeps the historic port 80/443 acceptance (callers that cannot
+// know the scheme); explicit http/https callers get strict binding so
+// https://trusted:80 or http://trusted:443 cannot bypass dial-time IP checks.
+func (g *Guard) IsTrustedAddrForScheme(addr, scheme string) bool {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return g.trustedHosts[NormalizeHost(addr)]
+		return scheme == "" && g.trustedHosts[NormalizeHost(addr)]
 	}
 	h := NormalizeHost(host)
 	if g.trustedHostPorts[h+":"+port] {
@@ -300,7 +310,16 @@ func (g *Guard) IsTrustedAddr(addr string) bool {
 		if g.policy.AllowLoopback {
 			return true
 		}
-		return port == "80" || port == "443"
+		switch strings.ToLower(scheme) {
+		case "http":
+			return port == "80"
+		case "https":
+			return port == "443"
+		case "":
+			return port == "80" || port == "443"
+		default:
+			return false
+		}
 	}
 	return false
 }
@@ -482,9 +501,14 @@ func (g *Guard) Dialer() *net.Dialer {
 // DialContext enforces strict SSRF checks on every connection except hosts explicitly
 // whitelisted in TrustedHosts when AllowTrustedInternal is enabled.
 func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if _, _, err := net.SplitHostPort(addr); err == nil && g.policy.AllowTrustedInternal && g.IsTrustedAddr(addr) {
-		// Plain-host entries only exempt ports 80/443 (IsTrustedAddr); host:port
-		// entries exempt exactly that port. Never bypass IP checks for other ports.
+	return g.dialContextForScheme(ctx, network, addr, "")
+}
+
+// dialContextForScheme performs the trusted-host exemption for the given scheme
+// ("" = scheme-agnostic). Plain-host entries only exempt their scheme's default
+// port; host:port entries exempt exactly that port.
+func (g *Guard) dialContextForScheme(ctx context.Context, network, addr, scheme string) (net.Conn, error) {
+	if _, _, err := net.SplitHostPort(addr); err == nil && g.policy.AllowTrustedInternal && g.IsTrustedAddrForScheme(addr, scheme) {
 		d := &net.Dialer{Timeout: g.policy.DialTimeout}
 		return d.DialContext(ctx, network, addr)
 	}
@@ -492,25 +516,51 @@ func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn
 }
 
 // NewHTTPClient returns an *http.Client using this Guard for both dial-time SSRF control
-// and safe redirect validation.
+// and safe redirect validation. Plain-HTTP connections dial via DialContext (http
+// binding) and HTTPS via DialTLSContext (https binding), so a plain trusted host cannot
+// be reached on the other scheme's port.
 func (g *Guard) NewHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext:         g.DialContext,
-			MaxIdleConns:        32,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     60 * time.Second,
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return g.dialContextForScheme(ctx, network, addr, "http")
 		},
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	// DialTLSContext (no custom TLS config) dials through the guarded dialer and then
+	// performs the default TLS handshake; it lets us apply the https binding.
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := g.dialContextForScheme(ctx, network, addr, "https")
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: serverNameFromAddr(addr)})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
 		CheckRedirect: RedirectPolicy{
 			MaxRedirects:               10,
 			BlockCredentialedDowngrade: true,
 			ValidateURL:                g.ValidateURL,
 		}.CheckFunc(),
 	}
+}
+
+func serverNameFromAddr(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
 }
 
 // TrustedDialer returns a *net.Dialer for already-validated TrustedHosts URLs

@@ -6,11 +6,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"bookroom/internal/apperr"
+	"bookroom/internal/legado"
+	"bookroom/internal/store"
 )
 
 // F-03: user-supplied import URL never gets the trusted-host exception;
@@ -62,6 +67,55 @@ func TestImportFetcherTrustBoundary(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Empty(t, gotAuth)
+}
+
+// Fail closed: a persisted is_trusted=1 whose sub_id points at a missing subscription
+// row must be downgraded to untrusted.
+func TestRevalidateSourceTrustFailsClosedOnDanglingSubID(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(context.Background(), filepath.Join(dir, "trust.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { st.Close() })
+	repo := legado.NewRepo(st, []string{"bookroom-search:8080"})
+	s := &Server{Deps: Deps{Legado: repo}}
+
+	src := &legado.BookSource{BookSourceURL: "http://bookroom-search:8080/sources.json", IsTrusted: true, SubID: "sub_missing"}
+	s.revalidateSourceTrust(context.Background(), src)
+	require.False(t, src.IsTrusted, "dangling sub_id must not inherit trusted")
+
+	src2 := &legado.BookSource{BookSourceURL: "http://bookroom-search:8080/sources.json", IsTrusted: true}
+	s.revalidateSourceTrust(context.Background(), src2)
+	require.True(t, src2.IsTrusted, "no sub_id + trusted URL keeps flag")
+}
+
+// F-21: a client-supplied explore URL carrying <js>, @js: or a non-whitelisted {{expr}}
+// is rejected; benign static placeholders stay allowed.
+func TestClientExploreURLDynamicCodeGuard(t *testing.T) {
+	for _, raw := range []string{
+		`<js>java.ajax("x")</js>`,
+		`http://example.com/?x=</js>`,
+		`@js: result + "x"`,
+		`http://example.com/{{java.ajax("http://127.0.0.1")}}`,
+		`http://example.com/{{source.key + "x"}}`,
+		`http://example.com/{{`,
+	} {
+		require.True(t, clientExploreURLHasDynamicCode(raw), raw)
+	}
+	for _, raw := range []string{
+		`http://example.com/list?page={{page}}&key={{key}}`,
+		`http://example.com/list?u={{source.key}}&b={{source.bookSourceUrl}}`,
+		`http://example.com/plain/path`,
+	} {
+		require.False(t, clientExploreURLHasDynamicCode(raw), raw)
+	}
+
+	s := &Server{}
+	err := s.validateClientExploreURL(context.Background(), `http://example.com/{{java.ajax("http://127.0.0.1")}}`, &legado.BookSource{})
+	require.Error(t, err)
+	ae, ok := apperr.As(err)
+	require.True(t, ok)
+	require.Equal(t, http.StatusBadRequest, ae.Status)
+	require.NoError(t, s.validateClientExploreURL(context.Background(), `http://example.com/list?page={{page}}`, &legado.BookSource{}))
 }
 
 // F-21/F-45 helpers.
