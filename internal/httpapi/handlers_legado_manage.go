@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 	"unicode"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/singleflight"
 
 	"bookroom/internal/api"
@@ -101,18 +103,135 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 }
 
 // bookInfoBackfillTimeout bounds the recovery search triggered by an empty detail payload.
-const bookInfoBackfillTimeout = 20 * time.Second
+const (
+	bookInfoBackfillTimeout = 20 * time.Second
+	discoverHitCacheTTL     = 10 * time.Minute
+	discoverHitCacheCap     = 4096
+)
 
-// backfillBookInfo recovers detail metadata when an upstream JSON detail endpoint returns a
-// partial payload with an empty name. BOOK2API · Z-Library does exactly this whenever its mirror
-// scrape fails (200 with only id/downloadUrls), while the same book keeps full metadata in the
-// search feed. We therefore re-query search by the title slug embedded in the book URL and merge
-// ONLY an exact book-URL match, never an approximate one.
-func (s *Server) backfillBookInfo(ctx context.Context, src *legado.BookSource, bookURL string, info *legado.BookInfo) {
-	if s == nil || s.Worker == nil || src == nil || info == nil || strings.TrimSpace(info.Name) != "" {
+type cachedDiscoverHit struct {
+	book      legado.SearchBook
+	expiresAt time.Time
+}
+
+type discoverHitCache struct {
+	mu  sync.Mutex
+	lru *lru.Cache[string, cachedDiscoverHit]
+}
+
+func newDiscoverHitCache() *discoverHitCache {
+	c, _ := lru.New[string, cachedDiscoverHit](discoverHitCacheCap)
+	return &discoverHitCache{lru: c}
+}
+
+func (c *discoverHitCache) key(sourceID, bookURL string) string {
+	k := bookURLKey(bookURL, 0)
+	if sourceID == "" || k == "" {
+		return ""
+	}
+	return sourceID + "\x00" + k
+}
+
+func (c *discoverHitCache) recordHits(sourceID string, hits []legado.SearchBook) {
+	if c == nil || c.lru == nil || sourceID == "" || len(hits) == 0 {
 		return
 	}
-	query := bookTitleHint(bookURL)
+	exp := time.Now().Add(discoverHitCacheTTL)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range hits {
+		k := c.key(sourceID, h.BookURL)
+		if k == "" {
+			continue
+		}
+		c.lru.Add(k, cachedDiscoverHit{book: h, expiresAt: exp})
+	}
+}
+
+func (c *discoverHitCache) lookup(sourceID, bookURL string) (legado.SearchBook, bool) {
+	if c == nil || c.lru == nil {
+		return legado.SearchBook{}, false
+	}
+	k := c.key(sourceID, bookURL)
+	if k == "" {
+		return legado.SearchBook{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.lru.Get(k)
+	if !ok {
+		return legado.SearchBook{}, false
+	}
+	if time.Now().After(ent.expiresAt) {
+		c.lru.Remove(k)
+		return legado.SearchBook{}, false
+	}
+	return ent.book, true
+}
+
+func (s *Server) recordDiscoverHits(sourceID string, hits []legado.SearchBook) {
+	if s != nil && s.hitCache != nil {
+		s.hitCache.recordHits(sourceID, hits)
+	}
+}
+
+func bookInfoNeedsBackfill(info *legado.BookInfo) bool {
+	if info == nil {
+		return false
+	}
+	return strings.TrimSpace(info.Name) == "" ||
+		strings.TrimSpace(info.Author) == "" ||
+		strings.TrimSpace(info.Intro) == "" ||
+		strings.TrimSpace(info.CoverURL) == "" ||
+		strings.TrimSpace(info.Kind) == ""
+}
+
+func mergeSearchBookIntoInfo(info *legado.BookInfo, b legado.SearchBook) {
+	if strings.TrimSpace(info.Name) == "" {
+		info.Name = strings.TrimSpace(b.Name)
+	}
+	if strings.TrimSpace(info.Author) == "" {
+		info.Author = strings.TrimSpace(b.Author)
+	}
+	if strings.TrimSpace(info.Kind) == "" {
+		info.Kind = strings.TrimSpace(b.Kind)
+	}
+	if strings.TrimSpace(info.Intro) == "" {
+		info.Intro = strings.TrimSpace(b.Intro)
+	}
+	if strings.TrimSpace(info.CoverURL) == "" {
+		info.CoverURL = strings.TrimSpace(b.CoverURL)
+	}
+	if strings.TrimSpace(info.WordCount) == "" {
+		info.WordCount = strings.TrimSpace(b.WordCount)
+	}
+	if strings.TrimSpace(info.LastChapter) == "" {
+		info.LastChapter = strings.TrimSpace(b.LastChapter)
+	}
+}
+
+// backfillBookInfo recovers detail metadata when an upstream JSON detail endpoint returns a
+// partial payload (missing name/author/intro/coverUrl/kind), checking the 10-minute search-hit cache
+// first and otherwise re-querying search with exact bookURLKey matching.
+func (s *Server) backfillBookInfo(ctx context.Context, src *legado.BookSource, bookURL string, info *legado.BookInfo) {
+	if s == nil || src == nil || !bookInfoNeedsBackfill(info) {
+		return
+	}
+	if s.hitCache != nil {
+		if hit, ok := s.hitCache.lookup(src.SourceID, bookURL); ok {
+			mergeSearchBookIntoInfo(info, hit)
+			if !bookInfoNeedsBackfill(info) {
+				return
+			}
+		}
+	}
+	if s.Worker == nil {
+		return
+	}
+	query := strings.TrimSpace(info.Name)
+	if query == "" {
+		query = bookTitleHint(bookURL)
+	}
 	if query == "" {
 		return
 	}
@@ -122,6 +241,7 @@ func (s *Server) backfillBookInfo(ctx context.Context, src *legado.BookSource, b
 	if err != nil {
 		return
 	}
+	s.recordDiscoverHits(src.SourceID, books)
 	want := bookURLKey(bookURL, 0)
 	if want == "" {
 		return
@@ -130,34 +250,29 @@ func (s *Server) backfillBookInfo(ctx context.Context, src *legado.BookSource, b
 		if bookURLKey(b.BookURL, 0) != want {
 			continue
 		}
-		if info.Name == "" {
-			info.Name = strings.TrimSpace(b.Name)
-		}
-		if info.Author == "" {
-			info.Author = strings.TrimSpace(b.Author)
-		}
-		if info.Kind == "" {
-			info.Kind = strings.TrimSpace(b.Kind)
-		}
-		if info.Intro == "" {
-			info.Intro = strings.TrimSpace(b.Intro)
-		}
-		if info.CoverURL == "" {
-			info.CoverURL = strings.TrimSpace(b.CoverURL)
-		}
-		if info.WordCount == "" {
-			info.WordCount = strings.TrimSpace(b.WordCount)
-		}
-		if info.LastChapter == "" {
-			info.LastChapter = strings.TrimSpace(b.LastChapter)
-		}
+		mergeSearchBookIntoInfo(info, b)
 		return
 	}
 }
 
-// bookURLKey canonicalizes a book URL for equality. Channel wrappers such as
-// /c/zlib/book?id=<upstream-url> compare by the wrapped URL, so a host/prefix difference in the
-// wrapper never defeats the match. query is cleared to ignore tracking parameters.
+var trackingQueryParams = map[string]bool{
+	"utm_source":   true,
+	"utm_medium":   true,
+	"utm_campaign": true,
+	"utm_term":     true,
+	"utm_content":  true,
+	"fbclid":       true,
+	"gclid":        true,
+	"spm":          true,
+	"from":         true,
+	"ref":          true,
+	"t":            true,
+	"_":            true,
+	"timestamp":    true,
+}
+
+// bookURLKey canonicalizes a book URL for equality while keeping book-distinguishing query
+// parameters (such as id/book/tid/bid/aid) and stripping tracking parameters.
 func bookURLKey(raw string, depth int) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || depth > 2 {
@@ -171,7 +286,16 @@ func bookURLKey(raw string, depth int) string {
 		return bookURLKey(id, depth+1)
 	}
 	u.Fragment = ""
-	u.RawQuery = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			low := strings.ToLower(k)
+			if trackingQueryParams[low] || strings.HasPrefix(low, "utm_") {
+				q.Del(k)
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
 	return strings.TrimRight(u.String(), "/")
 }
 
@@ -667,6 +791,11 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 		persistDone := make(chan struct{})
 		go func() {
 			defer close(persistDone)
+			defer func() {
+				if rec := recover(); rec != nil && s.Log != nil {
+					s.Log.Error("source check persist goroutine panic", "panic", rec)
+				}
+			}()
 			batch := make([]singleCheckResult, 0, 50)
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
@@ -699,6 +828,11 @@ func (s *Server) CheckLegadoSourcesSSE(ctx context.Context, r api.CheckLegadoSou
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil && s.Log != nil {
+						s.Log.Error("source check worker panic", "panic", rec)
+					}
+				}()
 				for idx := range jobs {
 					if checkBase.Err() != nil {
 						continue
@@ -1145,10 +1279,20 @@ func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						searchInv.add(fmt.Sprintf("搜索检查异常(%v)", rec))
+					}
+				}()
 				runSearch(searchInv)
 			}()
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil {
+						discoveryInv.add(fmt.Sprintf("发现检查异常(%v)", rec))
+					}
+				}()
 				runDiscovery(discoveryInv)
 			}()
 			wg.Wait()

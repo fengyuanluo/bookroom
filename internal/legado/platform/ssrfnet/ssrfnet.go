@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"bookroom/internal/netutil"
+	"golang.org/x/net/http2"
 	"golang.org/x/net/proxy"
 
 	"bookroom/internal/legado/platform/redact"
@@ -117,6 +118,9 @@ func (g *Guard) ValidateParsedURL(u *url.URL) error {
 // NewTransport builds an *http.Transport with dial-time SSRF protection (or configured proxy).
 func (g *Guard) NewTransport() (*http.Transport, error) {
 	tr := &http.Transport{
+		// Explicitly disable implicit ProxyFromEnvironment lookups (P1-11).
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   g.opts.DialTimeout,
 		ResponseHeaderTimeout: g.opts.ResponseHeaderTimeout,
 		MaxIdleConns:          128,
@@ -195,11 +199,17 @@ func (g *Guard) NewTransport() (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		tlsCfg := &tls.Config{ServerName: trustedServerName(addr)}
+		tlsCfg := &tls.Config{
+			ServerName: trustedServerName(addr),
+			NextProtos: []string{"h2", "http/1.1"},
+		}
 		if g.opts.TLSClientConfig != nil {
 			tlsCfg = g.opts.TLSClientConfig.Clone()
 			if tlsCfg.ServerName == "" {
 				tlsCfg.ServerName = trustedServerName(addr)
+			}
+			if len(tlsCfg.NextProtos) == 0 {
+				tlsCfg.NextProtos = []string{"h2", "http/1.1"}
 			}
 		}
 		tlsConn := tls.Client(conn, tlsCfg)
@@ -209,6 +219,7 @@ func (g *Guard) NewTransport() (*http.Transport, error) {
 		}
 		return tlsConn, nil
 	}
+	_ = http2.ConfigureTransport(tr)
 	return applyHook()
 }
 

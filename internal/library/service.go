@@ -29,15 +29,17 @@ import (
 // Service is the library. All file paths are below DataDir.
 type Service struct {
 	st         *store.Store
+	dataDir    string
 	libDir     string
 	coverDir   string
 	tmpDir     string
 	maxUpload  int64
 	autoScrape bool
 
-	thumbs thumbCache
-	locks  [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
-	cache  libCache
+	hotCache *HotCache
+	thumbs   thumbCache
+	locks    [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
+	cache    libCache
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
 	OnScrapeQueued func()
@@ -46,7 +48,7 @@ type Service struct {
 // New prepares the directory layout under dataDir.
 func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Service, error) {
 	s := &Service{
-		st: st, libDir: filepath.Join(dataDir, "library"), coverDir: filepath.Join(dataDir, "covers"),
+		st: st, dataDir: dataDir, libDir: filepath.Join(dataDir, "library"), coverDir: filepath.Join(dataDir, "covers"),
 		tmpDir: filepath.Join(dataDir, "tmp"), maxUpload: maxUpload, autoScrape: autoScrape,
 	}
 	for _, d := range []string{s.libDir, s.coverDir, s.tmpDir} {
@@ -54,8 +56,26 @@ func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Se
 			return nil, err
 		}
 	}
+	hc, err := NewHotCache(filepath.Join(dataDir, "cache", "books"), DefaultHotCacheMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	s.hotCache = hc
 	return s, nil
 }
+
+// ConfigureHotCache sets the local SSD hot cache byte budget (0 disables caching).
+func (s *Service) ConfigureHotCache(maxBytes int64) error {
+	hc, err := NewHotCache(filepath.Join(s.dataDir, "cache", "books"), maxBytes)
+	if err != nil {
+		return err
+	}
+	s.hotCache = hc
+	return nil
+}
+
+// HotCache returns the service's local SSD book hot cache.
+func (s *Service) HotCache() *HotCache { return s.hotCache }
 
 // TmpDir is where streamed uploads are spooled before they are hashed.
 func (s *Service) TmpDir() string { return s.tmpDir }
@@ -121,6 +141,7 @@ type IngestOptions struct {
 	// non-empty fields take precedence over embedded/filename parsing; on an existing work, only empty
 	// unlocked fields are filled.
 	SeedMetadata *Metadata
+	SeedSource   string
 	// SeedCover and SeedCoverExt provide an external cover image used when the file has no embedded cover
 	// (or when filling an existing coverless work if cover is unlocked).
 	SeedCover    []byte
@@ -153,11 +174,16 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, name string, op
 
 // IngestSpooledFile ingests an already-spooled temporary file (taking ownership and deleting it if unused).
 func (s *Service) IngestSpooledFile(ctx context.Context, tmpPath, name string, opts IngestOptions) (model.Book, bool, error) {
+	return s.IngestSpooledFileWithDigest(ctx, tmpPath, name, "", opts)
+}
+
+// IngestSpooledFileWithDigest ingests a spooled temporary file whose full SHA-256 digest was already computed during spooling.
+func (s *Service) IngestSpooledFileWithDigest(ctx context.Context, tmpPath, name, shaHex string, opts IngestOptions) (model.Book, bool, error) {
 	defer os.Remove(tmpPath)
 	if _, ok := FormatOf(name); !ok {
 		return model.Book{}, false, apperr.Unsupported("unsupported file type: " + filepath.Ext(name))
 	}
-	b, created, _, err := s.ingestWithDigest(ctx, tmpPath, true, name, "", opts)
+	b, created, _, err := s.ingestWithDigest(ctx, tmpPath, true, name, shaHex, opts)
 	return b, created, err
 }
 
@@ -180,6 +206,11 @@ func (s *Service) Spool(r io.Reader) (string, error) {
 		return "", err
 	}
 	return f.Name(), nil
+}
+
+// SpoolWithDigest copies r into a temporary file while computing its SHA-256 digest and byte size.
+func (s *Service) SpoolWithDigest(r io.Reader) (string, string, int64, error) {
+	return s.spoolDigest(r)
 }
 
 func (s *Service) spoolDigest(r io.Reader) (string, string, int64, error) {
@@ -301,13 +332,81 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
+	fieldSources := map[string]string{}
+	recordEmbedded := func(field model.MetadataField, present bool) {
+		if present {
+			fieldSources[string(field)] = "embedded"
+		}
+	}
+	recordEmbedded(model.MetadataFieldTitle, strings.TrimSpace(m.Title) != "")
+	recordEmbedded(model.MetadataFieldAuthors, len(m.Authors) > 0)
+	recordEmbedded(model.MetadataFieldSeries, strings.TrimSpace(m.Series) != "")
+	recordEmbedded(model.MetadataFieldSeriesIndex, m.SeriesIndex != nil)
+	recordEmbedded(model.MetadataFieldDescription, strings.TrimSpace(m.Description) != "")
+	recordEmbedded(model.MetadataFieldPublisher, strings.TrimSpace(m.Publisher) != "")
+	recordEmbedded(model.MetadataFieldPublished, strings.TrimSpace(m.Published) != "")
+	recordEmbedded(model.MetadataFieldLanguage, strings.TrimSpace(m.Language) != "")
+	recordEmbedded(model.MetadataFieldIsbn, strings.TrimSpace(m.ISBN) != "")
+	recordEmbedded(model.MetadataFieldTags, len(m.Tags) > 0)
+	if len(m.Cover) > 0 && m.CoverExt != "" {
+		fieldSources[string(model.MetadataFieldCover)] = "embedded"
+	}
 	applySeedToNewWork(&candWork, opts.SeedMetadata)
+	seedSrc := strings.TrimSpace(opts.SeedSource)
+	if seedSrc == "" && (opts.SeedMetadata != nil || len(opts.SeedCover) > 0) {
+		seedSrc = "discover"
+	}
+	if opts.SeedMetadata != nil && seedSrc != "" {
+		if strings.TrimSpace(opts.SeedMetadata.Title) != "" {
+			fieldSources[string(model.MetadataFieldTitle)] = seedSrc
+		}
+		if len(cleanList(opts.SeedMetadata.Authors)) > 0 {
+			fieldSources[string(model.MetadataFieldAuthors)] = seedSrc
+		}
+		if strings.TrimSpace(opts.SeedMetadata.Series) != "" {
+			fieldSources[string(model.MetadataFieldSeries)] = seedSrc
+		}
+		if opts.SeedMetadata.SeriesIndex != nil {
+			fieldSources[string(model.MetadataFieldSeriesIndex)] = seedSrc
+		}
+		if strings.TrimSpace(opts.SeedMetadata.Description) != "" {
+			fieldSources[string(model.MetadataFieldDescription)] = seedSrc
+		}
+		if strings.TrimSpace(opts.SeedMetadata.Publisher) != "" {
+			fieldSources[string(model.MetadataFieldPublisher)] = seedSrc
+		}
+		if strings.TrimSpace(opts.SeedMetadata.Published) != "" {
+			fieldSources[string(model.MetadataFieldPublished)] = seedSrc
+		}
+		if strings.TrimSpace(opts.SeedMetadata.Language) != "" {
+			fieldSources[string(model.MetadataFieldLanguage)] = seedSrc
+		}
+		if _, ok := NormalizeISBN(opts.SeedMetadata.ISBN); ok {
+			fieldSources[string(model.MetadataFieldIsbn)] = seedSrc
+		}
+		if len(cleanList(opts.SeedMetadata.Tags)) > 0 {
+			fieldSources[string(model.MetadataFieldTags)] = seedSrc
+		}
+		if opts.SeedMetadata.WorkType != "" && opts.SeedMetadata.WorkType != model.WorkTypeUnknown {
+			fieldSources[string(model.MetadataFieldWorkType)] = seedSrc
+		}
+	}
+	if len(m.Cover) == 0 && len(opts.SeedCover) > 0 && opts.SeedCoverExt != "" && seedSrc != "" {
+		fieldSources[string(model.MetadataFieldCover)] = seedSrc
+	}
 	if candWork.Title == "" {
 		candWork.Title = strings.TrimSuffix(name, filepath.Ext(name))
+		fieldSources[string(model.MetadataFieldTitle)] = "filename"
 	}
 	if candWork.Isbn != "" && (candWork.WorkType == "" || candWork.WorkType == string(model.WorkTypeUnknown)) {
 		candWork.WorkType = string(model.WorkTypePublished)
 	}
+	if seedSrc != "" {
+		candWork.MetadataSource = seedSrc
+	} else if len(fieldSources) > 0 && candWork.MetadataSource == "" {
+		candWork.MetadataSource = "embedded"
+	}
+	candWork.FieldSources = EncodeFieldSources(fieldSources)
 	refreshWorkNorms(&candWork)
 
 	coverData, coverExt := m.Cover, m.CoverExt
@@ -385,9 +484,36 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	var queuedScrape bool
 	var createdNewWork bool
 	var alreadyExisted bool
+	preparedCovers := map[string]*preparedCover{}
+	defer func() {
+		for _, pre := range preparedCovers {
+			if pre != nil && pre.createdPath != "" {
+				if staged == nil || staged.created != pre.createdPath {
+					_ = os.Remove(pre.createdPath)
+				}
+			}
+		}
+	}()
+	if len(coverData) > 0 && coverExt != "" {
+		seedCoverWorkID := newWorkID
+		if opts.WorkID != "" {
+			seedCoverWorkID = opts.WorkID
+		} else if len(precollectIDs) == 1 {
+			seedCoverWorkID = precollectIDs[0]
+		}
+		pre, perr := s.prepareCoverFile(seedCoverWorkID, coverData, coverExt)
+		if perr != nil {
+			if placedNewFile {
+				removeFileAndEmptyDir(dest)
+			}
+			return model.Book{}, false, false, perr
+		}
+		preparedCovers[seedCoverWorkID] = pre
+	}
 
 	for {
 		var extraWorkID string
+		var needCoverWorkID string
 		staged = nil
 		queuedScrape = false
 		createdNewWork = false
@@ -453,11 +579,12 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 				w.PrimaryHash = lb.Hash
 				w.PinnedHash = nil
 				if len(coverData) > 0 && coverExt != "" {
-					sc, err := s.stageCover(&w, coverData, coverExt)
-					if err != nil {
-						return err
+					pre := preparedCovers[w.ID]
+					if pre == nil {
+						needCoverWorkID = w.ID
+						return errNeedCoverStage
 					}
-					staged = sc
+					staged = s.applyPreparedCover(&w, pre)
 				}
 				if err := q.InsertWork(ctx, insertWorkParams(&w)); err != nil {
 					return err
@@ -487,9 +614,9 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 				targetWork.PrimaryHash = newPrimary
 				targetWork.PinnedHash = validPin
 
-				// Fill empty unlocked fields on targetWork from the newly attached file (and stageCover ONLY if adopted).
+				// Fill empty unlocked fields on targetWork from the newly attached file (and apply pre-staged cover).
 				fillMeta := workToMetadata(&candWork, coverData, coverExt)
-				written := writable(targetWork, AllFields, applyFill)
+				written := writableWithSource(targetWork, AllFields, applyFill, candWork.MetadataSource)
 				extraWebnovel := fillMeta.Webnovel != nil && targetWork.Webnovel == nil &&
 					targetWork.WorkType == string(model.WorkTypeWebnovel)
 				metaChanged := len(written) > 0 || extraWebnovel
@@ -497,11 +624,12 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 				if metaChanged {
 					for _, f := range written {
 						if f == model.MetadataFieldCover {
-							sc, err := s.stageCover(targetWork, fillMeta.Cover, fillMeta.CoverExt)
-							if err != nil {
-								return err
+							pre := preparedCovers[targetWork.ID]
+							if pre == nil {
+								needCoverWorkID = targetWork.ID
+								return errNeedCoverStage
 							}
-							staged = sc
+							staged = s.applyPreparedCover(targetWork, pre)
 							coverMode = 1
 							continue
 						}
@@ -515,6 +643,10 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 						targetWork.WorkType = string(model.WorkTypePublished)
 					}
 					refreshWorkNorms(targetWork)
+					if candWork.MetadataSource != "" {
+						RecordFieldSources(targetWork, written, candWork.MetadataSource)
+						targetWork.MetadataSource = candWork.MetadataSource
+					}
 					targetWork.UpdatedAt = now
 					if err := q.UpdateWorkMetadata(ctx, updateWorkParams(targetWork)); err != nil {
 						return err
@@ -534,7 +666,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 						return err
 					}
 				}
-				if s.autoScrape && hasEmptyUnlockedFields(targetWork) && metaChanged {
+				if s.autoScrape && (HasCoreMetadataGaps(targetWork) || (hasEmptyUnlockedFields(targetWork) && metaChanged)) {
 					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: targetWork.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
 						return err
 					}
@@ -557,6 +689,15 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 			unlocked = false
 			continue
 		}
+		if errors.Is(err, errNeedCoverStage) && needCoverWorkID != "" {
+			pre, perr := s.prepareCoverFile(needCoverWorkID, coverData, coverExt)
+			if perr != nil {
+				err = perr
+				break
+			}
+			preparedCovers[needCoverWorkID] = pre
+			continue
+		}
 		break
 	}
 	if err != nil {
@@ -574,6 +715,13 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		return model.Book{}, false, false, err
 	}
 	releaseLocks()
+	if s.hotCache != nil && s.hotCache.Enabled() {
+		warmSrc := dest
+		if _, statErr := os.Stat(src); statErr == nil {
+			warmSrc = src
+		}
+		s.hotCache.StoreFromLocalFile(hash, warmSrc, size, IsCompressibleTextMIME(format.MIME()))
+	}
 	if queuedScrape && !opts.DeferScrapeWake {
 		s.WakeScrape()
 	}
@@ -611,24 +759,35 @@ func (s *Service) completeExistingIngest(ctx context.Context, hash string, incom
 	if err := s.verifyExistingFileIntegrity(ctx, hash, incomingSize, incomingSHA256); err != nil {
 		return model.Book{}, false, false, err
 	}
-	if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt); err != nil {
+	if err := s.fillFromSeed(ctx, hash, opts.SeedMetadata, opts.SeedCover, opts.SeedCoverExt, opts.SeedSource); err != nil {
 		return model.Book{}, false, false, err
 	}
-	if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection {
-		now := time.Now().UnixMilli()
-		if err := s.st.Tx(ctx, func(q *db.Queries) error {
-			latest, err := q.GetLibraryBookWithWork(ctx, hash)
-			if err != nil {
+	now := time.Now().UnixMilli()
+	var queuedScrape bool
+	if err := s.st.Tx(ctx, func(q *db.Queries) error {
+		latest, err := q.GetLibraryBookWithWork(ctx, hash)
+		if err != nil {
+			return err
+		}
+		if s.autoScrape && HasCoreMetadataGaps(&latest.Work) {
+			if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: latest.Work.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
 				return err
 			}
+			queuedScrape = true
+		}
+		if opts.AddedBy != "" && opts.Shelf != "" && opts.AddedBy != opts.SkipProjection {
 			allFiles, err := q.ListLibraryBooksByWork(ctx, latest.Work.ID)
 			if err != nil {
 				return err
 			}
 			return ingestShelfProjectionTx(ctx, q, &latest.Work, &latest.LibraryBook, allFiles, opts.AddedBy, opts.Shelf, now)
-		}); err != nil {
-			return model.Book{}, false, false, err
 		}
+		return nil
+	}); err != nil {
+		return model.Book{}, false, false, err
+	}
+	if queuedScrape && !opts.DeferScrapeWake {
+		s.WakeScrape()
 	}
 	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
 	return b, false, false, err
@@ -827,6 +986,11 @@ func copyFile(src, dest string) error {
 		os.Remove(tmp)
 		return err
 	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
 	if err := out.Close(); err != nil {
 		os.Remove(tmp)
 		return err
@@ -853,7 +1017,7 @@ func insertWorkParams(w *db.Work) db.InsertWorkParams {
 		Description: w.Description, Publisher: w.Publisher, Published: w.Published, Language: w.Language,
 		Isbn: w.Isbn, Tags: w.Tags, WorkType: w.WorkType, Webnovel: w.Webnovel, CoverFile: w.CoverFile,
 		CoverHash: w.CoverHash, LockedFields: w.LockedFields, MetadataSource: w.MetadataSource,
-		CreatedAt: w.CreatedAt, UpdatedAt: w.UpdatedAt,
+		FieldSources: w.FieldSources, CreatedAt: w.CreatedAt, UpdatedAt: w.UpdatedAt,
 	}
 }
 
@@ -900,37 +1064,77 @@ func (c *stagedCover) abort() {
 	}
 }
 
-// stageCover atomically writes cover bytes to a content-addressed path (`<workHex>-<coverHash16>.<ext>`)
-// inside the DB transaction and updates w's cover fields; on Tx rollback abort removes only the newly created
-// file, while on Tx commit any superseded old cover file is cleaned up.
-func (s *Service) stageCover(w *db.Work, data []byte, ext string) (*stagedCover, error) {
+var errNeedCoverStage = errors.New("library: stage cover outside tx")
+
+type preparedCover struct {
+	workID      string
+	name        string
+	coverHash   string
+	path        string
+	createdPath string
+}
+
+func (s *Service) prepareCoverFile(workID string, data []byte, ext string) (*preparedCover, error) {
 	sum := sha256.Sum256(data)
 	coverHash := hex.EncodeToString(sum[:8])
-	workHex := strings.TrimPrefix(w.ID, "wk_")
+	workHex := strings.TrimPrefix(workID, "wk_")
 	name := workHex + "-" + coverHash + "." + ext
 	p := s.workCoverPath(name)
+	if _, statErr := os.Stat(p); statErr == nil {
+		return &preparedCover{workID: workID, name: name, coverHash: coverHash, path: p}, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return nil, err
 	}
 	tmp := p + ".part"
-	if err := os.WriteFile(tmp, data, 0o640); err != nil {
-		os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return nil, err
 	}
 	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return nil, err
 	}
+	return &preparedCover{workID: workID, name: name, coverHash: coverHash, path: p, createdPath: p}, nil
+}
+
+func (s *Service) applyPreparedCover(w *db.Work, pre *preparedCover) *stagedCover {
 	oldPath := ""
-	if w.CoverFile != "" && w.CoverFile != name {
+	if w.CoverFile != "" && w.CoverFile != pre.name {
 		oldPath = s.workCoverPath(w.CoverFile)
 	}
 	created := ""
-	if w.CoverFile != name {
-		created = p
+	if w.CoverFile != pre.name && pre.createdPath != "" {
+		created = pre.createdPath
 	}
-	w.CoverFile, w.CoverHash = name, coverHash
-	return &stagedCover{created: created, old: oldPath}, nil
+	w.CoverFile, w.CoverHash = pre.name, pre.coverHash
+	return &stagedCover{created: created, old: oldPath}
+}
+
+// stageCover atomically writes cover bytes outside SQLite Tx paths when called via prepareCoverFile;
+// retained as a wrapper for direct callers.
+func (s *Service) stageCover(w *db.Work, data []byte, ext string) (*stagedCover, error) {
+	pre, err := s.prepareCoverFile(w.ID, data, ext)
+	if err != nil {
+		return nil, err
+	}
+	return s.applyPreparedCover(w, pre), nil
 }
 
 // File locates a book file or cover for download.
@@ -940,6 +1144,8 @@ type File struct {
 	MIME     string
 	Size     int64
 	Modified time.Time
+	Hash     string
+	HotCache *HotCache
 }
 
 // BookFile returns the stored physical file of a book hash.
@@ -958,6 +1164,8 @@ func (s *Service) BookFile(ctx context.Context, hash string) (File, error) {
 		MIME:     Format(lb.Format).MIME(),
 		Size:     lb.Size,
 		Modified: time.UnixMilli(lb.CreatedAt),
+		Hash:     lb.Hash,
+		HotCache: s.hotCache,
 	}, nil
 }
 
@@ -1169,6 +1377,7 @@ func (s *Service) Delete(ctx context.Context, hash string) error {
 			return err
 		}
 		os.RemoveAll(filepath.Dir(s.bookPath(&removedBook)))
+		s.hotCache.Delete(hash)
 		if coverToRemove != "" {
 			os.Remove(coverToRemove)
 		}
@@ -1247,6 +1456,7 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 		}
 		for i := range filesToRemove {
 			os.RemoveAll(filepath.Dir(s.bookPath(&filesToRemove[i])))
+			s.hotCache.Delete(filesToRemove[i].Hash)
 		}
 		if coverToRemove != "" {
 			os.Remove(coverToRemove)
@@ -1357,6 +1567,15 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 		}
 
 		unlock := s.lockMany(hash, preWorkAID, destID, newWorkID)
+		var preSplitCover *preparedCover
+		if destID == "" && len(reparsed.Cover) > 0 && reparsed.CoverExt != "" {
+			var cerr error
+			preSplitCover, cerr = s.prepareCoverFile(newWorkID, reparsed.Cover, reparsed.CoverExt)
+			if cerr != nil {
+				unlock()
+				return model.Book{}, cerr
+			}
+		}
 		var staged *stagedCover
 		var oldWorkACover string
 		var queuedScrape bool
@@ -1460,12 +1679,8 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 					workC.WorkType = string(model.WorkTypePublished)
 				}
 				refreshWorkNorms(&workC)
-				if len(reparsed.Cover) > 0 && reparsed.CoverExt != "" {
-					sc, err := s.stageCover(&workC, reparsed.Cover, reparsed.CoverExt)
-					if err != nil {
-						return err
-					}
-					staged = sc
+				if preSplitCover != nil {
+					staged = s.applyPreparedCover(&workC, preSplitCover)
 				}
 				if err := q.InsertWork(ctx, insertWorkParams(&workC)); err != nil {
 					return err

@@ -192,9 +192,19 @@ func (s *Server) StoragePutObject(ctx context.Context, r api.StoragePutObjectReq
 }
 
 func (s *Server) StorageGetObject(ctx context.Context, r api.StorageGetObjectRequestObject) (api.StorageGetObjectResponseObject, error) {
-	f, err := s.Storage.Object(rc(ctx), r.Token)
+	obj, err := s.Storage.ResolveObject(rc(ctx), r.Token)
 	if err != nil {
 		return nil, err
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, cache: "private, no-store"}, nil
+	release, err := s.acquireDownloadSlot(obj.UserID)
+	if err != nil {
+		return nil, err
+	}
+	cache := "private, no-store"
+	etag := ""
+	if obj.Immutable {
+		cache = "private, max-age=31536000, immutable"
+		etag = obj.Hash
+	}
+	return fileResponse{req: ginCtx(ctx).Request, file: obj.File, etag: etag, cache: cache, release: release}, nil
 }

@@ -207,6 +207,11 @@ func (r *Runtime) fetchBatchURLs(runCtx evalContext, vm *goja.Runtime, urls []st
 		wg.Add(1)
 		go func(i int, req domain.FetchRequest) {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					results[i].err = fmt.Errorf("script batch fetch panic: %v", rec)
+				}
+			}()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()

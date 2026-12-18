@@ -34,8 +34,9 @@ type Config struct {
 
 	// CORSOrigins is empty by default (same-origin only, F-49). Set explicit origins, or "*" to opt
 	// back into allowing every origin.
-	CORSOrigins []string `env:"CORS_ORIGINS" envSeparator:","`
-	MaxUpload   int64    `env:"MAX_UPLOAD_BYTES" envDefault:"2147483648"`
+	CORSOrigins      []string `env:"CORS_ORIGINS" envSeparator:","`
+	MaxUpload        int64    `env:"MAX_UPLOAD_BYTES" envDefault:"2147483648"`
+	HotCacheMaxBytes int64    `env:"HOT_CACHE_MAX_BYTES" envDefault:"4294967296"`
 
 	// Per-route request body ceilings (F-02/F-52) and the global in-flight body budget. The HTTP
 	// layer falls back to these defaults when a Config is built directly with zero values.
@@ -164,6 +165,11 @@ func (c *Config) finish() error {
 	if c.MaxUpload > maxUploadBytesCap {
 		c.MaxUpload = maxUploadBytesCap
 	}
+	if c.HotCacheMaxBytes < 0 {
+		c.HotCacheMaxBytes = 0
+	} else if c.HotCacheMaxBytes > 64<<30 {
+		c.HotCacheMaxBytes = 64 << 30
+	}
 	c.DiscoverImportConcurrency = clampInt(c.DiscoverImportConcurrency, defaultDiscoverImportConcurrency, 1, maxDiscoverImportConcurrency)
 	c.LegadoMaxConcurrency = clampInt(c.LegadoMaxConcurrency, defaultLegadoMaxConcurrency, minLegadoMaxConcurrency, maxLegadoMaxConcurrency)
 	c.LegadoMemLimitMiB = clampInt(c.LegadoMemLimitMiB, defaultLegadoMemLimitMiB, minLegadoMemLimitMiB, maxLegadoMemLimitMiB)
@@ -266,11 +272,22 @@ func (c *Config) normalizeCORSOrigins() error {
 		}
 		if origin != "*" {
 			u, err := url.Parse(origin)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
-				u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-				return fmt.Errorf("config: BOOKROOM_CORS_ORIGINS entry %q must be \"*\" or an http(s) origin", raw)
+			if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+				return fmt.Errorf("config: BOOKROOM_CORS_ORIGINS entry %q must be \"*\", an http(s) origin, or tauri://localhost / capacitor://localhost", raw)
 			}
-			origin = u.Scheme + "://" + u.Host
+			scheme := strings.ToLower(u.Scheme)
+			host := u.Host
+			switch scheme {
+			case "http", "https":
+			case "tauri", "capacitor":
+				if !strings.EqualFold(host, "localhost") {
+					return fmt.Errorf("config: BOOKROOM_CORS_ORIGINS entry %q must be \"*\", an http(s) origin, or tauri://localhost / capacitor://localhost", raw)
+				}
+				host = "localhost"
+			default:
+				return fmt.Errorf("config: BOOKROOM_CORS_ORIGINS entry %q must be \"*\", an http(s) origin, or tauri://localhost / capacitor://localhost", raw)
+			}
+			origin = scheme + "://" + host
 		}
 		out = append(out, origin)
 	}
@@ -299,24 +316,57 @@ func loadOrCreateSecret(path string) (string, error) {
 			return "", err
 		}
 		secret := hex.EncodeToString(buf)
-		// O_EXCL: two first-boot processes must not overwrite each other's secret (F-52).
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if errors.Is(err, os.ErrExist) {
-			continue // lost the race; read the winner's secret
-		}
+		tmp, err := os.CreateTemp(filepath.Dir(path), ".bookroom-secret-*")
 		if err != nil {
+			return "", fmt.Errorf("config: create temp %s: %w", path, err)
+		}
+		tmpPath := tmp.Name()
+		if err := tmp.Chmod(0o600); err != nil {
+			tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("config: chmod %s: %w", tmpPath, err)
+		}
+		if _, err := tmp.WriteString(secret + "\n"); err != nil {
+			tmp.Close()
+			_ = os.Remove(tmpPath)
 			return "", fmt.Errorf("config: write %s: %w", path, err)
 		}
-		if _, err := f.WriteString(secret + "\n"); err != nil {
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("config: sync %s: %w", path, err)
+		}
+		if err := tmp.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("config: close %s: %w", path, err)
+		}
+		// Atomic link avoids exposing an empty pre-write file to concurrent readers.
+		err = os.Link(tmpPath, path)
+		_ = os.Remove(tmpPath)
+		if errors.Is(err, os.ErrExist) {
+			continue // lost the race; read the winner's completed secret
+		}
+		if err == nil {
+			return secret, nil
+		}
+		// Fallback to O_EXCL on filesystems without hardlink support.
+		f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(oerr, os.ErrExist) {
+			continue
+		}
+		if oerr != nil {
+			return "", fmt.Errorf("config: write %s: %w", path, oerr)
+		}
+		if _, werr := f.WriteString(secret + "\n"); werr != nil {
 			f.Close()
-			return "", fmt.Errorf("config: write %s: %w", path, err)
+			return "", fmt.Errorf("config: write %s: %w", path, werr)
 		}
-		if err := f.Sync(); err != nil {
+		if serr := f.Sync(); serr != nil {
 			f.Close()
-			return "", fmt.Errorf("config: write %s: %w", path, err)
+			return "", fmt.Errorf("config: write %s: %w", path, serr)
 		}
-		if err := f.Close(); err != nil {
-			return "", fmt.Errorf("config: write %s: %w", path, err)
+		if cerr := f.Close(); cerr != nil {
+			return "", fmt.Errorf("config: write %s: %w", path, cerr)
 		}
 		return secret, nil
 	}

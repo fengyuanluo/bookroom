@@ -169,31 +169,58 @@ func TestFix3SanitizeErrorDetail(t *testing.T) {
 // F-49: CORS defaults to same-origin; explicit origins and "*" behave as configured.
 func TestFix3CORS(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	run := func(origins []string, origin, method string) *httptest.ResponseRecorder {
+	run := func(origins []string, origin, method string, called *bool) *httptest.ResponseRecorder {
 		s := &Server{Deps: Deps{Cfg: &config.Config{CORSOrigins: origins}}}
 		r := gin.New()
 		r.Use(s.corsMiddleware)
-		r.GET("/x", func(c *gin.Context) { c.String(200, "ok") })
-		r.OPTIONS("/x", func(c *gin.Context) { c.String(200, "ok") })
-		req := httptest.NewRequest(method, "/x", nil)
-		req.Header.Set("Origin", origin)
+		hit := func(c *gin.Context) {
+			if called != nil {
+				*called = true
+			}
+			c.String(200, "ok")
+		}
+		r.GET("/x", hit)
+		r.POST("/x", hit)
+		r.PUT("/x", hit)
+		r.PATCH("/x", hit)
+		r.DELETE("/x", hit)
+		r.OPTIONS("/x", hit)
+		req := httptest.NewRequest(method, "http://books.example/x", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
 		if method == http.MethodOptions {
-			req.Header.Set("Access-Control-Request-Method", "GET")
+			req.Header.Set("Access-Control-Request-Method", "POST")
 		}
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		return w
 	}
-	w := run(nil, "https://evil.example", "GET")
+	w := run(nil, "https://evil.example", "GET", nil)
 	assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"), "no configured origins = no CORS")
-	w = run(nil, "https://evil.example", "OPTIONS")
+	w = run(nil, "https://evil.example", "OPTIONS", nil)
 	assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
-	assert.Equal(t, http.StatusNoContent, w.Code)
-	w = run([]string{"https://app.example"}, "https://app.example", "GET")
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		called := false
+		w = run(nil, "https://evil.example", method, &called)
+		assert.Equal(t, http.StatusForbidden, w.Code, method)
+		assert.False(t, called, "cross-origin unsafe %s must not execute handler", method)
+	}
+	// Same-origin POST works even when CORSOrigins is empty.
+	called := false
+	w = run(nil, "http://books.example", "POST", &called)
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.True(t, called)
+
+	w = run([]string{"https://app.example", "tauri://localhost"}, "https://app.example", "GET", nil)
 	assert.Equal(t, "https://app.example", w.Header().Get("Access-Control-Allow-Origin"))
-	w = run([]string{"https://app.example"}, "https://evil.example", "GET")
+	w = run([]string{"tauri://localhost"}, "tauri://localhost", "OPTIONS", nil)
+	assert.Equal(t, http.StatusNoContent, w.Code)
+	assert.Equal(t, "tauri://localhost", w.Header().Get("Access-Control-Allow-Origin"))
+	w = run([]string{"https://app.example"}, "https://evil.example", "GET", nil)
 	assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
-	w = run([]string{"*"}, "https://anything.example", "GET")
+	w = run([]string{"*"}, "https://anything.example", "GET", nil)
 	assert.Equal(t, "*", w.Header().Get("Access-Control-Allow-Origin"))
 }
 

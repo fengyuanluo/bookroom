@@ -267,7 +267,7 @@ func TestMigration00004To00007UpgradeAndNormBackfill(t *testing.T) {
 	defer st.Close()
 
 	// 1. 00004 pruned only untouched library projection.
-	rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u1", Since: 0})
+	rows, err := st.Q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: "u1", Since: 0, Lim: 100})
 	require.NoError(t, err)
 	var hashes []string
 	for _, r := range rows {
@@ -456,7 +456,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(23), ver)
+	assert.Equal(t, int64(26), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
@@ -554,7 +554,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(23), ver)
+	assert.Equal(t, int64(26), ver)
 
 	// DownTo(18) cleanly restores idx_legado_sources_order and drops 00019 column/indexes, then Up restores 19.
 	_, err = prov2.DownTo(ctx, 18)
@@ -571,7 +571,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(23), ver)
+	assert.Equal(t, int64(26), ver)
 }
 
 func TestStoreQueryReadCacheAndClose(t *testing.T) {

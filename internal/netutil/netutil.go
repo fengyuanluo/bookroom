@@ -356,8 +356,9 @@ var sensitivePorts = map[uint16]bool{
 
 // CheckPort validates port against AllowedPorts. With no explicit allowlist,
 // sensitive non-HTTP ports are denied and other ports (incl. 8080/8443) are
-// allowed; callers that need stricter policy set AllowedPorts. AllowLoopback and
-// AllowPrivate are operator/test opt-ins to non-public targets and are exempt.
+// allowed; callers that need stricter policy set AllowedPorts. AllowLoopback
+// is reserved for test helpers and stays exempt, while AllowPrivate never exempts
+// sensitive non-HTTP ports.
 // Trusted host:port entries are exempted by callers via IsTrustedURL/IsTrustedAddr
 // before dialing (DialControl only sees the resolved IP:port).
 func (g *Guard) CheckPort(port uint16) error {
@@ -370,7 +371,7 @@ func (g *Guard) CheckPort(port uint16) error {
 		}
 		return nil
 	}
-	if g.policy.AllowAnyPort || g.policy.AllowLoopback || g.policy.AllowPrivate {
+	if g.policy.AllowAnyPort || g.policy.AllowLoopback {
 		return nil
 	}
 	// Default policy (audit2 B2-06): non-standard HTTP ports (8080/8443/...)

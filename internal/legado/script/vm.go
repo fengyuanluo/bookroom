@@ -347,21 +347,44 @@ type PageSession struct {
 	tainted        bool
 	slotHeld       bool
 	globalSlotHeld bool
+	globalSemRef   chan struct{}
 }
 
 // globalVMSem bounds live PageSession VMs across ALL Runtimes (F-42:
 // vmSem alone is per-Runtime, so concurrent operations each got their
-// own allowance). Sized to the worker concurrency ceiling.
-var globalVMSem = make(chan struct{}, 32)
+// own allowance). Sized to the worker concurrency ceiling via SetGlobalMaxConcurrentVMs.
+var (
+	globalVMSemMu sync.Mutex
+	globalVMSem   = make(chan struct{}, defaultMaxConcurrentVMs)
+)
+
+// SetGlobalMaxConcurrentVMs resizes the shared PageSession VM semaphore so
+// Goja VM concurrency aligns with the worker's LegadoMaxConcurrency setting.
+func SetGlobalMaxConcurrentVMs(n int) {
+	if n < 1 {
+		n = defaultMaxConcurrentVMs
+	}
+	globalVMSemMu.Lock()
+	globalVMSem = make(chan struct{}, n)
+	globalVMSemMu.Unlock()
+}
+
+func currentGlobalVMSem() chan struct{} {
+	globalVMSemMu.Lock()
+	ch := globalVMSem
+	globalVMSemMu.Unlock()
+	return ch
+}
 
 func (ps *PageSession) releaseSlotsLocked() {
 	if ps.slotHeld {
 		<-ps.r.vmSem
 		ps.slotHeld = false
 	}
-	if ps.globalSlotHeld {
-		<-globalVMSem
+	if ps.globalSlotHeld && ps.globalSemRef != nil {
+		<-ps.globalSemRef
 		ps.globalSlotHeld = false
+		ps.globalSemRef = nil
 	}
 }
 
@@ -419,9 +442,11 @@ func (ps *PageSession) ensureVMLocked(ctx context.Context) (*goja.Runtime, error
 		return ps.vm, nil
 	}
 	if !ps.globalSlotHeld {
+		gsem := currentGlobalVMSem()
 		select {
-		case globalVMSem <- struct{}{}:
+		case gsem <- struct{}{}:
 			ps.globalSlotHeld = true
+			ps.globalSemRef = gsem
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}

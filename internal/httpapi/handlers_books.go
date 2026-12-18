@@ -100,7 +100,11 @@ func (s *Server) UploadBook(ctx context.Context, r api.UploadBookRequestObject) 
 			os.Remove(tmpPath)
 		}
 	}()
-	for {
+	const maxUploadMultipartParts = 16
+	for partCount := 1; ; partCount++ {
+		if partCount > maxUploadMultipartParts {
+			return nil, apperr.BadRequest("too many multipart parts")
+		}
 		part, err := r.Body.NextPart()
 		if errors.Is(err, io.EOF) {
 			break
@@ -937,11 +941,16 @@ func (s *Server) DeleteBook(ctx context.Context, r api.DeleteBookRequestObject) 
 }
 
 func (s *Server) DownloadBook(ctx context.Context, r api.DownloadBookRequestObject) (api.DownloadBookResponseObject, error) {
-	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
+	release, err := s.acquireDownloadSlot(currentUser(ctx).ID)
 	if err != nil {
 		return nil, err
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable"}, nil
+	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable", release: release}, nil
 }
 
 func coverCacheControl(v *string, coverHash string) string {

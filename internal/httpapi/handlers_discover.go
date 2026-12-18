@@ -13,8 +13,10 @@ import (
 	"math/rand/v2"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -564,6 +566,11 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 	}
 	libCh := make(chan libKindsResult, 1)
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				libCh <- libKindsResult{err: fmt.Errorf("library explore kinds panic: %v", rec)}
+			}
+		}()
 		kinds, err := s.Lib.ExploreKinds(rctx, user.ID)
 		libCh <- libKindsResult{kinds, err}
 	}()
@@ -671,6 +678,11 @@ func (s *Server) GetDiscoverCatalog(ctx context.Context, _ api.GetDiscoverCatalo
 				wg.Add(1)
 				go func(listIdx int) {
 					defer wg.Done()
+					defer func() {
+						if rec := recover(); rec != nil && s.Log != nil {
+							s.Log.Error("discover catalog warmup panic", "panic", rec)
+						}
+					}()
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
@@ -841,6 +853,7 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 		return nil, mapWorkerErr(err)
 	}
 	items := make([]searchrank.MergedWork, 0, len(hits))
+	s.recordDiscoverHits(src.SourceID, hits)
 	for _, h := range hits {
 		items = append(items, searchrank.MergedWork{
 			Key:         searchrank.WorkKey(h.Name, h.Author),
@@ -855,7 +868,11 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 				SourceID:    src.SourceID,
 				SourceName:  src.BookSourceName,
 				BookURL:     h.BookURL,
+				Name:        h.Name,
+				Author:      h.Author,
 				Kind:        h.Kind,
+				Intro:       h.Intro,
+				WordCount:   h.WordCount,
 				LastChapter: h.LastChapter,
 				CoverURL:    h.CoverURL,
 			}},
@@ -890,6 +907,11 @@ func (s *Server) searchConcurrency() int {
 	n := s.DiscoverSearchConcurrency
 	if n == 0 {
 		n = defaultDiscoverSearchConcurrency
+	}
+	if s.Worker != nil {
+		if cap := s.Worker.MaxConcurrency(); cap > 0 && n > cap {
+			n = cap
+		}
 	}
 	return min(max(n, 1), defaultDiscoverSearchConcurrency)
 }
@@ -1174,6 +1196,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 					return
 				}
 			} else if len(hits) > 0 {
+				s.recordDiscoverHits(source.SourceID, hits)
 				srcCandidates := make([]searchrank.Candidate, 0, len(hits))
 				for _, h := range hits {
 					srcCandidates = append(srcCandidates, searchrank.Candidate{
@@ -1209,6 +1232,11 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				defer func() {
+					if rec := recover(); rec != nil && s.Log != nil {
+						s.Log.Error("discover search worker panic", "panic", rec)
+					}
+				}()
 				for source := range jobs {
 					if searchCtx.Err() != nil {
 						if errors.Is(searchCtx.Err(), context.DeadlineExceeded) {
@@ -1291,15 +1319,27 @@ type importProgressFunc func(stage string, current, total int, message string)
 // runDiscoverImportDeduped deduplicates concurrent imports of the same book
 // by the same user (double-click / retry) and applies long-task admission to
 // the single leader execution (F-07). Followers share the leader's result.
-func (s *Server) runDiscoverImportDeduped(ctx context.Context, userID, sourceID, bookURL, format, shelf string, onProgress importProgressFunc, onWait func()) (map[string]any, error) {
-	key := strings.Join([]string{"discover-import", userID, sourceID, bookURL, format, shelf}, "\x00")
+func digestDiscoverHint(hint *api.DiscoverMetadataHint) string {
+	if hint == nil {
+		return ""
+	}
+	b, err := json.Marshal(hint)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *Server) runDiscoverImportDeduped(ctx context.Context, userID string, src *legado.BookSource, bookURL, format, shelf string, hint *api.DiscoverMetadataHint, onProgress importProgressFunc, onWait func()) (map[string]any, error) {
+	key := strings.Join([]string{"discover-import", userID, src.SourceID, bookURL, format, shelf, digestDiscoverHint(hint)}, "\x00")
 	val, _, err := runDeduped(ctx, key, discoverImportTotalBudget, onWait, func(leaderCtx context.Context) (any, error) {
 		release, aerr := s.acquireLongTask(leaderCtx, userID, longTaskWeightImport)
 		if aerr != nil {
 			return nil, aerr
 		}
 		defer release()
-		return s.runDiscoverImport(leaderCtx, userID, sourceID, bookURL, format, shelf, onProgress)
+		return s.runDiscoverImport(leaderCtx, userID, src, bookURL, format, shelf, hint, onProgress)
 	})
 	if err != nil {
 		return nil, err
@@ -1326,8 +1366,13 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 		reqFormat = string(*r.Body.Format)
 	}
 	reqShelf := derefStr(r.Body.Shelf)
+	if len([]rune(reqShelf)) > 128 {
+		return nil, apperr.BadRequest("shelf exceeds 128 characters")
+	}
+	hint := r.Body.MetadataHint
 	// F-22: disabled source is 404 even before worker availability is considered.
-	if _, err := s.getEnabledSource(rctx, reqSourceID, false); err != nil {
+	src, err := s.getEnabledSource(rctx, reqSourceID, false)
+	if err != nil {
 		return nil, err
 	}
 	if s.Worker == nil || s.Serial == nil {
@@ -1363,7 +1408,7 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 			var progressMu sync.Mutex
 			lastStage := ""
 			lastCurrent, lastTotal := 0, 0
-			res, err := s.runDiscoverImportDeduped(streamCtx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, func(stage string, current, total int, message string) {
+			res, err := s.runDiscoverImportDeduped(streamCtx, userID, src, reqBookURL, reqFormat, reqShelf, hint, func(stage string, current, total int, message string) {
 				progressMu.Lock()
 				lastStage, lastCurrent, lastTotal = stage, current, total
 				progressMu.Unlock()
@@ -1381,10 +1426,14 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 			}
 			if err != nil {
 				code := "import_error"
+				status := http.StatusBadGateway
 				detail := err.Error()
 				if ae, ok := apperr.As(err); ok {
 					code = ae.Code
 					detail = ae.Detail
+					if ae.Status > 0 {
+						status = ae.Status
+					}
 				}
 				progressMu.Lock()
 				stage, current, total := lastStage, lastCurrent, lastTotal
@@ -1393,12 +1442,17 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 					"source_id", reqSourceID,
 					"book_url", reqBookURL,
 					"code", code,
+					"status", status,
 					"detail", truncateErrorDetail(detail, maxErrorDetailBytes),
 					"stage", stage,
 					"current", current,
 					"total", total,
 				)
-				_ = emit("error", map[string]any{"code": code, "detail": sanitizeErrorDetail(detail, http.StatusBadGateway)})
+				_ = emit("error", map[string]any{
+					"code":   code,
+					"detail": sanitizeErrorDetail(detail, status),
+					"status": status,
+				})
 				return nil
 			}
 			_ = emit("done", res)
@@ -1406,14 +1460,402 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 		}), nil
 	}
 
-	res, err := s.runDiscoverImportDeduped(rctx, userID, reqSourceID, reqBookURL, reqFormat, reqShelf, nil, nil)
+	res, err := s.runDiscoverImportDeduped(rctx, userID, src, reqBookURL, reqFormat, reqShelf, hint, nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	return jsonDiscoverResp(http.StatusCreated, res), nil
 }
 
-func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookURL, format, shelf string, onProgress importProgressFunc) (map[string]any, error) {
+type asyncCoverResult struct {
+	data     []byte
+	mime     string
+	rejected string
+}
+
+type resolvedImportMetadata struct {
+	meta           *library.Metadata
+	seedSource     string
+	fieldSources   map[string]string
+	appliedSource  string // bookInfo | hint | embedded | scrape-queued
+	appliedFields  []string
+	rejected       []string
+	useHintCover   bool
+	hintCoverURL   string
+	effectiveTitle string
+}
+
+func authorsOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(a))
+	for _, x := range a {
+		if f := searchrank.Fold(x); f != "" {
+			set[f] = true
+		}
+	}
+	if len(set) == 0 {
+		return true
+	}
+	for _, y := range b {
+		fy := searchrank.Fold(y)
+		if fy == "" {
+			continue
+		}
+		if set[fy] {
+			return true
+		}
+		for k := range set {
+			if strings.Contains(k, fy) || strings.Contains(fy, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hintToRawInput(hint *api.DiscoverMetadataHint, bookURL string) library.DiscoverMetaInput {
+	if hint == nil {
+		return library.DiscoverMetaInput{}
+	}
+	var authors []string
+	if hint.Authors != nil {
+		authors = *hint.Authors
+	}
+	var tags []string
+	if hint.Tags != nil {
+		tags = *hint.Tags
+	}
+	return library.DiscoverMetaInput{
+		Name:        derefStr(hint.Name),
+		Author:      derefStr(hint.Author),
+		Authors:     authors,
+		Intro:       derefStr(hint.Intro),
+		Kind:        derefStr(hint.Kind),
+		Tags:        tags,
+		WordCount:   derefStr(hint.WordCount),
+		LastChapter: derefStr(hint.LastChapter),
+		Language:    derefStr(hint.Language),
+		Published:   derefStr(hint.Published),
+		ISBN:        derefStr(hint.Isbn),
+		Publisher:   derefStr(hint.Publisher),
+		SourceURL:   bookURL,
+	}
+}
+
+func resolveImportMetadata(src *legado.BookSource, bookURL string, info *legado.BookInfo, hint *api.DiscoverMetadataHint, isFile bool) resolvedImportMetadata {
+	srcTag := "discover"
+	if src != nil && src.SourceID != "" {
+		srcTag = "discover:" + src.SourceID
+	}
+	wt := model.WorkTypeWebnovel
+	if isFile {
+		wt = model.WorkTypeUnknown
+	}
+	biMeta := library.NormalizeDiscoverMeta(library.DiscoverMetaInput{
+		Name:        info.Name,
+		Author:      info.Author,
+		Intro:       info.Intro,
+		Kind:        info.Kind,
+		WordCount:   info.WordCount,
+		LastChapter: info.LastChapter,
+		WorkType:    wt,
+		SourceURL:   bookURL,
+	})
+	merged := &library.Metadata{
+		Title:       biMeta.Title,
+		Authors:     slices.Clone(biMeta.Authors),
+		Description: biMeta.Description,
+		Publisher:   biMeta.Publisher,
+		Published:   biMeta.Published,
+		Language:    biMeta.Language,
+		ISBN:        biMeta.ISBN,
+		Tags:        slices.Clone(biMeta.Tags),
+		WorkType:    biMeta.WorkType,
+		Webnovel:    biMeta.Webnovel,
+	}
+	fs := map[string]string{}
+	var applied []string
+	var rejected []string
+	mark := func(f model.MetadataField, s string) {
+		fs[string(f)] = s
+		applied = append(applied, string(f))
+	}
+	bookInfoCount := 0
+	hintCount := 0
+	if biMeta.Title != "" {
+		mark(model.MetadataFieldTitle, srcTag)
+		bookInfoCount++
+	}
+	if len(biMeta.Authors) > 0 {
+		mark(model.MetadataFieldAuthors, srcTag)
+		bookInfoCount++
+	}
+	if biMeta.Description != "" {
+		mark(model.MetadataFieldDescription, srcTag)
+		bookInfoCount++
+	}
+	if len(biMeta.Tags) > 0 {
+		mark(model.MetadataFieldTags, srcTag)
+		bookInfoCount++
+	}
+	if biMeta.Language != "" {
+		mark(model.MetadataFieldLanguage, srcTag)
+		bookInfoCount++
+	}
+	if biMeta.Published != "" {
+		mark(model.MetadataFieldPublished, srcTag)
+		bookInfoCount++
+	}
+	if biMeta.Publisher != "" {
+		mark(model.MetadataFieldPublisher, srcTag)
+		bookInfoCount++
+	}
+	if biMeta.ISBN != "" {
+		mark(model.MetadataFieldIsbn, srcTag)
+		bookInfoCount++
+	}
+
+	var hintMeta *library.Metadata
+	hintAccepted := false
+	if hint != nil {
+		hintIn := hintToRawInput(hint, bookURL)
+		hintIn.WorkType = wt
+		hintMeta = library.NormalizeDiscoverMeta(hintIn)
+		hintAccepted = true
+		if biMeta.Title != "" && hintMeta.Title != "" && searchrank.Fold(biMeta.Title) != searchrank.Fold(hintMeta.Title) {
+			hintAccepted = false
+			rejected = append(rejected, "hint:name-mismatch")
+		} else if len(biMeta.Authors) > 0 && len(hintMeta.Authors) > 0 && !authorsOverlap(biMeta.Authors, hintMeta.Authors) {
+			hintAccepted = false
+			rejected = append(rejected, "hint:author-mismatch")
+		}
+	}
+
+	if hintAccepted && hintMeta != nil {
+		if merged.Title == "" && hintMeta.Title != "" {
+			merged.Title = hintMeta.Title
+			mark(model.MetadataFieldTitle, "hint")
+			hintCount++
+		}
+		if len(merged.Authors) == 0 && len(hintMeta.Authors) > 0 {
+			merged.Authors = slices.Clone(hintMeta.Authors)
+			mark(model.MetadataFieldAuthors, "hint")
+			hintCount++
+		}
+		if merged.Description == "" && hintMeta.Description != "" {
+			merged.Description = hintMeta.Description
+			mark(model.MetadataFieldDescription, "hint")
+			hintCount++
+		}
+		if len(merged.Tags) == 0 && len(hintMeta.Tags) > 0 {
+			merged.Tags = slices.Clone(hintMeta.Tags)
+			mark(model.MetadataFieldTags, "hint")
+			hintCount++
+		}
+		if merged.Language == "" && hintMeta.Language != "" {
+			merged.Language = hintMeta.Language
+			mark(model.MetadataFieldLanguage, "hint")
+			hintCount++
+		}
+		if merged.Publisher == "" && hintMeta.Publisher != "" {
+			merged.Publisher = hintMeta.Publisher
+			mark(model.MetadataFieldPublisher, "hint")
+			hintCount++
+		}
+		if merged.Published == "" && hintMeta.Published != "" {
+			merged.Published = hintMeta.Published
+			mark(model.MetadataFieldPublished, "hint")
+			hintCount++
+		}
+		if merged.ISBN == "" && hintMeta.ISBN != "" {
+			merged.ISBN = hintMeta.ISBN
+			if isFile && (merged.WorkType == "" || merged.WorkType == model.WorkTypeUnknown) {
+				merged.WorkType = model.WorkTypePublished
+			}
+			mark(model.MetadataFieldIsbn, "hint")
+			hintCount++
+		}
+		if hintMeta.Webnovel != nil {
+			if merged.Webnovel == nil {
+				merged.Webnovel = hintMeta.Webnovel
+			} else {
+				if merged.Webnovel.WordCount == nil && hintMeta.Webnovel.WordCount != nil {
+					merged.Webnovel.WordCount = hintMeta.Webnovel.WordCount
+				}
+				if merged.Webnovel.LatestChapter == nil && hintMeta.Webnovel.LatestChapter != nil {
+					merged.Webnovel.LatestChapter = hintMeta.Webnovel.LatestChapter
+				}
+				if merged.Webnovel.Status == nil && hintMeta.Webnovel.Status != nil {
+					merged.Webnovel.Status = hintMeta.Webnovel.Status
+				}
+				if merged.Webnovel.LatestUpdate == nil && hintMeta.Webnovel.LatestUpdate != nil {
+					merged.Webnovel.LatestUpdate = hintMeta.Webnovel.LatestUpdate
+				}
+			}
+		}
+	}
+
+	useHintCover := false
+	hintCoverURL := ""
+	if strings.TrimSpace(info.CoverURL) == "" && hintAccepted && hint != nil && hint.CoverUrl != nil {
+		if raw := strings.TrimSpace(*hint.CoverUrl); raw != "" {
+			useHintCover = true
+			hintCoverURL = raw
+		}
+	}
+
+	appliedSource := "scrape-queued"
+	if bookInfoCount > 0 {
+		appliedSource = "bookInfo"
+	} else if hintCount > 0 {
+		appliedSource = "hint"
+	} else if isFile {
+		appliedSource = "embedded"
+	}
+	effectiveTitle := merged.Title
+	if effectiveTitle == "" {
+		effectiveTitle = strings.TrimSpace(info.Name)
+	}
+	if !isFile && effectiveTitle == "" {
+		effectiveTitle = "book"
+	}
+
+	seedSource := srcTag
+	if bookInfoCount == 0 && hintCount > 0 {
+		seedSource = "hint"
+	}
+
+	return resolvedImportMetadata{
+		meta:           merged,
+		seedSource:     seedSource,
+		fieldSources:   fs,
+		appliedSource:  appliedSource,
+		appliedFields:  applied,
+		rejected:       rejected,
+		useHintCover:   useHintCover,
+		hintCoverURL:   hintCoverURL,
+		effectiveTitle: effectiveTitle,
+	}
+}
+
+const maxHintCoverBytes = 8 << 20
+
+func (s *Server) validateHintCoverURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 2048 {
+		return errors.New("invalid hint cover url length")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !u.IsAbs() || u.Host == "" || u.User != nil {
+		return errors.New("invalid hint cover url")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("unsupported hint cover url scheme")
+	}
+	allowLoopback := s != nil && s.ImportFetcher != nil && s.ImportFetcher.allowLoopback
+	if port := u.Port(); port != "" && port != "80" && port != "443" && !allowLoopback {
+		return errors.New("unsupported hint cover url port")
+	}
+	return nil
+}
+
+func (s *Server) startCoverFetchAsync(ctx context.Context, src *legado.BookSource, metaRes resolvedImportMetadata, coverURL string) <-chan asyncCoverResult {
+	ch := make(chan asyncCoverResult, 1)
+	if strings.TrimSpace(coverURL) != "" {
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.WarnContext(ctx, "discover import: FetchCover panic", "source_id", src.SourceID, "panic", rec)
+				}
+				close(ch)
+			}()
+			covCtx, covCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer covCancel()
+			cov, cerr := s.Worker.FetchCover(covCtx, src, coverURL)
+			if cerr != nil {
+				slog.WarnContext(ctx, "discover import: FetchCover failed",
+					"source_id", src.SourceID,
+					"cover_url", coverURL,
+					"err", cerr,
+				)
+				return
+			}
+			ch <- asyncCoverResult{data: cov.Data, mime: cov.ContentType}
+		}()
+		return ch
+	}
+	if !metaRes.useHintCover || metaRes.hintCoverURL == "" {
+		ch <- asyncCoverResult{}
+		close(ch)
+		return ch
+	}
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.WarnContext(ctx, "discover import: hint FetchCover panic", "panic", rec)
+			}
+			close(ch)
+		}()
+		if verr := s.validateHintCoverURL(metaRes.hintCoverURL); verr != nil {
+			slog.WarnContext(ctx, "discover import: rejected hint coverUrl", "url", metaRes.hintCoverURL, "err", verr)
+			ch <- asyncCoverResult{rejected: "coverUrl"}
+			return
+		}
+		hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
+		defer hcancel()
+		resp, err := s.importFetcher().FetchBookStream(hctx, importFetchRequest{
+			URL:      metaRes.hintCoverURL,
+			MaxBytes: maxHintCoverBytes,
+		})
+		if err != nil {
+			slog.WarnContext(ctx, "discover import: hint coverUrl fetch failed", "url", metaRes.hintCoverURL, "err", err)
+			ch <- asyncCoverResult{rejected: "coverUrl"}
+			return
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxHintCoverBytes+1))
+		resp.Body.Close()
+		if rerr != nil || len(data) == 0 || len(data) > maxHintCoverBytes {
+			ch <- asyncCoverResult{rejected: "coverUrl"}
+			return
+		}
+		ct, ok := coverContentType(data)
+		if !ok {
+			slog.WarnContext(ctx, "discover import: hint coverUrl invalid image", "url", metaRes.hintCoverURL)
+			ch <- asyncCoverResult{rejected: "coverUrl"}
+			return
+		}
+		ch <- asyncCoverResult{data: data, mime: ct}
+	}()
+	return ch
+}
+
+func (s *Server) attachBookAndMetaApplied(ctx context.Context, userID string, res map[string]any, source string, fields []string, coverOK bool, rejected []string) map[string]any {
+	if fields == nil {
+		fields = []string{}
+	}
+	metaApplied := map[string]any{
+		"source": source,
+		"fields": fields,
+		"cover":  coverOK,
+	}
+	if len(rejected) > 0 {
+		metaApplied["rejected"] = rejected
+	}
+	res["metadataApplied"] = metaApplied
+	if s.Lib != nil {
+		if h, _ := res["hash"].(string); h != "" {
+			if b, berr := s.Lib.GetByHash(ctx, userID, h); berr == nil {
+				res["book"] = modelBookToAPI(b)
+			}
+		}
+	}
+	return res
+}
+
+func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *legado.BookSource, bookURL, format, shelf string, hint *api.DiscoverMetadataHint, onProgress importProgressFunc) (map[string]any, error) {
 	ctx, cancelBudget := context.WithTimeout(ctx, discoverImportTotalBudget)
 	defer cancelBudget()
 	notify := func(stage string, current, total int, msg string) {
@@ -1422,10 +1864,6 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 		}
 	}
 	bookURL = stripClientURLOptions(bookURL)
-	src, err := s.getEnabledSource(ctx, sourceID, false)
-	if err != nil {
-		return nil, err
-	}
 	notify("book_info", 0, 0, "正在解析书籍详情…")
 	info, err := s.Worker.BookInfo(ctx, src, bookURL)
 	if err != nil {
@@ -1436,26 +1874,19 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 	}
 	s.backfillBookInfo(ctx, src, bookURL, &info)
 
-	var covBytes []byte
-	var covMIME string
-	if info.CoverURL != "" {
-		if cov, cerr := s.Worker.FetchCover(ctx, src, info.CoverURL); cerr == nil {
-			covBytes = cov.Data
-			covMIME = cov.ContentType
-		}
-	}
-	var tags []string
-	if info.Kind != "" {
-		for _, t := range strings.Split(info.Kind, ",") {
-			if tr := strings.TrimSpace(t); tr != "" {
-				tags = append(tags, tr)
-			}
-		}
+	isFile := src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0
+	metaRes := resolveImportMetadata(src, bookURL, &info, hint, isFile)
+
+	// Start cover fetch concurrently with file download or TOC + chapter fetching (15s cap).
+	coverCh := s.startCoverFetchAsync(ctx, src, metaRes, info.CoverURL)
+	waitCover := func() ([]byte, string, string) {
+		res := <-coverCh
+		return res.data, res.mime, res.rejected
 	}
 
 	// File-type source (bookSourceType = 3) or explicit downloadUrls.
-	if src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0 {
-		res, err := s.importFileSourceBook(ctx, userID, src, info, shelf, tags, covBytes, notify)
+	if isFile {
+		res, err := s.importFileSourceBook(ctx, userID, src, info, shelf, metaRes, waitCover, notify)
 		if err != nil {
 			return nil, err
 		}
@@ -1477,34 +1908,71 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 		return nil, apperr.New(http.StatusBadGateway, "toc_empty", "book source returned empty chapter list")
 	}
 
-	var fetchedMap map[string]string
-	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContents") {
-		notify("chapters", 0, len(toc), "批量拉取正文中…")
-		fetchedMap, err = s.Worker.ChapterBatch(ctx, src, bookURL, toc, &info)
-		if err != nil && len(fetchedMap) == 0 {
-			return nil, mapWorkerErr(err)
-		}
-		if err != nil && s.Log != nil {
-			// Partial batch: chapters present in fetchedMap are used, the
-			// rest fall back to per-chapter fetches below (F-32).
-			s.Log.WarnContext(ctx, "discover import: chapter batch partial, falling back per chapter",
-				"fetched", len(fetchedMap), "total", len(toc), "err", err)
-		}
-	}
-
-	totalCh := len(toc)
 	type chapterSlot struct {
 		idx    int
 		tocIdx int
 		ch     legado.Chapter
 	}
-	slots := make([]chapterSlot, 0, totalCh)
+	slots := make([]chapterSlot, 0, len(toc))
 	for i, ch := range toc {
 		if ch.IsVolume && ch.URL == "" {
 			continue
 		}
 		slots = append(slots, chapterSlot{idx: len(slots), tocIdx: i, ch: ch})
 	}
+	if len(slots) == 0 {
+		return nil, apperr.New(http.StatusBadGateway, "toc_empty", "book source returned empty chapter list")
+	}
+	if len(slots) > serial.MaxChapters {
+		return nil, apperr.TooLarge("serial: chapter count exceeds limit")
+	}
+
+	// Pre-import dedup: if the exact (source_id, book_url) is already ingested with
+	// at least as many chapters and matching format, attach/project without re-fetching.
+	wantFmt := strings.ToUpper(strings.TrimSpace(format))
+	if wantFmt == "" {
+		wantFmt = "EPUB"
+	}
+	if wantFmt == "EPUB" && s.Serial != nil {
+		if existing, derr := s.Serial.FindSerialBySourceBook(ctx, src.SourceID, bookURL); derr == nil && existing != nil &&
+			existing.ChapterCount >= len(slots) && strings.EqualFold(existing.Format, wantFmt) {
+			notify("packaging", len(slots), len(slots), "作品已在书库中，直接关联…")
+			res, perr := s.Serial.EnsureSerialUserProjection(ctx, existing, userID, shelf)
+			if perr != nil {
+				return nil, perr
+			}
+			_ = s.Serial.DeleteDraftChapters(ctx, src.SourceID, bookURL)
+			out := map[string]any{
+				"workId":       res.WorkID,
+				"hash":         res.Hash,
+				"oldHash":      res.OldHash,
+				"metaHash":     res.MetaHash,
+				"format":       res.Format,
+				"chapterCount": res.ChapterCount,
+				"addedCount":   res.AddedCount,
+				"isSerial":     res.IsSerial,
+			}
+			return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, metaRes.appliedFields, false, metaRes.rejected), nil
+		}
+	}
+
+	// Load resumable chapter drafts (<24h TTL) so interrupted imports skip completed chapters.
+	drafts, _ := s.Serial.LoadDraftChapters(ctx, src.SourceID, bookURL)
+
+	var fetchedMap map[string]string
+	if strings.TrimSpace(src.MainJS) != "" && strings.Contains(src.MainJS, "getContents") {
+		notify("chapters", 0, len(slots), "批量拉取正文中…")
+		fetchedMap, err = s.Worker.ChapterBatch(ctx, src, bookURL, toc, &info)
+		if err != nil && len(fetchedMap) == 0 {
+			return nil, mapWorkerErr(err)
+		}
+		if err != nil && s.Log != nil {
+			s.Log.WarnContext(ctx, "discover import: chapter batch partial, falling back per chapter",
+				"fetched", len(fetchedMap), "total", len(slots), "err", err)
+		}
+	}
+
+	totalCh := len(slots)
 	// Precompute the "next chapter" URL table once so workers never rescan the TOC.
 	nextURLs := make([]string, len(toc))
 	next := ""
@@ -1515,28 +1983,69 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 		}
 	}
 
-	chapters := make([]serial.ChapterInput, len(slots))
+	chapters := make([]serial.ChapterInput, totalCh)
 	importCtx, cancelImport := context.WithCancel(ctx)
 	defer cancelImport()
 	var wg sync.WaitGroup
 	var firstErr error
 	var errOnce sync.Once
-	// Serialize the counter and its progress event so clients never observe searched values out of order.
+	var fetchedMu sync.Mutex
 	var progressMu sync.Mutex
 	doneCount := 0
+	var lastChapterEmit time.Time
+	var totalRawBytes atomic.Int64
+
+	var draftMu sync.Mutex
+	var pendingDrafts []serial.ChapterInput
+	flushDrafts := func(force bool) {
+		draftMu.Lock()
+		if !force && len(pendingDrafts) < 25 {
+			draftMu.Unlock()
+			return
+		}
+		batch := pendingDrafts
+		pendingDrafts = nil
+		draftMu.Unlock()
+		if len(batch) > 0 {
+			saveCtx, saveCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.Serial.SaveDraftChapterBatch(saveCtx, src.SourceID, bookURL, batch)
+			saveCancel()
+		}
+	}
+
 	jobs := make(chan chapterSlot)
-	workers := min(s.importConcurrency(), len(slots))
+	workers := min(s.importConcurrency(), totalCh)
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("serial import worker panic: %v", rec)
+						cancelImport()
+					})
+				}
+			}()
 			for sl := range jobs {
 				if importCtx.Err() != nil {
 					return
 				}
+				fromDraft := false
 				text := ""
-				if fetchedMap != nil {
-					text = fetchedMap[sl.ch.URL]
+				if drafts != nil {
+					if d, ok := drafts[sl.idx]; ok && d.Content != "" && (sl.ch.URL == "" || d.URL == sl.ch.URL) {
+						text = d.Content
+						fromDraft = true
+					}
+				}
+				if text == "" && fetchedMap != nil {
+					fetchedMu.Lock()
+					if t, ok := fetchedMap[sl.ch.URL]; ok {
+						text = t
+						delete(fetchedMap, sl.ch.URL)
+					}
+					fetchedMu.Unlock()
 				}
 				if text == "" {
 					t, cerr := s.fetchChapterWithRetry(importCtx, src, sl.ch.URL, nextURLs[sl.tocIdx], &info)
@@ -1551,17 +2060,40 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID, sourceID, bookUR
 					}
 					text = t
 				}
-				chapters[sl.idx] = serial.ChapterInput{
+				if totalRawBytes.Add(int64(len(text))) > serial.MaxTotalChapterBytes {
+					errOnce.Do(func() {
+						firstErr = apperr.TooLarge("serial: total chapter content exceeds limit")
+						cancelImport()
+					})
+					return
+				}
+				chIn := serial.ChapterInput{
 					Index:   sl.idx,
 					Title:   sl.ch.Title,
 					URL:     sl.ch.URL,
 					Content: text,
 				}
+				chapters[sl.idx] = chIn
+				if !fromDraft {
+					draftMu.Lock()
+					pendingDrafts = append(pendingDrafts, chIn)
+					shouldFlush := len(pendingDrafts) >= 25
+					draftMu.Unlock()
+					if shouldFlush {
+						flushDrafts(false)
+					}
+				}
 				progressMu.Lock()
 				doneCount++
 				done := doneCount
+				shouldEmit := done == 1 || done == totalCh || done%5 == 0 || time.Since(lastChapterEmit) >= 200*time.Millisecond
+				if shouldEmit {
+					lastChapterEmit = time.Now()
+				}
 				progressMu.Unlock()
-				notify("chapters", done, totalCh, sl.ch.Title)
+				if shouldEmit {
+					notify("chapters", done, totalCh, sl.ch.Title)
+				}
 			}
 		}()
 	}
@@ -1576,12 +2108,26 @@ feedChapters:
 	close(jobs)
 	wg.Wait()
 	if ctx.Err() != nil {
+		flushDrafts(true)
 		return nil, ctx.Err()
 	}
 	if firstErr != nil {
+		flushDrafts(true)
 		return nil, mapWorkerErr(firstErr)
 	}
 
+	covBytes, covMIME, covRejected := waitCover()
+	rejected := append([]string(nil), metaRes.rejected...)
+	if covRejected != "" {
+		rejected = append(rejected, covRejected)
+	}
+	appliedFields := append([]string(nil), metaRes.appliedFields...)
+	coverOK := len(covBytes) > 0
+	if coverOK && !metaRes.useHintCover {
+		metaRes.fieldSources[string(model.MetadataFieldCover)] = "discover:" + src.SourceID
+	} else if coverOK && metaRes.useHintCover {
+		metaRes.fieldSources[string(model.MetadataFieldCover)] = "hint"
+	}
 	notify("packaging", totalCh, totalCh, "正在打包并写入书库…")
 	rules, _ := s.Legado.ListReplaceRules(ctx, true)
 	res, err := s.Serial.IngestBook(ctx, serial.IngestInput{
@@ -1591,10 +2137,18 @@ feedChapters:
 		SourceScope:  src.BookSourceURL,
 		BookURL:      bookURL,
 		TocURL:       tocURL,
-		Title:        info.Name,
-		Author:       info.Author,
-		Description:  info.Intro,
-		Tags:         tags,
+		Title:        metaRes.effectiveTitle,
+		Author:       strings.Join(metaRes.meta.Authors, ", "),
+		AuthorList:   metaRes.meta.Authors,
+		Description:  metaRes.meta.Description,
+		Language:     metaRes.meta.Language,
+		Publisher:    metaRes.meta.Publisher,
+		Published:    metaRes.meta.Published,
+		ISBN:         metaRes.meta.ISBN,
+		Webnovel:     metaRes.meta.Webnovel,
+		SeedSource:   metaRes.seedSource,
+		FieldSources: metaRes.fieldSources,
+		Tags:         metaRes.meta.Tags,
 		CoverBytes:   covBytes,
 		CoverMIME:    covMIME,
 		Format:       format,
@@ -1602,9 +2156,11 @@ feedChapters:
 		ReplaceRules: rules,
 	})
 	if err != nil {
+		flushDrafts(true)
 		return nil, err
 	}
-	return map[string]any{
+	_ = s.Serial.DeleteDraftChapters(ctx, src.SourceID, bookURL)
+	out := map[string]any{
 		"workId":       res.WorkID,
 		"hash":         res.Hash,
 		"oldHash":      res.OldHash,
@@ -1613,7 +2169,8 @@ feedChapters:
 		"chapterCount": res.ChapterCount,
 		"addedCount":   res.AddedCount,
 		"isSerial":     res.IsSerial,
-	}, nil
+	}
+	return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, appliedFields, coverOK, rejected), nil
 }
 
 // downloadProgressReader reports throttled byte progress while an upstream body is spooled.
@@ -1645,52 +2202,84 @@ func (d *downloadProgressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *legado.BookSource, info legado.BookInfo, shelf string, tags []string, covBytes []byte, onProgress importProgressFunc) (map[string]any, error) {
+func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *legado.BookSource, info legado.BookInfo, shelf string, metaRes resolvedImportMetadata, waitCover func() ([]byte, string, string), onProgress importProgressFunc) (map[string]any, error) {
 	if len(info.DownloadURLs) == 0 {
 		return nil, apperr.New(http.StatusBadGateway, "download_url_missing", "file source did not return downloadUrls")
 	}
-	dlURL := stripClientURLOptions(info.DownloadURLs[0])
 	hdrs := map[string]string{}
 	if strings.TrimSpace(src.Header) != "" {
 		_ = json.Unmarshal([]byte(src.Header), &hdrs)
 	}
 	fetcher := s.importFetcher()
 	// Trusted guard only for an IsTrusted source downloading from its own
-	//获信 origin (F-03); untrusted sources always use the untrusted guard.
+	// origin (F-03); untrusted sources always use the untrusted guard.
 	trustedOrigin := ""
 	if src.IsTrusted {
 		trustedOrigin = src.BookSourceURL
 	}
-	resp, err := fetcher.FetchBookStream(ctx, importFetchRequest{
-		URL:                 dlURL,
-		Headers:             hdrs,
-		MaxBytes:            s.Cfg.MaxUpload,
-		TrustedSourceOrigin: trustedOrigin,
-	})
-	if err != nil {
-		return nil, err
+	var (
+		resp     *importFetchResponse
+		tmp      string
+		spoolSHA string
+		dlErr    error
+	)
+	for i, rawDL := range info.DownloadURLs {
+		dlURL := stripClientURLOptions(rawDL)
+		if dlURL == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			dlErr = ctx.Err()
+			break
+		}
+		r, err := fetcher.FetchBookStream(ctx, importFetchRequest{
+			URL:                 dlURL,
+			Headers:             hdrs,
+			MaxBytes:            s.Cfg.MaxUpload,
+			TrustedSourceOrigin: trustedOrigin,
+		})
+		if err != nil {
+			dlErr = err
+			slog.WarnContext(ctx, "discover import: file download mirror failed",
+				"source_id", src.SourceID, "mirror_idx", i, "url", dlURL, "err", err)
+			continue
+		}
+		cl, _ := strconv.ParseInt(strings.TrimSpace(r.Header.Get("Content-Length")), 10, 64)
+		if cl < 0 {
+			cl = 0 // chunked/unknown length: emit real `current` with `total: 0`
+		}
+		prog := &downloadProgressReader{
+			r:      r.Body,
+			total:  cl,
+			notify: onProgress,
+		}
+		if onProgress != nil {
+			onProgress("download", 0, int(cl), "正在下载文件…")
+		}
+		spPath, shaHex, _, serr := s.Lib.SpoolWithDigest(&upstreamStreamReader{r: prog})
+		r.Body.Close()
+		if serr != nil {
+			dlErr = mapImportSpoolError(serr, s.Cfg.MaxUpload)
+			slog.WarnContext(ctx, "discover import: file spool mirror failed",
+				"source_id", src.SourceID, "mirror_idx", i, "url", dlURL, "err", dlErr)
+			continue
+		}
+		if onProgress != nil {
+			onProgress("download", int(prog.read), int(cl), "正在下载文件…")
+		}
+		resp = r
+		tmp = spPath
+		spoolSHA = shaHex
+		dlErr = nil
+		break
 	}
-	contentLength, _ := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Content-Length")), 10, 64)
-	if contentLength < 0 {
-		contentLength = 0 // chunked/unknown length: emit real `current` with `total: 0`
-	}
-	prog := &downloadProgressReader{
-		r:      resp.Body,
-		total:  contentLength,
-		notify: onProgress,
-	}
-	if onProgress != nil {
-		onProgress("download", 0, int(contentLength), "正在下载文件…")
-	}
-	tmp, err := s.Lib.Spool(&upstreamStreamReader{r: prog})
-	resp.Body.Close()
-	if err != nil {
-		return nil, mapImportSpoolError(err, s.Cfg.MaxUpload)
+	if dlErr != nil || tmp == "" {
+		if dlErr == nil {
+			dlErr = apperr.New(http.StatusBadGateway, "download_url_missing", "all downloadUrls failed")
+		}
+		return nil, dlErr
 	}
 	defer os.Remove(tmp)
-	if onProgress != nil {
-		onProgress("download", int(prog.read), int(contentLength), "正在下载文件…")
-	}
 
 	displayName := strings.TrimSpace(info.Name)
 	if displayName == "" {
@@ -1711,6 +2300,7 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 				return nil, exErr
 			}
 			tmp = extractedPath
+			spoolSHA = "" // archive SHA != extracted book SHA
 			defer os.Remove(extractedPath)
 			// The extracted entry name (never the archive's own name) decides the format.
 			if base := path.Base(strings.TrimSpace(exRes.OriginalEntryName)); base != "" {
@@ -1746,27 +2336,24 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 	if filename == "" {
 		return nil, apperr.Unsupported("cannot determine a supported book format for " + displayName)
 	}
-	var seedMeta *library.Metadata
-	if info.Name != "" || info.Author != "" || info.Intro != "" || len(tags) > 0 {
-		var authors []string
-		if strings.TrimSpace(info.Author) != "" {
-			authors = []string{strings.TrimSpace(info.Author)}
-		}
-		seedMeta = &library.Metadata{
-			Title:       strings.TrimSpace(info.Name),
-			Authors:     authors,
-			Description: strings.TrimSpace(info.Intro),
-			Tags:        tags,
-		}
-	}
+	covBytes, _, covRejected := waitCover()
 	covExt := ""
 	if len(covBytes) > 0 {
 		covExt = library.SniffImage(covBytes)
 	}
-	book, _, err := s.Lib.IngestSpooledFile(ctx, tmp, filename, library.IngestOptions{
+	rejected := append([]string(nil), metaRes.rejected...)
+	if covRejected != "" {
+		rejected = append(rejected, covRejected)
+	}
+	var seedMeta *library.Metadata
+	if len(metaRes.appliedFields) > 0 || (metaRes.meta != nil && metaRes.meta.Webnovel != nil) {
+		seedMeta = metaRes.meta
+	}
+	book, _, err := s.Lib.IngestSpooledFileWithDigest(ctx, tmp, filename, spoolSHA, library.IngestOptions{
 		AddedBy:      userID,
 		Shelf:        shelf,
 		SeedMetadata: seedMeta,
+		SeedSource:   metaRes.seedSource,
 		SeedCover:    covBytes,
 		SeedCoverExt: covExt,
 	})
@@ -1777,13 +2364,14 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 	if book.WorkId != nil {
 		wid = *book.WorkId
 	}
-	return map[string]any{
+	out := map[string]any{
 		"workId":       wid,
 		"hash":         book.Hash,
 		"format":       string(book.Format),
 		"chapterCount": 0,
 		"isSerial":     false,
-	}, nil
+	}
+	return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, metaRes.appliedFields, len(covBytes) > 0, rejected), nil
 }
 
 const serialWorkTotalTimeout = 30 * time.Minute
@@ -1806,24 +2394,17 @@ func filterSerialTocSlots(toc []legado.Chapter) []serialTocSlot {
 	return slots
 }
 
-// nextSerialChapterURL finds the next real chapter after toc[idx], skipping volume titles
-// and URL-less entries.
-func nextSerialChapterURL(toc []legado.Chapter, idx int) string {
-	for j := idx + 1; j < len(toc); j++ {
-		ch := toc[j]
-		if ch.IsVolume {
-			continue
-		}
-		if u := strings.TrimSpace(ch.URL); u != "" {
-			return u
-		}
-	}
-	return ""
-}
-
 func (s *Server) fetchSerialChapters(ctx context.Context, src *legado.BookSource, bookCtx *legado.BookInfo, toc []legado.Chapter, slots []serialTocSlot, baseIdx int) ([]serial.ChapterInput, error) {
 	if len(slots) == 0 {
 		return nil, nil
+	}
+	nextURLs := make([]string, len(toc))
+	next := ""
+	for i := len(toc) - 1; i >= 0; i-- {
+		nextURLs[i] = next
+		if !toc[i].IsVolume && strings.TrimSpace(toc[i].URL) != "" {
+			next = toc[i].URL
+		}
 	}
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1839,13 +2420,21 @@ func (s *Server) fetchSerialChapters(ctx context.Context, src *legado.BookSource
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("serial chapter worker panic: %v", rec)
+						cancel()
+					})
+				}
+			}()
 			for idx := range jobs {
 				if fetchCtx.Err() != nil {
 					return
 				}
 				sl := slots[idx]
-				nextURL := nextSerialChapterURL(toc, sl.origIdx)
-				text, err := s.Worker.Chapter(fetchCtx, src, sl.ch.URL, nextURL, bookCtx)
+				nextURL := nextURLs[sl.origIdx]
+				text, err := s.fetchChapterWithRetry(fetchCtx, src, sl.ch.URL, nextURL, bookCtx)
 				if err != nil {
 					if fetchCtx.Err() == nil {
 						errOnce.Do(func() {

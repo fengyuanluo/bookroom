@@ -100,6 +100,8 @@ type Server struct {
 	importWaiters  map[string]*importCallWaiter
 	kindsGroup     singleflight.Group
 	authLimiter    *authRateLimiter
+	dlLimiter      *downloadLimiter
+	hitCache       *discoverHitCache
 	kindsCache     exploreKindsCache
 	bodyBudget     *bodyBudget
 	bodyBudgetMu   sync.Mutex
@@ -161,6 +163,8 @@ func New(d Deps) (*Server, error) {
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
 		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
+		dlLimiter:     sharedDownloadLimiter,
+		hitCache:      newDiscoverHitCache(),
 		importWaiters: map[string]*importCallWaiter{},
 		bodyBudget:    newBodyBudget(bodyBudgetLimit(d.Cfg)),
 		preAuthSem:    make(chan struct{}, preAuthMaxConcurrent),
@@ -244,7 +248,7 @@ func (s *Server) Handler() http.Handler {
 		WithRequestID: true, DefaultLevel: slog.LevelInfo, ClientErrorLevel: slog.LevelWarn, ServerErrorLevel: slog.LevelError,
 		Filters: []sloggin.Filter{sloggin.IgnorePath("/healthz"), s.requestLogFilter},
 	}), restoreResponseUnwrap, s.gzipMiddleware, s.etagMiddleware)
-	r.Use(s.corsMiddleware, s.authenticate, s.limitBody, s.validator())
+	r.Use(s.defaultNoStoreMiddleware, s.corsMiddleware, s.authenticate, s.limitBody, s.validator())
 	strict := api.NewStrictHandlerWithOptions(s, nil, api.StrictGinServerOptions{
 		RequestErrorHandlerFunc: func(c *gin.Context, err error) {
 			if bodyBudgetExceeded(c) || errors.Is(err, errBodyBudgetExceeded) {
@@ -284,6 +288,20 @@ func (s *Server) Handler() http.Handler {
 	return r
 }
 
+func (s *Server) Close() {
+	if s != nil && s.authLimiter != nil {
+		s.authLimiter.Close()
+	}
+}
+
+func (s *Server) defaultNoStoreMiddleware(c *gin.Context) {
+	p := c.Request.URL.Path
+	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") || strings.HasPrefix(p, "/opds/") || p == "/opds" {
+		c.Header("Cache-Control", "private, no-store")
+	}
+	c.Next()
+}
+
 func (s *Server) importFetcher() *ImportFetcher {
 	if s.ImportFetcher != nil {
 		return s.ImportFetcher
@@ -314,13 +332,58 @@ func (s *Server) corsMiddleware(c *gin.Context) {
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
 			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Range, apikey, x-auth-user, x-auth-key, x-notion-token, X-Upstream-Authorization, X-Request-ID")
 			c.Header("Access-Control-Max-Age", "43200")
+			c.AbortWithStatus(http.StatusNoContent)
+			return
 		}
+		c.Next()
+		return
 	}
 	if isPreflight {
-		c.AbortWithStatus(http.StatusNoContent)
+		c.Header("Vary", "Origin")
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	if isUnsafeCORSMethod(c.Request.Method) && !s.isSameOriginRequest(c, origin) {
+		c.Header("Vary", "Origin")
+		s.renderError(c, apperr.Forbidden("cross-origin request blocked by CORS policy"))
+		c.Abort()
 		return
 	}
 	c.Next()
+}
+
+func isUnsafeCORSMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) isSameOriginRequest(c *gin.Context, origin string) bool {
+	if origin == "" {
+		return false
+	}
+	if s.Cfg != nil && s.Cfg.PublicURL != "" && strings.EqualFold(s.Cfg.PublicURL, origin) {
+		return true
+	}
+	if s.Cfg != nil {
+		if base := s.baseURL(c); base != "" && strings.EqualFold(base, origin) {
+			return true
+		}
+	}
+	if host := strings.TrimSpace(c.Request.Host); host != "" {
+		u, err := url.Parse(origin)
+		if err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) &&
+			u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" &&
+			strings.EqualFold(u.Host, host) {
+			if c.Request.TLS == nil || strings.EqualFold(u.Scheme, "https") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) corsOriginAllowed(origin string) (allowed, wildcard bool) {
@@ -417,7 +480,10 @@ func (w *gzipResponseWriter) decide() {
 		w.compress = true
 		h.Del("Content-Length")
 		h.Set("Content-Encoding", "gzip")
-		h.Add("Vary", "Accept-Encoding")
+		addVaryHeader(h, "Accept-Encoding")
+		if etag := h.Get("ETag"); etag != "" && !strings.HasPrefix(etag, "W/") {
+			h.Set("ETag", "W/"+etag)
+		}
 		w.gz = gzip.NewWriter(w.ResponseWriter)
 	}
 }
@@ -452,6 +518,14 @@ func (w *gzipResponseWriter) WriteString(str string) (int, error) {
 }
 
 func (w *gzipResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if !w.compress {
+		if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+			return rf.ReadFrom(r)
+		}
+	}
 	return io.Copy(struct{ io.Writer }{w}, r)
 }
 
@@ -1178,8 +1252,9 @@ func (s *Server) checkStorageGrantAccount(c *gin.Context) {
 		return
 	}
 	var claims struct {
-		Subject  string `json:"sub"`
-		IssuedAt int64  `json:"iat"`
+		Subject      string `json:"sub"`
+		IssuedAt     int64  `json:"iat"`
+		TokenVersion *int64 `json:"tv"`
 	}
 	if err := json.Unmarshal(payload, &claims); err != nil || claims.Subject == "" {
 		return
@@ -1190,8 +1265,16 @@ func (s *Server) checkStorageGrantAccount(c *gin.Context) {
 		c.Abort()
 		return
 	}
-	// iat has one-second granularity; only reject when the credential change is unambiguously
-	// after the issuance second.
+	if claims.TokenVersion != nil {
+		if *claims.TokenVersion != u.TokenVersion {
+			s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
+			c.Abort()
+			return
+		}
+		return
+	}
+	// Legacy tokens without tv: iat has one-second granularity; only reject when the credential
+	// change is unambiguously after the issuance second.
 	if claims.IssuedAt > 0 && u.UpdatedAt.UnixMilli() > (claims.IssuedAt+1)*1000 {
 		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
 		c.Abort()
@@ -1201,6 +1284,7 @@ func (s *Server) checkStorageGrantAccount(c *gin.Context) {
 func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth.User, string, error) {
 	var user auth.User
 	var callerTok string
+	var kosyncUserRequired string
 	ctx := c.Request.Context()
 	for scheme, scopes := range req {
 		var u auth.User
@@ -1253,9 +1337,11 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 			}
 			u, err = s.Auth.UserByDeviceKeyMD5(ctx, rawKey)
 		case "kosyncUser":
-			if name := c.GetHeader("x-auth-user"); name == "" || strings.Contains(name, ":") {
+			name := strings.TrimSpace(c.GetHeader("x-auth-user"))
+			if name == "" || strings.Contains(name, ":") {
 				return user, "", apperr.Unauthorized("Unauthorized")
 			}
+			kosyncUserRequired = name
 			continue
 		case "basicAuth":
 			name, pass, ok := c.Request.BasicAuth()
@@ -1288,6 +1374,9 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 	}
 	if user.ID == "" {
 		return user, "", apperr.Unauthorized("Not authenticated")
+	}
+	if kosyncUserRequired != "" && !strings.EqualFold(user.Username, kosyncUserRequired) {
+		return auth.User{}, "", apperr.Unauthorized("Unauthorized")
 	}
 	return user, callerTok, nil
 }

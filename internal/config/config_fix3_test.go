@@ -62,6 +62,8 @@ func TestFix3ConfigRejectsBadPublicURLAndCORS(t *testing.T) {
 		{"BOOKROOM_PUBLIC_URL", "https://user@example.com"},
 		{"BOOKROOM_CORS_ORIGINS", "example.com"},
 		{"BOOKROOM_CORS_ORIGINS", "https://example.com/path"},
+		{"BOOKROOM_CORS_ORIGINS", "tauri://evil.example"},
+		{"BOOKROOM_CORS_ORIGINS", "capacitor://evil.example"},
 	} {
 		t.Run(tc.env+"="+tc.val, func(t *testing.T) {
 			t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
@@ -72,11 +74,11 @@ func TestFix3ConfigRejectsBadPublicURLAndCORS(t *testing.T) {
 	}
 	t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
 	t.Setenv("BOOKROOM_PUBLIC_URL", "https://books.example.com/")
-	t.Setenv("BOOKROOM_CORS_ORIGINS", "https://app.example.com, http://localhost:3000")
+	t.Setenv("BOOKROOM_CORS_ORIGINS", "https://app.example.com, http://localhost:3000, tauri://localhost, capacitor://localhost")
 	cfg, err := Load()
 	require.NoError(t, err)
 	assert.Equal(t, "https://books.example.com", cfg.PublicURL)
-	assert.Equal(t, []string{"https://app.example.com", "http://localhost:3000"}, cfg.CORSOrigins)
+	assert.Equal(t, []string{"https://app.example.com", "http://localhost:3000", "tauri://localhost", "capacitor://localhost"}, cfg.CORSOrigins)
 }
 
 // F-52: secret files refuse symlinks, repair broad permissions and survive a first-boot race.

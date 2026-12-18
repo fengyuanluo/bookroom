@@ -272,6 +272,16 @@ type SerialChapter struct {
 	ContentHash string
 }
 
+type SerialImportDraft struct {
+	SourceID    string
+	BookUrl     string
+	ChapterIdx  int64
+	ChapterUrl  string
+	Title       string
+	ContentZstd []byte
+	UpdatedAt   int64
+}
+
 type SerialSource struct {
 	WorkID        string
 	SourceID      string
@@ -366,4 +376,5 @@ type Work struct {
 	MetadataSource string
 	CreatedAt      int64
 	UpdatedAt      int64
+	FieldSources   string
 }

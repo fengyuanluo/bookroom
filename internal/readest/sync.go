@@ -27,9 +27,10 @@ const batch = 500
 // most maxPullLimit+maxPullTieExtra rows per collection regardless of client input
 // (negative/huge limits clamp instead of meaning "full table").
 const (
-	defaultPullLimit = 5000
-	maxPullLimit     = 5000
-	maxPullTieExtra  = 5000
+	defaultPullLimit  = 1000
+	maxPullLimit      = 5000
+	maxPullTieExtra   = 5000
+	maxPullTieHardCap = 20000
 )
 
 func clampPullLimit(limit int) int {
@@ -127,7 +128,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 		Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{},
 		StatBooks: []model.ReadestStatBook{}, StatPages: []model.ReadestStatPage{},
 	}
-	since, err := parseSinceCursor(p.Since)
+	since, afterHash, err := parseSinceCursor(p.Since)
 	if err != nil {
 		return res, err
 	}
@@ -158,11 +159,19 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 
 	if p.Type == "" || p.Type == "books" {
 		run(0, func() error {
-			rows, err := q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit)})
+			var rows []db.Book
+			var err error
+			if afterHash != "" {
+				rows, err = q.PullBooksPageAfter(ctx, db.PullBooksPageAfterParams{
+					UserID: userID, Since: since, AfterHash: afterHash, Book: book, Meta: meta, Lim: int64(limit),
+				})
+			} else {
+				rows, err = q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit)})
+			}
 			if err != nil {
 				return err
 			}
-			if len(rows) == limit {
+			if len(rows) == limit && afterHash == "" {
 				// Complete the page to its trailing synced_at (capped) so a strict
 				// `> cursor` skips nothing within the tie bound.
 				extra, err := q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
@@ -177,7 +186,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.Book) string { return r.BookHash },
 					func() ([]db.Book, error) {
 						return q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
-							UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta, Lim: -1})
+							UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta, Lim: maxPullTieHardCap})
 					})
 				if err != nil {
 					return err
@@ -188,7 +197,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 				res.Books = append(res.Books, bookRow(&rows[i]))
 			}
 			// Readest's hotfix for its initial-sync race: an empty first pull carries one deleted dummy book.
-			if len(res.Books) == 0 && since < 1000 {
+			if len(res.Books) == 0 && since < 1000 && afterHash == "" {
 				now := time.Now().UnixMilli()
 				dummy := db.Book{UserID: userID, BookHash: "00000000000000000000000000000000", Format: "EPUB", Title: "Dummy Book",
 					CreatedAt: &now, UpdatedAt: &now, DeletedAt: &now, SyncedAt: now}
@@ -199,13 +208,21 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 	}
 	if p.Type == "" || p.Type == "configs" {
 		run(1, func() error {
-			rows, err := q.PullConfigsPage(ctx, db.PullConfigsPageParams{
-				UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
-			})
+			var rows []db.BookConfig
+			var err error
+			if afterHash != "" {
+				rows, err = q.PullConfigsPageAfter(ctx, db.PullConfigsPageAfterParams{
+					UserID: userID, Since: since, AfterHash: afterHash, Book: book, Meta: meta, Lim: int64(limit),
+				})
+			} else {
+				rows, err = q.PullConfigsPage(ctx, db.PullConfigsPageParams{
+					UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
+				})
+			}
 			if err != nil {
 				return err
 			}
-			if len(rows) == limit {
+			if len(rows) == limit && afterHash == "" {
 				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
 				extra, err := q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
 					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra + 1),
@@ -218,7 +235,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.BookConfig) string { return r.BookHash },
 					func() ([]db.BookConfig, error) {
 						return q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
-							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: -1})
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap})
 					})
 				if err != nil {
 					return err
@@ -233,13 +250,21 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 	}
 	if p.Type == "" || p.Type == "notes" {
 		run(2, func() error {
-			rows, err := q.PullNotesPage(ctx, db.PullNotesPageParams{
-				UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
-			})
+			var rows []db.BookNote
+			var err error
+			if afterHash != "" {
+				rows, err = q.PullNotesPageAfter(ctx, db.PullNotesPageAfterParams{
+					UserID: userID, Since: since, AfterHash: afterHash, Book: book, Meta: meta, Lim: int64(limit),
+				})
+			} else {
+				rows, err = q.PullNotesPage(ctx, db.PullNotesPageParams{
+					UserID: userID, Since: since, Book: book, Meta: meta, Lim: int64(limit),
+				})
+			}
 			if err != nil {
 				return err
 			}
-			if len(rows) == limit {
+			if len(rows) == limit && afterHash == "" {
 				eff := effectiveAt(rows[len(rows)-1].UpdatedAt, rows[len(rows)-1].DeletedAt)
 				extra, err := q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
 					UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: int64(limit + maxPullTieExtra + 1),
@@ -252,7 +277,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.BookNote) string { return r.BookHash + "|" + r.ID },
 					func() ([]db.BookNote, error) {
 						return q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
-							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: -1})
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap})
 					})
 				if err != nil {
 					return err
@@ -268,7 +293,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 	}
 	if p.Type == "" || p.Type == "stats" {
 		run(3, func() error {
-			return s.pullStats(ctx, userID, since, book, limit, &res)
+			return s.pullStats(ctx, userID, since, afterHash, book, limit, &res)
 		})
 	}
 	wg.Wait()
@@ -284,13 +309,19 @@ func effectiveAt(updated, deleted *int64) int64 {
 	return max(ms(updated), ms(deleted))
 }
 
-func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book any, limit int, res *model.ReadestPullResponse) error {
+func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterHash string, book any, limit int, res *model.ReadestPullResponse) error {
 	q := s.st.Q
-	statBooks, err := q.PullStatBooksPage(ctx, db.PullStatBooksPageParams{UserID: userID, Since: since, Lim: int64(limit)})
+	var statBooks []db.StatBook
+	var err error
+	if afterHash != "" {
+		statBooks, err = q.PullStatBooksPageAfter(ctx, db.PullStatBooksPageAfterParams{UserID: userID, Since: since, AfterHash: afterHash, Lim: int64(limit)})
+	} else {
+		statBooks, err = q.PullStatBooksPage(ctx, db.PullStatBooksPageParams{UserID: userID, Since: since, Lim: int64(limit)})
+	}
 	if err != nil {
 		return err
 	}
-	if len(statBooks) == limit {
+	if len(statBooks) == limit && afterHash == "" {
 		extra, err := q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
 			UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: int64(limit + maxPullTieExtra + 1),
 		})
@@ -302,17 +333,22 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 			func(b db.StatBook) string { return b.BookHash },
 			func() ([]db.StatBook, error) {
 				return q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
-					UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: -1})
+					UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: maxPullTieHardCap})
 			})
 		if err != nil {
 			return err
 		}
 	}
-	pages, err := q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
+	var pages []db.StatPage
+	if afterHash != "" {
+		pages, err = q.PullStatPagesPageAfter(ctx, db.PullStatPagesPageAfterParams{UserID: userID, Since: since, AfterHash: afterHash, Book: book, Lim: int64(limit)})
+	} else {
+		pages, err = q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
+	}
 	if err != nil {
 		return err
 	}
-	if len(pages) == limit {
+	if len(pages) == limit && afterHash == "" {
 		extra, err := q.StatPagesAt(ctx, db.StatPagesAtParams{
 			UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: int64(limit + maxPullTieExtra + 1),
 		})
@@ -324,7 +360,7 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, book a
 			func(r db.StatPage) string { return fmt.Sprintf("%s|%d|%d", r.BookHash, r.Page, r.StartTime) },
 			func() ([]db.StatPage, error) {
 				return q.StatPagesAt(ctx, db.StatPagesAtParams{
-					UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: -1})
+					UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: maxPullTieHardCap})
 			})
 		if err != nil {
 			return err
@@ -615,31 +651,35 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 	return res, err
 }
 
-func parseSinceCursor(raw string) (int64, error) {
+func parseSinceCursor(raw string) (int64, string, error) {
 	if raw == "" {
-		return 0, Fail(http.StatusBadRequest, `"since" query parameter is required`)
+		return 0, "", Fail(http.StatusBadRequest, `"since" query parameter is required`)
 	}
-	intPart, fracPart, hasDot := strings.Cut(raw, ".")
+	tsRaw, afterHash, hasPipe := strings.Cut(raw, "|")
+	if hasPipe && strings.TrimSpace(afterHash) == "" {
+		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" cursor`)
+	}
+	intPart, fracPart, hasDot := strings.Cut(tsRaw, ".")
 	if intPart == "" || (hasDot && fracPart == "") {
-		return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 	}
 	for i := 0; i < len(intPart); i++ {
 		if intPart[i] < '0' || intPart[i] > '9' {
-			return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+			return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 		}
 	}
 	if hasDot {
 		for i := 0; i < len(fracPart); i++ {
 			if fracPart[i] != '0' {
-				return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+				return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 			}
 		}
 	}
 	since, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil || since < 0 {
-		return 0, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 	}
-	return since, nil
+	return since, afterHash, nil
 }
 
 func validStatFloat(v, maxVal float64) bool {
@@ -939,6 +979,14 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 			}
 		}
 	}
+	type progressPatch struct {
+		Progress           string  `json:"progress"`
+		UpdatedAt          *int64  `json:"updated_at"`
+		AllowExpectedMatch int64   `json:"allow_expected_match"`
+		ExpectedProgress   *string `json:"expected_progress"`
+	}
+	var progressBatchOrder []string
+	progressBatch := map[string]progressPatch{}
 	for i := range written {
 		c := &written[i].cfg
 		if c.DeletedAt != nil || c.Progress == nil || c.UpdatedAt == nil {
@@ -959,18 +1007,34 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 				continue
 			}
 		}
-		if err := q.SetBookProgressIfOlder(ctx, db.SetBookProgressIfOlderParams{
-			Progress:           jsonText(p),
+		if _, exists := progressBatch[c.BookHash]; !exists {
+			progressBatchOrder = append(progressBatchOrder, c.BookHash)
+		}
+		progressBatch[c.BookHash] = progressPatch{
+			Progress:           *jsonText(p),
 			UpdatedAt:          c.UpdatedAt,
-			SyncedAt:           now,
-			UserID:             userID,
-			BookHash:           c.BookHash,
 			AllowExpectedMatch: allowExpected,
 			ExpectedProgress:   expectedProg,
+		}
+		markChanged(c.BookHash)
+	}
+	for start := 0; start < len(progressBatchOrder); start += batch {
+		chunkKeys := progressBatchOrder[start:min(start+batch, len(progressBatchOrder))]
+		chunk := make(map[string]progressPatch, len(chunkKeys))
+		for _, k := range chunkKeys {
+			chunk[k] = progressBatch[k]
+		}
+		payload, err := json.Marshal(chunk)
+		if err != nil {
+			return err
+		}
+		if err := q.BatchSetBookProgressIfOlder(ctx, db.BatchSetBookProgressIfOlderParams{
+			Items:    string(payload),
+			SyncedAt: now,
+			UserID:   userID,
 		}); err != nil {
 			return err
 		}
-		markChanged(c.BookHash)
 	}
 	for start := 0; start < len(changedHashes); start += batch {
 		lbs, err := q.GetLibraryBooksByHashes(ctx, changedHashes[start:min(start+batch, len(changedHashes))])

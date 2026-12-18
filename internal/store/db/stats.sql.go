@@ -202,45 +202,6 @@ func (q *Queries) DeletedStatBooksSince(ctx context.Context, arg DeletedStatBook
 	return items, nil
 }
 
-const pullStatBooks = `-- name: PullStatBooks :many
-SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books WHERE user_id = ? AND updated_at > ? ORDER BY updated_at
-`
-
-type PullStatBooksParams struct {
-	UserID    string
-	UpdatedAt int64
-}
-
-func (q *Queries) PullStatBooks(ctx context.Context, arg PullStatBooksParams) ([]StatBook, error) {
-	rows, err := q.db.QueryContext(ctx, pullStatBooks, arg.UserID, arg.UpdatedAt)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []StatBook{}
-	for rows.Next() {
-		var i StatBook
-		if err := rows.Scan(
-			&i.UserID,
-			&i.BookHash,
-			&i.Title,
-			&i.Authors,
-			&i.UpdatedAt,
-			&i.DeletedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const pullStatBooksPage = `-- name: PullStatBooksPage :many
 SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM stat_books WHERE user_id = ?1 AND updated_at > ?2
 ORDER BY updated_at ASC, book_hash ASC
@@ -283,21 +244,90 @@ func (q *Queries) PullStatBooksPage(ctx context.Context, arg PullStatBooksPagePa
 	return items, nil
 }
 
-const pullStatPages = `-- name: PullStatPages :many
+const pullStatBooksPageAfter = `-- name: PullStatBooksPageAfter :many
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM (
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM (
+  SELECT sb.user_id, sb.book_hash, sb.title, sb.authors, sb.updated_at, sb.deleted_at FROM stat_books sb
+  WHERE sb.user_id = ?1 AND sb.updated_at = ?2 AND sb.book_hash > ?3
+  ORDER BY sb.book_hash ASC
+  LIMIT ?4
+)
+UNION ALL
+SELECT user_id, book_hash, title, authors, updated_at, deleted_at FROM (
+  SELECT sb.user_id, sb.book_hash, sb.title, sb.authors, sb.updated_at, sb.deleted_at FROM stat_books sb
+  WHERE sb.user_id = ?1 AND sb.updated_at > ?2
+  ORDER BY sb.updated_at ASC, sb.book_hash ASC
+  LIMIT ?4
+)
+)
+ORDER BY updated_at ASC, book_hash ASC
+LIMIT ?4
+`
+
+type PullStatBooksPageAfterParams struct {
+	UserID    string
+	Since     int64
+	AfterHash string
+	Lim       int64
+}
+
+func (q *Queries) PullStatBooksPageAfter(ctx context.Context, arg PullStatBooksPageAfterParams) ([]StatBook, error) {
+	rows, err := q.db.QueryContext(ctx, pullStatBooksPageAfter,
+		arg.UserID,
+		arg.Since,
+		arg.AfterHash,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []StatBook{}
+	for rows.Next() {
+		var i StatBook
+		if err := rows.Scan(
+			&i.UserID,
+			&i.BookHash,
+			&i.Title,
+			&i.Authors,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pullStatPagesPage = `-- name: PullStatPagesPage :many
 SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM stat_pages
 WHERE user_id = ?1 AND updated_at > ?2
   AND (?3 IS NULL OR book_hash = ?3)
-ORDER BY updated_at
+ORDER BY updated_at ASC, book_hash ASC, page ASC, start_time ASC
+LIMIT ?4
 `
 
-type PullStatPagesParams struct {
+type PullStatPagesPageParams struct {
 	UserID string
 	Since  int64
 	Book   interface{}
+	Lim    int64
 }
 
-func (q *Queries) PullStatPages(ctx context.Context, arg PullStatPagesParams) ([]StatPage, error) {
-	rows, err := q.db.QueryContext(ctx, pullStatPages, arg.UserID, arg.Since, arg.Book)
+func (q *Queries) PullStatPagesPage(ctx context.Context, arg PullStatPagesPageParams) ([]StatPage, error) {
+	rows, err := q.db.QueryContext(ctx, pullStatPagesPage,
+		arg.UserID,
+		arg.Since,
+		arg.Book,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -329,25 +359,41 @@ func (q *Queries) PullStatPages(ctx context.Context, arg PullStatPagesParams) ([
 	return items, nil
 }
 
-const pullStatPagesPage = `-- name: PullStatPagesPage :many
-SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM stat_pages
-WHERE user_id = ?1 AND updated_at > ?2
-  AND (?3 IS NULL OR book_hash = ?3)
-ORDER BY updated_at
-LIMIT ?4
+const pullStatPagesPageAfter = `-- name: PullStatPagesPageAfter :many
+SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
+SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
+  SELECT p.user_id, p.book_hash, p.page, p.start_time, p.duration, p.total_pages, p.ext, p.updated_at, p.deleted_at FROM stat_pages p
+  WHERE p.user_id = ?1 AND p.updated_at = ?2 AND p.book_hash > ?3
+    AND (?4 IS NULL OR p.book_hash = ?4)
+  ORDER BY p.book_hash ASC, p.page ASC, p.start_time ASC
+  LIMIT ?5
+)
+UNION ALL
+SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
+  SELECT p.user_id, p.book_hash, p.page, p.start_time, p.duration, p.total_pages, p.ext, p.updated_at, p.deleted_at FROM stat_pages p
+  WHERE p.user_id = ?1 AND p.updated_at > ?2
+    AND (?4 IS NULL OR p.book_hash = ?4)
+  ORDER BY p.updated_at ASC, p.book_hash ASC, p.page ASC, p.start_time ASC
+  LIMIT ?5
+)
+)
+ORDER BY updated_at ASC, book_hash ASC, page ASC, start_time ASC
+LIMIT ?5
 `
 
-type PullStatPagesPageParams struct {
-	UserID string
-	Since  int64
-	Book   interface{}
-	Lim    int64
+type PullStatPagesPageAfterParams struct {
+	UserID    string
+	Since     int64
+	AfterHash string
+	Book      interface{}
+	Lim       int64
 }
 
-func (q *Queries) PullStatPagesPage(ctx context.Context, arg PullStatPagesPageParams) ([]StatPage, error) {
-	rows, err := q.db.QueryContext(ctx, pullStatPagesPage,
+func (q *Queries) PullStatPagesPageAfter(ctx context.Context, arg PullStatPagesPageAfterParams) ([]StatPage, error) {
+	rows, err := q.db.QueryContext(ctx, pullStatPagesPageAfter,
 		arg.UserID,
 		arg.Since,
+		arg.AfterHash,
 		arg.Book,
 		arg.Lim,
 	)

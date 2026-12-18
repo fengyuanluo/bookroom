@@ -194,7 +194,7 @@ func (q *Queries) GetLibraryBook(ctx context.Context, hash string) (LibraryBook,
 }
 
 const getLibraryBookWithWork = `-- name: GetLibraryBookWithWork :one
-SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at, w.field_sources
 FROM library_books l
 JOIN works w ON w.id = l.work_id
 WHERE l.hash = ?
@@ -245,6 +245,7 @@ func (q *Queries) GetLibraryBookWithWork(ctx context.Context, hash string) (GetL
 		&i.Work.MetadataSource,
 		&i.Work.CreatedAt,
 		&i.Work.UpdatedAt,
+		&i.Work.FieldSources,
 	)
 	return i, err
 }
@@ -301,7 +302,7 @@ func (q *Queries) GetLibraryBooksByHashes(ctx context.Context, hashes []string) 
 }
 
 const getLibraryBooksWithWorkByHashes = `-- name: GetLibraryBooksWithWorkByHashes :many
-SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at
+SELECT l.hash, l.work_id, l.format, l.size, l.file_name, l.original_filename, l.filename_md5, l.page_count, l.added_by, l.created_at, l.updated_at, l.full_sha256, l.superseded_at, w.id, w.primary_hash, w.pinned_hash, w.title, w.authors, w.norm_title, w.norm_author, w.series, w.series_index, w.description, w.publisher, w.published, w.language, w.isbn, w.tags, w.work_type, w.webnovel, w.cover_file, w.cover_hash, w.locked_fields, w.metadata_source, w.created_at, w.updated_at, w.field_sources
 FROM library_books l
 JOIN works w ON w.id = l.work_id
 WHERE l.hash IN (/*SLICE:hashes*/?)
@@ -368,6 +369,7 @@ func (q *Queries) GetLibraryBooksWithWorkByHashes(ctx context.Context, hashes []
 			&i.Work.MetadataSource,
 			&i.Work.CreatedAt,
 			&i.Work.UpdatedAt,
+			&i.Work.FieldSources,
 		); err != nil {
 			return nil, err
 		}
@@ -483,7 +485,7 @@ func (q *Queries) GetUserWorkStatesByWorks(ctx context.Context, arg GetUserWorkS
 }
 
 const getWork = `-- name: GetWork :one
-SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works WHERE id = ?
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at, field_sources FROM works WHERE id = ?
 `
 
 func (q *Queries) GetWork(ctx context.Context, id string) (Work, error) {
@@ -513,12 +515,13 @@ func (q *Queries) GetWork(ctx context.Context, id string) (Work, error) {
 		&i.MetadataSource,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.FieldSources,
 	)
 	return i, err
 }
 
 const getWorksByIDs = `-- name: GetWorksByIDs :many
-SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works WHERE id IN (/*SLICE:ids*/?)
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at, field_sources FROM works WHERE id IN (/*SLICE:ids*/?)
 `
 
 func (q *Queries) GetWorksByIDs(ctx context.Context, ids []string) ([]Work, error) {
@@ -564,6 +567,7 @@ func (q *Queries) GetWorksByIDs(ctx context.Context, ids []string) ([]Work, erro
 			&i.MetadataSource,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FieldSources,
 		); err != nil {
 			return nil, err
 		}
@@ -579,7 +583,7 @@ func (q *Queries) GetWorksByIDs(ctx context.Context, ids []string) ([]Work, erro
 }
 
 const getWorksByISBN = `-- name: GetWorksByISBN :many
-SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at, field_sources FROM works
 WHERE isbn = ? AND isbn != ''
 ORDER BY created_at ASC, id ASC
 `
@@ -617,6 +621,7 @@ func (q *Queries) GetWorksByISBN(ctx context.Context, isbn string) ([]Work, erro
 			&i.MetadataSource,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FieldSources,
 		); err != nil {
 			return nil, err
 		}
@@ -632,7 +637,7 @@ func (q *Queries) GetWorksByISBN(ctx context.Context, isbn string) ([]Work, erro
 }
 
 const getWorksByNormTitleAuthor = `-- name: GetWorksByNormTitleAuthor :many
-SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at FROM works
+SELECT id, primary_hash, pinned_hash, title, authors, norm_title, norm_author, series, series_index, description, publisher, published, language, isbn, tags, work_type, webnovel, cover_file, cover_hash, locked_fields, metadata_source, created_at, updated_at, field_sources FROM works
 WHERE norm_title = ? AND norm_author = ? AND norm_title != '' AND norm_author != ''
 ORDER BY created_at ASC, id ASC
 `
@@ -675,6 +680,7 @@ func (q *Queries) GetWorksByNormTitleAuthor(ctx context.Context, arg GetWorksByN
 			&i.MetadataSource,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.FieldSources,
 		); err != nil {
 			return nil, err
 		}
@@ -734,8 +740,8 @@ INSERT INTO works (
   id, primary_hash, pinned_hash, title, authors, norm_title, norm_author,
   series, series_index, description, publisher, published, language, isbn,
   tags, work_type, webnovel, cover_file, cover_hash, locked_fields,
-  metadata_source, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  metadata_source, field_sources, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `
 
 type InsertWorkParams struct {
@@ -760,6 +766,7 @@ type InsertWorkParams struct {
 	CoverHash      string
 	LockedFields   string
 	MetadataSource string
+	FieldSources   string
 	CreatedAt      int64
 	UpdatedAt      int64
 }
@@ -787,6 +794,7 @@ func (q *Queries) InsertWork(ctx context.Context, arg InsertWorkParams) error {
 		arg.CoverHash,
 		arg.LockedFields,
 		arg.MetadataSource,
+		arg.FieldSources,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -1044,6 +1052,38 @@ func (q *Queries) UpdateScrapeJob(ctx context.Context, arg UpdateScrapeJobParams
 	return err
 }
 
+const updateScrapeJobIfRunning = `-- name: UpdateScrapeJobIfRunning :execrows
+UPDATE scrape_jobs
+SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ?
+WHERE work_id = ? AND status = 'running' AND updated_at = ?7
+`
+
+type UpdateScrapeJobIfRunningParams struct {
+	Status            string
+	Attempts          int64
+	NextRunAt         int64
+	LastError         string
+	UpdatedAt         int64
+	WorkID            string
+	ExpectedUpdatedAt int64
+}
+
+func (q *Queries) UpdateScrapeJobIfRunning(ctx context.Context, arg UpdateScrapeJobIfRunningParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateScrapeJobIfRunning,
+		arg.Status,
+		arg.Attempts,
+		arg.NextRunAt,
+		arg.LastError,
+		arg.UpdatedAt,
+		arg.WorkID,
+		arg.ExpectedUpdatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const updateWorkMetadata = `-- name: UpdateWorkMetadata :exec
 UPDATE works SET
   primary_hash = ?, pinned_hash = ?,
@@ -1051,7 +1091,7 @@ UPDATE works SET
   series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
   language = ?, isbn = ?, tags = ?, work_type = ?, webnovel = ?,
   cover_file = ?, cover_hash = ?, locked_fields = ?, metadata_source = ?,
-  updated_at = ?
+  field_sources = ?, updated_at = ?
 WHERE id = ?
 `
 
@@ -1076,6 +1116,7 @@ type UpdateWorkMetadataParams struct {
 	CoverHash      string
 	LockedFields   string
 	MetadataSource string
+	FieldSources   string
 	UpdatedAt      int64
 	ID             string
 }
@@ -1102,6 +1143,7 @@ func (q *Queries) UpdateWorkMetadata(ctx context.Context, arg UpdateWorkMetadata
 		arg.CoverHash,
 		arg.LockedFields,
 		arg.MetadataSource,
+		arg.FieldSources,
 		arg.UpdatedAt,
 		arg.ID,
 	)

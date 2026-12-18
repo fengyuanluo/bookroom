@@ -83,6 +83,8 @@ func run(args []string) error {
 		return app.serve(ctx)
 	case "import":
 		return app.importCmd(ctx, args)
+	case "repair-metadata":
+		return app.repairMetadataCmd(ctx, args)
 	case "user":
 		return app.userCmd(ctx, args)
 	case "backup":
@@ -101,6 +103,7 @@ func run(args []string) error {
 const usage = `usage:
   bookroom [serve]
   bookroom import [-shelf PATH] [-user NAME] FILE_OR_DIR...
+  bookroom repair-metadata [--dry-run] [--clean-metadata] [--compress-serial-chapters] [--vacuum] [--requeue-scrape --limit N --stagger 2s]
   bookroom user add [-admin] [-email ADDR] NAME     (password: $BOOKROOM_PASSWORD or stdin)
   bookroom user passwd NAME                         (password: $BOOKROOM_PASSWORD or stdin)
   bookroom user list
@@ -147,6 +150,10 @@ func open(ctx context.Context) (*app, error) {
 		st.Close()
 		return nil, err
 	}
+	if err := lib.ConfigureHotCache(cfg.HotCacheMaxBytes); err != nil {
+		st.Close()
+		return nil, err
+	}
 	storage, err := readest.NewStorage(st, lib, cfg.DataDir, cfg.StorageSecret)
 	if err != nil {
 		st.Close()
@@ -190,6 +197,8 @@ func (a *app) serve(ctx context.Context) error {
 	})
 	defer workerSup.Close()
 	serialSvc := serial.New(a.store, a.cfg.DataDir)
+	serialSvc.ConfigureHotCache(a.lib.HotCache())
+	serialSvc.ConfigureAutoScrape(a.cfg.ScrapeAuto, a.lib.WakeScrape)
 
 	srv, err := httpapi.New(httpapi.Deps{
 		Cfg: a.cfg, Store: a.store, Auth: a.auth, Lib: a.lib, Sync: readest.NewSync(a.store), Storage: a.storage,
@@ -207,6 +216,7 @@ func (a *app) serve(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer srv.Close()
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	if a.cfg.ScrapeAuto {

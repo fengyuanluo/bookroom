@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,7 +36,92 @@ const (
 	maxRPCFrameBytes            = 24 << 20 // strictly below supervisor's scanner buffer
 	priorityQueueCap            = 16       // ping/probe lane, matches parent priority admission
 	workerWriteTimeoutOut       = 15 * time.Second
+	workerSourceCacheCap        = 256
 )
+
+func sourceStructDigest(src *legado.BookSource) string {
+	if src == nil {
+		return ""
+	}
+	cp := *src
+	cp.Cookies = nil
+	cp.Variables = nil
+	b, _ := json.Marshal(&cp)
+	sum := sha256.Sum256(b)
+	return src.SourceID + ":" + hex.EncodeToString(sum[:12])
+}
+
+type workerSourceCache struct {
+	mu    sync.Mutex
+	cap   int
+	order *list.List
+	items map[string]*list.Element
+}
+
+type cachedWorkerSource struct {
+	key string
+	src *legado.BookSource
+}
+
+func newWorkerSourceCache(capacity int) *workerSourceCache {
+	if capacity <= 0 {
+		capacity = workerSourceCacheCap
+	}
+	return &workerSourceCache{
+		cap:   capacity,
+		order: list.New(),
+		items: make(map[string]*list.Element, capacity),
+	}
+}
+
+func cloneSourceTemplate(src *legado.BookSource) *legado.BookSource {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Cookies = nil
+	cp.Variables = nil
+	cp.HomepageModules = slices.Clone(src.HomepageModules)
+	return &cp
+}
+
+func (c *workerSourceCache) Put(key string, src *legado.BookSource) {
+	if c == nil || key == "" || src == nil {
+		return
+	}
+	clean := cloneSourceTemplate(src)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		el.Value.(*cachedWorkerSource).src = clean
+		c.order.MoveToFront(el)
+		return
+	}
+	el := c.order.PushFront(&cachedWorkerSource{key: key, src: clean})
+	c.items[key] = el
+	for c.order.Len() > c.cap {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		delete(c.items, oldest.Value.(*cachedWorkerSource).key)
+	}
+}
+
+func (c *workerSourceCache) Get(key string) *legado.BookSource {
+	if c == nil || key == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return nil
+	}
+	c.order.MoveToFront(el)
+	return cloneSourceTemplate(el.Value.(*cachedWorkerSource).src)
+}
 
 // clampWorkerConcurrency normalizes BOOKROOM_LEGADO_MAX_CONCURRENCY into [16, 64], defaulting to 32.
 func clampWorkerConcurrency(n int) int {
@@ -340,14 +429,19 @@ func runWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 	eng := legado.NewEngine(trustedHosts)
 	pid := os.Getpid()
 	maxConc := clampWorkerConcurrency(maxConcurrency)
+	legado.SetMaxConcurrentVMs(maxConc)
+	srcCache := newWorkerSourceCache(workerSourceCacheCap)
 
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 
 	writer := newResponseWriter(4*maxConc + 64)
 	go writer.run(out)
-	sendResp := func(resp rpcResponse) {
-		writer.send(runCtx, marshalResponseFrame(resp, pid))
+	sendResp := func(sendCtx context.Context, resp rpcResponse) {
+		if sendCtx == nil {
+			sendCtx = runCtx
+		}
+		writer.send(sendCtx, marshalResponseFrame(resp, pid))
 	}
 	trySendResp := func(resp rpcResponse) bool {
 		return writer.trySend(marshalResponseFrame(resp, pid))
@@ -362,7 +456,7 @@ func runWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 		defer queue.finish(job.req.ID)
 		defer func() {
 			if rec := recover(); rec != nil {
-				sendResp(rpcResponse{
+				trySendResp(rpcResponse{
 					ID:        job.req.ID,
 					Error:     fmt.Sprintf("legado worker request panic: %v", rec),
 					ErrorCode: "worker_panic",
@@ -371,10 +465,25 @@ func runWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 			}
 		}()
 		if job.ctx.Err() != nil {
-			sendResp(rpcResponse{ID: job.req.ID, Error: job.ctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
+			trySendResp(rpcResponse{ID: job.req.ID, Error: job.ctx.Err().Error(), ErrorCode: "canceled", WorkerPID: pid})
 			return
 		}
 		r := job.req
+		if r.Source != nil && r.SourceHash != "" {
+			srcCache.Put(r.SourceHash, r.Source)
+		} else if r.Source == nil && r.SourceHash != "" {
+			cached := srcCache.Get(r.SourceHash)
+			if cached == nil {
+				sendResp(job.ctx, rpcResponse{
+					ID:        job.req.ID,
+					Error:     "source cache miss",
+					ErrorCode: "source_cache_miss",
+					WorkerPID: pid,
+				})
+				return
+			}
+			r.Source = cached
+		}
 		var beforeCookies, beforeVars map[string]string
 		if r.Source != nil {
 			r.Source.Cookies = maps.Clone(r.State.Cookies)
@@ -388,7 +497,7 @@ func runWorker(ctx context.Context, trustedHosts []string, memLimitMiB, maxConcu
 				resp.State = delta
 			}
 		}
-		sendResp(resp)
+		sendResp(job.ctx, resp)
 	}
 	for range maxConc {
 		workersWG.Add(1)

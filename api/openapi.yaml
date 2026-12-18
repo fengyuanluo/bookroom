@@ -1700,6 +1700,7 @@ paths:
           schema: {type: string, enum: [added, title], default: added}
         - {name: status, in: query, schema: {$ref: '#/components/schemas/ReadingStatus'}}
         - {name: tag, in: query, schema: {type: string}}
+        - {name: cursor, in: query, schema: {type: string}}
         - $ref: '#/components/parameters/OpdsPage'
       responses:
         '200': {$ref: '#/components/responses/OpdsFeed'}
@@ -1920,7 +1921,7 @@ paths:
             schema: {$ref: '#/components/schemas/DiscoverImportRequest'}
       responses:
         '200':
-          description: "SSE import progress stream when requested via Accept: text/event-stream or stream=true."
+          description: "SSE import progress stream when requested via Accept: text/event-stream or stream=true. Events: progress, done (DiscoverImportResponse), error ({code, detail, status})."
           content:
             text/event-stream:
               schema: {type: string}
@@ -4513,7 +4514,11 @@ components:
         sourceId: {type: string}
         sourceName: {type: string}
         bookUrl: {type: string}
+        name: {type: string}
+        author: {type: string}
         kind: {type: string}
+        intro: {type: string}
+        wordCount: {type: string}
         lastChapter: {type: string}
         coverUrl: {type: string}
         inLibrary: {type: boolean}
@@ -4561,6 +4566,43 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/DiscoverWork'}
+    DiscoverMetadataHint:
+      type: object
+      additionalProperties: false
+      properties:
+        name: {type: string, maxLength: 512}
+        author: {type: string, maxLength: 512}
+        authors:
+          type: array
+          maxItems: 16
+          items: {type: string, maxLength: 256}
+        intro: {type: string, maxLength: 20000}
+        kind: {type: string, maxLength: 2048}
+        tags:
+          type: array
+          maxItems: 32
+          items: {type: string, maxLength: 64}
+        coverUrl: {type: string, maxLength: 2048, format: uri}
+        wordCount: {type: string, maxLength: 256}
+        lastChapter: {type: string, maxLength: 256}
+        language: {type: string, maxLength: 32}
+        published: {type: string, maxLength: 32}
+        isbn: {type: string, maxLength: 32}
+        publisher: {type: string, maxLength: 256}
+    DiscoverMetadataApplied:
+      type: object
+      required: [source, fields, cover]
+      properties:
+        source:
+          type: string
+          enum: [bookInfo, hint, embedded, scrape-queued]
+        fields:
+          type: array
+          items: {type: string}
+        cover: {type: boolean}
+        rejected:
+          type: array
+          items: {type: string}
     DiscoverImportRequest:
       type: object
       required: [sourceId, bookUrl]
@@ -4573,6 +4615,7 @@ components:
           default: epub
           description: "Preferred chapter-book container format. Ignored for `bookSourceType=3` file sources, where the format is detected from the attachment (Content-Disposition, extracted archive entry name, or magic bytes)."
         shelf: {type: string}
+        metadataHint: {$ref: '#/components/schemas/DiscoverMetadataHint'}
     DiscoverImportResponse:
       type: object
       required: [workId, hash, format, chapterCount, isSerial]
@@ -4581,10 +4624,12 @@ components:
         hash: {type: string}
         oldHash: {type: string}
         metaHash: {type: string}
-        format: {type: string}
+        format: {type: string, description: "Canonical uppercase book format (EPUB, TXT, PDF, MOBI, AZW3, CBZ, FB2)."}
         chapterCount: {type: integer}
         addedCount: {type: integer}
         isSerial: {type: boolean}
+        metadataApplied: {$ref: '#/components/schemas/DiscoverMetadataApplied'}
+        book: {$ref: '#/components/schemas/Book'}
     SerialCheckUpdateResponse:
       type: object
       required: [workId, updated, chapterCount, addedCount]
@@ -5079,7 +5124,7 @@ components:
         sourceName: {type: string}
         sourceType: {type: integer}
         bookUrl: {type: string}
-        name: {type: string}
+        name: {type: string, description: "Book title; may be empty if upstream source returned blank name and fallback search found no match."}
         author: {type: string}
         kind: {type: string}
         intro: {type: string}

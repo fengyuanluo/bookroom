@@ -375,19 +375,19 @@ func (s *Server) GotrueLogout(ctx context.Context, r api.GotrueLogoutRequestObje
 			accessToken = strings.TrimSpace(tok)
 		}
 	}
-	if scope == api.Local {
-		if accessToken != "" {
-			if rerr := s.Auth.RevokeAccessToken(accessToken); rerr != nil && s.Log != nil {
-				s.Log.Warn("revoke access token failed", "err", rerr)
-			}
-		}
-		if err := s.Store.WQ.DeleteUserRefreshTokens(rc(ctx), currentUser(ctx).ID); err != nil {
+	switch scope {
+	case api.Local:
+		if err := s.Auth.RevokeLocalSession(rc(ctx), currentUser(ctx).ID, accessToken); err != nil {
 			return nil, err
 		}
-		return api.GotrueLogout204Response{}, nil
-	}
-	if err := s.Auth.RevokeAll(rc(ctx), currentUser(ctx).ID); err != nil {
-		return nil, err
+	case api.Others:
+		if err := s.Auth.RevokeOtherSessions(rc(ctx), currentUser(ctx).ID, accessToken); err != nil {
+			return nil, err
+		}
+	case api.Global:
+		if err := s.Auth.RevokeAll(rc(ctx), currentUser(ctx).ID); err != nil {
+			return nil, err
+		}
 	}
 	return api.GotrueLogout204Response{}, nil
 }

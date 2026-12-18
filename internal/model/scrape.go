@@ -10,10 +10,11 @@ type ScrapeJobStatus string
 
 // Canonical ScrapeJobStatus constants.
 const (
-	ScrapeJobDone    ScrapeJobStatus = "done"
-	ScrapeJobFailed  ScrapeJobStatus = "failed"
-	ScrapeJobNoMatch ScrapeJobStatus = "no_match"
-	ScrapeJobPending ScrapeJobStatus = "pending"
+	ScrapeJobDone           ScrapeJobStatus = "done"
+	ScrapeJobFailed         ScrapeJobStatus = "failed"
+	ScrapeJobNoMatch        ScrapeJobStatus = "no_match"
+	ScrapeJobPending        ScrapeJobStatus = "pending"
+	ScrapeJobSkippedNoQuery ScrapeJobStatus = "skipped_no_query"
 )
 
 // ScrapeJob represents a queued or finished metadata scrape task.

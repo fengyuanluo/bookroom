@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -280,7 +281,16 @@ func (g *dedupGroup) run(ctx context.Context, key string, timeout time.Duration,
 	// A leader disconnect drops the leader's own waiter slot; if followers remain, the
 	// shared work keeps running for them, otherwise it is cancelled promptly.
 	stopWatch := context.AfterFunc(ctx, func() { g.dropWaiter(c) })
-	val, err := fn(leaderCtx)
+	var val any
+	var err error
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("longtask panic: %v", rec)
+			}
+		}()
+		val, err = fn(leaderCtx)
+	}()
 	if stopWatch() {
 		// AfterFunc was prevented from running; drop the leader's slot now.
 		g.dropWaiter(c)

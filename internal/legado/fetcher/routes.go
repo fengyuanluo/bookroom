@@ -109,7 +109,7 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 	if headerTimeout <= 0 {
 		headerTimeout = 30 * time.Second
 	}
-	key.minHeaderTimeout = headerTimeout
+	key.minHeaderTimeout = bucketRouteTimeout(headerTimeout)
 
 	proxyRaw := f.defaultProxyURL
 	usingSourceProxy := false

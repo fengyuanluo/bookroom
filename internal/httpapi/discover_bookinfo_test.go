@@ -103,7 +103,7 @@ func TestDiscoverBookInfoZlibFullJSONPayload(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		case "/c/zlib/book":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"downloadUrls":["http://%s/c/zlib/file?ref=test"],"id":%q,"intro":"封面显示标题缺失，请补充标题代码","kind":"Chinese,2020","name":"斗罗大陆"}`, r.Host, innerURL)
+			_, _ = fmt.Fprintf(w, `{"author":"唐家三少","coverUrl":"https://covers.example/cover.jpg","downloadUrls":["http://%s/c/zlib/file?ref=test"],"id":%q,"intro":"封面显示标题缺失，请补充标题代码","kind":"Chinese,2020","name":"斗罗大陆"}`, r.Host, innerURL)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
