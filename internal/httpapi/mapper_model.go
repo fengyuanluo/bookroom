@@ -366,10 +366,14 @@ func apiApplyMetadataRequestToModel(r api.ApplyMetadataRequest) model.ApplyMetad
 }
 
 func modelScrapeJobToAPI(j model.ScrapeJob) api.ScrapeJob {
+	status := j.Status
+	if status == model.ScrapeJobSkippedNoQuery {
+		status = model.ScrapeJobNoMatch
+	}
 	return api.ScrapeJob{
 		Hash:      j.Hash,
 		NextRunAt: j.NextRunAt,
-		Status:    api.ScrapeJobStatus(j.Status),
+		Status:    api.ScrapeJobStatus(status),
 		WorkId:    j.WorkId,
 	}
 }

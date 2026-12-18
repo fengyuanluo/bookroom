@@ -39,17 +39,32 @@ ON CONFLICT (user_id, book_hash) DO UPDATE SET
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, uploaded_at = excluded.uploaded_at,
   synced_at = MAX(excluded.synced_at, books.synced_at + 1);
 
--- name: PullBooks :many
-SELECT * FROM books
-WHERE user_id = sqlc.arg(user_id) AND synced_at > sqlc.arg(since)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
-ORDER BY synced_at DESC;
-
 -- name: PullBooksPage :many
 SELECT * FROM books
 WHERE user_id = sqlc.arg(user_id) AND synced_at > sqlc.arg(since)
   AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta))
-ORDER BY synced_at ASC
+ORDER BY synced_at ASC, book_hash ASC
+LIMIT sqlc.arg(lim);
+
+-- name: PullBooksPageAfter :many
+SELECT * FROM (
+SELECT * FROM (
+  SELECT b.* FROM books b
+  WHERE b.user_id = sqlc.arg(user_id) AND b.synced_at = sqlc.arg(since) AND b.book_hash > sqlc.arg(after_hash)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR b.book_hash = sqlc.narg(book) OR b.meta_hash = sqlc.narg(meta))
+  ORDER BY b.book_hash ASC
+  LIMIT sqlc.arg(lim)
+)
+UNION ALL
+SELECT * FROM (
+  SELECT b.* FROM books b
+  WHERE b.user_id = sqlc.arg(user_id) AND b.synced_at > sqlc.arg(since)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR b.book_hash = sqlc.narg(book) OR b.meta_hash = sqlc.narg(meta))
+  ORDER BY b.synced_at ASC, b.book_hash ASC
+  LIMIT sqlc.arg(lim)
+)
+)
+ORDER BY synced_at ASC, book_hash ASC
 LIMIT sqlc.arg(lim);
 
 -- name: BooksAtSyncedAt :many
@@ -71,6 +86,27 @@ WHERE user_id = sqlc.arg(user_id)
     updated_at IS NULL
     OR (sqlc.narg(updated_at) IS NOT NULL AND sqlc.narg(updated_at) >= updated_at)
     OR (CAST(sqlc.arg(allow_expected_match) AS INTEGER) = 1 AND progress IS sqlc.narg(expected_progress))
+  );
+
+-- name: BatchSetBookProgressIfOlder :exec
+UPDATE books SET
+  progress = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".progress'),
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') AS INTEGER), 0)),
+  synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = sqlc.arg(user_id)
+  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)))
+  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.deleted_at IS NULL
+  AND (
+    books.updated_at IS NULL
+    OR (
+      json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') IS NOT NULL
+      AND CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') AS INTEGER) >= books.updated_at
+    )
+    OR (
+      CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".allow_expected_match') AS INTEGER) = 1
+      AND books.progress IS json_extract(sqlc.arg(items), '$."' || books.book_hash || '".expected_progress')
+    )
   );
 
 -- name: PropagateWorkMetadata :exec
@@ -194,16 +230,6 @@ ON CONFLICT (user_id, book_hash) DO UPDATE SET
   view_settings = excluded.view_settings, tts_packs = excluded.tts_packs, updated_at = excluded.updated_at,
   deleted_at = excluded.deleted_at;
 
--- name: PullConfigs :many
-SELECT c1.* FROM book_configs c1
-WHERE c1.user_id = sqlc.arg(user_id) AND c1.updated_at > sqlc.arg(since)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c1.book_hash = sqlc.narg(book) OR c1.meta_hash = sqlc.narg(meta))
-UNION
-SELECT c2.* FROM book_configs c2
-WHERE c2.user_id = sqlc.arg(user_id) AND c2.deleted_at > sqlc.arg(since)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c2.book_hash = sqlc.narg(book) OR c2.meta_hash = sqlc.narg(meta))
-ORDER BY updated_at DESC;
-
 -- name: GetNotesByIDs :many
 SELECT * FROM book_notes WHERE user_id = ? AND id IN (sqlc.slice(ids));
 
@@ -219,16 +245,6 @@ ON CONFLICT (user_id, book_hash, id) DO UPDATE SET
   crosspoint = excluded.crosspoint, created_at = excluded.created_at, updated_at = excluded.updated_at,
   deleted_at = excluded.deleted_at;
 
--- name: PullNotes :many
-SELECT n1.* FROM book_notes n1
-WHERE n1.user_id = sqlc.arg(user_id) AND n1.updated_at > sqlc.arg(since)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n1.book_hash = sqlc.narg(book) OR n1.meta_hash = sqlc.narg(meta))
-UNION
-SELECT n2.* FROM book_notes n2
-WHERE n2.user_id = sqlc.arg(user_id) AND n2.deleted_at > sqlc.arg(since)
-  AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n2.book_hash = sqlc.narg(book) OR n2.meta_hash = sqlc.narg(meta))
-ORDER BY updated_at DESC;
-
 -- name: PullConfigsPage :many
 -- Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm owns
 -- exactly one effective-timestamp source so a tombstone whose updated_at is small cannot crowd
@@ -241,6 +257,43 @@ SELECT * FROM (
     AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+  ORDER BY c.deleted_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
+)
+)
+ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash ASC
+LIMIT sqlc.arg(lim);
+
+-- name: PullConfigsPageAfter :many
+SELECT * FROM (
+SELECT * FROM (
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id) AND c.updated_at = CAST(sqlc.arg(since) AS INTEGER) AND c.book_hash > sqlc.arg(after_hash)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+  ORDER BY c.book_hash ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id) AND c.updated_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+  ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT c.* FROM book_configs c
+  WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at = CAST(sqlc.arg(since) AS INTEGER) AND c.book_hash > sqlc.arg(after_hash)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
+  ORDER BY c.book_hash ASC LIMIT sqlc.arg(lim)
 )
 UNION
 SELECT * FROM (
@@ -281,6 +334,43 @@ SELECT * FROM (
     AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+  ORDER BY n.deleted_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
+)
+)
+ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash ASC, id ASC
+LIMIT sqlc.arg(lim);
+
+-- name: PullNotesPageAfter :many
+SELECT * FROM (
+SELECT * FROM (
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at = CAST(sqlc.arg(since) AS INTEGER) AND n.book_hash > sqlc.arg(after_hash)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+  ORDER BY n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at > CAST(sqlc.arg(since) AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+  ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
+)
+UNION
+SELECT * FROM (
+  SELECT n.* FROM book_notes n
+  WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at = CAST(sqlc.arg(since) AS INTEGER) AND n.book_hash > sqlc.arg(after_hash)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
+  ORDER BY n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
 UNION
 SELECT * FROM (

@@ -119,19 +119,32 @@ func SafeObjectKeyName(name string) bool {
 	return true
 }
 
+const signedGetWindow = 15 * time.Minute
+
 type grant struct {
 	jwt.RegisteredClaims
-	Key  string `json:"key"`
-	Op   string `json:"op"` // put | get
-	Size int64  `json:"size,omitempty"`
+	Key          string `json:"key"`
+	Op           string `json:"op"` // put | get
+	Size         int64  `json:"size,omitempty"`
+	TokenVersion *int64 `json:"tv,omitempty"`
 }
 
-func (s *Storage) sign(userID, key, op string, size int64, ttl time.Duration) (string, error) {
+func (s *Storage) sign(userID, key, op string, size int64, ttl time.Duration, tokenVersion ...int64) (string, error) {
 	now := time.Now()
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, grant{
-		RegisteredClaims: jwt.RegisteredClaims{Subject: userID, IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(ttl))},
+	iat := now
+	exp := now.Add(ttl)
+	if op == "get" && ttl == signedURLTTL {
+		iat = now.Truncate(signedGetWindow)
+		exp = iat.Add(signedGetWindow + ttl)
+	}
+	g := grant{
+		RegisteredClaims: jwt.RegisteredClaims{Subject: userID, IssuedAt: jwt.NewNumericDate(iat), ExpiresAt: jwt.NewNumericDate(exp)},
 		Key:              key, Op: op, Size: size,
-	}).SignedString(s.secret)
+	}
+	if len(tokenVersion) > 0 {
+		g.TokenVersion = new(tokenVersion[0])
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, g).SignedString(s.secret)
 }
 
 func (s *Storage) verify(token, op string) (*grant, error) {
@@ -243,7 +256,7 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req model.Uploa
 	} else if req.BookHash != nil && *req.BookHash != "" && *req.BookHash != hash {
 		return model.UploadUrlResponse{}, Fail(http.StatusBadRequest, "bookHash does not match fileName")
 	}
-	token, err := s.sign(user.ID, fileKey, "put", req.FileSize, signedURLTTL)
+	token, err := s.sign(user.ID, fileKey, "put", req.FileSize, signedURLTTL, user.TokenVersion)
 	if err != nil {
 		return model.UploadUrlResponse{}, err
 	}
@@ -253,7 +266,7 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req model.Uploa
 	}
 	res := model.UploadUrlResponse{UploadUrl: s.objectURL(baseURL, token), FileKey: &fileKey, Usage: &usage, Quota: new(unlimitedQuota)}
 	if fileName != req.FileName {
-		dl, err := s.sign(user.ID, fileKey, "get", 0, 72*time.Hour)
+		dl, err := s.sign(user.ID, fileKey, "get", 0, 72*time.Hour, user.TokenVersion)
 		if err != nil {
 			return res, err
 		}
@@ -488,25 +501,55 @@ func copyStagingFile(src, dst string) error {
 	return nil
 }
 
-// Object resolves the target of a signed download.
-func (s *Storage) Object(ctx context.Context, token string) (library.File, error) {
+// StorageObject resolves a signed download with cacheability metadata.
+type StorageObject struct {
+	File      library.File
+	UserID    string
+	Immutable bool
+	Hash      string
+}
+
+// ResolveObject resolves the target of a signed download along with whether it is an
+// immutable shared library object (book or cover) and its content hash.
+func (s *Storage) ResolveObject(ctx context.Context, token string) (StorageObject, error) {
 	g, err := s.verify(token, "get")
 	if err != nil {
-		return library.File{}, err
+		return StorageObject{}, err
 	}
 	userID, fileName, _ := strings.Cut(g.Key, "/")
 	if f, err := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: userID, FileKey: g.Key}); err == nil && f.Stored == 1 {
-		return library.File{Path: s.objectPath(userID, g.Key), Name: path.Base(fileName), MIME: "application/octet-stream",
-			Size: f.FileSize, Modified: time.UnixMilli(f.UpdatedAt)}, nil
+		return StorageObject{
+			File: library.File{Path: s.objectPath(userID, g.Key), Name: path.Base(fileName), MIME: "application/octet-stream",
+				Size: f.FileSize, Modified: time.UnixMilli(f.UpdatedAt)},
+			UserID:    userID,
+			Immutable: false,
+		}, nil
 	}
 	switch kind, hash := classify(fileName); kind {
 	case kindBook:
-		return s.lib.BookFile(ctx, hash)
+		f, err := s.lib.BookFile(ctx, hash)
+		if err != nil {
+			return StorageObject{}, err
+		}
+		return StorageObject{File: f, UserID: userID, Immutable: true, Hash: hash}, nil
 	case kindCover:
-		f, _, err := s.lib.CoverFile(ctx, hash)
-		return f, err
+		f, coverHash, err := s.lib.CoverFile(ctx, hash)
+		if err != nil {
+			return StorageObject{}, err
+		}
+		etag := coverHash
+		if etag == "" {
+			etag = hash
+		}
+		return StorageObject{File: f, UserID: userID, Immutable: true, Hash: etag}, nil
 	}
-	return library.File{}, Fail(http.StatusNotFound, "File not found")
+	return StorageObject{}, Fail(http.StatusNotFound, "File not found")
+}
+
+// Object resolves the target of a signed download.
+func (s *Storage) Object(ctx context.Context, token string) (library.File, error) {
+	obj, err := s.ResolveObject(ctx, token)
+	return obj.File, err
 }
 
 // DownloadURLs signs downloads for the keys the user may read; others map to nil.
@@ -579,7 +622,7 @@ func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []strin
 		if !ok {
 			continue
 		}
-		token, err := s.sign(user.ID, k, "get", 0, signedURLTTL)
+		token, err := s.sign(user.ID, k, "get", 0, signedURLTTL, user.TokenVersion)
 		if err != nil {
 			return nil, err
 		}

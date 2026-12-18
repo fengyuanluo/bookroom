@@ -169,21 +169,61 @@ type workerProc struct {
 	pendingCap int
 	closed     bool
 
-	killedByRSS  atomic.Bool
-	terminateOne sync.Once
-	stopWatch    chan struct{}
-	done         chan struct{}
+	killedByRSS   atomic.Bool
+	rssPaused     atomic.Bool
+	sentSourcesMu sync.Mutex
+	sentSources   map[string]struct{}
+	terminateOne  sync.Once
+	stopWatch     chan struct{}
+	done          chan struct{}
 }
 
-func (p *workerProc) register(id string) (chan workerResult, bool) {
+func (p *workerProc) hasSentSource(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	p.sentSourcesMu.Lock()
+	_, ok := p.sentSources[key]
+	p.sentSourcesMu.Unlock()
+	return ok
+}
+
+func (p *workerProc) markSentSource(key string) {
+	if p == nil || key == "" {
+		return
+	}
+	p.sentSourcesMu.Lock()
+	if p.sentSources == nil {
+		p.sentSources = make(map[string]struct{})
+	} else if len(p.sentSources) >= workerSourceCacheCap*2 {
+		clear(p.sentSources)
+	}
+	p.sentSources[key] = struct{}{}
+	p.sentSourcesMu.Unlock()
+}
+
+func (p *workerProc) clearSentSource(key string) {
+	if p == nil || key == "" {
+		return
+	}
+	p.sentSourcesMu.Lock()
+	delete(p.sentSources, key)
+	p.sentSourcesMu.Unlock()
+}
+
+func (p *workerProc) registerPriority(id string, priority bool) (chan workerResult, bool) {
 	ch := make(chan workerResult, 1)
 	p.pendingMu.Lock()
 	defer p.pendingMu.Unlock()
-	if p.closed || len(p.pending) >= p.pendingCap {
+	if p.closed || (!priority && p.rssPaused.Load()) || len(p.pending) >= p.pendingCap {
 		return nil, false
 	}
 	p.pending[id] = ch
 	return ch, true
+}
+
+func (p *workerProc) register(id string) (chan workerResult, bool) {
+	return p.registerPriority(id, false)
 }
 
 func (p *workerProc) unregister(id string) {
@@ -657,20 +697,34 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 	p.writerWG.Add(1)
 	go p.writerLoop()
 
-	// Persistent 50ms /proc/<pid>/statm RSS watchdog for this worker instance.
+	// Persistent 50ms /proc/<pid>/statm RSS watchdog for this worker instance:
+	// pause new admission immediately on any spike above ceiling, and hard-kill
+	// only after 3 consecutive samples stay above ceiling.
 	hardRSSBytes := int64(s.opts.HardRSSMiB) << 20
 	go func() {
 		ticker := time.NewTicker(s.opts.PollInterval)
 		defer ticker.Stop()
+		overCount := 0
 		for {
 			select {
 			case <-p.stopWatch:
 				return
 			case <-ticker.C:
-				if rss, ok := readProcRSSBytes(pid); ok && rss > hardRSSBytes {
-					p.killedByRSS.Store(true)
-					p.terminate(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
-					return
+				rss, ok := readProcRSSBytes(pid)
+				if !ok {
+					continue
+				}
+				if rss > hardRSSBytes {
+					p.rssPaused.Store(true)
+					overCount++
+					if overCount >= 3 {
+						p.killedByRSS.Store(true)
+						p.terminate(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
+						return
+					}
+				} else {
+					overCount = 0
+					p.rssPaused.Store(false)
 				}
 			}
 		}
@@ -824,12 +878,12 @@ func estimateValue(v reflect.Value, depth, cap int) int {
 func (s *Supervisor) sendCancel(p *workerProc, reqID string) {
 	cancelLine, _ := json.Marshal(rpcRequest{ID: "cancel-" + reqID, Method: "cancel", CancelID: reqID})
 	w := &writeRequest{payload: append(cancelLine, '\n'), done: make(chan error, 1)}
-	if err := p.enqueueWrite(w, true); err != nil {
-		// A cancel that cannot even queue means the stream is saturated beyond
-		// recovery; killing the worker is the only way to guarantee the task stops.
-		p.terminate(ErrWorkerCrashed)
-	}
+	// Priority cancel queue saturated: drop instead of killing the worker and
+	// tearing down every healthy sibling RPC (worker still aborts on deadline).
+	_ = p.enqueueWrite(w, true)
 }
+
+const workerQueueWaitBudget = 15 * time.Second
 
 func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -838,11 +892,11 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 	if s.isClosed() {
 		return 0, ErrWorkerClosed
 	}
-	// Deadline starts before admission queueing and crosses to the worker (F-06).
-	callCtx, cancel := context.WithTimeout(ctx, methodTimeout(req.Method))
-	defer cancel()
 
 	origSource := s.cloneRequestForCall(&req)
+	if req.Source != nil {
+		req.SourceHash = sourceStructDigest(req.Source)
+	}
 	if estimateRequestBytes(&req) > maxRPCFrameBytes {
 		return 0, fmt.Errorf("%w: request payload exceeds %d byte limit", ErrRequestTooLarge, maxRPCFrameBytes)
 	}
@@ -851,64 +905,72 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 	if isPriorityMethod(req.Method) {
 		adm = s.priorityAdm
 	}
-	release, err := adm.acquire(callCtx)
+	queueCtx, queueCancel := context.WithTimeout(ctx, min(workerQueueWaitBudget, methodTimeout(req.Method)))
+	release, err := adm.acquire(queueCtx)
+	queueCancel()
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return 0, ErrWorkerBusy
+		}
 		return 0, err
 	}
 	defer release()
 
-	req.ID = strconv.FormatUint(s.reqSeq.Add(1), 10)
-	if dl, ok := callCtx.Deadline(); ok {
-		req.DeadlineUnixMs = dl.UnixMilli()
-	}
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return 0, err
-	}
-	if len(payload) > maxRPCFrameBytes {
-		// Rejected in the parent: the worker and every sibling request survive (F-30).
-		return 0, fmt.Errorf("%w: request frame %d bytes exceeds %d byte limit", ErrRequestTooLarge, len(payload), maxRPCFrameBytes)
-	}
-	payload = append(payload, '\n')
+	// Execution budget begins after admission slot acquisition so queue waiting
+	// never consumes the worker-side RPC execution window.
+	callCtx, cancel := context.WithTimeout(ctx, methodTimeout(req.Method))
+	defer cancel()
 
-	var p *workerProc
-	var respCh chan workerResult
-	for attempt := 0; attempt < 2; attempt++ {
-		p, err = s.activeProc(callCtx)
+	fullSource := req.Source
+	forceFull := false
+	for cacheRetry := 0; cacheRetry < 2; cacheRetry++ {
+		req.ID = strconv.FormatUint(s.reqSeq.Add(1), 10)
+		if dl, ok := callCtx.Deadline(); ok {
+			req.DeadlineUnixMs = dl.UnixMilli()
+		}
+		req.Source = fullSource
+
+		var p *workerProc
+		var respCh chan workerResult
+		for attempt := 0; attempt < 2; attempt++ {
+			p, err = s.activeProc(callCtx)
+			if err != nil {
+				return 0, err
+			}
+			var ok bool
+			respCh, ok = p.registerPriority(req.ID, isPriorityMethod(req.Method))
+			if ok {
+				break
+			}
+			if s.isClosed() {
+				return p.pid, ErrWorkerClosed
+			}
+			if attempt == 1 {
+				return p.pid, ErrWorkerBusy
+			}
+			// Worker exited between activeProc and register; respawn once cleanly.
+		}
+
+		sentCached := false
+		if fullSource != nil && req.SourceHash != "" && !forceFull && p.hasSentSource(req.SourceHash) {
+			req.Source = nil
+			sentCached = true
+		}
+
+		payload, err := json.Marshal(req)
 		if err != nil {
+			p.unregister(req.ID)
 			return 0, err
 		}
-		var ok bool
-		respCh, ok = p.register(req.ID)
-		if ok {
-			break
+		if len(payload) > maxRPCFrameBytes {
+			p.unregister(req.ID)
+			// Rejected in the parent: the worker and every sibling request survive (F-30).
+			return 0, fmt.Errorf("%w: request frame %d bytes exceeds %d byte limit", ErrRequestTooLarge, len(payload), maxRPCFrameBytes)
 		}
-		if s.isClosed() {
-			return p.pid, ErrWorkerClosed
-		}
-		if attempt == 1 {
-			return p.pid, ErrWorkerBusy
-		}
-		// Worker exited between activeProc and register; respawn once cleanly.
-	}
+		payload = append(payload, '\n')
 
-	w := &writeRequest{payload: payload, done: make(chan error, 1)}
-	if err := p.enqueueWrite(w, isPriorityMethod(req.Method)); err != nil {
-		p.unregister(req.ID)
-		// terminate() may have failed the proc with a specific sentinel
-		// (ErrWorkerClosed / ErrWorkerKilledOOM) between activeProc and
-		// enqueueWrite; prefer the proc's termination reason over generic crash.
-		if resErr := procTerminationError(p, respCh); resErr != nil {
-			return p.pid, resErr
-		}
-		if s.isClosed() {
-			return p.pid, ErrWorkerClosed
-		}
-		return p.pid, err
-	}
-	select {
-	case werr := <-w.done:
-		if werr != nil {
+		w := &writeRequest{payload: payload, done: make(chan error, 1)}
+		if err := p.enqueueWrite(w, isPriorityMethod(req.Method)); err != nil {
 			p.unregister(req.ID)
 			if resErr := procTerminationError(p, respCh); resErr != nil {
 				return p.pid, resErr
@@ -916,84 +978,106 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 			if s.isClosed() {
 				return p.pid, ErrWorkerClosed
 			}
-			return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, werr)
+			return p.pid, err
 		}
-	case <-callCtx.Done():
-		p.unregister(req.ID)
-		if w.trySkip() {
-			s.sendCancel(p, req.ID)
-		}
-		return p.pid, callCtx.Err()
-	case <-p.done:
-		p.unregister(req.ID)
-		if resErr := procTerminationError(p, respCh); resErr != nil {
-			return p.pid, resErr
-		}
-		if s.isClosed() {
-			return p.pid, ErrWorkerClosed
-		}
-		return p.pid, ErrWorkerCrashed
-	}
-
-	select {
-	case <-callCtx.Done():
-		p.unregister(req.ID)
-		s.sendCancel(p, req.ID)
-		return p.pid, callCtx.Err()
-	case res := <-respCh:
-		if res.err != nil {
-			return p.pid, res.err
-		}
-		resp := res.resp
-		if resp.State != nil && origSource != nil {
-			delta := cloneSourceState(*resp.State)
-			// Merge + callback under one lock so persistence observes deltas
-			// in exactly the order they were merged into the source (F-01).
-			s.stateMu.Lock()
-			applyStateDelta(origSource, delta)
-			if s.opts.OnStateChange != nil && origSource.SourceID != "" && !skipStateChange(ctx) {
-				s.opts.OnStateChange(ctx, origSource.SourceID, delta)
-			}
-			s.stateMu.Unlock()
-		}
-		// Partial result alongside an error (ChapterBatch, B2-04): decode
-		// into out first so callers receive both the partial map and err.
-		if resp.Error != "" && out != nil && len(resp.Result) > 0 {
-			_ = json.Unmarshal(resp.Result, out)
-		}
-		if resp.Error != "" {
-			if resp.Problem != nil {
-				if resp.Problem.Code == "timeout" || resp.ErrorCode == "timeout" {
-					// Worker and parent share the same deadline now; whichever
-					// fires first, callers must see DeadlineExceeded.
-					return resp.WorkerPID, fmt.Errorf("%w: %w", context.DeadlineExceeded, resp.Problem)
+		select {
+		case werr := <-w.done:
+			if werr != nil {
+				p.unregister(req.ID)
+				if resErr := procTerminationError(p, respCh); resErr != nil {
+					return p.pid, resErr
 				}
-				return resp.WorkerPID, resp.Problem
+				if s.isClosed() {
+					return p.pid, ErrWorkerClosed
+				}
+				return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, werr)
 			}
-			switch resp.ErrorCode {
-			case "unsupported_browser_capability":
-				return resp.WorkerPID, fmt.Errorf("%w: %s", legado.ErrUnsupportedBrowser, resp.Error)
-			case "ssrf_blocked":
-				return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
-			case "canceled":
-				return resp.WorkerPID, context.Canceled
-			case "timeout":
-				return resp.WorkerPID, context.DeadlineExceeded
-			case "worker_busy":
-				return resp.WorkerPID, fmt.Errorf("%w: %s", ErrWorkerBusy, resp.Error)
-			case "response_too_large":
-				return resp.WorkerPID, fmt.Errorf("%w: %s", ErrResponseTooLarge, resp.Error)
-			default:
-				return resp.WorkerPID, errors.New(resp.Error)
+			if !sentCached && fullSource != nil && req.SourceHash != "" {
+				p.markSentSource(req.SourceHash)
 			}
+		case <-callCtx.Done():
+			p.unregister(req.ID)
+			if w.trySkip() {
+				s.sendCancel(p, req.ID)
+			}
+			return p.pid, callCtx.Err()
+		case <-p.done:
+			p.unregister(req.ID)
+			if resErr := procTerminationError(p, respCh); resErr != nil {
+				return p.pid, resErr
+			}
+			if s.isClosed() {
+				return p.pid, ErrWorkerClosed
+			}
+			return p.pid, ErrWorkerCrashed
 		}
-		if out != nil && len(resp.Result) > 0 {
-			if err := json.Unmarshal(resp.Result, out); err != nil {
-				return resp.WorkerPID, err
+
+		select {
+		case <-callCtx.Done():
+			p.unregister(req.ID)
+			s.sendCancel(p, req.ID)
+			return p.pid, callCtx.Err()
+		case res := <-respCh:
+			if res.err != nil {
+				return p.pid, res.err
 			}
+			resp := res.resp
+			if resp.ErrorCode == "source_cache_miss" && sentCached && !forceFull {
+				p.clearSentSource(req.SourceHash)
+				forceFull = true
+				continue
+			}
+			if resp.State != nil && origSource != nil {
+				delta := cloneSourceState(*resp.State)
+				// Merge + callback under one lock so persistence observes deltas
+				// in exactly the order they were merged into the source (F-01).
+				s.stateMu.Lock()
+				applyStateDelta(origSource, delta)
+				if s.opts.OnStateChange != nil && origSource.SourceID != "" && !skipStateChange(ctx) {
+					s.opts.OnStateChange(ctx, origSource.SourceID, delta)
+				}
+				s.stateMu.Unlock()
+			}
+			// Partial result alongside an error (ChapterBatch, B2-04): decode
+			// into out first so callers receive both the partial map and err.
+			if resp.Error != "" && out != nil && len(resp.Result) > 0 {
+				_ = json.Unmarshal(resp.Result, out)
+			}
+			if resp.Error != "" {
+				if resp.Problem != nil {
+					if resp.Problem.Code == "timeout" || resp.ErrorCode == "timeout" {
+						// Worker and parent share the same deadline now; whichever
+						// fires first, callers must see DeadlineExceeded.
+						return resp.WorkerPID, fmt.Errorf("%w: %w", context.DeadlineExceeded, resp.Problem)
+					}
+					return resp.WorkerPID, resp.Problem
+				}
+				switch resp.ErrorCode {
+				case "unsupported_browser_capability":
+					return resp.WorkerPID, fmt.Errorf("%w: %s", legado.ErrUnsupportedBrowser, resp.Error)
+				case "ssrf_blocked":
+					return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
+				case "canceled":
+					return resp.WorkerPID, context.Canceled
+				case "timeout":
+					return resp.WorkerPID, context.DeadlineExceeded
+				case "worker_busy":
+					return resp.WorkerPID, fmt.Errorf("%w: %s", ErrWorkerBusy, resp.Error)
+				case "response_too_large":
+					return resp.WorkerPID, fmt.Errorf("%w: %s", ErrResponseTooLarge, resp.Error)
+				default:
+					return resp.WorkerPID, errors.New(resp.Error)
+				}
+			}
+			if out != nil && len(resp.Result) > 0 {
+				if err := json.Unmarshal(resp.Result, out); err != nil {
+					return resp.WorkerPID, err
+				}
+			}
+			return resp.WorkerPID, nil
 		}
-		return resp.WorkerPID, nil
 	}
+	return 0, ErrWorkerBusy
 }
 
 // procTerminationError converts a failed proc/pending response into the most

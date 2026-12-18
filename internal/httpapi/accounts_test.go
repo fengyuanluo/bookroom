@@ -51,7 +51,8 @@ func TestDeviceKeysAndRevocation(t *testing.T) {
 		Key    string
 	}
 	e.expect(e.call("POST", "/api/v1/devices", e.admin, map[string]string{"name": "Kobo Libra"}), 201, &dev)
-	h := []string{"x-auth-user", "anything", "x-auth-key", md5hex(dev.Key)}
+	e.expect(e.call("GET", "/kosync/users/auth", "", nil, "x-auth-user", "anything", "x-auth-key", md5hex(dev.Key)), 401, nil)
+	h := []string{"x-auth-user", "admin", "x-auth-key", md5hex(dev.Key)}
 	e.expect(e.call("GET", "/kosync/users/auth", "", nil, h...), 200, nil)
 
 	var list struct {

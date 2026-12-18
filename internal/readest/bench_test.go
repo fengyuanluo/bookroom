@@ -82,7 +82,7 @@ func BenchmarkPull20k(b *testing.B) {
 	b.Run("full-delta+json", func(b *testing.B) {
 		for b.Loop() {
 			res, err := s.Pull(ctx, uid, PullParams{Since: "0", Type: "books"})
-			if err != nil || len(res.Books) != 20000 {
+			if err != nil || len(res.Books) != 1000 {
 				b.Fatal(err, len(res.Books))
 			}
 			if _, err := json.Marshal(res); err != nil {

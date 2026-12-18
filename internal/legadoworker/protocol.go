@@ -49,6 +49,7 @@ type rpcRequest struct {
 	Method         string             `json:"method"`
 	CancelID       string             `json:"cancelId,omitempty"`
 	Source         *legado.BookSource `json:"source,omitempty"`
+	SourceHash     string             `json:"sourceHash,omitempty"`
 	State          legado.SourceState `json:"state,omitempty"`
 	Book           *legado.BookInfo   `json:"book,omitempty"`
 	Query          string             `json:"query,omitempty"`

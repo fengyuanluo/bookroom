@@ -3,8 +3,8 @@ INSERT INTO works (
   id, primary_hash, pinned_hash, title, authors, norm_title, norm_author,
   series, series_index, description, publisher, published, language, isbn,
   tags, work_type, webnovel, cover_file, cover_hash, locked_fields,
-  metadata_source, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  metadata_source, field_sources, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: GetWork :one
 SELECT * FROM works WHERE id = ?;
@@ -29,7 +29,7 @@ UPDATE works SET
   series = ?, series_index = ?, description = ?, publisher = ?, published = ?,
   language = ?, isbn = ?, tags = ?, work_type = ?, webnovel = ?,
   cover_file = ?, cover_hash = ?, locked_fields = ?, metadata_source = ?,
-  updated_at = ?
+  field_sources = ?, updated_at = ?
 WHERE id = ?;
 
 -- name: UpdateWorkPrimary :exec
@@ -184,3 +184,8 @@ SELECT * FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY
 
 -- name: UpdateScrapeJob :exec
 UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?;
+
+-- name: UpdateScrapeJobIfRunning :execrows
+UPDATE scrape_jobs
+SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ?
+WHERE work_id = ? AND status = 'running' AND updated_at = sqlc.arg(expected_updated_at);

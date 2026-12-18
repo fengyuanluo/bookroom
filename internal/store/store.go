@@ -13,8 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
+	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -131,34 +134,51 @@ func isClosedStmtError(err error) bool {
 
 // Open opens (creating if needed) the database at path and migrates it to the latest schema.
 func Open(ctx context.Context, path string) (*Store, error) {
-	// F-43: page cache is per-connection. The single writer keeps 8MiB; each read
-	// connection gets 2MiB (16 readers previously pinned ~128MiB of page cache).
+	mmapBytes := int64(268435456)
+	if raw := strings.TrimSpace(os.Getenv("BOOKROOM_SQLITE_MMAP_BYTES")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
+			mmapBytes = v
+		}
+	}
+	if path == ":memory:" || strings.Contains(path, ":memory:") {
+		mmapBytes = 0
+	}
 	mkPragmas := func(cacheKiB int) url.Values {
 		v := url.Values{}
-		for _, p := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "synchronous(NORMAL)", "foreign_keys(1)",
-			fmt.Sprintf("cache_size(-%d)", cacheKiB), "journal_size_limit(16777216)"} {
+		pragmas := []string{
+			"busy_timeout(10000)",
+			"journal_mode(WAL)",
+			"synchronous(NORMAL)",
+			"foreign_keys(1)",
+			"temp_store(MEMORY)",
+			fmt.Sprintf("cache_size(-%d)", cacheKiB),
+			"journal_size_limit(16777216)",
+			"wal_autocheckpoint(4000)",
+		}
+		if mmapBytes > 0 {
+			pragmas = append(pragmas, fmt.Sprintf("mmap_size(%d)", mmapBytes))
+		}
+		for _, p := range pragmas {
 			v.Add("_pragma", p)
 		}
 		return v
 	}
-	pragmas := mkPragmas(8000)
-	w, err := sql.Open("sqlite", "file:"+path+"?"+pragmas.Encode()+"&_txlock=immediate")
+	w, err := sql.Open("sqlite", sqliteDSN(path, mkPragmas(32768), true))
 	if err != nil {
 		return nil, err
 	}
 	w.SetMaxOpenConns(1)
 	w.SetMaxIdleConns(1)
-	r, err := sql.Open("sqlite", "file:"+path+"?"+mkPragmas(2000).Encode())
+	r, err := sql.Open("sqlite", sqliteDSN(path, mkPragmas(16384), false))
 	if err != nil {
 		_ = w.Close()
 		return nil, err
 	}
-	maxRead := min(16, max(4, runtime.NumCPU()))
+	maxRead := min(16, max(8, runtime.NumCPU()))
 	r.SetMaxOpenConns(maxRead)
-	// Idle read connections are recycled so their page caches do not stay pinned.
-	r.SetMaxIdleConns(min(4, maxRead))
-	r.SetConnMaxIdleTime(5 * time.Minute)
-	r.SetConnMaxLifetime(30 * time.Minute)
+	// Keep read connections warm so per-connection page caches do not repeatedly go cold.
+	r.SetMaxIdleConns(maxRead)
+	r.SetConnMaxIdleTime(15 * time.Minute)
 	s := &Store{R: r, W: w, Q: db.New(r), WQ: db.New(w)}
 	if err := s.migrate(ctx); err != nil {
 		_ = s.Close()
@@ -174,7 +194,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	for _, p := range []string{"busy_timeout(10000)", "query_only(1)"} {
 		vp.Add("_pragma", p)
 	}
-	vdb, err := sql.Open("sqlite", "file:"+path+"?"+vp.Encode())
+	vdb, err := sql.Open("sqlite", sqliteDSN(path, vp, false))
 	if err != nil {
 		_ = s.Close()
 		return nil, err
@@ -186,6 +206,28 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	vdb.SetMaxIdleConns(1)
 	s.versionDB = vdb
 	return s, nil
+}
+
+func sqliteDSN(path string, params url.Values, txImmediate bool) string {
+	q := params.Encode()
+	if txImmediate {
+		if q != "" {
+			q += "&"
+		}
+		q += "_txlock=immediate"
+	}
+	if path == ":memory:" {
+		return "file::memory:?" + q
+	}
+	if strings.HasPrefix(path, "file:") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		return path + sep + q
+	}
+	u := &url.URL{Scheme: "file", Path: path, RawQuery: q}
+	return u.String()
 }
 
 // DataVersion returns SQLite's cross-connection commit counter (PRAGMA data_version).
@@ -275,6 +317,12 @@ func (s *Store) CheckpointWALTruncate(ctx context.Context) error {
 
 // Tx runs fn in one write transaction, committing when fn returns nil.
 func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
+	start := time.Now()
+	defer func() {
+		if dur := time.Since(start); dur > 2*time.Second {
+			slog.Warn("store: slow write transaction", "duration", dur)
+		}
+	}()
 	tx, err := s.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err

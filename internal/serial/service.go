@@ -29,9 +29,11 @@ import (
 	"bookroom/internal/apperr"
 	"bookroom/internal/hash"
 	"bookroom/internal/legado"
+	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/packager"
-	"bookroom/internal/searchrank"
 	"bookroom/internal/store"
+	"bookroom/internal/store/db"
 )
 
 // ChapterInput represents one raw fetched chapter ready to be purified & packed.
@@ -52,7 +54,15 @@ type IngestInput struct {
 	TocURL       string
 	Title        string
 	Author       string
+	AuthorList   []string
 	Description  string
+	Language     string
+	Publisher    string
+	Published    string
+	ISBN         string
+	Webnovel     *model.WebnovelInfo
+	SeedSource   string
+	FieldSources map[string]string
 	Tags         []string
 	CoverBytes   []byte
 	CoverMIME    string
@@ -132,7 +142,7 @@ VALUES (?, ?, ?, ?, ?, ?)`)
 	}
 	defer stmt.Close()
 	for _, ch := range rows {
-		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, ch.cleanXHTML, ch.contentHash); err != nil {
+		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, CompressChapterPayload(ch.cleanXHTML), ch.contentHash); err != nil {
 			return fmt.Errorf("serial: insert serial_chapter %d: %w", ch.idx, err)
 		}
 	}
@@ -177,9 +187,13 @@ func (k *keyedMutex) lock(key string) func() {
 
 // Service orchestrates crash-safe EPUB3 serial ingest, incremental updates, and static TXT snapshots.
 type Service struct {
-	st       *store.Store
-	libDir   string
-	coverDir string
+	st             *store.Store
+	libDir         string
+	coverDir       string
+	tmpDir         string
+	hotCache       *library.HotCache
+	autoScrape     bool
+	onScrapeQueued func()
 
 	// TestHookFailBeforeCommit lets tests inject a simulated SQLite TX failure AFTER the
 	// new EPUB3 has been fsync'd to FUSE/disk, verifying orphan-file cleanup.
@@ -194,6 +208,22 @@ func New(st *store.Store, dataDir string) *Service {
 		st:       st,
 		libDir:   filepath.Join(dataDir, "library"),
 		coverDir: filepath.Join(dataDir, "covers"),
+		tmpDir:   filepath.Join(dataDir, "tmp"),
+	}
+}
+
+// ConfigureHotCache attaches a shared local SSD download cache for newly packaged books.
+func (s *Service) ConfigureHotCache(hc *library.HotCache) {
+	if s != nil {
+		s.hotCache = hc
+	}
+}
+
+// ConfigureAutoScrape enables background scrape job queueing and wake notifications on serial ingest.
+func (s *Service) ConfigureAutoScrape(enabled bool, wake func()) {
+	if s != nil {
+		s.autoScrape = enabled
+		s.onScrapeQueued = wake
 	}
 }
 
@@ -244,11 +274,32 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		return IngestResult{}, apperr.TooLarge("serial: cover exceeds limit")
 	}
 
+	cleanAuthors := library.NormalizeAuthors(in.AuthorList, in.Author, in.Title, "")
+	displayAuthor := strings.Join(cleanAuthors, ", ")
+	if cleanAuthors == nil {
+		cleanAuthors = []string{}
+	}
+	cleanTags := make([]string, 0, len(in.Tags))
+	for _, t := range in.Tags {
+		if !library.IsPlaceholderTag(t) {
+			cleanTags = append(cleanTags, strings.TrimSpace(t))
+		}
+	}
+	langStored := library.NormalizeLanguageTag(in.Language)
+	epubLang := langStored
+	if epubLang == "" {
+		epubLang = "zh-CN"
+	}
+	isbnNorm := ""
+	if norm, ok := library.NormalizeISBN(in.ISBN); ok {
+		isbnNorm = norm
+	}
+
 	workSeed := uuid.NewString()
 	workIDSum := md5.Sum([]byte(workSeed))
 	workID := "wk_" + hex.EncodeToString(workIDSum[:])
 	identifier := StableIdentifier(workID)
-	metaHash := ComputeMetaHash(in.Title, in.Author, identifier)
+	metaHash := ComputeMetaHash(in.Title, displayAuthor, identifier)
 
 	var (
 		ext         string
@@ -270,7 +321,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		i := 0
 		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteStaticTXTStream(ctx, w, packager.EPUBMeta{
-				Title: in.Title, Author: in.Author, Description: in.Description,
+				Title: in.Title, Author: displayAuthor, Description: in.Description,
 			}, func() (packager.TXTChapter, bool, error) {
 				if i >= len(in.Chapters) {
 					return packager.TXTChapter{}, false, nil
@@ -290,8 +341,9 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		i := 0
 		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
-				Identifier: identifier, Title: in.Title, Author: in.Author,
-				Description: in.Description, Language: "zh-CN", Tags: in.Tags,
+				Identifier: identifier, Title: in.Title, Author: displayAuthor, Authors: cleanAuthors,
+				Description: in.Description, Language: epubLang, Publisher: in.Publisher,
+				Published: in.Published, ISBN: isbnNorm, Tags: cleanTags,
 				CoverBytes: in.CoverBytes, CoverMIME: in.CoverMIME,
 			}, func() (packager.EPUBChapter, bool, error) {
 				if i >= len(in.Chapters) {
@@ -334,8 +386,44 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	}
 
 	now := time.Now().UnixMilli()
-	authorsJSON, _ := json.Marshal(nonEmptySlice(in.Author))
-	tagsJSON, _ := json.Marshal(in.Tags)
+	authorsJSONBytes, _ := json.Marshal(cleanAuthors)
+	authorsJSON := string(authorsJSONBytes)
+	tagsJSONBytes, _ := json.Marshal(cleanTags)
+	tagsJSON := string(tagsJSONBytes)
+	var webnovelPtr *string
+	if in.Webnovel != nil {
+		wb, _ := json.Marshal(in.Webnovel)
+		webnovelPtr = new(string(wb))
+	}
+	seedSrc := strings.TrimSpace(in.SeedSource)
+	if seedSrc == "" {
+		if in.SourceID != "" {
+			seedSrc = "discover:" + in.SourceID
+		} else {
+			seedSrc = "discover"
+		}
+	}
+	fsMap := map[string]string{}
+	for k, v := range in.FieldSources {
+		if k != "" && v != "" {
+			fsMap[k] = v
+		}
+	}
+	setDefaultFS := func(field model.MetadataField, present bool) {
+		if present && fsMap[string(field)] == "" {
+			fsMap[string(field)] = seedSrc
+		}
+	}
+	setDefaultFS(model.MetadataFieldTitle, strings.TrimSpace(in.Title) != "")
+	setDefaultFS(model.MetadataFieldAuthors, len(cleanAuthors) > 0)
+	setDefaultFS(model.MetadataFieldDescription, strings.TrimSpace(in.Description) != "")
+	setDefaultFS(model.MetadataFieldLanguage, langStored != "")
+	setDefaultFS(model.MetadataFieldPublisher, strings.TrimSpace(in.Publisher) != "")
+	setDefaultFS(model.MetadataFieldPublished, strings.TrimSpace(in.Published) != "")
+	setDefaultFS(model.MetadataFieldIsbn, isbnNorm != "")
+	setDefaultFS(model.MetadataFieldTags, len(cleanTags) > 0)
+	setDefaultFS(model.MetadataFieldCover, coverFile != "")
+	setDefaultFS(model.MetadataFieldWorkType, true)
 	origName := sanitizeFileName(in.Title) + "." + ext
 	fnMD5Sum := md5.Sum([]byte(origName))
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
@@ -359,20 +447,88 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	var existingWorkID string
 	lookupErr := tx.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID)
 	reuseWork := false
+	var projWork db.Work
+	queuedScrape := false
 	switch {
 	case lookupErr == nil:
 		reuseWork = true
 		workID = existingWorkID
-		if createdCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
-		}
-		var workTitle, workAuthorsJSON string
-		if werr := tx.QueryRowContext(ctx, `SELECT title, authors FROM works WHERE id = ?`, workID).Scan(&workTitle, &workAuthorsJSON); werr != nil {
+		qTx := db.New(tx)
+		wRow, werr := qTx.GetWork(ctx, workID)
+		if werr != nil {
 			return IngestResult{}, fmt.Errorf("serial: load reused work: %w", werr)
 		}
-		var workAuthors []string
-		_ = json.Unmarshal([]byte(workAuthorsJSON), &workAuthors)
-		metaHash = ComputeMetaHash(workTitle, strings.Join(workAuthors, ", "), StableIdentifier(workID))
+		incomingMeta := &library.Metadata{
+			Title:       strings.TrimSpace(in.Title),
+			Authors:     cleanAuthors,
+			Description: strings.TrimSpace(in.Description),
+			Publisher:   strings.TrimSpace(in.Publisher),
+			Published:   strings.TrimSpace(in.Published),
+			Language:    langStored,
+			ISBN:        isbnNorm,
+			Tags:        cleanTags,
+			WorkType:    model.WorkTypeWebnovel,
+			Webnovel:    in.Webnovel,
+		}
+		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
+		if createdCover && !adoptedCover {
+			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		}
+		if changed || wnChanged {
+			wRow.UpdatedAt = now
+			if err := qTx.UpdateWorkMetadata(ctx, db.UpdateWorkMetadataParams{
+				PrimaryHash: wRow.PrimaryHash, PinnedHash: wRow.PinnedHash,
+				Title: wRow.Title, Authors: wRow.Authors, NormTitle: wRow.NormTitle, NormAuthor: wRow.NormAuthor,
+				Series: wRow.Series, SeriesIndex: wRow.SeriesIndex, Description: wRow.Description,
+				Publisher: wRow.Publisher, Published: wRow.Published, Language: wRow.Language,
+				Isbn: wRow.Isbn, Tags: wRow.Tags, WorkType: wRow.WorkType, Webnovel: wRow.Webnovel,
+				CoverFile: wRow.CoverFile, CoverHash: wRow.CoverHash, LockedFields: wRow.LockedFields,
+				MetadataSource: wRow.MetadataSource, FieldSources: wRow.FieldSources, UpdatedAt: now, ID: wRow.ID,
+			}); err != nil {
+				return IngestResult{}, fmt.Errorf("serial: update reused work: %w", err)
+			}
+			var covMode int64
+			var covHashArg *string
+			var covAtArg *int64
+			if adoptedCover && wRow.CoverHash != "" {
+				covMode = 1
+				covHashArg = new(wRow.CoverHash)
+				covAtArg = new(now)
+			}
+			var wAuthors []string
+			_ = json.Unmarshal([]byte(wRow.Authors), &wAuthors)
+			if err := qTx.PropagateWorkMetadata(ctx, db.PropagateWorkMetadataParams{
+				Title:          wRow.Title,
+				Author:         strings.Join(wAuthors, ", "),
+				Tags:           new(wRow.Tags),
+				Metadata:       new(serialReadestWorkMeta(&wRow)),
+				Now:            new(now),
+				CoverMode:      covMode,
+				CoverHash:      covHashArg,
+				CoverUpdatedAt: covAtArg,
+				SyncedAt:       now,
+				WorkID:         wRow.ID,
+			}); err != nil {
+				return IngestResult{}, fmt.Errorf("serial: propagate reused work: %w", err)
+			}
+		}
+		if format == "EPUB" && in.SourceID != "" && in.BookURL != "" {
+			if _, serr := tx.ExecContext(ctx, `
+INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(work_id) DO UPDATE SET
+  source_id = excluded.source_id,
+  book_url = excluded.book_url,
+  toc_url = CASE WHEN excluded.toc_url != '' THEN excluded.toc_url ELSE serial_sources.toc_url END,
+  last_checked_at = excluded.last_checked_at`,
+				workID, in.SourceID, in.BookURL, in.TocURL, len(cachedChs), now, now); serr != nil {
+				return IngestResult{}, fmt.Errorf("serial: upsert serial_sources: %w", serr)
+			}
+		}
+		projWork = wRow
+		var projAuthors []string
+		_ = json.Unmarshal([]byte(wRow.Authors), &projAuthors)
+		metaHash = ComputeMetaHash(wRow.Title, strings.Join(projAuthors, ", "), StableIdentifier(workID))
 		var one int
 		if serr := tx.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ? LIMIT 1`, workID).Scan(&one); serr == nil {
 			isSerial = true
@@ -392,13 +548,38 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 			return IngestResult{}, err
 		}
 
+		projWork = db.Work{
+			ID:             workID,
+			PrimaryHash:    bookHash,
+			Title:          in.Title,
+			Authors:        authorsJSON,
+			NormTitle:      store.NormWorkTitle(in.Title),
+			NormAuthor:     store.NormWorkAuthorsJSON(authorsJSON),
+			Description:    in.Description,
+			Publisher:      in.Publisher,
+			Published:      in.Published,
+			Language:       langStored,
+			Isbn:           isbnNorm,
+			Tags:           tagsJSON,
+			WorkType:       string(model.WorkTypeWebnovel),
+			Webnovel:       webnovelPtr,
+			CoverFile:      coverFile,
+			CoverHash:      coverHash,
+			LockedFields:   "[]",
+			MetadataSource: seedSrc,
+			FieldSources:   library.EncodeFieldSources(fsMap),
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO works (
-  id, primary_hash, title, authors, norm_title, norm_author, description, language, tags,
-  work_type, metadata_source, cover_file, cover_hash, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, 'zh-CN', ?, 'webnovel', ?, ?, ?, ?, ?)`,
-			workID, bookHash, in.Title, string(authorsJSON), searchrank.Fold(in.Title), searchrank.Fold(in.Author),
-			in.Description, string(tagsJSON), in.SourceID, coverFile, coverHash, now, now)
+  id, primary_hash, title, authors, norm_title, norm_author, description,
+  publisher, published, language, isbn, tags, work_type, webnovel,
+  metadata_source, field_sources, cover_file, cover_hash, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'webnovel', ?, ?, ?, ?, ?, ?, ?)`,
+			projWork.ID, projWork.PrimaryHash, projWork.Title, projWork.Authors, projWork.NormTitle, projWork.NormAuthor, projWork.Description,
+			projWork.Publisher, projWork.Published, projWork.Language, projWork.Isbn, projWork.Tags, projWork.Webnovel,
+			projWork.MetadataSource, projWork.FieldSources, projWork.CoverFile, projWork.CoverHash, now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: insert work: %w", err)
 		}
@@ -425,24 +606,40 @@ INSERT INTO library_books (
 			groupName = shelf
 			groupUpdatedAt = now
 		}
+		var projAuthors []string
+		_ = json.Unmarshal([]byte(projWork.Authors), &projAuthors)
+		projAuthorStr := strings.Join(projAuthors, ", ")
+		var projCovHash any
+		var projCovAt any
+		if projWork.CoverHash != "" {
+			projCovHash = projWork.CoverHash
+			projCovAt = now
+		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, original_filename, author,
+  tags, cover_hash, cover_updated_at, metadata, metadata_updated_at,
   group_id, group_name, group_updated_at, created_at, updated_at, synced_at, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 ON CONFLICT(user_id, book_hash) DO UPDATE SET
   meta_hash = excluded.meta_hash,
   format = excluded.format,
   title = excluded.title,
   original_filename = excluded.original_filename,
   author = excluded.author,
+  tags = excluded.tags,
+  cover_hash = COALESCE(excluded.cover_hash, books.cover_hash),
+  cover_updated_at = COALESCE(excluded.cover_updated_at, books.cover_updated_at),
+  metadata = excluded.metadata,
+  metadata_updated_at = excluded.metadata_updated_at,
   group_id = COALESCE(excluded.group_id, books.group_id),
   group_name = COALESCE(excluded.group_name, books.group_name),
   group_updated_at = COALESCE(excluded.group_updated_at, books.group_updated_at),
   updated_at = excluded.updated_at,
   synced_at = excluded.synced_at,
   deleted_at = NULL`,
-			in.UserID, bookHash, metaHash, format, in.Title, origName, in.Author,
+			in.UserID, bookHash, metaHash, format, projWork.Title, origName, projAuthorStr,
+			projWork.Tags, projCovHash, projCovAt, serialReadestWorkMeta(&projWork), now,
 			groupID, groupName, groupUpdatedAt, now, now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: upsert user book: %w", err)
@@ -462,16 +659,104 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
 		}
 	}
 
+	if s.autoScrape && library.HasCoreMetadataGaps(&projWork) {
+		if _, qerr := tx.ExecContext(ctx, `
+INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
+VALUES (?, 'pending', 0, ?, '', ?)
+ON CONFLICT (work_id) DO UPDATE SET
+  status = 'pending',
+  attempts = CASE WHEN scrape_jobs.status IN ('pending', 'failed') THEN scrape_jobs.attempts ELSE 0 END,
+  next_run_at = excluded.next_run_at,
+  last_error = CASE WHEN scrape_jobs.status = 'failed' THEN scrape_jobs.last_error ELSE '' END,
+  updated_at = excluded.updated_at`, workID, now, now); qerr != nil {
+			return IngestResult{}, fmt.Errorf("serial: enqueue scrape: %w", qerr)
+		}
+		queuedScrape = true
+	}
+
 	if !reuseWork && isSerial {
+		initialCount := len(cachedChs)
+		firstChunk := cachedChs
+		var extraChunks [][]cachedChapterRow
+		if len(cachedChs) > serialChaptersBatchSize {
+			initialCount = 0
+			firstChunk = cachedChs[:serialChaptersBatchSize]
+			for start := serialChaptersBatchSize; start < len(cachedChs); start += serialChaptersBatchSize {
+				extraChunks = append(extraChunks, cachedChs[start:min(start+serialChaptersBatchSize, len(cachedChs))])
+			}
+		}
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			workID, in.SourceID, in.BookURL, in.TocURL, len(cachedChs), now, now)
+			workID, in.SourceID, in.BookURL, in.TocURL, initialCount, now, now)
 		if err != nil {
 			return IngestResult{}, fmt.Errorf("serial: insert serial_sources: %w", err)
 		}
-		if err := insertCachedChapters(ctx, tx, workID, cachedChs); err != nil {
+		if err := insertCachedChapters(ctx, tx, workID, firstChunk); err != nil {
 			return IngestResult{}, err
+		}
+		if len(extraChunks) > 0 {
+			if err := tx.Commit(); err != nil {
+				return IngestResult{}, err
+			}
+			cleanupCommittedWork := func() {
+				_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM works WHERE id = ?`, workID)
+				if in.UserID != "" {
+					_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM books WHERE user_id = ? AND book_hash = ?`, in.UserID, bookHash)
+				}
+				cleanupNewFiles()
+			}
+			for _, chunk := range extraChunks {
+				btx, berr := s.st.W.BeginTx(ctx, nil)
+				if berr != nil {
+					cleanupCommittedWork()
+					return IngestResult{}, berr
+				}
+				if ierr := insertCachedChapters(ctx, btx, workID, chunk); ierr != nil {
+					_ = btx.Rollback()
+					cleanupCommittedWork()
+					return IngestResult{}, ierr
+				}
+				if cerr := btx.Commit(); cerr != nil {
+					cleanupCommittedWork()
+					return IngestResult{}, cerr
+				}
+			}
+			ftx, ferr := s.st.W.BeginTx(ctx, nil)
+			if ferr != nil {
+				cleanupCommittedWork()
+				return IngestResult{}, ferr
+			}
+			if _, ferr := ftx.ExecContext(ctx, `UPDATE serial_sources SET chapter_count = ? WHERE work_id = ?`, len(cachedChs), workID); ferr != nil {
+				_ = ftx.Rollback()
+				cleanupCommittedWork()
+				return IngestResult{}, ferr
+			}
+			if s.TestHookFailBeforeCommit != nil {
+				if herr := s.TestHookFailBeforeCommit(); herr != nil {
+					_ = ftx.Rollback()
+					cleanupCommittedWork()
+					return IngestResult{}, herr
+				}
+			}
+			if ferr := ftx.Commit(); ferr != nil {
+				cleanupCommittedWork()
+				return IngestResult{}, ferr
+			}
+			committed = true
+			if queuedScrape && s.onScrapeQueued != nil {
+				s.onScrapeQueued()
+			}
+			return IngestResult{
+				WorkID:       workID,
+				Hash:         bookHash,
+				MetaHash:     metaHash,
+				Format:       format,
+				ChapterCount: len(in.Chapters),
+				AddedCount:   len(in.Chapters),
+				IsSerial:     isSerial,
+				FilePath:     dstPath,
+			}, nil
 		}
 	}
 
@@ -484,6 +769,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		return IngestResult{}, err
 	}
 	committed = true
+	if queuedScrape && s.onScrapeQueued != nil {
+		s.onScrapeQueued()
+	}
 
 	return IngestResult{
 		WorkID:       workID,
@@ -495,6 +783,129 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		IsSerial:     isSerial,
 		FilePath:     dstPath,
 	}, nil
+}
+
+func mergeSerialWorkRow(w *db.Work, in *library.Metadata, coverFile, coverHash, seedSrc string, incomingFS map[string]string) (changed, adoptedCover, wnChanged bool) {
+	locked := map[model.MetadataField]bool{}
+	var lf []model.MetadataField
+	if json.Unmarshal([]byte(w.LockedFields), &lf) == nil {
+		for _, f := range lf {
+			locked[f] = true
+		}
+	}
+	fs := library.DecodeFieldSources(w.FieldSources)
+	setFieldProv := func(f model.MetadataField) {
+		src := incomingFS[string(f)]
+		if src == "" {
+			src = seedSrc
+		}
+		if src != "" {
+			fs[string(f)] = src
+		}
+	}
+	if !locked[model.MetadataFieldTitle] && library.IsPlaceholderTitle(w.Title) && in.Title != "" {
+		w.Title = in.Title
+		w.NormTitle = store.NormWorkTitle(w.Title)
+		setFieldProv(model.MetadataFieldTitle)
+		changed = true
+	}
+	if !locked[model.MetadataFieldAuthors] && len(in.Authors) > 0 {
+		var curAuthors []string
+		_ = json.Unmarshal([]byte(w.Authors), &curAuthors)
+		hasValidCur := false
+		for _, a := range curAuthors {
+			if !library.IsPlaceholderAuthorForBook(a, w.Title, "") {
+				hasValidCur = true
+				break
+			}
+		}
+		if !hasValidCur {
+			b, _ := json.Marshal(in.Authors)
+			w.Authors = string(b)
+			w.NormAuthor = store.NormWorkAuthorsJSON(w.Authors)
+			setFieldProv(model.MetadataFieldAuthors)
+			changed = true
+		}
+	}
+	if !locked[model.MetadataFieldDescription] && strings.TrimSpace(w.Description) == "" && in.Description != "" {
+		w.Description = in.Description
+		setFieldProv(model.MetadataFieldDescription)
+		changed = true
+	}
+	if !locked[model.MetadataFieldPublisher] && strings.TrimSpace(w.Publisher) == "" && in.Publisher != "" {
+		w.Publisher = in.Publisher
+		setFieldProv(model.MetadataFieldPublisher)
+		changed = true
+	}
+	if !locked[model.MetadataFieldPublished] && strings.TrimSpace(w.Published) == "" && in.Published != "" {
+		w.Published = in.Published
+		setFieldProv(model.MetadataFieldPublished)
+		changed = true
+	}
+	if !locked[model.MetadataFieldLanguage] && strings.TrimSpace(w.Language) == "" && in.Language != "" {
+		w.Language = in.Language
+		setFieldProv(model.MetadataFieldLanguage)
+		changed = true
+	}
+	if !locked[model.MetadataFieldIsbn] && strings.TrimSpace(w.Isbn) == "" && in.ISBN != "" {
+		w.Isbn = in.ISBN
+		setFieldProv(model.MetadataFieldIsbn)
+		changed = true
+	}
+	if !locked[model.MetadataFieldTags] && len(in.Tags) > 0 {
+		var curTags []string
+		_ = json.Unmarshal([]byte(w.Tags), &curTags)
+		hasValidTag := false
+		for _, t := range curTags {
+			if !library.IsPlaceholderTag(t) {
+				hasValidTag = true
+				break
+			}
+		}
+		if !hasValidTag {
+			b, _ := json.Marshal(in.Tags)
+			w.Tags = string(b)
+			setFieldProv(model.MetadataFieldTags)
+			changed = true
+		}
+	}
+	if !locked[model.MetadataFieldCover] && strings.TrimSpace(w.CoverFile) == "" && coverFile != "" {
+		w.CoverFile = coverFile
+		w.CoverHash = coverHash
+		setFieldProv(model.MetadataFieldCover)
+		adoptedCover = true
+		changed = true
+	}
+	if in.Webnovel != nil && (w.Webnovel == nil || strings.TrimSpace(*w.Webnovel) == "" || *w.Webnovel == "{}") {
+		wb, _ := json.Marshal(in.Webnovel)
+		w.Webnovel = new(string(wb))
+		wnChanged = true
+	}
+	if changed {
+		w.FieldSources = library.EncodeFieldSources(fs)
+		if seedSrc != "" && w.MetadataSource == "" {
+			w.MetadataSource = seedSrc
+		}
+	}
+	return changed, adoptedCover, wnChanged
+}
+
+func serialReadestWorkMeta(w *db.Work) string {
+	var authors, tags []string
+	_ = json.Unmarshal([]byte(w.Authors), &authors)
+	_ = json.Unmarshal([]byte(w.Tags), &tags)
+	m := map[string]any{
+		"title":       w.Title,
+		"author":      strings.Join(authors, ", "),
+		"description": w.Description,
+		"publisher":   w.Publisher,
+		"published":   w.Published,
+		"language":    w.Language,
+		"isbn":        w.Isbn,
+		"tags":        tags,
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 // AppendChapters incrementally updates an existing EPUB3 serial work:
@@ -584,7 +995,11 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 				if err := rows.Scan(&idx, &chTitle, &xhtml); err != nil {
 					return packager.EPUBChapter{}, false, err
 				}
-				return packager.EPUBChapter{Index: idx, Title: chTitle, CleanXHTML: xhtml}, true, nil
+				decoded, derr := DecompressChapterPayload(xhtml)
+				if derr != nil {
+					return packager.EPUBChapter{}, false, derr
+				}
+				return packager.EPUBChapter{Index: idx, Title: chTitle, CleanXHTML: decoded}, true, nil
 			}
 			// Release the read connection before publish queries the DB.
 			rows.Close()
@@ -882,31 +1297,34 @@ func (c *cappedHashWriter) Write(p []byte) (int, error) {
 // (the only case callers may delete on TX rollback). Peak memory is one
 // chapter plus writer buffers, independent of book size (F-20).
 func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext string, build func(w io.Writer) error) (bookHash, fullSHA, dstPath string, fileSize int64, created bool, err error) {
-	if err := os.MkdirAll(s.libDir, 0o750); err != nil {
+	tmpDir := s.tmpDir
+	if tmpDir == "" {
+		tmpDir = filepath.Join(filepath.Dir(s.libDir), "tmp")
+	}
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return "", "", "", 0, false, err
 	}
-	tmpPath := filepath.Join(s.libDir, ".tmp-"+uuid.NewString())
+	tmpPath := filepath.Join(tmpDir, ".serial-"+uuid.NewString())
 	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o640)
 	if err != nil {
 		return "", "", "", 0, false, err
 	}
 	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+	defer cleanupTmp()
+
 	h256 := sha256.New()
 	buf := bufio.NewWriterSize(tmp, 64<<10)
 	cw := &cappedHashWriter{w: buf, h: h256, limit: MaxSerialFileBytes}
 	if err := build(cw); err != nil {
 		_ = tmp.Close()
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	if err := buf.Flush(); err != nil {
 		_ = tmp.Close()
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	fileSize = cw.size
@@ -914,118 +1332,131 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 	bookHash, err = hash.PartialMD5(tmp, fileSize)
 	if err != nil {
 		_ = tmp.Close()
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	if err := tmp.Close(); err != nil {
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	dstPath = s.libraryFilePath(bookHash, ext)
 
 	reusableWork := false
+	existingVerifiedSHA := false
 	if existing, qerr := s.st.Q.GetLibraryBook(ctx, bookHash); qerr == nil {
 		if workID == "" {
 			reusableWork = true
+			if existing.FullSha256 != "" && existing.FullSha256 == fullSHA {
+				existingVerifiedSHA = true
+			}
 		} else {
 			if existing.WorkID != workID {
-				cleanupTmp()
 				return "", "", "", 0, false, apperr.Conflict("file hash already belongs to another work")
 			}
 			if existing.Size != fileSize {
-				cleanupTmp()
 				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different file size")
 			}
-			if existing.FullSha256 != "" && existing.FullSha256 != fullSHA {
-				cleanupTmp()
-				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different content")
+			if existing.FullSha256 != "" {
+				if existing.FullSha256 != fullSHA {
+					return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different content")
+				}
+				existingVerifiedSHA = true
 			}
 		}
 	} else if !store.IsNotFound(qerr) {
-		cleanupTmp()
 		return "", "", "", 0, false, qerr
 	}
 
+	warmCache := func() {
+		if s.hotCache != nil && s.hotCache.Enabled() {
+			s.hotCache.StoreFromLocalFile(bookHash, tmpPath, fileSize, strings.EqualFold(ext, "txt"))
+		}
+	}
+
 	if info, statErr := os.Stat(dstPath); statErr == nil {
-		cleanupTmp()
 		if info.IsDir() {
 			return "", "", "", 0, false, apperr.Conflict("library file path is a directory")
 		}
-		diskSHA, herr := fileSHA256(dstPath)
-		if herr != nil {
-			return "", "", "", 0, false, herr
+		if !existingVerifiedSHA {
+			diskSHA, herr := fileSHA256(dstPath)
+			if herr != nil {
+				return "", "", "", 0, false, herr
+			}
+			if !reusableWork && diskSHA != fullSHA {
+				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+			}
+			fullSHA = diskSHA
 		}
-		if !reusableWork && diskSHA != fullSHA {
-			return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
-		}
-		return bookHash, diskSHA, dstPath, fileSize, false, nil
+		warmCache()
+		return bookHash, fullSHA, dstPath, fileSize, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		cleanupTmp()
 		return "", "", "", 0, false, statErr
 	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	published, err := publishFileNoClobber(tmpPath, dstPath)
 	if err != nil {
-		cleanupTmp()
 		return "", "", "", 0, false, err
 	}
 	if !published {
-		diskSHA, herr := fileSHA256(dstPath)
-		if herr != nil {
-			return "", "", "", 0, false, herr
+		if !existingVerifiedSHA {
+			diskSHA, herr := fileSHA256(dstPath)
+			if herr != nil {
+				return "", "", "", 0, false, herr
+			}
+			if !reusableWork && diskSHA != fullSHA {
+				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+			}
+			fullSHA = diskSHA
 		}
-		if !reusableWork && diskSHA != fullSHA {
-			return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
-		}
-		fullSHA = diskSHA
 	}
+	warmCache()
 	return bookHash, fullSHA, dstPath, fileSize, published, nil
 }
 
-// publishFileNoClobber atomically moves tmp to dst only if dst does not already exist.
+// publishFileNoClobber atomically copies tmp via a .part staging file (fsync + rename)
+// so a mid-write FUSE interruption never leaves a partial file at dst.
+// tmp is kept intact for the caller's HotCache warming / defer cleanup.
 func publishFileNoClobber(tmp, dst string) (bool, error) {
-	if err := os.Link(tmp, dst); err == nil {
-		_ = os.Remove(tmp)
-		return true, nil
-	} else if errors.Is(err, os.ErrExist) {
-		_ = os.Remove(tmp)
+	if _, err := os.Stat(dst); err == nil {
 		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	// Hard links may be unsupported on some FUSE backends; publish via O_EXCL copy fallback.
 	src, err := os.Open(tmp)
 	if err != nil {
 		return false, err
 	}
 	defer src.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if errors.Is(err, os.ErrExist) {
-		_ = os.Remove(tmp)
-		return false, nil
-	}
+	part := dst + ".part-" + uuid.NewString()[:8]
+	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
 		return false, err
 	}
 	if _, err := io.Copy(out, src); err != nil {
 		_ = out.Close()
-		_ = os.Remove(dst)
-		_ = os.Remove(tmp)
+		_ = os.Remove(part)
 		return false, err
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
-		_ = os.Remove(dst)
-		_ = os.Remove(tmp)
+		_ = os.Remove(part)
 		return false, err
 	}
 	if err := out.Close(); err != nil {
-		_ = os.Remove(dst)
-		_ = os.Remove(tmp)
+		_ = os.Remove(part)
 		return false, err
 	}
-	_ = os.Remove(tmp)
+	if _, err := os.Stat(dst); err == nil {
+		_ = os.Remove(part)
+		return false, nil
+	}
+	if err := os.Rename(part, dst); err != nil {
+		_ = os.Remove(part)
+		if _, serr := os.Stat(dst); serr == nil {
+			return false, nil
+		}
+		return false, err
+	}
 	return true, nil
 }
 

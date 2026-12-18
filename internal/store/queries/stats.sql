@@ -22,21 +22,32 @@ ON CONFLICT (user_id, book_hash, page, start_time) DO UPDATE SET
   updated_at = excluded.updated_at, deleted_at = excluded.deleted_at
 WHERE excluded.deleted_at IS NOT NULL OR (stat_pages.deleted_at IS NULL AND excluded.duration > stat_pages.duration);
 
--- name: PullStatBooks :many
-SELECT * FROM stat_books WHERE user_id = ? AND updated_at > ? ORDER BY updated_at;
-
-
--- name: PullStatPages :many
-SELECT * FROM stat_pages
-WHERE user_id = sqlc.arg(user_id) AND updated_at > sqlc.arg(since)
-  AND (sqlc.narg(book) IS NULL OR book_hash = sqlc.narg(book))
-ORDER BY updated_at;
-
 -- name: PullStatPagesPage :many
 SELECT * FROM stat_pages
 WHERE user_id = sqlc.arg(user_id) AND updated_at > sqlc.arg(since)
   AND (sqlc.narg(book) IS NULL OR book_hash = sqlc.narg(book))
-ORDER BY updated_at
+ORDER BY updated_at ASC, book_hash ASC, page ASC, start_time ASC
+LIMIT sqlc.arg(lim);
+
+-- name: PullStatPagesPageAfter :many
+SELECT * FROM (
+SELECT * FROM (
+  SELECT p.* FROM stat_pages p
+  WHERE p.user_id = sqlc.arg(user_id) AND p.updated_at = sqlc.arg(since) AND p.book_hash > sqlc.arg(after_hash)
+    AND (sqlc.narg(book) IS NULL OR p.book_hash = sqlc.narg(book))
+  ORDER BY p.book_hash ASC, p.page ASC, p.start_time ASC
+  LIMIT sqlc.arg(lim)
+)
+UNION ALL
+SELECT * FROM (
+  SELECT p.* FROM stat_pages p
+  WHERE p.user_id = sqlc.arg(user_id) AND p.updated_at > sqlc.arg(since)
+    AND (sqlc.narg(book) IS NULL OR p.book_hash = sqlc.narg(book))
+  ORDER BY p.updated_at ASC, p.book_hash ASC, p.page ASC, p.start_time ASC
+  LIMIT sqlc.arg(lim)
+)
+)
+ORDER BY updated_at ASC, book_hash ASC, page ASC, start_time ASC
 LIMIT sqlc.arg(lim);
 
 -- name: StatPagesAt :many
@@ -102,6 +113,25 @@ LIMIT sqlc.arg(lim);
 
 -- name: PullStatBooksPage :many
 SELECT * FROM stat_books WHERE user_id = sqlc.arg(user_id) AND updated_at > sqlc.arg(since)
+ORDER BY updated_at ASC, book_hash ASC
+LIMIT sqlc.arg(lim);
+
+-- name: PullStatBooksPageAfter :many
+SELECT * FROM (
+SELECT * FROM (
+  SELECT sb.* FROM stat_books sb
+  WHERE sb.user_id = sqlc.arg(user_id) AND sb.updated_at = sqlc.arg(since) AND sb.book_hash > sqlc.arg(after_hash)
+  ORDER BY sb.book_hash ASC
+  LIMIT sqlc.arg(lim)
+)
+UNION ALL
+SELECT * FROM (
+  SELECT sb.* FROM stat_books sb
+  WHERE sb.user_id = sqlc.arg(user_id) AND sb.updated_at > sqlc.arg(since)
+  ORDER BY sb.updated_at ASC, sb.book_hash ASC
+  LIMIT sqlc.arg(lim)
+)
+)
 ORDER BY updated_at ASC, book_hash ASC
 LIMIT sqlc.arg(lim);
 

@@ -242,10 +242,10 @@ func (s *Service) FillMetadata(ctx context.Context, hash string, m *Metadata) er
 	if m == nil {
 		return nil
 	}
-	return s.fillFromSeed(ctx, hash, m, nil, "")
+	return s.fillFromSeed(ctx, hash, m, nil, "", "")
 }
 
-func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata, cover []byte, coverExt string) error {
+func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata, cover []byte, coverExt, seedSource string) error {
 	var fill Metadata
 	if seed != nil {
 		fill = *seed
@@ -279,7 +279,10 @@ func (s *Service) fillFromSeed(ctx context.Context, hash string, seed *Metadata,
 	if len(chosen) == 0 && fill.Webnovel == nil {
 		return nil
 	}
-	_, err := s.saveMetadataByHash(ctx, hash, &fill, chosen, applyFill, "")
+	if seedSource == "" {
+		seedSource = "discover"
+	}
+	_, err := s.saveMetadataByHash(ctx, hash, &fill, chosen, applyFill, seedSource)
 	return err
 }
 
@@ -328,16 +331,31 @@ func selectPresentFields(m *Metadata, fields []model.MetadataField) []model.Meta
 
 // writable filters fields by the apply mode against w.
 func writable(w *db.Work, fields []model.MetadataField, mode applyMode) []model.MetadataField {
+	return writableWithSource(w, fields, mode, "")
+}
+
+func writableWithSource(w *db.Work, fields []model.MetadataField, mode applyMode, newSource string) []model.MetadataField {
 	if mode != applyFill && mode != applyFillIfEmpty {
 		return fields
 	}
 	var locked []model.MetadataField
+	var sources map[string]string
 	if mode == applyFill {
 		locked = decodeFields(w.LockedFields)
+		sources = DecodeFieldSources(w.FieldSources)
 	}
 	var out []model.MetadataField
 	for _, f := range fields {
-		if (mode == applyFillIfEmpty || !slices.Contains(locked, f)) && empty(w, f) {
+		if mode == applyFillIfEmpty {
+			if empty(w, f) {
+				out = append(out, f)
+			}
+			continue
+		}
+		if slices.Contains(locked, f) {
+			continue
+		}
+		if empty(w, f) || (newSource != "" && CanUpgradeFieldSource(sources[string(f)], newSource)) {
 			out = append(out, f)
 		}
 	}
@@ -380,61 +398,89 @@ func (s *Service) saveMetadataByHash(ctx context.Context, hash string, m *Metada
 func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Queries) (db.Work, error), m *Metadata, fields []model.MetadataField, mode applyMode, source string) ([]model.MetadataField, error) {
 	var written []model.MetadataField
 	var staged *stagedCover
-	err := s.st.Tx(ctx, func(q *db.Queries) error {
-		w, err := loadWork(q)
-		if err != nil {
-			return err
-		}
-		written = writable(&w, fields, mode)
-		extraWebnovel := m.Webnovel != nil && w.Webnovel == nil && w.WorkType == string(model.WorkTypeWebnovel) &&
-			(mode == applyLock || !slices.Contains(decodeFields(w.LockedFields), model.MetadataFieldWorkType))
-		if len(written) == 0 && !extraWebnovel {
-			return nil
-		}
-		coverMode := int64(0)
-		for _, f := range written {
-			if f == model.MetadataFieldCover {
-				sc, err := s.stageCover(&w, m.Cover, m.CoverExt)
-				if err != nil {
-					return err
+	prepared := map[string]*preparedCover{}
+	defer func() {
+		for _, pre := range prepared {
+			if pre != nil && pre.createdPath != "" {
+				if staged == nil || staged.created != pre.createdPath {
+					_ = os.Remove(pre.createdPath)
 				}
-				staged = sc
-				coverMode = 1
-				continue
 			}
-			set(&w, m, f)
 		}
-		if extraWebnovel && w.Webnovel == nil {
-			b, _ := json.Marshal(m.Webnovel)
-			w.Webnovel = new(string(b))
+	}()
+	for {
+		var needCoverWorkID string
+		staged = nil
+		err := s.st.Tx(ctx, func(q *db.Queries) error {
+			w, err := loadWork(q)
+			if err != nil {
+				return err
+			}
+			written = writableWithSource(&w, fields, mode, source)
+			extraWebnovel := m.Webnovel != nil && w.Webnovel == nil && w.WorkType == string(model.WorkTypeWebnovel) &&
+				(mode == applyLock || !slices.Contains(decodeFields(w.LockedFields), model.MetadataFieldWorkType))
+			if len(written) == 0 && !extraWebnovel {
+				return nil
+			}
+			coverMode := int64(0)
+			for _, f := range written {
+				if f == model.MetadataFieldCover {
+					pre := prepared[w.ID]
+					if pre == nil {
+						needCoverWorkID = w.ID
+						return errNeedCoverStage
+					}
+					staged = s.applyPreparedCover(&w, pre)
+					coverMode = 1
+					continue
+				}
+				set(&w, m, f)
+			}
+			if extraWebnovel && w.Webnovel == nil {
+				b, _ := json.Marshal(m.Webnovel)
+				w.Webnovel = new(string(b))
+			}
+			if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)) {
+				w.WorkType = string(model.WorkTypePublished)
+			}
+			refreshWorkNorms(&w)
+			if mode == applyLock {
+				w.LockedFields = encodeFields(append(decodeFields(w.LockedFields), written...))
+			}
+			provenance := source
+			if provenance == "" && mode == applyLock {
+				provenance = "user"
+			}
+			if provenance != "" {
+				RecordFieldSources(&w, written, provenance)
+				w.MetadataSource = provenance
+			}
+			now := time.Now().UnixMilli()
+			w.UpdatedAt = now
+			if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&w)); err != nil {
+				return err
+			}
+			return propagateWork(ctx, q, &w, "", "", now, coverMode)
+		})
+		if errors.Is(err, errNeedCoverStage) && needCoverWorkID != "" {
+			pre, perr := s.prepareCoverFile(needCoverWorkID, m.Cover, m.CoverExt)
+			if perr != nil {
+				return nil, perr
+			}
+			prepared[needCoverWorkID] = pre
+			continue
 		}
-		if w.Isbn != "" && (w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)) {
-			w.WorkType = string(model.WorkTypePublished)
-		}
-		refreshWorkNorms(&w)
-		if mode == applyLock {
-			w.LockedFields = encodeFields(append(decodeFields(w.LockedFields), written...))
-		}
-		if source != "" {
-			w.MetadataSource = source
-		}
-		now := time.Now().UnixMilli()
-		w.UpdatedAt = now
-		if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&w)); err != nil {
-			return err
-		}
-		return propagateWork(ctx, q, &w, "", "", now, coverMode)
-	})
-	if err != nil {
-		staged.abort()
-		return nil, err
-	}
-	if staged != nil {
-		if err := staged.commit(); err != nil {
+		if err != nil {
+			staged.abort()
 			return nil, err
 		}
+		if staged != nil {
+			if err := staged.commit(); err != nil {
+				return nil, err
+			}
+		}
+		return written, nil
 	}
-	return written, nil
 }
 
 // propagateWork rewrites the metadata group of every Readest `books` row belonging to work w, excluding
@@ -468,7 +514,7 @@ func updateWorkParams(w *db.Work) db.UpdateWorkMetadataParams {
 		Series: w.Series, SeriesIndex: w.SeriesIndex, Description: w.Description, Publisher: w.Publisher,
 		Published: w.Published, Language: w.Language, Isbn: w.Isbn, Tags: w.Tags, WorkType: w.WorkType,
 		Webnovel: w.Webnovel, CoverFile: w.CoverFile, CoverHash: w.CoverHash, LockedFields: w.LockedFields,
-		MetadataSource: w.MetadataSource, UpdatedAt: w.UpdatedAt, ID: w.ID,
+		MetadataSource: w.MetadataSource, FieldSources: w.FieldSources, UpdatedAt: w.UpdatedAt, ID: w.ID,
 	}
 }
 

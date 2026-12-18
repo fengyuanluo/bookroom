@@ -48,35 +48,66 @@ func hasField(m *Metadata, f model.MetadataField) bool {
 	return false
 }
 
-// empty reports whether the work row has no value for f.
+// empty reports whether the work row has no meaningful value for f (semantic emptiness).
 func empty(w *db.Work, f model.MetadataField) bool {
 	switch f {
 	case model.MetadataFieldTitle:
-		return w.Title == ""
+		return IsPlaceholderTitle(w.Title)
 	case model.MetadataFieldAuthors:
-		return w.Authors == "" || w.Authors == "[]"
+		if isEmptyJSONList(w.Authors) {
+			return true
+		}
+		authors := decodeList(w.Authors)
+		if len(authors) == 0 {
+			return true
+		}
+		for _, a := range authors {
+			if !IsPlaceholderAuthorForBook(a, w.Title, "") {
+				return false
+			}
+		}
+		return true
 	case model.MetadataFieldSeries:
-		return w.Series == ""
+		return isNullOrBlank(w.Series)
 	case model.MetadataFieldSeriesIndex:
 		return w.SeriesIndex == nil
 	case model.MetadataFieldDescription:
-		return w.Description == ""
+		return isNullOrBlank(w.Description)
 	case model.MetadataFieldPublisher:
-		return w.Publisher == ""
+		return isNullOrBlank(w.Publisher)
 	case model.MetadataFieldPublished:
-		return w.Published == ""
+		return isNullOrBlank(w.Published)
 	case model.MetadataFieldLanguage:
-		return w.Language == ""
+		return isNullOrBlank(w.Language)
 	case model.MetadataFieldIsbn:
-		return w.Isbn == ""
+		return isNullOrBlank(w.Isbn)
 	case model.MetadataFieldTags:
-		return w.Tags == "" || w.Tags == "[]"
+		if isEmptyJSONList(w.Tags) {
+			return true
+		}
+		tags := decodeList(w.Tags)
+		for _, t := range tags {
+			if !IsPlaceholderTag(t) {
+				return false
+			}
+		}
+		return true
 	case model.MetadataFieldCover:
-		return w.CoverFile == ""
+		return isNullOrBlank(w.CoverFile)
 	case model.MetadataFieldWorkType:
 		return w.WorkType == "" || w.WorkType == string(model.WorkTypeUnknown)
 	}
 	return false
+}
+
+func isNullOrBlank(s string) bool {
+	t := strings.TrimSpace(s)
+	return t == "" || strings.EqualFold(t, "null") || strings.EqualFold(t, "undefined")
+}
+
+func isEmptyJSONList(s string) bool {
+	t := strings.TrimSpace(s)
+	return t == "" || t == "[]" || strings.EqualFold(t, "null")
 }
 
 // set copies field f from m into the work row (cover bytes are written by the caller).
@@ -126,6 +157,96 @@ func hasEmptyUnlockedFields(w *db.Work) bool {
 		}
 	}
 	return false
+}
+
+// HasCoreMetadataGaps reports whether any core metadata field (authors, description,
+// publisher, language, or cover) is semantically empty and unlocked.
+func HasCoreMetadataGaps(w *db.Work) bool {
+	if w == nil {
+		return false
+	}
+	locked := decodeFields(w.LockedFields)
+	for _, f := range []model.MetadataField{
+		model.MetadataFieldAuthors,
+		model.MetadataFieldDescription,
+		model.MetadataFieldPublisher,
+		model.MetadataFieldLanguage,
+		model.MetadataFieldCover,
+	} {
+		if !slices.Contains(locked, f) && empty(w, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// DecodeFieldSources decodes works.field_sources JSON into a mutable map.
+func DecodeFieldSources(raw string) map[string]string {
+	out := map[string]string{}
+	t := strings.TrimSpace(raw)
+	if t == "" || t == "{}" || strings.EqualFold(t, "null") {
+		return out
+	}
+	var parsed map[string]string
+	if json.Unmarshal([]byte(t), &parsed) == nil && parsed != nil {
+		for k, v := range parsed {
+			if k != "" && v != "" {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// EncodeFieldSources deterministically encodes field_sources JSON.
+func EncodeFieldSources(fs map[string]string) string {
+	if len(fs) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(fs)
+	if err != nil || len(b) == 0 {
+		return "{}"
+	}
+	return string(b)
+}
+
+// RecordFieldSources records src against each written field on w.
+func RecordFieldSources(w *db.Work, fields []model.MetadataField, src string) {
+	if w == nil || src == "" || len(fields) == 0 {
+		return
+	}
+	m := DecodeFieldSources(w.FieldSources)
+	for _, f := range fields {
+		m[string(f)] = src
+	}
+	w.FieldSources = EncodeFieldSources(m)
+}
+
+// IsScrapeProviderSource reports whether src identifies a metadata scrape provider.
+func IsScrapeProviderSource(src string) bool {
+	if src == "" || src == "user" || src == "embedded" || src == "filename" || src == "bookInfo" || src == "hint" || src == "discover" {
+		return false
+	}
+	if strings.HasPrefix(src, "discover:") || strings.HasPrefix(src, "discover-") {
+		return false
+	}
+	return strings.HasPrefix(src, "scrape:") || strings.Contains(src, ":")
+}
+
+func isLowConfidenceFieldSource(oldSrc string) bool {
+	switch oldSrc {
+	case "", "filename", "embedded", "bookInfo", "hint", "discover", "discover-hint":
+		return true
+	}
+	return strings.HasPrefix(oldSrc, "discover:") || strings.HasPrefix(oldSrc, "discover-")
+}
+
+// CanUpgradeFieldSource reports whether newSrc (e.g. scrape:provider:id) may upgrade an unlocked non-empty field owned by oldSrc.
+func CanUpgradeFieldSource(oldSrc, newSrc string) bool {
+	if !IsScrapeProviderSource(newSrc) {
+		return false
+	}
+	return isLowConfidenceFieldSource(oldSrc)
 }
 
 // cleanList trims, drops empties and de-duplicates (case-insensitively) while keeping order.

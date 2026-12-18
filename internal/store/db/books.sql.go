@@ -32,6 +32,39 @@ func (q *Queries) BatchSetBookGroup(ctx context.Context, arg BatchSetBookGroupPa
 	return err
 }
 
+const batchSetBookProgressIfOlder = `-- name: BatchSetBookProgressIfOlder :exec
+UPDATE books SET
+  progress = json_extract(?1, '$."' || books.book_hash || '".progress'),
+  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(CAST(json_extract(?1, '$."' || books.book_hash || '".updated_at') AS INTEGER), 0)),
+  synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
+WHERE books.user_id = ?3
+  AND books.book_hash IN (SELECT key FROM json_each(?1))
+  AND json_type(?1, '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.deleted_at IS NULL
+  AND (
+    books.updated_at IS NULL
+    OR (
+      json_extract(?1, '$."' || books.book_hash || '".updated_at') IS NOT NULL
+      AND CAST(json_extract(?1, '$."' || books.book_hash || '".updated_at') AS INTEGER) >= books.updated_at
+    )
+    OR (
+      CAST(json_extract(?1, '$."' || books.book_hash || '".allow_expected_match') AS INTEGER) = 1
+      AND books.progress IS json_extract(?1, '$."' || books.book_hash || '".expected_progress')
+    )
+  )
+`
+
+type BatchSetBookProgressIfOlderParams struct {
+	Items    interface{}
+	SyncedAt int64
+	UserID   string
+}
+
+func (q *Queries) BatchSetBookProgressIfOlder(ctx context.Context, arg BatchSetBookProgressIfOlderParams) error {
+	_, err := q.db.ExecContext(ctx, batchSetBookProgressIfOlder, arg.Items, arg.SyncedAt, arg.UserID)
+	return err
+}
+
 const batchSetBookReadingStatus = `-- name: BatchSetBookReadingStatus :exec
 UPDATE books SET
   reading_status = json_extract(?1, '$."' || books.book_hash || '".reading_status'),
@@ -873,79 +906,11 @@ func (q *Queries) PropagateWorkMetadata(ctx context.Context, arg PropagateWorkMe
 	return err
 }
 
-const pullBooks = `-- name: PullBooks :many
-SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM books
-WHERE user_id = ?1 AND synced_at > ?2
-  AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
-ORDER BY synced_at DESC
-`
-
-type PullBooksParams struct {
-	UserID string
-	Since  int64
-	Book   interface{}
-	Meta   interface{}
-}
-
-func (q *Queries) PullBooks(ctx context.Context, arg PullBooksParams) ([]Book, error) {
-	rows, err := q.db.QueryContext(ctx, pullBooks,
-		arg.UserID,
-		arg.Since,
-		arg.Book,
-		arg.Meta,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []Book{}
-	for rows.Next() {
-		var i Book
-		if err := rows.Scan(
-			&i.UserID,
-			&i.BookHash,
-			&i.MetaHash,
-			&i.Format,
-			&i.Title,
-			&i.SourceTitle,
-			&i.OriginalFilename,
-			&i.Author,
-			&i.GroupID,
-			&i.GroupName,
-			&i.GroupUpdatedAt,
-			&i.Tags,
-			&i.Progress,
-			&i.ReadingStatus,
-			&i.ReadingStatusUpdatedAt,
-			&i.CoverHash,
-			&i.CoverUpdatedAt,
-			&i.PageCount,
-			&i.Metadata,
-			&i.MetadataUpdatedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.DeletedAt,
-			&i.UploadedAt,
-			&i.SyncedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const pullBooksPage = `-- name: PullBooksPage :many
 SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM books
 WHERE user_id = ?1 AND synced_at > ?2
   AND ((?3 IS NULL AND ?4 IS NULL) OR book_hash = ?3 OR meta_hash = ?4)
-ORDER BY synced_at ASC
+ORDER BY synced_at ASC, book_hash ASC
 LIMIT ?5
 `
 
@@ -1012,52 +977,79 @@ func (q *Queries) PullBooksPage(ctx context.Context, arg PullBooksPageParams) ([
 	return items, nil
 }
 
-const pullConfigs = `-- name: PullConfigs :many
-SELECT c1.user_id, c1.book_hash, c1.meta_hash, c1.location, c1.xpointer, c1.progress, c1.rsvp_position, c1.search_config, c1.view_settings, c1.tts_packs, c1.created_at, c1.updated_at, c1.deleted_at FROM book_configs c1
-WHERE c1.user_id = ?1 AND c1.updated_at > ?2
-  AND ((?3 IS NULL AND ?4 IS NULL) OR c1.book_hash = ?3 OR c1.meta_hash = ?4)
-UNION
-SELECT c2.user_id, c2.book_hash, c2.meta_hash, c2.location, c2.xpointer, c2.progress, c2.rsvp_position, c2.search_config, c2.view_settings, c2.tts_packs, c2.created_at, c2.updated_at, c2.deleted_at FROM book_configs c2
-WHERE c2.user_id = ?1 AND c2.deleted_at > ?2
-  AND ((?3 IS NULL AND ?4 IS NULL) OR c2.book_hash = ?3 OR c2.meta_hash = ?4)
-ORDER BY updated_at DESC
+const pullBooksPageAfter = `-- name: PullBooksPageAfter :many
+SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM (
+SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM (
+  SELECT b.user_id, b.book_hash, b.meta_hash, b.format, b.title, b.source_title, b.original_filename, b.author, b.group_id, b.group_name, b.group_updated_at, b.tags, b.progress, b.reading_status, b.reading_status_updated_at, b.cover_hash, b.cover_updated_at, b.page_count, b.metadata, b.metadata_updated_at, b.created_at, b.updated_at, b.deleted_at, b.uploaded_at, b.synced_at FROM books b
+  WHERE b.user_id = ?1 AND b.synced_at = ?2 AND b.book_hash > ?3
+    AND ((?4 IS NULL AND ?5 IS NULL) OR b.book_hash = ?4 OR b.meta_hash = ?5)
+  ORDER BY b.book_hash ASC
+  LIMIT ?6
+)
+UNION ALL
+SELECT user_id, book_hash, meta_hash, format, title, source_title, original_filename, author, group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at, cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at, created_at, updated_at, deleted_at, uploaded_at, synced_at FROM (
+  SELECT b.user_id, b.book_hash, b.meta_hash, b.format, b.title, b.source_title, b.original_filename, b.author, b.group_id, b.group_name, b.group_updated_at, b.tags, b.progress, b.reading_status, b.reading_status_updated_at, b.cover_hash, b.cover_updated_at, b.page_count, b.metadata, b.metadata_updated_at, b.created_at, b.updated_at, b.deleted_at, b.uploaded_at, b.synced_at FROM books b
+  WHERE b.user_id = ?1 AND b.synced_at > ?2
+    AND ((?4 IS NULL AND ?5 IS NULL) OR b.book_hash = ?4 OR b.meta_hash = ?5)
+  ORDER BY b.synced_at ASC, b.book_hash ASC
+  LIMIT ?6
+)
+)
+ORDER BY synced_at ASC, book_hash ASC
+LIMIT ?6
 `
 
-type PullConfigsParams struct {
-	UserID string
-	Since  *int64
-	Book   interface{}
-	Meta   interface{}
+type PullBooksPageAfterParams struct {
+	UserID    string
+	Since     int64
+	AfterHash string
+	Book      interface{}
+	Meta      interface{}
+	Lim       int64
 }
 
-func (q *Queries) PullConfigs(ctx context.Context, arg PullConfigsParams) ([]BookConfig, error) {
-	rows, err := q.db.QueryContext(ctx, pullConfigs,
+func (q *Queries) PullBooksPageAfter(ctx context.Context, arg PullBooksPageAfterParams) ([]Book, error) {
+	rows, err := q.db.QueryContext(ctx, pullBooksPageAfter,
 		arg.UserID,
 		arg.Since,
+		arg.AfterHash,
 		arg.Book,
 		arg.Meta,
+		arg.Lim,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BookConfig{}
+	items := []Book{}
 	for rows.Next() {
-		var i BookConfig
+		var i Book
 		if err := rows.Scan(
 			&i.UserID,
 			&i.BookHash,
 			&i.MetaHash,
-			&i.Location,
-			&i.Xpointer,
+			&i.Format,
+			&i.Title,
+			&i.SourceTitle,
+			&i.OriginalFilename,
+			&i.Author,
+			&i.GroupID,
+			&i.GroupName,
+			&i.GroupUpdatedAt,
+			&i.Tags,
 			&i.Progress,
-			&i.RsvpPosition,
-			&i.SearchConfig,
-			&i.ViewSettings,
-			&i.TtsPacks,
+			&i.ReadingStatus,
+			&i.ReadingStatusUpdatedAt,
+			&i.CoverHash,
+			&i.CoverUpdatedAt,
+			&i.PageCount,
+			&i.Metadata,
+			&i.MetadataUpdatedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
+			&i.UploadedAt,
+			&i.SyncedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1149,55 +1141,80 @@ func (q *Queries) PullConfigsPage(ctx context.Context, arg PullConfigsPageParams
 	return items, nil
 }
 
-const pullNotes = `-- name: PullNotes :many
-SELECT n1.user_id, n1.book_hash, n1.id, n1.meta_hash, n1.type, n1.cfi, n1.xpointer0, n1.xpointer1, n1.page, n1.text, n1.style, n1.color, n1.note, n1.global, n1.ink, n1.crosspoint, n1.created_at, n1.updated_at, n1.deleted_at FROM book_notes n1
-WHERE n1.user_id = ?1 AND n1.updated_at > ?2
-  AND ((?3 IS NULL AND ?4 IS NULL) OR n1.book_hash = ?3 OR n1.meta_hash = ?4)
+const pullConfigsPageAfter = `-- name: PullConfigsPageAfter :many
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1 AND c.updated_at = CAST(?2 AS INTEGER) AND c.book_hash > ?3
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR c.book_hash = ?4 OR c.meta_hash = ?5)
+  ORDER BY c.book_hash ASC LIMIT ?6
+)
 UNION
-SELECT n2.user_id, n2.book_hash, n2.id, n2.meta_hash, n2.type, n2.cfi, n2.xpointer0, n2.xpointer1, n2.page, n2.text, n2.style, n2.color, n2.note, n2.global, n2.ink, n2.crosspoint, n2.created_at, n2.updated_at, n2.deleted_at FROM book_notes n2
-WHERE n2.user_id = ?1 AND n2.deleted_at > ?2
-  AND ((?3 IS NULL AND ?4 IS NULL) OR n2.book_hash = ?3 OR n2.meta_hash = ?4)
-ORDER BY updated_at DESC
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1 AND c.updated_at > CAST(?2 AS INTEGER)
+    AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR c.book_hash = ?4 OR c.meta_hash = ?5)
+  ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT ?6
+)
+UNION
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1 AND c.deleted_at = CAST(?2 AS INTEGER) AND c.book_hash > ?3
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR c.book_hash = ?4 OR c.meta_hash = ?5)
+  ORDER BY c.book_hash ASC LIMIT ?6
+)
+UNION
+SELECT user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position, search_config, view_settings, tts_packs, created_at, updated_at, deleted_at FROM (
+  SELECT c.user_id, c.book_hash, c.meta_hash, c.location, c.xpointer, c.progress, c.rsvp_position, c.search_config, c.view_settings, c.tts_packs, c.created_at, c.updated_at, c.deleted_at FROM book_configs c
+  WHERE c.user_id = ?1 AND c.deleted_at > CAST(?2 AS INTEGER)
+    AND c.deleted_at > COALESCE(c.updated_at, 0)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR c.book_hash = ?4 OR c.meta_hash = ?5)
+  ORDER BY c.deleted_at ASC, c.book_hash ASC LIMIT ?6
+)
+)
+ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash ASC
+LIMIT ?6
 `
 
-type PullNotesParams struct {
-	UserID string
-	Since  *int64
-	Book   interface{}
-	Meta   interface{}
+type PullConfigsPageAfterParams struct {
+	UserID    string
+	Since     int64
+	AfterHash string
+	Book      interface{}
+	Meta      interface{}
+	Lim       int64
 }
 
-func (q *Queries) PullNotes(ctx context.Context, arg PullNotesParams) ([]BookNote, error) {
-	rows, err := q.db.QueryContext(ctx, pullNotes,
+func (q *Queries) PullConfigsPageAfter(ctx context.Context, arg PullConfigsPageAfterParams) ([]BookConfig, error) {
+	rows, err := q.db.QueryContext(ctx, pullConfigsPageAfter,
 		arg.UserID,
 		arg.Since,
+		arg.AfterHash,
 		arg.Book,
 		arg.Meta,
+		arg.Lim,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []BookNote{}
+	items := []BookConfig{}
 	for rows.Next() {
-		var i BookNote
+		var i BookConfig
 		if err := rows.Scan(
 			&i.UserID,
 			&i.BookHash,
-			&i.ID,
 			&i.MetaHash,
-			&i.Type,
-			&i.Cfi,
-			&i.Xpointer0,
-			&i.Xpointer1,
-			&i.Page,
-			&i.Text,
-			&i.Style,
-			&i.Color,
-			&i.Note,
-			&i.Global,
-			&i.Ink,
-			&i.Crosspoint,
+			&i.Location,
+			&i.Xpointer,
+			&i.Progress,
+			&i.RsvpPosition,
+			&i.SearchConfig,
+			&i.ViewSettings,
+			&i.TtsPacks,
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DeletedAt,
@@ -1249,6 +1266,103 @@ func (q *Queries) PullNotesPage(ctx context.Context, arg PullNotesPageParams) ([
 	rows, err := q.db.QueryContext(ctx, pullNotesPage,
 		arg.UserID,
 		arg.Since,
+		arg.Book,
+		arg.Meta,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BookNote{}
+	for rows.Next() {
+		var i BookNote
+		if err := rows.Scan(
+			&i.UserID,
+			&i.BookHash,
+			&i.ID,
+			&i.MetaHash,
+			&i.Type,
+			&i.Cfi,
+			&i.Xpointer0,
+			&i.Xpointer1,
+			&i.Page,
+			&i.Text,
+			&i.Style,
+			&i.Color,
+			&i.Note,
+			&i.Global,
+			&i.Ink,
+			&i.Crosspoint,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const pullNotesPageAfter = `-- name: PullNotesPageAfter :many
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1 AND n.updated_at = CAST(?2 AS INTEGER) AND n.book_hash > ?3
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR n.book_hash = ?4 OR n.meta_hash = ?5)
+  ORDER BY n.book_hash ASC, n.id ASC LIMIT ?6
+)
+UNION
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1 AND n.updated_at > CAST(?2 AS INTEGER)
+    AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR n.book_hash = ?4 OR n.meta_hash = ?5)
+  ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT ?6
+)
+UNION
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1 AND n.deleted_at = CAST(?2 AS INTEGER) AND n.book_hash > ?3
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR n.book_hash = ?4 OR n.meta_hash = ?5)
+  ORDER BY n.book_hash ASC, n.id ASC LIMIT ?6
+)
+UNION
+SELECT user_id, book_hash, id, meta_hash, type, cfi, xpointer0, xpointer1, page, text, style, color, note, global, ink, crosspoint, created_at, updated_at, deleted_at FROM (
+  SELECT n.user_id, n.book_hash, n.id, n.meta_hash, n.type, n.cfi, n.xpointer0, n.xpointer1, n.page, n.text, n.style, n.color, n.note, n.global, n.ink, n.crosspoint, n.created_at, n.updated_at, n.deleted_at FROM book_notes n
+  WHERE n.user_id = ?1 AND n.deleted_at > CAST(?2 AS INTEGER)
+    AND n.deleted_at > COALESCE(n.updated_at, 0)
+    AND ((?4 IS NULL AND ?5 IS NULL) OR n.book_hash = ?4 OR n.meta_hash = ?5)
+  ORDER BY n.deleted_at ASC, n.book_hash ASC, n.id ASC LIMIT ?6
+)
+)
+ORDER BY MAX(COALESCE(updated_at, 0), COALESCE(deleted_at, 0)) ASC, book_hash ASC, id ASC
+LIMIT ?6
+`
+
+type PullNotesPageAfterParams struct {
+	UserID    string
+	Since     int64
+	AfterHash string
+	Book      interface{}
+	Meta      interface{}
+	Lim       int64
+}
+
+func (q *Queries) PullNotesPageAfter(ctx context.Context, arg PullNotesPageAfterParams) ([]BookNote, error) {
+	rows, err := q.db.QueryContext(ctx, pullNotesPageAfter,
+		arg.UserID,
+		arg.Since,
+		arg.AfterHash,
 		arg.Book,
 		arg.Meta,
 		arg.Lim,

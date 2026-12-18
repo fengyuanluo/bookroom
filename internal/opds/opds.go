@@ -169,11 +169,13 @@ func escapeURNID(id string) string {
 	return "urn:bookroom:" + strings.Join(parts, ":")
 }
 
+var fixedFeedEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func newFeed(base, id, title string) *feed {
 	return &feed{
 		Xmlns: "http://www.w3.org/2005/Atom", XmlnsDC: "http://purl.org/dc/terms/",
 		XmlnsOS: "http://a9.com/-/spec/opensearch/1.1/", XmlnsOPDS: "http://opds-spec.org/2010/catalog",
-		ID: escapeURNID(id), Title: title, Updated: stamp(time.Now()), Author: person{Name: "BookRoom"},
+		ID: escapeURNID(id), Title: title, Updated: stamp(fixedFeedEpoch), Author: person{Name: "BookRoom"},
 		Links: []link{
 			{Rel: "start", Href: base + "/opds", Type: Navigation, Title: "BookRoom"},
 			{Rel: "search", Href: base + "/opds/opensearch.xml", Type: OpenSearch, Title: "Search"},
@@ -195,7 +197,7 @@ func render(f *feed, contentType string) (Feed, error) {
 }
 
 func navEntry(id, title, href, kind, content string) entry {
-	e := entry{Title: title, ID: escapeURNID(id), Updated: stamp(time.Now()),
+	e := entry{Title: title, ID: escapeURNID(id), Updated: stamp(fixedFeedEpoch),
 		Links: []link{{Rel: "subsection", Href: href, Type: kind}}}
 	if content != "" {
 		e.Content = &text{Type: "text", Value: content}
@@ -311,8 +313,15 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	if nextCursor != "" {
 		f.Links = append(f.Links, link{Rel: "next", Href: withCursor(pageURL(q.Page+1), nextCursor), Type: Acquisition})
 	}
+	var maxUpdated time.Time
 	for i := range page.Items {
+		if page.Items[i].UpdatedAt.After(maxUpdated) {
+			maxUpdated = page.Items[i].UpdatedAt
+		}
 		f.Entries = append(f.Entries, bookEntry(base, &page.Items[i], coverMIMEs[page.Items[i].Hash]))
+	}
+	if !maxUpdated.IsZero() {
+		f.Updated = stamp(maxUpdated)
 	}
 	return f, nil
 }
@@ -402,15 +411,18 @@ func bookEntry(base string, b *model.Book, coverType string) entry {
 	}
 	if b.HasCover {
 		cover := fmt.Sprintf("%s/opds/books/%s/cover", base, b.Hash)
+		thumb := cover + "?w=320"
 		if b.CoverHash != nil && *b.CoverHash != "" {
-			cover += "?v=" + url.QueryEscape(*b.CoverHash)
+			v := url.QueryEscape(*b.CoverHash)
+			cover += "?v=" + v
+			thumb = cover + "&w=320"
 		}
 		if coverType == "" {
 			coverType = "image/jpeg"
 		}
 		e.Links = append(e.Links,
 			link{Rel: "http://opds-spec.org/image", Href: cover, Type: coverType},
-			link{Rel: "http://opds-spec.org/image/thumbnail", Href: cover, Type: coverType})
+			link{Rel: "http://opds-spec.org/image/thumbnail", Href: thumb, Type: coverType})
 	}
 	return e
 }

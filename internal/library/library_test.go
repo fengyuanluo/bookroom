@@ -396,10 +396,10 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	assert.True(t, created)
 
 	// Under ADR 0014, ingesting without a shelf must NOT project into any user's books table.
-	u1Rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: uid, Since: 0})
+	u1Rows, err := st.Q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: uid, Since: 0, Lim: 100})
 	require.NoError(t, err)
 	assert.Empty(t, u1Rows)
-	u2Rows, err := st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+	u2Rows, err := st.Q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: "u2", Since: 0, Lim: 100})
 	require.NoError(t, err)
 	assert.Empty(t, u2Rows)
 
@@ -407,7 +407,7 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	empty := ""
 	_, err = svc.SetState(ctx, uid, b1.Hash, &empty, true, nil, false)
 	require.NoError(t, err)
-	u1Rows, err = st.Q.PullBooks(ctx, db.PullBooksParams{UserID: uid, Since: 0})
+	u1Rows, err = st.Q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: uid, Since: 0, Lim: 100})
 	require.NoError(t, err)
 	assert.Empty(t, u1Rows)
 
@@ -417,7 +417,7 @@ func TestShelfScopedIngestAndSetStateRevive(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, b2.State.Shelf)
 	assert.Equal(t, "小说/科幻", *b2.State.Shelf)
-	u2Rows, err = st.Q.PullBooks(ctx, db.PullBooksParams{UserID: "u2", Since: 0})
+	u2Rows, err = st.Q.PullBooksPage(ctx, db.PullBooksPageParams{UserID: "u2", Since: 0, Lim: 100})
 	require.NoError(t, err)
 	assert.Empty(t, u2Rows)
 

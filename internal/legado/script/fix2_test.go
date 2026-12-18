@@ -111,9 +111,9 @@ func TestFix2CookieExactHostBuckets(t *testing.T) {
 	if out != "|tok=secret" {
 		t.Fatalf("unrelated domain cookie leak or own cookie lost: %q", out)
 	}
-	// Legacy/parent bucket remains readable from subdomain.
+	// Legacy/parent bucket remains readable from exact source host without leaking across sibling subdomains.
 	shared.Replace("example.com", []*http.Cookie{{Name: "parent", Value: "1"}})
-	out, err = rt.Eval(ctx, `cookie.getCookie("https://sub.example.com/")`, nil)
+	out, err = rt.Eval(ctx, `cookie.getCookie("https://www.example.com/")`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +122,10 @@ func TestFix2CookieExactHostBuckets(t *testing.T) {
 	}
 }
 
-// F-46: scoped cookie store allows sibling subdomains of the same registrable
-// parent, rejects unrelated domains and public suffixes themselves.
-func TestFix2CookieSiblingSubdomainAllowedAndPublicSuffixDenied(t *testing.T) {
+// Sibling subdomains under the same registrable parent must NOT receive cookies
+// set on a host-specific bucket; parent-domain cookies remain visible and public
+// suffixes are denied.
+func TestFix2CookieSiblingSubdomainDeniedAndPublicSuffixDenied(t *testing.T) {
 	shared := fetcher.NewSessionCookieStore()
 	src := &domain.BookSource{SourceID: "sib", BookSourceURL: "https://www.example.com"}
 	rt := script.NewRuntime(script.Policy{
@@ -134,7 +135,9 @@ func TestFix2CookieSiblingSubdomainAllowedAndPublicSuffixDenied(t *testing.T) {
 	ctx := context.Background()
 	out, err := rt.Eval(ctx, `
 		cookie.setCookie("https://www.example.com/", "tok=abc");
+		cookie.setCookie("https://example.com/", "p=1");
 		[
+			cookie.getCookie("https://www.example.com/"),
 			cookie.getCookie("https://api.example.com/"),
 			cookie.getCookie("https://m.example.com/"),
 			cookie.getCookie("https://passport.example.com/"),
@@ -144,8 +147,8 @@ func TestFix2CookieSiblingSubdomainAllowedAndPublicSuffixDenied(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out != "tok=abc|tok=abc|tok=abc|" {
-		t.Fatalf("sibling subdomain handling wrong: %q", out)
+	if out != "p=1; tok=abc||||" && out != "tok=abc; p=1||||" {
+		t.Fatalf("sibling subdomain isolation failed: %q", out)
 	}
 
 	// Public suffix entries must not act as shared parents. Under the PSL,

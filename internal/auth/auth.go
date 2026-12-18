@@ -935,6 +935,84 @@ func (s *Service) RevokeAll(ctx context.Context, userID string) error {
 	return err
 }
 
+// RevokeLocalSession revokes only the caller's access token JTI and any refresh
+// token paired with it, leaving other logged-in sessions and device keys intact.
+func (s *Service) RevokeLocalSession(ctx context.Context, userID, accessToken string) error {
+	jti, exp, ok := s.parseAccessJTI(accessToken)
+	if ok && exp.After(time.Now()) {
+		if err := s.revokeJTI(ctx, jti, exp); err != nil {
+			return err
+		}
+	}
+	if s.st == nil || s.st.W == nil {
+		return nil
+	}
+	if ok && jti != "" {
+		_, err := s.st.W.ExecContext(ctx,
+			`DELETE FROM refresh_tokens WHERE user_id = ? AND access_jti = ?`, userID, jti)
+		return err
+	}
+	if s.st.WQ != nil {
+		return s.st.WQ.DeleteUserRefreshTokens(ctx, userID)
+	}
+	return nil
+}
+
+// RevokeOtherSessions revokes all other web sessions for userID while preserving
+// the caller's active session (accessToken + paired refresh token) and device keys.
+func (s *Service) RevokeOtherSessions(ctx context.Context, userID, accessToken string) error {
+	if s.st == nil {
+		return nil
+	}
+	keepJTI, _, _ := s.parseAccessJTI(accessToken)
+	nowMs := time.Now().UnixMilli()
+	type otherJTI struct {
+		jti string
+		exp time.Time
+	}
+	var toRevoke []otherJTI
+	if s.st.R != nil {
+		rows, err := s.st.R.QueryContext(ctx,
+			`SELECT access_jti, access_expires_at FROM refresh_tokens
+			 WHERE user_id = ? AND access_jti != ? AND access_jti != '' AND access_expires_at > ?`,
+			userID, keepJTI, nowMs)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var j string
+			var expMs int64
+			if err := rows.Scan(&j, &expMs); err == nil && j != "" {
+				toRevoke = append(toRevoke, otherJTI{jti: j, exp: time.UnixMilli(expMs)})
+			}
+		}
+		_ = rows.Close()
+	}
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		for _, item := range toRevoke {
+			if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+				Jti: item.jti, ExpiresAt: item.exp.UnixMilli(),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if s.st.W != nil {
+		if _, err := s.st.W.ExecContext(ctx,
+			`DELETE FROM refresh_tokens WHERE user_id = ? AND access_jti != ?`, userID, keepJTI); err != nil {
+			return err
+		}
+	}
+	for _, item := range toRevoke {
+		s.cacheRevokedJTI(item.jti, item.exp)
+	}
+	return nil
+}
+
 // issue mints a token pair. authTime is the password-authentication time
 // (zero for refresh-minted pairs): step-up checks must use it, not iat, so a
 // stolen refresh token cannot mint a "recently authenticated" access token

@@ -25,8 +25,12 @@ type EPUBMeta struct {
 	Identifier  string // stable non-UUID identifier, e.g. "urn:bookroom:serial:wk_..."
 	Title       string
 	Author      string
+	Authors     []string
 	Description string
 	Language    string
+	Publisher   string
+	Published   string
+	ISBN        string
 	Tags        []string
 	CoverBytes  []byte
 	CoverMIME   string // e.g. "image/jpeg" or "image/png"
@@ -388,13 +392,28 @@ func buildContentOPF(meta EPUBMeta, chapters []EPUBChapter, hasCover bool, cover
 	b.WriteString(`<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">` + "\n")
 	b.WriteString(`<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">` + "\n")
 	b.WriteString(`  <dc:identifier id="bookid">` + xmlEscape(meta.Identifier) + `</dc:identifier>` + "\n")
+	if isbn := strings.TrimSpace(meta.ISBN); isbn != "" {
+		b.WriteString(`  <dc:identifier id="isbn">urn:isbn:` + xmlEscape(isbn) + `</dc:identifier>` + "\n")
+	}
 	b.WriteString(`  <dc:title>` + xmlEscape(meta.Title) + `</dc:title>` + "\n")
-	if meta.Author != "" {
+	if len(meta.Authors) > 0 {
+		for _, a := range meta.Authors {
+			if t := strings.TrimSpace(a); t != "" {
+				b.WriteString(`  <dc:creator>` + xmlEscape(t) + `</dc:creator>` + "\n")
+			}
+		}
+	} else if meta.Author != "" {
 		b.WriteString(`  <dc:creator>` + xmlEscape(meta.Author) + `</dc:creator>` + "\n")
 	}
 	b.WriteString(`  <dc:language>` + xmlEscape(meta.Language) + `</dc:language>` + "\n")
 	if meta.Description != "" {
 		b.WriteString(`  <dc:description>` + xmlEscape(meta.Description) + `</dc:description>` + "\n")
+	}
+	if pub := strings.TrimSpace(meta.Publisher); pub != "" {
+		b.WriteString(`  <dc:publisher>` + xmlEscape(pub) + `</dc:publisher>` + "\n")
+	}
+	if pubd := strings.TrimSpace(meta.Published); pubd != "" {
+		b.WriteString(`  <dc:date>` + xmlEscape(pubd) + `</dc:date>` + "\n")
 	}
 	for _, tag := range meta.Tags {
 		if t := strings.TrimSpace(tag); t != "" {

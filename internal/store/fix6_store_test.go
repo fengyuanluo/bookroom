@@ -33,13 +33,13 @@ func explainPlan(t *testing.T, st *store.Store, query string, args ...any) strin
 	return strings.Join(lines, "\n")
 }
 
-// F-14: the three Batch* state updates must be driven by the json_each key set
+// F-14: the four Batch* state updates must be driven by the json_each key set
 // (PK SEARCH), not scan every book the user owns per chunk.
 func TestFix6BatchStateQueriesUseHashIndex(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("queries", "books.sql"))
 	require.NoError(t, err)
-	assert.Equal(t, 3, strings.Count(string(raw), "book_hash IN (SELECT key FROM json_each"),
-		"all three Batch* queries carry the IN json_each driver")
+	assert.Equal(t, 4, strings.Count(string(raw), "book_hash IN (SELECT key FROM json_each"),
+		"all four Batch* queries carry the IN json_each driver")
 
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "fix6.db"))

@@ -86,7 +86,11 @@ type OriginHit struct {
 	SourceID    string `json:"sourceId"`
 	SourceName  string `json:"sourceName"`
 	BookURL     string `json:"bookUrl,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Author      string `json:"author,omitempty"`
 	Kind        string `json:"kind,omitempty"`
+	Intro       string `json:"intro,omitempty"`
+	WordCount   string `json:"wordCount,omitempty"`
 	LastChapter string `json:"lastChapter,omitempty"`
 	CoverURL    string `json:"coverUrl,omitempty"`
 	InLibrary   bool   `json:"inLibrary,omitempty"`
@@ -338,11 +342,19 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 			continue
 		}
 		key := workKeyFromFolded(foldedName, foldedAuthor)
+		if foldedAuthor == "" || isJunkAuthor(foldedAuthor) {
+			sum := sha256.Sum256([]byte(foldedName + "\x00" + c.SourceID + "\x00" + c.BookURL))
+			key = key + "::" + hex.EncodeToString(sum[:8])
+		}
 		origin := OriginHit{
 			SourceID:    c.SourceID,
 			SourceName:  c.SourceName,
 			BookURL:     c.BookURL,
+			Name:        c.Name,
+			Author:      c.Author,
 			Kind:        c.Kind,
+			Intro:       c.Intro,
+			WordCount:   c.WordCount,
 			LastChapter: c.LastChapter,
 			CoverURL:    c.CoverURL,
 			InLibrary:   c.InLibrary,
@@ -390,6 +402,15 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 			if c.IsSerial {
 				existing.IsSerial = true
 			}
+		}
+		if existing.Author == "" && c.Author != "" && !isJunkAuthor(Fold(c.Author)) {
+			existing.Author = c.Author
+		}
+		if existing.Kind == "" && c.Kind != "" {
+			existing.Kind = c.Kind
+		}
+		if existing.WordCount == "" && c.WordCount != "" {
+			existing.WordCount = c.WordCount
 		}
 		if existing.CoverURL == "" && c.CoverURL != "" {
 			existing.CoverURL = c.CoverURL

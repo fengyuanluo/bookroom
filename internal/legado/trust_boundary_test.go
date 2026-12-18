@@ -170,3 +170,90 @@ func TestFetchCoverBitmapOnly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "image/png", cov.ContentType)
 }
+
+// P0-B: source headers (Authorization/custom) and cookies are sent only on same-origin requests;
+// cross-origin requests and cross-origin cover fetches/redirects never leak Authorization or Cookie.
+func TestFetchCoverAndSourceHeadersOriginBinding(t *testing.T) {
+	pngBytes := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 16)...)
+	var (
+		sameAuth, sameCookie   string
+		cdnAuth, cdnCookie     string
+		cdnCustom              string
+		redirAuth, redirCookie string
+	)
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cover.png":
+			cdnAuth = r.Header.Get("Authorization")
+			cdnCookie = r.Header.Get("Cookie")
+			cdnCustom = r.Header.Get("X-Secret-Key")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case "/redir-target.png":
+			redirAuth = r.Header.Get("Authorization")
+			redirCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		}
+	}))
+	defer cdnSrv.Close()
+
+	var srcSrv *httptest.Server
+	srcSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/c/zlib/cover":
+			sameAuth = r.Header.Get("Authorization")
+			sameCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+		case "/c/zlib/redir":
+			http.Redirect(w, r, cdnSrv.URL+"/redir-target.png", http.StatusFound)
+		case "/c/zlib/book":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"name":"Book"}`))
+		}
+	}))
+	defer srcSrv.Close()
+
+	srcURL, err := url.Parse(srcSrv.URL)
+	require.NoError(t, err)
+	eng := legado.NewEngine([]string{srcURL.Host})
+	eng.SetAllowLoopbackForTest(true)
+
+	src := &legado.BookSource{
+		SourceID:      "src_b2a",
+		BookSourceURL: srcSrv.URL + "/c/zlib",
+		IsTrusted:     true,
+		Header:        `{"Authorization":"Bearer secret-consumer-tok","X-Secret-Key":"topsecret","User-Agent":"BookRoomTest/1.0"}`,
+		Cookies:       map[string]string{srcURL.Host: "sid=source_cookie"},
+	}
+	ctx := context.Background()
+
+	// 1. Same-origin trusted cover receives Authorization and Cookie.
+	cov, err := eng.FetchCover(ctx, src, srcSrv.URL+"/c/zlib/cover")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", cov.ContentType)
+	require.Equal(t, "Bearer secret-consumer-tok", sameAuth)
+	require.Contains(t, sameCookie, "sid=source_cookie")
+
+	// 2. Cross-origin cover fetch strips Authorization, custom headers, and Cookie.
+	cov, err = eng.FetchCover(ctx, src, cdnSrv.URL+"/cover.png")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", cov.ContentType)
+	require.Empty(t, cdnAuth, "cross-origin cover must not receive Authorization")
+	require.Empty(t, cdnCookie, "cross-origin cover must not receive Cookie")
+	require.Empty(t, cdnCustom, "cross-origin cover must not receive custom source headers")
+
+	// 3. Same-origin cover redirecting to cross-origin CDN strips Authorization and Cookie on redirect hop.
+	cov, err = eng.FetchCover(ctx, src, srcSrv.URL+"/c/zlib/redir")
+	require.NoError(t, err)
+	require.Equal(t, "image/png", cov.ContentType)
+	require.Empty(t, redirAuth, "redirected cover must strip Authorization")
+	require.Empty(t, redirCookie, "redirected cover must strip Cookie")
+
+	// 4. Without loopback test bypass, cross-origin cover pointing to loopback/private IP is blocked
+	// even when the source itself is trusted and whitelisted.
+	engStrict := legado.NewEngine([]string{srcURL.Host})
+	_, err = engStrict.FetchCover(ctx, src, cdnSrv.URL+"/cover.png")
+	require.Error(t, err, "cross-origin cover to loopback must be blocked by strict netutil policy")
+}

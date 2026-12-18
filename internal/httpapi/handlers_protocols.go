@@ -74,8 +74,11 @@ func (s *Server) OpdsRoot(ctx context.Context, _ api.OpdsRootRequestObject) (api
 }
 
 func (s *Server) OpdsBooks(ctx context.Context, r api.OpdsBooksRequestObject) (api.OpdsBooksResponseObject, error) {
-	q := opds.BookQuery{Tag: deref(r.Params.Tag), Page: page(r.Params.Page)}
+	q := opds.BookQuery{Tag: deref(r.Params.Tag), Page: page(r.Params.Page), Cursor: deref(r.Params.Cursor)}
 	params := url.Values{}
+	if q.Cursor != "" {
+		params.Set("cursor", q.Cursor)
+	}
 	var titleParts []string
 	idParts := []string{"books"}
 	if r.Params.Sort != nil {
@@ -146,11 +149,16 @@ func (s *Server) OpdsOpenSearch(ctx context.Context, _ api.OpdsOpenSearchRequest
 }
 
 func (s *Server) OpdsDownload(ctx context.Context, r api.OpdsDownloadRequestObject) (api.OpdsDownloadResponseObject, error) {
-	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
+	release, err := s.acquireDownloadSlot(currentUser(ctx).ID)
 	if err != nil {
 		return nil, err
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true}, nil
+	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable", release: release}, nil
 }
 
 func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (api.OpdsCoverResponseObject, error) {

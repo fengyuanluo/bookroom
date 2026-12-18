@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andybalholm/brotli"
+
 	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/platform/ssrfnet"
 )
@@ -186,7 +188,8 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 			case <-timer.C:
 			}
 		}
-		resp, err := f.fetchOnce(ctx, route, req)
+		attemptTimeout := splitAttemptTimeout(ctx, totalTimeout, attempts-attempt)
+		resp, err := f.fetchOnce(ctx, route, req, attemptTimeout)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil || !retryable(req, err) {
@@ -235,11 +238,13 @@ func retryAfterDelay(err error) time.Duration {
 	return 0
 }
 
-func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req domain.FetchRequest) (*domain.FetchResponse, error) {
+func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req domain.FetchRequest, effectiveTimeout time.Duration) (*domain.FetchResponse, error) {
 	started := time.Now()
-	effectiveTimeout := f.timeout
-	if req.Timeout > 0 {
-		effectiveTimeout = req.Timeout
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = f.timeout
+		if req.Timeout > 0 {
+			effectiveTimeout = req.Timeout
+		}
 	}
 	if effectiveTimeout > 0 {
 		var cancel context.CancelFunc
@@ -265,28 +270,33 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 		bodyLimit = req.MaxBodyBytes
 	}
 	// F-04: reserve global body budget before reading/decoding so
-	// concurrent fetches cannot collectively exceed it. Avoid reserving the
-	// full 10 MiB limit for tiny responses when Content-Length is known,
-	// and use a modest opening reservation for chunked bodies.
+	// concurrent fetches cannot collectively exceed it. When Content-Length is
+	// unknown (chunked transfer), resize incrementally as chunks arrive so
+	// streaming bodies abort immediately if the global budget saturates.
 	initialReservation := KnownBodyReservationSize(bodyLimit, resp.ContentLength)
 	res, err := sharedBodyBudget.AcquireReservation(ctx, initialReservation)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Release()
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	rawBody, err := readBodyStreamingBounded(ctx, resp.Body, bodyLimit, res)
 	if err != nil {
-		return nil, err
-	}
-	if int64(len(rawBody)) > bodyLimit {
-		return nil, errResponseTooLarge
-	}
-	if err := res.Resize(ctx, int64(len(rawBody))); err != nil {
 		return nil, err
 	}
 
 	respBody := rawBody
-	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") || hasGzipMagic(rawBody) {
+	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch {
+	case ce == "br":
+		if err := res.Resize(ctx, bodyLimit); err != nil {
+			return nil, err
+		}
+		decoded, err := decodeBrotliBounded(rawBody, bodyLimit)
+		if err != nil {
+			return nil, err
+		}
+		respBody = decoded
+	case ce == "gzip" || hasGzipMagic(rawBody):
 		// Gzip can expand up to bodyLimit; reserve that bound before decoding
 		// so concurrent decompression stays within the global budget.
 		if err := res.Resize(ctx, bodyLimit); err != nil {
@@ -412,9 +422,90 @@ func (f *HTTPFetcher) buildHTTPRequest(ctx context.Context, guard *ssrfnet.Guard
 		httpReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	}
 	if httpReq.Header.Get("Accept-Encoding") == "" {
-		httpReq.Header.Set("Accept-Encoding", "gzip")
+		httpReq.Header.Set("Accept-Encoding", "gzip, br")
 	}
 	return httpReq, nil
+}
+
+func bucketRouteTimeout(d time.Duration) time.Duration {
+	switch {
+	case d <= 15*time.Second:
+		return 15 * time.Second
+	case d <= 30*time.Second:
+		return 30 * time.Second
+	case d <= 60*time.Second:
+		return 60 * time.Second
+	default:
+		return 120 * time.Second
+	}
+}
+
+func splitAttemptTimeout(ctx context.Context, fallback time.Duration, remainingAttempts int) time.Duration {
+	if remainingAttempts <= 1 {
+		return fallback
+	}
+	avail := fallback
+	if dl, ok := ctx.Deadline(); ok {
+		avail = time.Until(dl)
+	}
+	if avail <= 0 {
+		return fallback
+	}
+	slice := avail / time.Duration(remainingAttempts)
+	if slice < 2*time.Second && avail >= 2*time.Second {
+		return 2 * time.Second
+	}
+	if slice <= 0 {
+		return avail
+	}
+	return slice
+}
+
+func readBodyStreamingBounded(ctx context.Context, r io.Reader, bodyLimit int64, res *reservation) ([]byte, error) {
+	const (
+		readChunkSize = 32 << 10
+		resizeStep    = 256 << 10
+	)
+	var out bytes.Buffer
+	buf := make([]byte, readChunkSize)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if int64(out.Len()+n) > bodyLimit {
+				return nil, errResponseTooLarge
+			}
+			out.Write(buf[:n])
+			cur := int64(out.Len())
+			if cur > res.n {
+				nextRes := min(bodyLimit, max(cur, res.n+resizeStep))
+				if err := res.Resize(ctx, nextRes); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, rerr
+		}
+	}
+	if err := res.Resize(ctx, int64(out.Len())); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func decodeBrotliBounded(data []byte, maxBytes int64) ([]byte, error) {
+	br := brotli.NewReader(bytes.NewReader(data))
+	out, err := io.ReadAll(io.LimitReader(br, maxBytes+1))
+	if err != nil && int64(len(out)) <= maxBytes {
+		return nil, err
+	}
+	if int64(len(out)) > maxBytes {
+		return nil, errResponseTooLarge
+	}
+	return out, nil
 }
 
 func decodeGzipBounded(data []byte, maxBytes int64) ([]byte, error) {

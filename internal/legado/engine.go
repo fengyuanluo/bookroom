@@ -128,6 +128,27 @@ func (e *Engine) baseFetcherFor(src *BookSource) *fetcher.HTTPFetcher {
 	return e.untrustedFetcher
 }
 
+func (e *Engine) untrustedBaseFetcher() *fetcher.HTTPFetcher {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.untrustedFetcher
+}
+
+func (e *Engine) isTrustedHostURL(rawURL string) bool {
+	if len(e.trustedHosts) == 0 {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	g := netutil.MustGuard(netutil.Policy{
+		AllowTrustedInternal: true,
+		TrustedHosts:         e.trustedHosts,
+	})
+	return g.IsTrustedURL(u)
+}
+
 // toDomainSource converts BookRoom's BookSource DTO into the migrated domain.BookSource
 // using direct struct conversion and Legado default filling (no JSON round-trips).
 func toDomainSource(src *BookSource) (*domain.BookSource, error) {
@@ -300,19 +321,57 @@ func (r *mapVarRepo) Snapshot() map[string]string {
 
 // sourceFetcher wraps HTTPFetcher to inject source headers, persisted cookies, and trusted Problem+JSON decoding.
 type sourceFetcher struct {
-	base       *fetcher.HTTPFetcher
-	src        *BookSource
-	dsrc       *domain.BookSource
-	memCookies *script.MemoryCookieStore
-	extraHdrs  map[string]string
+	base          *fetcher.HTTPFetcher
+	untrustedBase *fetcher.HTTPFetcher
+	src           *BookSource
+	dsrc          *domain.BookSource
+	memCookies    *script.MemoryCookieStore
+	extraHdrs     map[string]string
+}
+
+func isSameSourceOrigin(src *BookSource, rawURL string) bool {
+	if src == nil {
+		return false
+	}
+	srcU, err := url.Parse(strings.TrimSpace(src.BookSourceURL))
+	if err != nil || srcU.Scheme == "" || srcU.Host == "" {
+		return false
+	}
+	reqU, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || reqU.Scheme == "" || reqU.Host == "" {
+		return false
+	}
+	return netutil.SameOrigin(srcU, reqU)
+}
+
+func isHarmlessCrossOriginHeader(k string) bool {
+	switch http.CanonicalHeaderKey(k) {
+	case "User-Agent", "Accept", "Accept-Language", "Accept-Encoding":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasHeaderKey(headers map[string]string, key string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*domain.FetchResponse, error) {
 	if req.Headers == nil {
 		req.Headers = map[string]string{}
 	}
+	sameOrigin := isSameSourceOrigin(f.src, req.URL)
 	for k, v := range f.extraHdrs {
-		if _, exists := req.Headers[k]; !exists {
+		if !sameOrigin && !isHarmlessCrossOriginHeader(k) {
+			continue
+		}
+		if !hasHeaderKey(req.Headers, k) {
 			req.Headers[k] = v
 		}
 	}
@@ -323,11 +382,14 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 		if req.ConcurrentRate == "" {
 			req.ConcurrentRate = f.dsrc.ConcurrentRate
 		}
-		req.UseCookieJar = f.dsrc.EnabledCookieJar
+		req.UseCookieJar = sameOrigin && f.dsrc.EnabledCookieJar
+	} else if !sameOrigin {
+		req.UseCookieJar = false
 	}
-	// Always inject persisted per-domain cookies into outgoing requests regardless of enabledCookieJar,
+	// Always inject persisted per-domain cookies into same-origin requests regardless of enabledCookieJar,
 	// merging so explicit request Cookie headers take precedence (matching upstream Legado AnalyzeUrl.kt:752-768).
-	if f.memCookies != nil {
+	// Cross-origin requests never receive source cookies.
+	if sameOrigin && f.memCookies != nil {
 		if ck := f.memCookies.GetCookie(req.URL); ck != "" {
 			cookieKey := "Cookie"
 			existing := ""
@@ -349,23 +411,29 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 			}
 		}
 	}
-	if f.src != nil && f.src.IsTrusted && req.TrustedOrigin == "" {
-		// Per-source获信 origin binding (F-44): trusted exception only on the
+	baseFetcher := f.base
+	if !sameOrigin {
+		req.TrustedOrigin = ""
+		if f.untrustedBase != nil {
+			baseFetcher = f.untrustedBase
+		}
+	} else if f.src != nil && f.src.IsTrusted && req.TrustedOrigin == "" {
+		// Per-source origin binding (F-44): trusted exception only on the
 		// source's own origin, never other trusted hosts.
 		req.TrustedOrigin = f.src.BookSourceURL
 	}
-	// For trusted sources, allow non-2xx so we can decode structured RFC 9457 application/problem+json errors.
-	wantProblemDecode := f.src != nil && f.src.IsTrusted && !req.AllowNonSuccess
+	// For trusted same-origin requests, allow non-2xx so we can decode structured RFC 9457 application/problem+json errors.
+	wantProblemDecode := sameOrigin && f.src != nil && f.src.IsTrusted && !req.AllowNonSuccess
 	if wantProblemDecode {
 		req.AllowNonSuccess = true
 	}
 
-	resp, err := f.base.Fetch(ctx, req)
+	resp, err := baseFetcher.Fetch(ctx, req)
 	if err != nil {
 		return nil, mapFetchError(err)
 	}
-	// Absorb response Set-Cookie headers ONLY when enabledCookieJar=true (matching upstream Legado).
-	if f.memCookies != nil && f.src != nil && f.src.EnabledCookieJar && resp.Headers != nil {
+	// Absorb response Set-Cookie headers ONLY when same-origin and enabledCookieJar=true.
+	if sameOrigin && f.memCookies != nil && f.src != nil && f.src.EnabledCookieJar && resp.Headers != nil {
 		for _, sc := range resp.Headers.Values("Set-Cookie") {
 			if part, _, _ := strings.Cut(sc, ";"); strings.Contains(part, "=") {
 				f.memCookies.ReplaceCookie(resp.URL, strings.TrimSpace(part))
@@ -480,11 +548,12 @@ func (e *Engine) openRuntime(ctx context.Context, src *BookSource) (*sourceRunti
 	}
 
 	sf := &sourceFetcher{
-		base:       e.baseFetcherFor(src),
-		src:        src,
-		dsrc:       dsrc,
-		memCookies: memCookies,
-		extraHdrs:  extraHdrs,
+		base:          e.baseFetcherFor(src),
+		untrustedBase: e.untrustedBaseFetcher(),
+		src:           src,
+		dsrc:          dsrc,
+		memCookies:    memCookies,
+		extraHdrs:     extraHdrs,
 	}
 
 	infoMap := e.infoMapStore.GetFor(ctx, script.SourceNamespaceKey(src.SourceID, src.BookSourceURL), vars)
@@ -1283,6 +1352,9 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
 			return nil, fmt.Errorf("mainJs getChapters json: %w", err)
 		}
+		if len(rows) > maxTocChapters {
+			return nil, fmt.Errorf("legado: toc exceeds %d chapter limit", maxTocChapters)
+		}
 		out := make([]Chapter, 0, len(rows))
 		for i, row := range rows {
 			title := strings.TrimSpace(row.Title)
@@ -1378,6 +1450,9 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 				URL:      chURL,
 				IsVolume: isVol,
 			})
+			if len(chapters) > maxTocChapters {
+				return nil, fmt.Errorf("legado: toc exceeds %d chapter limit", maxTocChapters)
+			}
 		}
 		nextURL = ""
 		if strings.TrimSpace(r.NextTocURL) != "" {
@@ -1515,8 +1590,33 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 const (
 	chapterBatchChunkSize   = 100
 	chapterBatchWorkers     = 4
-	chapterBatchMaxOutBytes = 24 << 20
+	chapterBatchMaxOutBytes = 16 << 20
+	maxTocChapters          = 50000
+	maxSearchBookList       = 200
 )
+
+// SetMaxConcurrentVMs aligns the shared script PageSession VM semaphore with
+// the worker concurrency ceiling.
+func SetMaxConcurrentVMs(n int) {
+	script.SetGlobalMaxConcurrentVMs(n)
+}
+
+func jsonEscapedStringSize(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '\\', '"', '\n', '\r', '\t':
+			n++
+		case '<', '>', '&':
+			n += 5 // \u003c / \u003e / \u0026
+		default:
+			if c < 0x20 {
+				n += 5 // \u00XX
+			}
+		}
+	}
+	return n
+}
 
 // ErrChapterBatchTooLarge reports that the batch output cap was reached;
 // the returned map holds the chapters fetched before the cap (F-32).
@@ -1554,16 +1654,17 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 	defer cancel()
 
 	out := make(map[string]string, len(chapters))
-	outBytes := 0
+	outBytes := 2 // outer JSON braces
 	add := func(url, text string) bool {
 		if text == "" || out[url] != "" {
 			return true
 		}
-		if outBytes+len(text) > chapterBatchMaxOutBytes {
+		entryBytes := jsonEscapedStringSize(url) + jsonEscapedStringSize(text) + 6
+		if outBytes+entryBytes > chapterBatchMaxOutBytes {
 			return false
 		}
 		out[url] = text
-		outBytes += len(text)
+		outBytes += entryBytes
 		return true
 	}
 
@@ -1669,6 +1770,15 @@ func (e *Engine) ChapterBatch(ctx context.Context, src *BookSource, bookURL stri
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("chapter batch worker panic: %v", rec))
+					mu.Unlock()
+					for range jobs {
+					}
+				}
+			}()
 			sr, err := e.openRuntime(batchCtx, src)
 			if err != nil {
 				mu.Lock()
@@ -1961,9 +2071,35 @@ func (e *Engine) FetchCover(ctx context.Context, src *BookSource, coverURL strin
 	if err != nil {
 		return CoverResult{}, mapScriptError(err)
 	}
-	resp, err := urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
-	if err != nil {
-		return CoverResult{}, mapScriptError(err)
+	var resp *domain.FetchResponse
+	sameOrigin := isSameSourceOrigin(src, req.URL)
+	useTrustedChannel := sameOrigin && src.IsTrusted && e.isTrustedHostURL(req.URL)
+	if sameOrigin && (!src.IsTrusted || useTrustedChannel) {
+		resp, err = urlrule.Fetch(ctx, sr.fetcher, req, sr.ps.Eval)
+		if err != nil {
+			return CoverResult{}, mapScriptError(err)
+		}
+	} else {
+		// Cross-origin cover (or trusted source whose cover URL is external/unlisted):
+		// strict direct fetch with zero source headers, zero cookies, and strict netutil SSRF policy.
+		harmless := map[string]string{}
+		for k, v := range req.Headers {
+			if isHarmlessCrossOriginHeader(k) {
+				harmless[k] = v
+			}
+		}
+		directReq := domain.FetchRequest{
+			URL:            req.URL,
+			Method:         http.MethodGet,
+			Headers:        harmless,
+			SourceKey:      req.SourceKey,
+			ConcurrentRate: req.ConcurrentRate,
+			UseCookieJar:   false,
+		}
+		resp, err = e.untrustedBaseFetcher().Fetch(ctx, directReq)
+		if err != nil {
+			return CoverResult{}, mapScriptError(mapFetchError(err))
+		}
 	}
 	data := resp.Body
 
@@ -2056,6 +2192,9 @@ func (sr *sourceRuntime) parseBookList(ctx context.Context, raw []byte, baseURL 
 	elems, err := analyzer.GetElements(ctx, listRule, input)
 	if err != nil {
 		return nil, mapScriptError(err)
+	}
+	if len(elems) > maxSearchBookList {
+		elems = elems[:maxSearchBookList]
 	}
 	out := make([]SearchBook, 0, len(elems))
 	for _, el := range elems {

@@ -2042,19 +2042,32 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 	// 'running' job to 'pending' immediately (without attempt/backoff) using a
 	// detached short timeout, otherwise it sits stranded until the 10m lease.
 	if ctx.Err() != nil && err != nil {
-		upd := db.UpdateScrapeJobParams{
-			WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
-			Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
-			LastError: job.LastError, UpdatedAt: now.UnixMilli(),
-		}
 		resCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		if uerr := s.st.WQ.UpdateScrapeJob(resCtx, upd); uerr != nil {
+		var uerr error
+		if job.Status == scrapeJobRunning {
+			_, uerr = s.st.WQ.UpdateScrapeJobIfRunning(resCtx, db.UpdateScrapeJobIfRunningParams{
+				WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
+				Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
+				LastError: job.LastError, UpdatedAt: now.UnixMilli(),
+				ExpectedUpdatedAt: job.UpdatedAt,
+			})
+		} else {
+			uerr = s.st.WQ.UpdateScrapeJob(resCtx, db.UpdateScrapeJobParams{
+				WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
+				Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
+				LastError: job.LastError, UpdatedAt: now.UnixMilli(),
+			})
+		}
+		if uerr != nil {
 			s.log.Error("scrape: requeue job on shutdown", "work_id", job.WorkID, "err", uerr)
 		}
 		return
 	}
-	upd := db.UpdateScrapeJobParams{WorkID: job.WorkID, Status: status, Attempts: job.Attempts, NextRunAt: job.NextRunAt, UpdatedAt: now.UnixMilli()}
+	finalStatus := status
+	finalAttempts := job.Attempts
+	finalNextRun := job.NextRunAt
+	finalLastError := ""
 	var qe *PauseError
 	switch {
 	case errors.As(err, &qe):
@@ -2062,16 +2075,16 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 		if retryAt.IsZero() {
 			retryAt = now.Add(time.Minute)
 		}
-		upd.Status, upd.NextRunAt = string(model.ScrapeJobPending), retryAt.UnixMilli()
-		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
+		finalStatus, finalNextRun = string(model.ScrapeJobPending), retryAt.UnixMilli()
+		finalLastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
 	case err != nil:
-		upd.Attempts++
-		upd.LastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
-		if upd.Attempts >= maxAttempts {
-			upd.Status = string(model.ScrapeJobFailed)
+		finalAttempts++
+		finalLastError = normalizeErrorSummary(RedactString(err.Error()), maxLastErrorLen)
+		if finalAttempts >= maxAttempts {
+			finalStatus = string(model.ScrapeJobFailed)
 		} else {
-			upd.Status = string(model.ScrapeJobPending)
-			upd.NextRunAt = now.Add(time.Duration(math.Pow(2, float64(upd.Attempts))) * 5 * time.Minute).UnixMilli()
+			finalStatus = string(model.ScrapeJobPending)
+			finalNextRun = now.Add(time.Duration(math.Pow(2, float64(finalAttempts))) * 5 * time.Minute).UnixMilli()
 		}
 	}
 	writeCtx := ctx
@@ -2080,8 +2093,21 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 		writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 	}
-	if err := s.st.WQ.UpdateScrapeJob(writeCtx, upd); err != nil && writeCtx.Err() == nil {
-		s.log.Error("scrape: update job", "work_id", job.WorkID, "err", err)
+	var uerr error
+	if job.Status == scrapeJobRunning {
+		_, uerr = s.st.WQ.UpdateScrapeJobIfRunning(writeCtx, db.UpdateScrapeJobIfRunningParams{
+			WorkID: job.WorkID, Status: finalStatus, Attempts: finalAttempts,
+			NextRunAt: finalNextRun, LastError: finalLastError, UpdatedAt: now.UnixMilli(),
+			ExpectedUpdatedAt: job.UpdatedAt,
+		})
+	} else {
+		uerr = s.st.WQ.UpdateScrapeJob(writeCtx, db.UpdateScrapeJobParams{
+			WorkID: job.WorkID, Status: finalStatus, Attempts: finalAttempts,
+			NextRunAt: finalNextRun, LastError: finalLastError, UpdatedAt: now.UnixMilli(),
+		})
+	}
+	if uerr != nil && writeCtx.Err() == nil {
+		s.log.Error("scrape: update job", "work_id", job.WorkID, "err", uerr)
 	}
 	if err != nil && qe == nil {
 		s.log.Warn("scrape: auto fill", "work_id", job.WorkID, "err", err)
@@ -2110,6 +2136,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	var paused *PauseError
 	var lastErr error
 	matched := false
+	wroteAny := false
 	attemptedHealthy := 0
 	healthyAnswered := false
 	attemptedTotal := 0
@@ -2123,6 +2150,12 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 
 	states := s.loadStatesMap(fillCtx)
 	entries := s.snapshotEntries()
+	validAuthors := make([]string, 0, len(cur.Authors))
+	for _, a := range cur.Authors {
+		if !library.IsPlaceholderAuthor(a) {
+			validAuthors = append(validAuthors, a)
+		}
+	}
 	for _, e := range entries {
 		if fillCtx.Err() != nil || attemptedTotal >= maxProviders {
 			break
@@ -2142,8 +2175,11 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			}
 			q = Query{ISBN: cur.ISBN}
 			webnovel = false
-		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == model.WorkTypeUnknown || cur.WorkType == model.WorkTypeWebnovel) && cur.Title != "" && len(cur.Authors) > 0:
-			q = Query{Title: cur.Title, Author: cur.Authors[0]}
+		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == model.WorkTypeUnknown || cur.WorkType == model.WorkTypeWebnovel) && cur.Title != "" && len(validAuthors) > 0:
+			q = Query{Title: cur.Title, Author: validAuthors[0]}
+			webnovel = true
+		case canWebnovel && cur.ISBN == "" && (cur.WorkType == "" || cur.WorkType == model.WorkTypeUnknown || cur.WorkType == model.WorkTypeWebnovel) && !library.IsPlaceholderTitle(cur.Title) && len(validAuthors) == 0:
+			q = Query{Title: cur.Title}
 			webnovel = true
 		default:
 			continue
@@ -2159,7 +2195,7 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 
 		attemptedTotal++
 		pCtx, cancel := context.WithTimeout(fillCtx, perProvTimeout)
-		done, err := s.runFillFrom(pCtx, e, workID, q, webnovel, hasCover)
+		done, writtenCount, err := s.runFillFrom(pCtx, e, workID, q, webnovel, hasCover)
 		cancel()
 		secrets := e.secrets()
 		var pe *PauseError
@@ -2194,6 +2230,9 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 			attemptedHealthy++
 			healthyAnswered = true
 			matched = true
+			if writtenCount > 0 {
+				wroteAny = true
+			}
 			s.clearError(ctx, e.desc.ID)
 			if updated, cov, werr := s.lib.WorkMetadata(fillCtx, workID); werr == nil {
 				cur, hasCover = updated, cov
@@ -2208,11 +2247,14 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 		}
 	}
 
-	if matched {
-		return string(model.ScrapeJobDone), nil
-	}
 	if paused != nil && attemptedHealthy == 0 {
 		return "", paused
+	}
+	if attemptedTotal == 0 {
+		return string(model.ScrapeJobSkippedNoQuery), nil
+	}
+	if matched && (wroteAny || !hasCoreGaps(cur, hasCover)) {
+		return string(model.ScrapeJobDone), nil
 	}
 	if fillCtx.Err() != nil {
 		return "", fillCtx.Err()
@@ -2223,10 +2265,11 @@ func (s *Service) autoFill(ctx context.Context, workID string) (string, error) {
 	return string(model.ScrapeJobNoMatch), nil
 }
 
-func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
+func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, int, error) {
 	type result struct {
-		done bool
-		err  error
+		done    bool
+		written int
+		err     error
 	}
 	ch := make(chan result, 1)
 	go func() {
@@ -2236,22 +2279,35 @@ func (s *Service) runFillFrom(ctx context.Context, e *providerEntry, workID stri
 				ch <- result{err: fmt.Errorf("%s: panic: %v", e.desc.ID, r)}
 			}
 		}()
-		done, err := s.fillFrom(ctx, e, workID, q, webnovel, hasCover)
-		ch <- result{done: done, err: err}
+		done, written, err := s.fillFrom(ctx, e, workID, q, webnovel, hasCover)
+		ch <- result{done: done, written: written, err: err}
 	}()
 	select {
 	case r := <-ch:
-		return r.done, r.err
+		return r.done, r.written, r.err
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return false, 0, ctx.Err()
 	}
 }
 
 // fillFrom asks one source and applies its first exact match; done reports whether something matched.
-func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, error) {
+func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string, q Query, webnovel, hasCover bool) (bool, int, error) {
 	cands, err := s.providerSearchCached(ctx, e, q, s.effectivePerProviderAutoFill())
 	if err != nil {
-		return false, err
+		return false, 0, err
+	}
+	if webnovel && q.Author == "" && q.Title != "" {
+		// Title-only lookup is only high-confidence when a single unique candidate matches the exact normalized title.
+		normQ := normalize(q.Title)
+		exactCount := 0
+		for i := range cands {
+			if normalize(cands[i].Title) == normQ {
+				exactCount++
+			}
+		}
+		if exactCount != 1 {
+			return false, 0, nil
+		}
 	}
 	for i := range cands {
 		if !exactMatch(&cands[i], q, webnovel) {
@@ -2259,7 +2315,7 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		}
 		full, err := s.providerGetCached(ctx, e, cands[i].ProviderID, s.effectivePerProviderAutoFill())
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if full.WorkType == "" {
 			full.WorkType = e.provider.WorkType()
@@ -2282,20 +2338,21 @@ func (s *Service) fillFrom(ctx context.Context, e *providerEntry, workID string,
 		// A timed-out/abandoned fill must not apply late (F-12/F-38): the
 		// next provider may already be writing this work.
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if !hasCover && full.CoverURL != "" {
 			full.Cover, full.CoverExt = s.fetchCover(ctx, e.provider, full.CoverURL)
 		}
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		if _, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, e.desc.ID+":"+full.ProviderID); err != nil {
-			return false, err
+		written, err := s.lib.ApplyWorkMetadata(ctx, workID, &full.Metadata, nil, false, e.desc.ID+":"+full.ProviderID)
+		if err != nil {
+			return false, 0, err
 		}
-		return true, nil
+		return true, len(written), nil
 	}
-	return false, nil
+	return false, 0, nil
 }
 
 func exactMatch(c *Candidate, q Query, webnovel bool) bool {
@@ -2304,6 +2361,10 @@ func exactMatch(c *Candidate, q Query, webnovel bool) bool {
 	}
 	if normalize(c.Title) != normalize(q.Title) {
 		return false
+	}
+	if strings.TrimSpace(q.Author) == "" {
+		// Title-only exact match (already verified unique in fillFrom).
+		return true
 	}
 	qAuth := store.NormWorkAuthor(q.Author)
 	if qAuth == "" {
