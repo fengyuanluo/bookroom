@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1188,7 +1189,27 @@ func coverMIME(coverFile string) string {
 func (s *Service) loadWorkCoverMeta(ctx context.Context, hash string) (File, string, error) {
 	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
-		return File{}, "", apperr.NotFound("no such book")
+		var coverFile, coverHash string
+		var updatedAt int64
+		werr := s.st.R.QueryRowContext(ctx,
+			`SELECT cover_file, cover_hash, updated_at FROM works WHERE primary_hash = ? AND work_type = 'audiobook' LIMIT 1`,
+			hash).Scan(&coverFile, &coverHash, &updatedAt)
+		if errors.Is(werr, sql.ErrNoRows) {
+			return File{}, "", apperr.NotFound("no such book")
+		}
+		if werr != nil {
+			return File{}, "", werr
+		}
+		if coverFile == "" {
+			return File{}, "", apperr.NotFound("book has no cover")
+		}
+		ext := strings.TrimPrefix(filepath.Ext(coverFile), ".")
+		return File{
+			Path:     s.workCoverPath(coverFile),
+			Name:     "cover." + ext,
+			MIME:     coverMIME(coverFile),
+			Modified: time.UnixMilli(updatedAt),
+		}, coverHash, nil
 	}
 	if err != nil {
 		return File{}, "", err

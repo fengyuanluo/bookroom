@@ -128,8 +128,8 @@ func (r *Repo) upsertSourceWith(ctx context.Context, exec sqlExecer, src BookSou
 	if err := src.Normalize(); err != nil {
 		return BookSource{}, err
 	}
-	if !src.IsSupportedTextSource() {
-		return BookSource{}, fmt.Errorf("legado: unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType)
+	if !src.IsSupportedSource() {
+		return BookSource{}, fmt.Errorf("legado: unsupported bookSourceType %d (only 0=text, 1=audio, and 3=file are supported)", src.BookSourceType)
 	}
 	if feat, ok := SourceRequiresBrowser(src); ok {
 		return BookSource{}, fmt.Errorf("legado: source requires a browser/WebView capability (%s)", feat)
@@ -532,6 +532,10 @@ func buildSourceConditions(f SourceFilter) ([]string, []any, error) {
 	if f.EnabledOnly {
 		conds = append(conds, "enabled = 1")
 	}
+	if f.SourceType != nil {
+		conds = append(conds, "book_source_type = ?")
+		args = append(args, *f.SourceType)
+	}
 	if f.SubID == "__manual__" {
 		conds = append(conds, "sub_id = ''")
 	} else if f.SubID != "" {
@@ -881,11 +885,11 @@ func ParseBookSourcesPartial(raw []byte) ([]BookSource, []BatchImportError, erro
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: src.BookSourceName, Error: err.Error()})
 			return
 		}
-		if !src.IsSupportedTextSource() {
+		if !src.IsSupportedSource() {
 			itemErrs = append(itemErrs, BatchImportError{
 				Index: i,
 				Name:  src.BookSourceName,
-				Error: fmt.Sprintf("unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
+				Error: fmt.Sprintf("unsupported bookSourceType %d (only 0=text, 1=audio, and 3=file are supported)", src.BookSourceType),
 			})
 			return
 		}
@@ -1582,11 +1586,11 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 				out.Errors = append(out.Errors, BatchImportError{Index: src.OrigIndex, Name: src.BookSourceName, Error: nerr.Error()})
 				continue
 			}
-			if !src.IsSupportedTextSource() {
+			if !src.IsSupportedSource() {
 				out.Errors = append(out.Errors, BatchImportError{
 					Index: src.OrigIndex,
 					Name:  src.BookSourceName,
-					Error: fmt.Sprintf("legado: unsupported bookSourceType %d (only 0=text and 3=file are supported)", src.BookSourceType),
+					Error: fmt.Sprintf("legado: unsupported bookSourceType %d (only 0=text, 1=audio, and 3=file are supported)", src.BookSourceType),
 				})
 				continue
 			}

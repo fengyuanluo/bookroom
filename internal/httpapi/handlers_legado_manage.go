@@ -29,6 +29,7 @@ import (
 	"bookroom/internal/legado"
 	"bookroom/internal/legadoworker"
 	"bookroom/internal/library"
+	"bookroom/internal/model"
 	"bookroom/internal/netutil"
 	"bookroom/internal/searchrank"
 )
@@ -72,14 +73,24 @@ func (s *Server) GetDiscoverBookInfo(ctx context.Context, r api.GetDiscoverBookI
 		"inLibrary":   false,
 	}
 
-	// Annotate library membership by normalized work key against the current user's library.
+	// Annotate library membership by normalized work key against the current user's library (isolated by media type).
 	if s.Lib != nil && strings.TrimSpace(info.Name) != "" {
-		targetKey := searchrank.WorkKey(info.Name, info.Author)
-		bp, lerr := s.Lib.List(rctx, userID, library.ListQuery{Q: info.Name, Limit: 30, Desc: true})
+		targetKey := searchrank.WorkKeyForMedia(info.Name, info.Author, src.BookSourceType)
+		lq := library.ListQuery{Q: info.Name, Limit: 30, Desc: true}
+		if src.BookSourceType == legado.SourceTypeAudio {
+			lq.WorkType = string(model.WorkTypeAudiobook)
+		} else {
+			lq.ExcludeWorkType = string(model.WorkTypeAudiobook)
+		}
+		bp, lerr := s.Lib.List(rctx, userID, lq)
 		if lerr == nil {
 			for _, b := range bp.Items {
 				author := strings.Join(b.Authors, ", ")
-				if searchrank.WorkKey(b.Title, author) != targetKey {
+				candType := 0
+				if b.WorkType == model.WorkTypeAudiobook || b.Format == model.BookFormatLEGADOAUDIO {
+					candType = legado.SourceTypeAudio
+				}
+				if searchrank.WorkKeyForMedia(b.Title, author, candType) != targetKey {
 					continue
 				}
 				wid := ""
@@ -1407,6 +1418,19 @@ func (s *Server) checkSourceBook(
 	nextURL := filtered[0].URL
 	if len(filtered) > 1 {
 		nextURL = filtered[1].URL
+	}
+	if src.BookSourceType == legado.SourceTypeAudio {
+		cctx, ccancel := context.WithTimeout(ctx, checkContentTimeout)
+		audioRes, err := s.Worker.AudioChapter(cctx, src, filtered[0].URL, nextURL, &info)
+		ccancel()
+		if err != nil {
+			inv.classify(err)
+			return
+		}
+		if strings.TrimSpace(audioRes.AudioURL) == "" {
+			inv.add(bookType + "音频失效")
+		}
+		return
 	}
 	cctx, ccancel := context.WithTimeout(ctx, checkContentTimeout)
 	content, err := s.Worker.Chapter(cctx, src, filtered[0].URL, nextURL, &info)

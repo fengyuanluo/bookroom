@@ -672,6 +672,8 @@ func handleRPC(ctx context.Context, eng *legado.Engine, req rpcRequest, pid int,
 		res, err = eng.Toc(ctx, req.Source, req.URL, req.Book)
 	case "chapter":
 		res, err = eng.Chapter(ctx, req.Source, req.URL, req.NextChapterURL, req.Book)
+	case "audio_chapter":
+		res, err = eng.AudioChapter(ctx, req.Source, req.URL, req.NextChapterURL, req.Book)
 	case "chapter_batch":
 		res, err = eng.ChapterBatch(ctx, req.Source, req.URL, req.Chapters, req.Book)
 	case "login_ui":

@@ -56,10 +56,21 @@ func (s *Service) Get(ctx context.Context, userID, hash string) (model.Book, err
 
 // GetByHash returns the single-file Book view for hash: top-level file fields project `{hash}` itself
 // (`AddedAt = lb.CreatedAt`), while bibliographic metadata, `files[]`, and `state` come from its work ([R1-8]).
+// Virtual audiobook works (format LEGADOAUDIO, no library_books row) resolve by works.primary_hash.
 func (s *Service) GetByHash(ctx context.Context, userID, hash string) (model.Book, error) {
 	pair, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
 	if store.IsNotFound(err) {
-		return model.Book{}, apperr.NotFound("no such book")
+		var workID string
+		werr := s.st.R.QueryRowContext(ctx,
+			`SELECT id FROM works WHERE primary_hash = ? AND work_type = 'audiobook' LIMIT 1`,
+			hash).Scan(&workID)
+		if werr != nil {
+			if store.IsNotFound(werr) {
+				return model.Book{}, apperr.NotFound("no such book")
+			}
+			return model.Book{}, werr
+		}
+		return s.GetWork(ctx, userID, workID)
 	}
 	if err != nil {
 		return model.Book{}, err
@@ -209,6 +220,16 @@ func (s *Service) hydrateWorks(ctx context.Context, userID string, works []db.Wo
 		if !fixedFound {
 			rep = PickRepresentativeFile(sortedFiles, w.PrimaryHash, formatFilter)
 		}
+		if len(sortedFiles) == 0 && w.WorkType == string(model.WorkTypeAudiobook) {
+			rep = db.LibraryBook{
+				Hash:             w.PrimaryHash,
+				WorkID:           w.ID,
+				Format:           string(model.BookFormatLEGADOAUDIO),
+				OriginalFilename: "bookroom-audio://" + w.ID,
+				CreatedAt:        w.CreatedAt,
+				UpdatedAt:        w.UpdatedAt,
+			}
+		}
 
 		apiFiles := make([]model.BookFile, len(sortedFiles))
 		for j := range sortedFiles {
@@ -247,6 +268,7 @@ func workToAPIBook(w *db.Work, rep *db.LibraryBook, addedAt time.Time, apiFiles 
 		ISBN:        w.Isbn,
 		SeriesIndex: w.SeriesIndex,
 		FallbackID:  w.ID,
+		WorkType:    w.WorkType,
 	})
 	b := model.Book{
 		WorkId:           &wid,
@@ -319,20 +341,21 @@ func coverHashIfPresent(w *db.Work) *string {
 
 // ListQuery filters and orders a work listing.
 type ListQuery struct {
-	Q          string
-	Precision  *bool
-	Shelf      *string
-	Recursive  bool
-	Tag        string
-	Tags       []string
-	Format     string
-	Status     string
-	WorkType   string
-	Sort       string // added, updated, title, author, lastRead, relevance
-	Desc       bool
-	Cursor     string
-	Limit      int
-	Impossible bool
+	Q               string
+	Precision       *bool
+	Shelf           *string
+	Recursive       bool
+	Tag             string
+	Tags            []string
+	Format          string
+	Status          string
+	WorkType        string
+	ExcludeWorkType string
+	Sort            string // added, updated, title, author, lastRead, relevance
+	Desc            bool
+	Cursor          string
+	Limit           int
+	Impossible      bool
 }
 
 func (q ListQuery) precisionEnabled() bool {

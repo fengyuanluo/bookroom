@@ -91,22 +91,26 @@ type Deps struct {
 // Server implements api.StrictServerInterface.
 type Server struct {
 	Deps
-	spec           *openapi3.T
-	openapiJSON    []byte
-	trustedProxies []netip.Prefix
-	security       map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
-	importGroup    singleflight.Group
-	importMu       sync.Mutex
-	importWaiters  map[string]*importCallWaiter
-	kindsGroup     singleflight.Group
-	authLimiter    *authRateLimiter
-	dlLimiter      *downloadLimiter
-	hitCache       *discoverHitCache
-	kindsCache     exploreKindsCache
-	bodyBudget     *bodyBudget
-	bodyBudgetMu   sync.Mutex
-	preAuthSem     chan struct{}
-	openapiETag    string
+	spec              *openapi3.T
+	openapiJSON       []byte
+	trustedProxies    []netip.Prefix
+	security          map[string]openapi3.SecurityRequirements // "METHOD /gin/:path" -> requirements
+	importGroup       singleflight.Group
+	importMu          sync.Mutex
+	importWaiters     map[string]*importCallWaiter
+	kindsGroup        singleflight.Group
+	authLimiter       *authRateLimiter
+	dlLimiter         *downloadLimiter
+	hitCache          *discoverHitCache
+	kindsCache        exploreKindsCache
+	audioResolveGroup singleflight.Group
+	audioCache        *audioResolveCache
+	audioGrants       *audioGrantStore
+	audioHTTP         *audioStreamHTTP
+	bodyBudget        *bodyBudget
+	bodyBudgetMu      sync.Mutex
+	preAuthSem        chan struct{}
+	openapiETag       string
 }
 
 var _ api.StrictServerInterface = (*Server)(nil)
@@ -160,11 +164,23 @@ func New(d Deps) (*Server, error) {
 			HeaderTimeout: ht,
 		})
 	}
+	var audioSecret string
+	var audioTrusted []string
+	if d.Cfg != nil {
+		audioSecret = d.Cfg.StorageSecret
+		if audioSecret == "" {
+			audioSecret = d.Cfg.JWTSecret
+		}
+		audioTrusted = d.Cfg.TrustedSourceHosts
+	}
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
 		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
 		dlLimiter:     sharedDownloadLimiter,
 		hitCache:      newDiscoverHitCache(),
+		audioCache:    newAudioResolveCache(),
+		audioGrants:   newAudioGrantStore(audioSecret),
+		audioHTTP:     newAudioStreamHTTP(d.ImportFetcher.allowLoopback, audioTrusted),
 		importWaiters: map[string]*importCallWaiter{},
 		bodyBudget:    newBodyBudget(bodyBudgetLimit(d.Cfg)),
 		preAuthSem:    make(chan struct{}, preAuthMaxConcurrent),
@@ -962,6 +978,7 @@ func (s *Server) limitBody(c *gin.Context) {
 		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
 		cp == "/api/v1/legado/rule-subs/:subId/refresh" ||
 		cp == "/api/v1/legado/sources/check" ||
+		cp == "/api/v1/audio/stream/:token" ||
 		isBookDownload(method, cp)
 	if isLongOp && (method == http.MethodGet || method == http.MethodHead || method == http.MethodPost || method == http.MethodPut) {
 		rc := http.NewResponseController(c.Writer)

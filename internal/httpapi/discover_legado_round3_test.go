@@ -64,10 +64,10 @@ func TestLegadoRuleSubTrustPartialBatchImportAndTruncated400(t *testing.T) {
 	}), http.StatusCreated, &subTrue)
 	require.True(t, subTrue.IsTrusted)
 
-	// 2. Partial batch import: 2 valid sources + 2 invalid sources (missing URL & unsupported audio type=1).
+	// 2. Partial batch import: 2 valid sources + 2 invalid sources (missing URL & unsupported image type=2).
 	batchRaw := `[
 		{"bookSourceName":"Valid Text","bookSourceUrl":"https://valid-text.example.com","bookSourceType":0,"enabled":true},
-		{"bookSourceName":"Broken Type","bookSourceUrl":"https://audio.example.com","bookSourceType":1,"enabled":true},
+		{"bookSourceName":"Broken Type","bookSourceUrl":"https://image.example.com","bookSourceType":2,"enabled":true},
 		{"bookSourceName":"Missing URL","bookSourceType":0,"enabled":true},
 		{"bookSourceName":"Valid File","bookSourceUrl":"https://valid-file.example.com","bookSourceType":3,"enabled":true}
 	]`

@@ -101,11 +101,16 @@ func buildListFilters(lq ListQuery) (lib filter, user filter, unshelved bool) {
 		tagJSON, _ := json.Marshal(t)
 		lib.add("instr(w.tags, ?) > 0 AND EXISTS (SELECT 1 FROM json_each(w.tags) WHERE value = ?)", string(tagJSON), t)
 	}
-	if lq.Format != "" {
+	if lq.Format == string(model.BookFormatLEGADOAUDIO) {
+		lib.add("w.work_type = ?", string(model.WorkTypeAudiobook))
+	} else if lq.Format != "" {
 		lib.add("w.id IN (SELECT lb.work_id FROM library_books lb WHERE lb.format = ? AND lb.superseded_at IS NULL)", lq.Format)
 	}
 	if lq.WorkType != "" {
 		lib.add("w.work_type = ?", lq.WorkType)
+	}
+	if lq.ExcludeWorkType != "" {
+		lib.add("w.work_type != ?", lq.ExcludeWorkType)
 	}
 	if lq.Shelf != nil {
 		switch shelf := NormalizeShelf(*lq.Shelf); {
@@ -868,6 +873,7 @@ func BuildExploreFilters(facets ExploreFacets) []model.ExploreFilterGroup {
 		{Value: string(model.WorkTypeWebnovel), Label: "Webnovel", Count: optCount(facets.WorkTypes[string(model.WorkTypeWebnovel)])},
 		{Value: string(model.WorkTypeComic), Label: "Comic", Count: optCount(facets.WorkTypes[string(model.WorkTypeComic)])},
 		{Value: string(model.WorkTypeDocument), Label: "Document", Count: optCount(facets.WorkTypes[string(model.WorkTypeDocument)])},
+		{Value: string(model.WorkTypeAudiobook), Label: "Audiobook", Count: optCount(facets.WorkTypes[string(model.WorkTypeAudiobook)])},
 		{Value: string(model.WorkTypeUnknown), Label: "Unknown", Count: optCount(facets.WorkTypes[string(model.WorkTypeUnknown)])},
 	}
 

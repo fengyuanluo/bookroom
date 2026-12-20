@@ -1873,6 +1873,8 @@ paths:
         - {name: q, in: query, required: true, schema: {type: string, minLength: 1}}
         - {name: precision, in: query, schema: {type: boolean, default: false}}
         - {name: scope, in: query, schema: {type: string}, description: Optional sourceId or source group filter.}
+        - {name: mediaType, in: query, schema: {type: string, enum: [all, text, audio], default: all}, description: "Filter by media type: `audio` restricts to bookSourceType=1 and audiobook library works; `text` restricts to bookSourceType 0/3 and non-audio library works."}
+        - {name: sourceType, in: query, schema: {type: integer, enum: [0, 1, 3]}, description: "Optional exact Legado bookSourceType filter (0=text, 1=audio, 3=file)."}
         - {name: page, in: query, schema: {type: integer, minimum: 1, default: 1}, description: "1-based result page forwarded to each upstream book source (defaults to 1)."}
       responses:
         '200':
@@ -1978,7 +1980,7 @@ paths:
     post:
       tags: [works]
       operationId: rescrapeSerialWork
-      summary: Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes)
+      summary: Full re-fetch and re-purification rebuild of an EPUB3 serial work (migrating books, book_configs, and book_notes), or metadata+TOC refresh for an audiobook work
       security:
         - bearerAuth: []
       parameters:
@@ -1991,6 +1993,118 @@ paths:
               schema: {$ref: '#/components/schemas/DiscoverImportResponse'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/works/{workId}/audio:
+    get:
+      tags: [works]
+      operationId: getWorkAudioManifest
+      summary: Return the chapter manifest and bound audio source for an audiobook work
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: workId, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: Audiobook manifest.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkAudioManifest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/works/{workId}/audio/switch-source:
+    post:
+      tags: [works]
+      operationId: switchWorkAudioSource
+      summary: Rebind an audiobook work to another enabled audio source and replace its TOC
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: workId, in: path, required: true, schema: {type: string, minLength: 1}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SwitchAudioSourceRequest'}
+      responses:
+        '200':
+          description: Updated audiobook manifest.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkAudioManifest'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+
+  /api/v1/works/{workId}/audio/chapters/{chapterIndex}/resolve:
+    post:
+      tags: [works]
+      operationId: resolveAudioChapter
+      summary: Resolve an audiobook chapter into a direct URL and a short-lived HMAC-signed relay stream URL
+      security:
+        - bearerAuth: []
+      parameters:
+        - {name: workId, in: path, required: true, schema: {type: string, minLength: 1}}
+        - {name: chapterIndex, in: path, required: true, schema: {type: integer, minimum: 0}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResolveAudioChapterRequest'}
+      responses:
+        '200':
+          description: Resolved playback descriptor.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AudioChapterPlayback'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/BadRequest'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/audio/stream/{token}:
+    get:
+      tags: [works]
+      operationId: streamAudio
+      summary: Stream audio bytes or rewritten HLS playlist using an HMAC-signed short-lived grant token
+      security: []
+      parameters:
+        - {name: token, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200':
+          description: Audio stream or rewritten HLS playlist.
+          content:
+            audio/*:
+              schema: {type: string, format: binary}
+            application/vnd.apple.mpegurl:
+              schema: {type: string}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '206':
+          description: Partial audio content.
+          content:
+            audio/*:
+              schema: {type: string, format: binary}
+            application/octet-stream:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '502': {$ref: '#/components/responses/Upstream'}
+    head:
+      tags: [works]
+      operationId: headAudioStream
+      summary: Probe audio stream headers using an HMAC-signed short-lived grant token
+      security: []
+      parameters:
+        - {name: token, in: path, required: true, schema: {type: string, minLength: 1}}
+      responses:
+        '200': {description: Stream metadata.}
+        '206': {description: Partial stream metadata.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '502': {$ref: '#/components/responses/Upstream'}
 
   # ───────────────────────── legado source management (admin only) ─────────────────────────
   /api/v1/legado/sources:
@@ -2048,6 +2162,7 @@ paths:
         - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
         - {name: q, in: query, schema: {type: string}, description: "Case-insensitive substring match against source name, URL, group, or ID."}
         - {name: enabledOnly, in: query, schema: {type: boolean, default: false}}
+        - {name: sourceType, in: query, schema: {type: integer, enum: [0, 1, 3]}, description: "Optional exact Legado bookSourceType filter (0=text, 1=audio, 3=file)."}
         - {name: subId, in: query, schema: {type: string}, description: "Filter by owning RuleSub ID (or '__manual__' for unsubscribed sources)."}
         - {name: group, in: query, schema: {type: string}, description: "Keep sources whose comma/semicolon-separated bookSourceGroup contains this exact group token."}
         - {name: filter, in: query, schema: {$ref: '#/components/schemas/LegadoSourceListFilter'}}
@@ -2077,6 +2192,7 @@ paths:
       parameters:
         - {name: q, in: query, schema: {type: string}, description: "Case-insensitive substring match against source name, URL, group, or ID."}
         - {name: enabledOnly, in: query, schema: {type: boolean, default: false}}
+        - {name: sourceType, in: query, schema: {type: integer, enum: [0, 1, 3]}, description: "Optional exact Legado bookSourceType filter (0=text, 1=audio, 3=file)."}
         - {name: subId, in: query, schema: {type: string}, description: "Filter by owning RuleSub ID (or '__manual__' for unsubscribed sources)."}
         - {name: group, in: query, schema: {type: string}, description: "Keep sources whose comma/semicolon-separated bookSourceGroup contains this exact group token."}
         - {name: filter, in: query, schema: {$ref: '#/components/schemas/LegadoSourceListFilter'}}
@@ -2925,14 +3041,14 @@ components:
       description: Work identifier (`wk_` followed by 32 lowercase hex characters; lexically disjoint from `BookHash`).
     BookFormat:
       type: string
-      enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD]
+      enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD, LEGADOAUDIO]
     ReadingStatus:
       type: string
       enum: [unread, reading, finished, abandoned]
     WorkType:
       type: string
-      description: '`webnovel` (no ISBN, serialized) and `published` (has ISBN) metadata never merge.'
-      enum: [unknown, published, webnovel, comic, document]
+      description: '`webnovel` (no ISBN, serialized), `published` (has ISBN), and `audiobook` (streaming audio) metadata never merge.'
+      enum: [unknown, published, webnovel, comic, document, audiobook]
     MetadataField:
       type: string
       enum: [title, authors, series, seriesIndex, description, publisher, published, language, isbn, tags, cover, workType]
@@ -4513,6 +4629,7 @@ components:
       properties:
         sourceId: {type: string}
         sourceName: {type: string}
+        sourceType: {type: integer}
         bookUrl: {type: string}
         name: {type: string}
         author: {type: string}
@@ -4536,6 +4653,7 @@ components:
         coverUrl: {type: string}
         wordCount: {type: string}
         lastChapter: {type: string}
+        sourceType: {type: integer}
         inLibrary: {type: boolean}
         bookHash: {type: string}
         workId: {type: string}
@@ -4611,9 +4729,9 @@ components:
         bookUrl: {type: string, minLength: 1}
         format:
           type: string
-          enum: [epub, txt]
+          enum: [epub, txt, audio]
           default: epub
-          description: "Preferred chapter-book container format. Ignored for `bookSourceType=3` file sources, where the format is detected from the attachment (Content-Disposition, extracted archive entry name, or magic bytes)."
+          description: "Preferred container format. Ignored for `bookSourceType=1` audio sources (always shelved as `LEGADOAUDIO`) and for `bookSourceType=3` file sources (detected from attachment)."
         shelf: {type: string}
         metadataHint: {$ref: '#/components/schemas/DiscoverMetadataHint'}
     DiscoverImportResponse:
@@ -4622,12 +4740,16 @@ components:
       properties:
         workId: {type: string}
         hash: {type: string}
+        bookHash: {type: string}
         oldHash: {type: string}
         metaHash: {type: string}
-        format: {type: string, description: "Canonical uppercase book format (EPUB, TXT, PDF, MOBI, AZW3, CBZ, FB2)."}
+        format: {type: string, description: "Canonical uppercase book format (EPUB, TXT, PDF, MOBI, AZW3, CBZ, FB2, LEGADOAUDIO)."}
+        title: {type: string}
+        author: {type: string}
         chapterCount: {type: integer}
         addedCount: {type: integer}
         isSerial: {type: boolean}
+        reused: {type: boolean}
         metadataApplied: {$ref: '#/components/schemas/DiscoverMetadataApplied'}
         book: {$ref: '#/components/schemas/Book'}
     SerialCheckUpdateResponse:
@@ -4637,11 +4759,66 @@ components:
         workId: {type: string}
         updated: {type: boolean}
         hash: {type: string}
+        bookHash: {type: string}
         oldHash: {type: string}
         metaHash: {type: string}
         chapterCount: {type: integer}
         addedCount: {type: integer}
+        oldChapters: {type: integer}
+        newChapters: {type: integer}
         isSerial: {type: boolean}
+    WorkAudioChapter:
+      type: object
+      required: [index, title, chapterUrl]
+      properties:
+        index: {type: integer}
+        title: {type: string}
+        chapterUrl: {type: string}
+    WorkAudioManifest:
+      type: object
+      required: [workId, bookHash, title, sourceId, bookUrl, totalChapters, lastCheckedAt, lastUpdatedAt, chapters]
+      properties:
+        workId: {type: string}
+        bookHash: {type: string}
+        title: {type: string}
+        author: {type: string}
+        intro: {type: string}
+        coverHash: {type: string}
+        sourceId: {type: string}
+        sourceName: {type: string}
+        bookUrl: {type: string}
+        totalChapters: {type: integer}
+        lastCheckedAt: {type: integer, format: int64}
+        lastUpdatedAt: {type: integer, format: int64}
+        chapters:
+          type: array
+          items: {$ref: '#/components/schemas/WorkAudioChapter'}
+    SwitchAudioSourceRequest:
+      type: object
+      required: [sourceId, bookUrl]
+      properties:
+        sourceId: {type: string, minLength: 1}
+        bookUrl: {type: string, minLength: 1}
+    ResolveAudioChapterRequest:
+      type: object
+      properties:
+        forceRefresh: {type: boolean}
+    AudioChapterPlayback:
+      type: object
+      required: [chapterIndex, title, audioUrl, preferRelay, relayUrl, expiresAt]
+      properties:
+        chapterIndex: {type: integer}
+        title: {type: string}
+        audioUrl: {type: string}
+        method: {type: string}
+        headers:
+          type: object
+          additionalProperties: {type: string}
+        mimeType: {type: string}
+        lyric: {type: string}
+        preferRelay: {type: boolean}
+        relayUrl: {type: string}
+        expiresAt: {type: integer, format: int64}
     LegadoBookSource:
       type: object
       additionalProperties: true

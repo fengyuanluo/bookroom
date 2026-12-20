@@ -316,6 +316,14 @@ func derefInt(p *int) int {
 	return *p
 }
 
+func derefIntPtr[T ~int](p *T) *int {
+	if p == nil {
+		return nil
+	}
+	v := int(*p)
+	return &v
+}
+
 func derefBool(p *bool) bool {
 	if p == nil {
 		return false
@@ -799,20 +807,26 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 			if b.HasCover {
 				cov = "/api/v1/books/" + b.Hash + "/cover"
 			}
+			srcType := 0
+			if b.WorkType == model.WorkTypeAudiobook || b.Format == model.BookFormatLEGADOAUDIO {
+				srcType = legado.SourceTypeAudio
+			}
 			items = append(items, searchrank.MergedWork{
-				Key:       searchrank.WorkKey(b.Title, author),
-				Name:      b.Title,
-				Author:    author,
-				Kind:      strings.Join(b.Tags, ","),
-				CoverURL:  cov,
-				InLibrary: true,
-				BookHash:  b.Hash,
-				WorkID:    wid,
-				Format:    string(b.Format),
-				IsSerial:  isSer,
+				Key:        searchrank.WorkKeyForMedia(b.Title, author, srcType),
+				Name:       b.Title,
+				Author:     author,
+				Kind:       strings.Join(b.Tags, ","),
+				CoverURL:   cov,
+				SourceType: srcType,
+				InLibrary:  true,
+				BookHash:   b.Hash,
+				WorkID:     wid,
+				Format:     string(b.Format),
+				IsSerial:   isSer,
 				Origins: []searchrank.OriginHit{{
 					SourceID:   library.LibrarySourceID,
 					SourceName: "BookRoom 书库",
+					SourceType: srcType,
 					InLibrary:  true,
 					BookHash:   b.Hash,
 					WorkID:     wid,
@@ -856,7 +870,7 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 	s.recordDiscoverHits(src.SourceID, hits)
 	for _, h := range hits {
 		items = append(items, searchrank.MergedWork{
-			Key:         searchrank.WorkKey(h.Name, h.Author),
+			Key:         searchrank.WorkKeyForMedia(h.Name, h.Author, src.BookSourceType),
 			Name:        h.Name,
 			Author:      h.Author,
 			Kind:        h.Kind,
@@ -864,9 +878,11 @@ func (s *Server) ListDiscoverBooks(ctx context.Context, r api.ListDiscoverBooksR
 			CoverURL:    h.CoverURL,
 			WordCount:   h.WordCount,
 			LastChapter: h.LastChapter,
+			SourceType:  src.BookSourceType,
 			Origins: []searchrank.OriginHit{{
 				SourceID:    src.SourceID,
 				SourceName:  src.BookSourceName,
+				SourceType:  src.BookSourceType,
 				BookURL:     h.BookURL,
 				Name:        h.Name,
 				Author:      h.Author,
@@ -1017,6 +1033,28 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 	}
 	precision := r.Params.Precision != nil && *r.Params.Precision
 	scope := derefStr(r.Params.Scope)
+	mediaType := "all"
+	if r.Params.MediaType != nil && strings.TrimSpace(string(*r.Params.MediaType)) != "" {
+		mediaType = strings.ToLower(strings.TrimSpace(string(*r.Params.MediaType)))
+	}
+	sourceTypeFilter := derefIntPtr(r.Params.SourceType)
+	matchesMedia := func(st int) bool {
+		if sourceTypeFilter != nil && st != *sourceTypeFilter {
+			return false
+		}
+		switch mediaType {
+		case "audio":
+			return st == legado.SourceTypeAudio
+		case "text":
+			return st != legado.SourceTypeAudio
+		default:
+			return true
+		}
+	}
+	mediaConflict := (mediaType == "audio" && sourceTypeFilter != nil && *sourceTypeFilter != legado.SourceTypeAudio) ||
+		(mediaType == "text" && sourceTypeFilter != nil && *sourceTypeFilter == legado.SourceTypeAudio)
+	wantAudioOnly := !mediaConflict && (mediaType == "audio" || (sourceTypeFilter != nil && *sourceTypeFilter == legado.SourceTypeAudio))
+	wantTextOnly := !mediaConflict && (mediaType == "text" || (sourceTypeFilter != nil && *sourceTypeFilter != legado.SourceTypeAudio))
 	page := 1
 	if r.Params.Page != nil && *r.Params.Page >= 1 {
 		page = *r.Params.Page
@@ -1056,10 +1094,34 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 			return err
 		}
 
+		// Preload shelved audiobook works matching q so external audio hits always carry library state.
+		shelvedAudio := map[string]model.Book{}
+		if !mediaConflict && !wantTextOnly {
+			if ap, aerr := s.Lib.List(streamCtx, userID, library.ListQuery{
+				Q:        q,
+				WorkType: string(model.WorkTypeAudiobook),
+				Limit:    100,
+				Desc:     true,
+			}); aerr == nil {
+				for _, ab := range ap.Items {
+					ak := searchrank.WorkKeyForMedia(ab.Title, strings.Join(ab.Authors, ", "), legado.SourceTypeAudio)
+					if _, exists := shelvedAudio[ak]; !exists {
+						shelvedAudio[ak] = ab
+					}
+				}
+			}
+		}
+
 		// 1. Instant local library hits (<20ms). The library has no upstream paging, so local
 		// hits belong to the first page only; deeper pages must not replay them.
-		if page == 1 && (scope == "" || scope == library.LibrarySourceID) {
-			bp, err := s.Lib.List(streamCtx, userID, library.ListQuery{Q: q, Limit: 50, Desc: true})
+		if !mediaConflict && page == 1 && (scope == "" || scope == library.LibrarySourceID) {
+			libQuery := library.ListQuery{Q: q, Limit: 50, Desc: true}
+			if wantAudioOnly {
+				libQuery.WorkType = string(model.WorkTypeAudiobook)
+			} else if wantTextOnly {
+				libQuery.ExcludeWorkType = string(model.WorkTypeAudiobook)
+			}
+			bp, err := s.Lib.List(streamCtx, userID, libQuery)
 			if err == nil {
 				workIDs := make([]string, 0, len(bp.Items))
 				for _, b := range bp.Items {
@@ -1078,6 +1140,10 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 					if b.HasCover {
 						cov = "/api/v1/books/" + b.Hash + "/cover"
 					}
+					st := 0
+					if b.WorkType == model.WorkTypeAudiobook || b.Format == model.BookFormatLEGADOAUDIO {
+						st = legado.SourceTypeAudio
+					}
 					libCandidates = append(libCandidates, searchrank.Candidate{
 						Name:       b.Title,
 						Author:     strings.Join(b.Authors, ", "),
@@ -1085,6 +1151,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 						CoverURL:   cov,
 						SourceID:   library.LibrarySourceID,
 						SourceName: "BookRoom 书库",
+						SourceType: st,
 						InLibrary:  true,
 						BookHash:   b.Hash,
 						WorkID:     wid,
@@ -1104,23 +1171,33 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 
 		// 2. Bounded concurrent fan-out across enabled Legado sources via multiplexed legado-worker.
 		var extSources []legado.BookSource
-		if s.Legado != nil && s.Worker != nil && scope != library.LibrarySourceID {
+		if !mediaConflict && s.Legado != nil && s.Worker != nil && scope != library.LibrarySourceID {
 			// Exact source scope loads just that source instead of decoding
 			// every enabled source's rules/JS first (F-33).
 			if scope != "" {
-				if one, err := s.Legado.GetSource(streamCtx, scope); err == nil && one != nil && one.Enabled {
-					s.revalidateSourceTrust(streamCtx, one)
-					extSources = []legado.BookSource{*one}
-				}
-			}
-			if len(extSources) == 0 {
-				if all, err := s.enabledSourcesSnapshot(streamCtx); err == nil {
+				one, err := s.Legado.GetSource(streamCtx, scope)
+				if err == nil && one != nil {
+					if one.Enabled && matchesMedia(one.BookSourceType) {
+						s.revalidateSourceTrust(streamCtx, one)
+						extSources = []legado.BookSource{*one}
+					}
+				} else if all, err := s.enabledSourcesSnapshot(streamCtx); err == nil {
 					for _, src := range all {
-						if scope != "" && src.SourceID != scope && !legado.HasGroupTokenFold(src.BookSourceGroup, scope) {
+						if !matchesMedia(src.BookSourceType) {
+							continue
+						}
+						if src.SourceID != scope && !legado.HasGroupTokenFold(src.BookSourceGroup, scope) {
 							continue
 						}
 						extSources = append(extSources, src)
 					}
+				}
+			} else if all, err := s.enabledSourcesSnapshot(streamCtx); err == nil {
+				for _, src := range all {
+					if !matchesMedia(src.BookSourceType) {
+						continue
+					}
+					extSources = append(extSources, src)
 				}
 			}
 		}
@@ -1199,7 +1276,7 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 				s.recordDiscoverHits(source.SourceID, hits)
 				srcCandidates := make([]searchrank.Candidate, 0, len(hits))
 				for _, h := range hits {
-					srcCandidates = append(srcCandidates, searchrank.Candidate{
+					cand := searchrank.Candidate{
 						Name:        h.Name,
 						Author:      h.Author,
 						Kind:        h.Kind,
@@ -1209,8 +1286,20 @@ func (s *Server) DiscoverSearchSSE(ctx context.Context, r api.DiscoverSearchSSER
 						LastChapter: h.LastChapter,
 						SourceID:    source.SourceID,
 						SourceName:  source.BookSourceName,
+						SourceType:  source.BookSourceType,
 						BookURL:     h.BookURL,
-					})
+					}
+					if source.BookSourceType == legado.SourceTypeAudio && len(shelvedAudio) > 0 {
+						if ab, ok := shelvedAudio[searchrank.WorkKeyForMedia(h.Name, h.Author, legado.SourceTypeAudio)]; ok {
+							cand.InLibrary = true
+							cand.BookHash = ab.Hash
+							if ab.WorkId != nil {
+								cand.WorkID = *ab.WorkId
+							}
+							cand.Format = string(ab.Format)
+						}
+					}
+					srcCandidates = append(srcCandidates, cand)
 				}
 				if emitErr := emit("results", map[string]any{
 					"sourceId": source.SourceID,
@@ -1874,14 +1963,28 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *lega
 	}
 	s.backfillBookInfo(ctx, src, bookURL, &info)
 
-	isFile := src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0
+	isAudio := src.BookSourceType == legado.SourceTypeAudio
+	isFile := !isAudio && (src.BookSourceType == legado.SourceTypeFile || len(info.DownloadURLs) > 0)
 	metaRes := resolveImportMetadata(src, bookURL, &info, hint, isFile)
+	if isAudio {
+		metaRes.meta.WorkType = model.WorkTypeAudiobook
+	}
 
 	// Start cover fetch concurrently with file download or TOC + chapter fetching (15s cap).
 	coverCh := s.startCoverFetchAsync(ctx, src, metaRes, info.CoverURL)
 	waitCover := func() ([]byte, string, string) {
 		res := <-coverCh
 		return res.data, res.mime, res.rejected
+	}
+
+	// Audio-type source (bookSourceType = 1): instant shelf projection with zero audio downloads.
+	if isAudio {
+		res, err := s.runDiscoverAudioImport(ctx, userID, src, bookURL, info, shelf, metaRes, waitCover, notify)
+		if err != nil {
+			return nil, err
+		}
+		notify("packaging", 1, 1, "已加入有声书架")
+		return res, nil
 	}
 
 	// File-type source (bookSourceType = 3) or explicit downloadUrls.
@@ -2514,11 +2617,15 @@ func (s *Server) checkSerialWorkUpdateInner(leaderCtx, ctx context.Context, r ap
 	if s.Legado == nil || s.Worker == nil || s.Serial == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "serial updater not initialized")
 	}
-	var sourceID, bookURL, tocURL string
+	var workType, sourceID, bookURL, tocURL string
 	var existingCount int
-	err := s.Store.R.QueryRowContext(rctx, `SELECT source_id, book_url, toc_url, chapter_count FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &bookURL, &tocURL, &existingCount)
+	err := s.Store.R.QueryRowContext(rctx, `
+SELECT w.work_type, s.source_id, s.book_url, s.toc_url, s.chapter_count
+FROM serial_sources s
+JOIN works w ON w.id = s.work_id
+WHERE s.work_id = ?`, workID).Scan(&workType, &sourceID, &bookURL, &tocURL, &existingCount)
 	if err != nil {
-		return nil, apperr.NotFound("work is not an EPUB3 serial")
+		return nil, apperr.NotFound("work is not an EPUB3 serial or audiobook")
 	}
 	src, err := s.getEnabledSource(rctx, sourceID, false)
 	if err != nil {
@@ -2532,6 +2639,33 @@ func (s *Server) checkSerialWorkUpdateInner(leaderCtx, ctx context.Context, r ap
 		return nil, mapSerialFetchErr(err)
 	}
 	slots := filterSerialTocSlots(toc)
+	if workType == string(model.WorkTypeAudiobook) || src.BookSourceType == legado.SourceTypeAudio {
+		if len(slots) == 0 {
+			return nil, apperr.New(http.StatusBadGateway, "toc_empty", "audio source returned empty chapter list")
+		}
+		chapters := make([]legado.Chapter, len(slots))
+		for i, sl := range slots {
+			ch := sl.ch
+			ch.Index = i
+			chapters[i] = ch
+		}
+		upd, uerr := s.Serial.UpdateAudiobookTOC(opCtx, workID, chapters, src.SourceID, bookURL, tocURL)
+		if uerr != nil {
+			return nil, uerr
+		}
+		return jsonDiscoverResp(http.StatusOK, map[string]any{
+			"workId":       upd.WorkID,
+			"updated":      upd.Updated,
+			"hash":         upd.BookHash,
+			"bookHash":     upd.BookHash,
+			"metaHash":     upd.MetaHash,
+			"chapterCount": upd.NewChapters,
+			"addedCount":   max(0, upd.NewChapters-upd.OldChapters),
+			"oldChapters":  upd.OldChapters,
+			"newChapters":  upd.NewChapters,
+			"isSerial":     false,
+		}), nil
+	}
 	if len(slots) <= existingCount {
 		return jsonDiscoverResp(http.StatusOK, map[string]any{"workId": workID, "updated": false, "chapterCount": existingCount, "addedCount": 0}), nil
 	}
@@ -2583,10 +2717,14 @@ func (s *Server) rescrapeSerialWorkInner(leaderCtx, ctx context.Context, r api.R
 	if !currentUser(ctx).IsAdmin {
 		return nil, apperr.Forbidden("admin privileges required to rescrape a shared serial work")
 	}
-	var sourceID, bookURL, tocURL string
-	err := s.Store.R.QueryRowContext(rctx, `SELECT source_id, book_url, toc_url FROM serial_sources WHERE work_id = ?`, workID).Scan(&sourceID, &bookURL, &tocURL)
+	var workType, sourceID, bookURL, tocURL string
+	err := s.Store.R.QueryRowContext(rctx, `
+SELECT w.work_type, s.source_id, s.book_url, s.toc_url
+FROM serial_sources s
+JOIN works w ON w.id = s.work_id
+WHERE s.work_id = ?`, workID).Scan(&workType, &sourceID, &bookURL, &tocURL)
 	if err != nil {
-		return nil, apperr.NotFound("work is not an EPUB3 serial")
+		return nil, apperr.NotFound("work is not an EPUB3 serial or audiobook")
 	}
 	src, err := s.getEnabledSource(rctx, sourceID, false)
 	if err != nil {
@@ -2597,6 +2735,28 @@ func (s *Server) rescrapeSerialWorkInner(leaderCtx, ctx context.Context, r api.R
 	}
 	opCtx, opCancel := context.WithTimeout(rctx, serialWorkTotalTimeout)
 	defer opCancel()
+	if workType == string(model.WorkTypeAudiobook) || src.BookSourceType == legado.SourceTypeAudio {
+		info, ierr := s.Worker.BookInfo(opCtx, src, bookURL)
+		if ierr != nil {
+			return nil, mapSerialFetchErr(ierr)
+		}
+		if info.BookURL == "" {
+			info.BookURL = bookURL
+		}
+		s.backfillBookInfo(opCtx, src, bookURL, &info)
+		metaRes := resolveImportMetadata(src, bookURL, &info, nil, false)
+		metaRes.meta.WorkType = model.WorkTypeAudiobook
+		coverCh := s.startCoverFetchAsync(opCtx, src, metaRes, info.CoverURL)
+		waitCover := func() ([]byte, string, string) {
+			res := <-coverCh
+			return res.data, res.mime, res.rejected
+		}
+		res, aerr := s.runDiscoverAudioImport(opCtx, currentUser(ctx).ID, src, bookURL, info, "", metaRes, waitCover, nil)
+		if aerr != nil {
+			return nil, aerr
+		}
+		return jsonDiscoverResp(http.StatusOK, res), nil
+	}
 	bookCtx := &legado.BookInfo{BookURL: bookURL, TocURL: tocURL}
 	toc, err := s.Worker.Toc(opCtx, src, tocURL, bookCtx)
 	if err != nil {
@@ -2636,6 +2796,7 @@ func (s *Server) ListLegadoSourcesSummary(ctx context.Context, r api.ListLegadoS
 		Filter:      filter,
 		Sort:        sortKey,
 		Desc:        desc,
+		SourceType:  derefIntPtr(r.Params.SourceType),
 	})
 	if err != nil {
 		return nil, apperr.BadRequest(err.Error())
@@ -2660,6 +2821,7 @@ func (s *Server) ListLegadoSourceIDs(ctx context.Context, r api.ListLegadoSource
 		Filter:      filter,
 		Sort:        sortKey,
 		Desc:        desc,
+		SourceType:  derefIntPtr(r.Params.SourceType),
 	})
 	if err != nil {
 		if errors.Is(err, legado.ErrSourceIDListTooLarge) {
