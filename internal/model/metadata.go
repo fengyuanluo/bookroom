@@ -20,12 +20,13 @@ const (
 	WorkTypeWebnovel  WorkType = "webnovel"
 	WorkTypeComic     WorkType = "comic"
 	WorkTypeDocument  WorkType = "document"
+	WorkTypeAudiobook WorkType = "audiobook"
 )
 
 // IsValidWorkType reports whether raw matches a supported WorkType enum value.
 func IsValidWorkType(raw string) bool {
 	switch WorkType(raw) {
-	case WorkTypeUnknown, WorkTypePublished, WorkTypeWebnovel, WorkTypeComic, WorkTypeDocument:
+	case WorkTypeUnknown, WorkTypePublished, WorkTypeWebnovel, WorkTypeComic, WorkTypeDocument, WorkTypeAudiobook:
 		return true
 	default:
 		return false
@@ -37,17 +38,18 @@ type BookFormat string
 
 // Canonical BookFormat constants.
 const (
-	BookFormatEPUB BookFormat = "EPUB"
-	BookFormatPDF  BookFormat = "PDF"
-	BookFormatMOBI BookFormat = "MOBI"
-	BookFormatAZW  BookFormat = "AZW"
-	BookFormatAZW3 BookFormat = "AZW3"
-	BookFormatCBZ  BookFormat = "CBZ"
-	BookFormatCBR  BookFormat = "CBR"
-	BookFormatFB2  BookFormat = "FB2"
-	BookFormatFBZ  BookFormat = "FBZ"
-	BookFormatTXT  BookFormat = "TXT"
-	BookFormatMD   BookFormat = "MD"
+	BookFormatEPUB        BookFormat = "EPUB"
+	BookFormatPDF         BookFormat = "PDF"
+	BookFormatMOBI        BookFormat = "MOBI"
+	BookFormatAZW         BookFormat = "AZW"
+	BookFormatAZW3        BookFormat = "AZW3"
+	BookFormatCBZ         BookFormat = "CBZ"
+	BookFormatCBR         BookFormat = "CBR"
+	BookFormatFB2         BookFormat = "FB2"
+	BookFormatFBZ         BookFormat = "FBZ"
+	BookFormatTXT         BookFormat = "TXT"
+	BookFormatMD          BookFormat = "MD"
+	BookFormatLEGADOAUDIO BookFormat = "LEGADOAUDIO"
 )
 
 // ReadingStatus classifies a user's reading progress state for a work.

@@ -1,5 +1,5 @@
-// Package legado implements BookRoom-Server's text book-source engine compatible with
-// LegadoTeam/legado, HapeLee/legado-with-MD3, and Luoyacheng/legado-E (bookSourceType 0 & 3 + mainJs).
+// Package legado implements BookRoom-Server's book-source engine compatible with
+// LegadoTeam/legado, HapeLee/legado-with-MD3, and Luoyacheng/legado-E (bookSourceType 0, 1, 3 + mainJs).
 package legado
 
 import (
@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	SourceTypeText = 0
-	SourceTypeFile = 3
+	SourceTypeText  = 0
+	SourceTypeAudio = 1
+	SourceTypeImage = 2
+	SourceTypeFile  = 3
 )
 
 // ErrUnsupportedBrowser is returned (HTTP 422) when a source demands WebView / headless browser execution.
@@ -296,6 +298,8 @@ type SourceFilter struct {
 	Sort string
 	// Desc reverses the sort direction (Legado "reverse sort").
 	Desc bool
+	// SourceType filters by exact book_source_type (0=text, 1=audio, 3=file) when non-nil.
+	SourceType *int
 }
 
 // SourceIDFromURL deterministically derives a stable sourceId from bookSourceUrl.
@@ -323,6 +327,11 @@ func (s *BookSource) Normalize() error {
 // IsSupportedTextSource reports whether s is a chapter (0) or file (3) text source.
 func (s *BookSource) IsSupportedTextSource() bool {
 	return s.BookSourceType == SourceTypeText || s.BookSourceType == SourceTypeFile
+}
+
+// IsSupportedSource reports whether s is a supported text (0), audio (1), or file (3) source.
+func (s *BookSource) IsSupportedSource() bool {
+	return s.BookSourceType == SourceTypeText || s.BookSourceType == SourceTypeAudio || s.BookSourceType == SourceTypeFile
 }
 
 // HasLoginUI reports whether the source defines loginUi rules or a loginUi hook inside mainJs.
@@ -442,6 +451,16 @@ type Chapter struct {
 	Title    string `json:"title"`
 	URL      string `json:"url"`
 	IsVolume bool   `json:"isVolume,omitempty"`
+}
+
+// AudioChapterResult holds the resolved playback URL and relay hints for one audio source chapter.
+type AudioChapterResult struct {
+	AudioURL    string            `json:"audioUrl"`
+	Method      string            `json:"method,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	MimeType    string            `json:"mimeType,omitempty"`
+	Lyric       string            `json:"lyric,omitempty"`
+	PreferRelay bool              `json:"preferRelay,omitempty"`
 }
 
 // CoverResult holds fetched cover bytes and MIME type.

@@ -1173,6 +1173,16 @@ func (s *Supervisor) Chapter(ctx context.Context, src *legado.BookSource, chapte
 	return out, err
 }
 
+func (s *Supervisor) AudioChapter(ctx context.Context, src *legado.BookSource, chapterURL, nextChapterURL string, bookOpt ...*legado.BookInfo) (legado.AudioChapterResult, error) {
+	var book *legado.BookInfo
+	if len(bookOpt) > 0 {
+		book = bookOpt[0]
+	}
+	var out legado.AudioChapterResult
+	_, err := s.call(ctx, rpcRequest{Method: "audio_chapter", Source: src, URL: chapterURL, NextChapterURL: nextChapterURL, Book: book}, &out)
+	return out, err
+}
+
 func (s *Supervisor) ChapterBatch(ctx context.Context, src *legado.BookSource, bookURL string, chapters []legado.Chapter, bookOpt ...*legado.BookInfo) (map[string]string, error) {
 	var book *legado.BookInfo
 	if len(bookOpt) > 0 {

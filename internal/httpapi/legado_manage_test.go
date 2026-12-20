@@ -93,11 +93,14 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 		{"bookSourceName":"Alpha","bookSourceUrl":"https://alpha.example.com","bookSourceGroup":"精选, 玄幻","bookSourceType":0,"enabled":true,"enabledExplore":true,"weight":10,"respondTime":200,"lastUpdateTime":1000,"loginUrl":"https://alpha.example.com/login"},
 		{"bookSourceName":"Beta","bookSourceUrl":"https://beta.example.com","bookSourceGroup":"都市;精选","bookSourceType":3,"enabled":false,"enabledExplore":false,"weight":50,"respondTime":50,"lastUpdateTime":2000},
 		{"bookSourceName":"Gamma","bookSourceUrl":"https://gamma.example.com","bookSourceGroup":"","bookSourceType":0,"enabled":true,"enabledExplore":false,"weight":30,"respondTime":100,"lastUpdateTime":3000},
-		{"bookSourceName":"AudioSkip","bookSourceUrl":"https://audio.example.com","bookSourceType":1},
+		{"bookSourceName":"AudioOK","bookSourceUrl":"https://audio-ok.example.com","bookSourceGroup":"有声","bookSourceType":1,"enabled":true,"enabledExplore":false,"weight":20,"respondTime":150,"lastUpdateTime":2500},
+		{"bookSourceName":"ImageSkip","bookSourceUrl":"https://image.example.com","bookSourceType":2},
+		{"bookSourceName":"AudioRegexSkip","bookSourceUrl":"https://audio-regex.example.com","bookSourceType":1,"ruleContent":{"content":"p","sourceRegex":".*\\.mp3"}},
+		{"bookSourceName":"AudioWebViewSkip","bookSourceUrl":"https://audio-wv.example.com","bookSourceType":1,"searchUrl":"https://audio-wv.example.com/q,{\"webView\":true}"},
 		{"bookSourceName":"BrowserSkip","bookSourceUrl":"https://wv.example.com","bookSourceType":0,"searchUrl":"https://wv.example.com/q,{\"webView\":true}"}
 	]`
 
-	// 1. Preview via text payload (filters out audio & webView sources into skipped).
+	// 1. Preview via text payload (accepts non-WebView type=1 audio; skips type=2 image & browser-dependent sources).
 	var preview struct {
 		Items []struct {
 			Index  int               `json:"index"`
@@ -113,15 +116,22 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 	e.expect(e.call(http.MethodPost, "/api/v1/legado/sources/import/preview", e.admin, map[string]any{
 		"text": feed,
 	}), http.StatusOK, &preview)
-	require.Len(t, preview.Items, 3)
+	require.Len(t, preview.Items, 4)
 	for _, it := range preview.Items {
 		require.Equal(t, "new", it.Status)
 	}
-	require.Len(t, preview.Skipped, 2)
+	require.Equal(t, legado.SourceTypeAudio, preview.Items[3].Source.BookSourceType)
+	require.Len(t, preview.Skipped, 4)
 	require.Equal(t, "unsupportedType", preview.Skipped[0].Reason)
+	require.Equal(t, "ImageSkip", preview.Skipped[0].Name)
 	require.Equal(t, "requiresBrowser", preview.Skipped[1].Reason)
+	require.Equal(t, "AudioRegexSkip", preview.Skipped[1].Name)
+	require.Equal(t, "requiresBrowser", preview.Skipped[2].Reason)
+	require.Equal(t, "AudioWebViewSkip", preview.Skipped[2].Name)
+	require.Equal(t, "requiresBrowser", preview.Skipped[3].Reason)
+	require.Equal(t, "BrowserSkip", preview.Skipped[3].Name)
 
-	// 2. Commit all 3 previewed sources with customGroup appended.
+	// 2. Commit all 4 previewed sources with customGroup appended.
 	toCommit := make([]legado.BookSource, 0, len(preview.Items))
 	for _, it := range preview.Items {
 		it.Source.IsTrusted = true // must be stripped by manual import invariant
@@ -137,7 +147,7 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 		"customGroup": "导入组",
 		"appendGroup": true,
 	}), http.StatusCreated, &commitResp)
-	require.Equal(t, 3, commitResp.Imported)
+	require.Equal(t, 4, commitResp.Imported)
 	require.Equal(t, 0, commitResp.Failed)
 	for _, s := range commitResp.Items {
 		require.False(t, s.IsTrusted, "manual import must never be trusted")
@@ -146,6 +156,7 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 	alphaID := legado.SourceIDFromURL("https://alpha.example.com")
 	betaID := legado.SourceIDFromURL("https://beta.example.com")
 	gammaID := legado.SourceIDFromURL("https://gamma.example.com")
+	audioID := legado.SourceIDFromURL("https://audio-ok.example.com")
 
 	// 3. Re-commit modified Alpha with keepName/keepGroup/keepEnabled=true.
 	modifiedAlpha := toCommit[0]
@@ -167,7 +178,7 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 	require.Equal(t, "精选,玄幻,导入组", reCommit.Items[0].BookSourceGroup)
 	require.True(t, reCommit.Items[0].Enabled)
 
-	// 4. Summary sort/filter/group queries.
+	// 4. Summary sort/filter/group/sourceType queries.
 	type summaryResp struct {
 		Total int                    `json:"total"`
 		Items []legado.SourceSummary `json:"items"`
@@ -176,6 +187,11 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?group="+url.QueryEscape("精选"), e.admin, nil), http.StatusOK, &byGroup)
 	require.Equal(t, 2, byGroup.Total)
 
+	var byAudio summaryResp
+	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?sourceType=1", e.admin, nil), http.StatusOK, &byAudio)
+	require.Equal(t, 1, byAudio.Total)
+	require.Equal(t, audioID, byAudio.Items[0].SourceID)
+
 	var needLogin summaryResp
 	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?filter=needLogin", e.admin, nil), http.StatusOK, &needLogin)
 	require.Equal(t, 1, needLogin.Total)
@@ -183,7 +199,7 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 
 	var smartSort summaryResp
 	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?sort=smart", e.admin, nil), http.StatusOK, &smartSort)
-	require.Equal(t, []string{betaID, gammaID, alphaID}, []string{smartSort.Items[0].SourceID, smartSort.Items[1].SourceID, smartSort.Items[2].SourceID})
+	require.Equal(t, []string{betaID, gammaID, audioID, alphaID}, []string{smartSort.Items[0].SourceID, smartSort.Items[1].SourceID, smartSort.Items[2].SourceID, smartSort.Items[3].SourceID})
 
 	var respondDesc summaryResp
 	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?sort=respondTime&order=desc", e.admin, nil), http.StatusOK, &respondDesc)
@@ -207,7 +223,7 @@ func TestLegadoParitySourcesGroupsBatchPreviewCommit(t *testing.T) {
 	e.expect(e.call(http.MethodPost, "/api/v1/legado/sources/groups/remove", e.admin, map[string]any{
 		"name": "导入组",
 	}), http.StatusOK, &aff)
-	require.Equal(t, 3, aff.Affected)
+	require.Equal(t, 4, aff.Affected)
 
 	var noGrp summaryResp
 	e.expect(e.call(http.MethodGet, "/api/v1/legado/sources/summary?filter=noGroup", e.admin, nil), http.StatusOK, &noGrp)

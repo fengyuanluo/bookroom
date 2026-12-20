@@ -54,6 +54,7 @@ type Candidate struct {
 	LastChapter string
 	SourceID    string
 	SourceName  string
+	SourceType  int
 	BookURL     string
 	InLibrary   bool
 	BookHash    string
@@ -72,6 +73,7 @@ type MergedWork struct {
 	CoverURL    string      `json:"coverUrl,omitempty"`
 	WordCount   string      `json:"wordCount,omitempty"`
 	LastChapter string      `json:"lastChapter,omitempty"`
+	SourceType  int         `json:"sourceType"`
 	InLibrary   bool        `json:"inLibrary"`
 	BookHash    string      `json:"bookHash,omitempty"`
 	WorkID      string      `json:"workId,omitempty"`
@@ -85,6 +87,7 @@ type MergedWork struct {
 type OriginHit struct {
 	SourceID    string `json:"sourceId"`
 	SourceName  string `json:"sourceName"`
+	SourceType  int    `json:"sourceType"`
 	BookURL     string `json:"bookUrl,omitempty"`
 	Name        string `json:"name,omitempty"`
 	Author      string `json:"author,omitempty"`
@@ -270,6 +273,16 @@ func WorkKey(name, author string) string {
 	return workKeyFromFolded(Fold(name), Fold(author))
 }
 
+// WorkKeyForMedia returns the canonical deduplication key isolating audio sources (sourceType=1)
+// in the "audio:" namespace from text/file sources.
+func WorkKeyForMedia(name, author string, sourceType int) string {
+	key := workKeyFromFolded(Fold(name), Fold(author))
+	if sourceType == 1 {
+		return "audio:" + key
+	}
+	return key
+}
+
 func workKeyFromFolded(foldedName, foldedAuthor string) string {
 	if foldedAuthor == "" {
 		return foldedName
@@ -342,6 +355,9 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 			continue
 		}
 		key := workKeyFromFolded(foldedName, foldedAuthor)
+		if c.SourceType == 1 {
+			key = "audio:" + key
+		}
 		if foldedAuthor == "" || isJunkAuthor(foldedAuthor) {
 			sum := sha256.Sum256([]byte(foldedName + "\x00" + c.SourceID + "\x00" + c.BookURL))
 			key = key + "::" + hex.EncodeToString(sum[:8])
@@ -349,6 +365,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 		origin := OriginHit{
 			SourceID:    c.SourceID,
 			SourceName:  c.SourceName,
+			SourceType:  c.SourceType,
 			BookURL:     c.BookURL,
 			Name:        c.Name,
 			Author:      c.Author,
@@ -372,6 +389,7 @@ func MergeAndRank(query string, precision bool, candidates []Candidate) []Merged
 				CoverURL:    c.CoverURL,
 				WordCount:   c.WordCount,
 				LastChapter: c.LastChapter,
+				SourceType:  c.SourceType,
 				InLibrary:   c.InLibrary,
 				BookHash:    c.BookHash,
 				WorkID:      c.WorkID,
@@ -676,14 +694,20 @@ type WorkKeyInput struct {
 	SeriesIndex *float64
 	VolumeHint  string
 	FallbackID  string
+	SourceType  int
+	WorkType    string
 }
 
 // ComputeWorkKey computes a deterministic canonical work key for library works.
 func ComputeWorkKey(in WorkKeyInput) string {
 	title := NormalizeTitleForMatch(in.Title)
 	author := NormalizeAuthorForMatch(in.Authors)
+	prefix := "work:"
+	if in.SourceType == 1 || in.WorkType == "audiobook" {
+		prefix = "work:audio:"
+	}
 	if title != "" && author != "" {
-		base := "work:" + title + "::" + author
+		base := prefix + title + "::" + author
 		if in.SeriesIndex != nil {
 			return base + "::idx:" + strconv.FormatFloat(*in.SeriesIndex, 'f', -1, 64)
 		}
@@ -693,6 +717,9 @@ func ComputeWorkKey(in WorkKeyInput) string {
 		return base
 	}
 	if isbn, ok := NormalizeISBN(in.ISBN); ok {
+		if in.SourceType == 1 || in.WorkType == "audiobook" {
+			return "audio:isbn:" + isbn
+		}
 		return "isbn:" + isbn
 	}
 	if id := strings.TrimSpace(in.FallbackID); id != "" {

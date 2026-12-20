@@ -847,7 +847,7 @@ func (r *Repo) PreviewSourceImport(ctx context.Context, raw []byte) (SourceImpor
 			skipped = append(skipped, SkippedImport{Index: idx, Name: src.BookSourceName, Reason: "invalid", Detail: err.Error()})
 			return
 		}
-		if !src.IsSupportedTextSource() {
+		if !src.IsSupportedSource() {
 			skipped = append(skipped, SkippedImport{
 				Index:  idx,
 				Name:   src.BookSourceName,
@@ -1053,7 +1053,7 @@ func (r *Repo) CommitSourceImport(ctx context.Context, opts SourceImportCommitOp
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: src.BookSourceName, Error: err.Error()})
 			continue
 		}
-		if !src.IsSupportedTextSource() {
+		if !src.IsSupportedSource() {
 			itemErrs = append(itemErrs, BatchImportError{
 				Index: i,
 				Name:  src.BookSourceName,
