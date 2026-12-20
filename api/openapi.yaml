@@ -3041,14 +3041,14 @@ components:
       description: Work identifier (`wk_` followed by 32 lowercase hex characters; lexically disjoint from `BookHash`).
     BookFormat:
       type: string
-      enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD, LEGADOAUDIO]
+      enum: [EPUB, PDF, MOBI, AZW, AZW3, CBZ, CBR, FB2, FBZ, TXT, MD]
     ReadingStatus:
       type: string
       enum: [unread, reading, finished, abandoned]
     WorkType:
       type: string
-      description: '`webnovel` (no ISBN, serialized), `published` (has ISBN), and `audiobook` (streaming audio) metadata never merge.'
-      enum: [unknown, published, webnovel, comic, document, audiobook]
+      description: '`webnovel` (no ISBN, serialized) and `published` (has ISBN) metadata never merge. Streaming audio works emitted by `/api/v1/discover/import` use `audiobook` and `LEGADOAUDIO`.'
+      enum: [unknown, published, webnovel, comic, document]
     MetadataField:
       type: string
       enum: [title, authors, series, seriesIndex, description, publisher, published, language, isbn, tags, cover, workType]
