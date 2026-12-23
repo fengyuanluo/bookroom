@@ -1024,12 +1024,43 @@ func (s *Server) SetMetadataLocks(ctx context.Context, r api.SetMetadataLocksReq
 	return api.SetMetadataLocks200JSONResponse(modelBookToAPI(b)), nil
 }
 
-func (s *Server) ListShelves(ctx context.Context, _ api.ListShelvesRequestObject) (api.ListShelvesResponseObject, error) {
-	items, err := s.Lib.Shelves(rc(ctx), currentUser(ctx).ID)
+func (s *Server) ListShelves(ctx context.Context, r api.ListShelvesRequestObject) (api.ListShelvesResponseObject, error) {
+	items, hiddenPaths, err := s.Lib.ShelvesWithHidden(rc(ctx), currentUser(ctx).ID)
 	if err != nil {
 		return nil, err
 	}
-	return api.ListShelves200JSONResponse{Items: modelShelvesToAPI(items)}, nil
+	if r.Params.IncludeHidden != nil && !*r.Params.IncludeHidden {
+		filtered := make([]model.ShelfNode, 0, len(items))
+		for _, sh := range items {
+			if !sh.Hidden {
+				filtered = append(filtered, sh)
+			}
+		}
+		items = filtered
+	}
+	if hiddenPaths == nil {
+		hiddenPaths = []string{}
+	}
+	hp := slices.Clone(hiddenPaths)
+	return api.ListShelves200JSONResponse{
+		Items:       modelShelvesToAPI(items),
+		HiddenPaths: &hp,
+	}, nil
+}
+
+func (s *Server) SetShelfVisibility(ctx context.Context, r api.SetShelfVisibilityRequestObject) (api.SetShelfVisibilityResponseObject, error) {
+	norm, hiddenPaths, err := s.Lib.SetShelfVisibility(rc(ctx), currentUser(ctx).ID, r.Body.Path, r.Body.Hidden)
+	if err != nil {
+		return nil, err
+	}
+	if hiddenPaths == nil {
+		hiddenPaths = []string{}
+	}
+	return api.SetShelfVisibility200JSONResponse{
+		Path:        norm,
+		Hidden:      r.Body.Hidden,
+		HiddenPaths: slices.Clone(hiddenPaths),
+	}, nil
 }
 
 func (s *Server) RenameShelf(ctx context.Context, r api.RenameShelfRequestObject) (api.RenameShelfResponseObject, error) {

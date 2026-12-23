@@ -189,3 +189,15 @@ UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?
 UPDATE scrape_jobs
 SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ?
 WHERE work_id = ? AND status = 'running' AND updated_at = sqlc.arg(expected_updated_at);
+
+-- name: ListUserHiddenShelves :many
+SELECT path FROM user_hidden_shelves WHERE user_id = ? ORDER BY path ASC;
+
+-- name: UpsertUserHiddenShelf :exec
+INSERT INTO user_hidden_shelves (user_id, path, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT (user_id, path) DO UPDATE SET
+  updated_at = excluded.updated_at;
+
+-- name: DeleteUserHiddenShelf :exec
+DELETE FROM user_hidden_shelves WHERE user_id = ? AND path = ?;

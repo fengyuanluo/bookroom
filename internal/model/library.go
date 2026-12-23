@@ -186,11 +186,13 @@ type BookMetadataPatch struct {
 
 // ShelfNode describes a shelf in the user's nested shelf hierarchy.
 type ShelfNode struct {
-	Count      int
-	Depth      int
-	Name       string
-	Path       string
-	TotalCount int
+	Count          int
+	Depth          int
+	Hidden         bool
+	HiddenDirectly bool
+	Name           string
+	Path           string
+	TotalCount     int
 }
 
 // TagCount pairs a tag name with the count of works carrying it.

@@ -1215,14 +1215,126 @@ func msPtr(v *int64) int64 {
 	return *v
 }
 
+const maxShelfPathBytes = 512
+
+func shelfMatchesPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func normalizeHiddenPaths(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		norm := NormalizeShelf(p)
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func shelfVisibility(path string, directHidden map[string]bool) (hidden, hiddenDirectly bool) {
+	if len(directHidden) == 0 {
+		return false, false
+	}
+	if directHidden[path] {
+		return true, true
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] == '/' && directHidden[path[:i]] {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// HiddenShelves returns the sorted list of normalized shelf paths directly hidden by userID.
+func (s *Service) HiddenShelves(ctx context.Context, userID string) ([]string, error) {
+	if userID == "" {
+		return []string{}, nil
+	}
+	raw, err := s.st.Q.ListUserHiddenShelves(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeHiddenPaths(raw), nil
+}
+
+// SetShelfVisibility marks the normalized shelf path as hidden or visible for userID.
+// Idempotent: returns the normalized path and the updated sorted list of directly hidden paths.
+func (s *Service) SetShelfVisibility(ctx context.Context, userID, rawPath string, hidden bool) (string, []string, error) {
+	norm := NormalizeShelf(rawPath)
+	if norm == "" {
+		return "", nil, apperr.BadRequest("path is empty")
+	}
+	if len(norm) > maxShelfPathBytes {
+		return "", nil, apperr.BadRequest("path is too long")
+	}
+	now := time.Now().UnixMilli()
+	var paths []string
+	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		if hidden {
+			if err := q.UpsertUserHiddenShelf(ctx, db.UpsertUserHiddenShelfParams{
+				UserID:    userID,
+				Path:      norm,
+				UpdatedAt: now,
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := q.DeleteUserHiddenShelf(ctx, db.DeleteUserHiddenShelfParams{
+				UserID: userID,
+				Path:   norm,
+			}); err != nil {
+				return err
+			}
+		}
+		raw, err := q.ListUserHiddenShelves(ctx, userID)
+		if err != nil {
+			return err
+		}
+		paths = normalizeHiddenPaths(raw)
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return norm, paths, nil
+}
+
 // Shelves lists the user's shelf tree, flattened, with every intermediate path present.
 // Counts are work counts (`user_work_states`), matching `BookPage.total` on shelf filters.
 func (s *Service) Shelves(ctx context.Context, userID string) ([]model.ShelfNode, error) {
+	nodes, _, err := s.ShelvesWithHidden(ctx, userID)
+	return nodes, err
+}
+
+// ShelvesWithHidden lists the user's shelf tree alongside the sorted list of directly hidden paths,
+// populating each node's effective Hidden (via prefix inheritance) and HiddenDirectly flags.
+func (s *Service) ShelvesWithHidden(ctx context.Context, userID string) ([]model.ShelfNode, []string, error) {
+	hiddenPaths, err := s.HiddenShelves(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	directHidden := make(map[string]bool, len(hiddenPaths))
+	for _, p := range hiddenPaths {
+		directHidden[p] = true
+	}
+
 	rows, err := s.st.R.QueryContext(ctx, `SELECT group_name, COUNT(*) FROM user_work_states
 		WHERE user_id = ? AND group_name != ''
 		GROUP BY group_name`, userID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	direct := map[string]int{}
@@ -1230,14 +1342,14 @@ func (s *Service) Shelves(ctx context.Context, userID string) ([]model.ShelfNode
 		var name string
 		var n int
 		if err := rows.Scan(&name, &n); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if norm := NormalizeShelf(name); norm != "" {
 			direct[norm] += n
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	total := map[string]int{}
 	for path, n := range direct {
@@ -1249,14 +1361,24 @@ func (s *Service) Shelves(ctx context.Context, userID string) ([]model.ShelfNode
 	out := make([]model.ShelfNode, 0, len(total))
 	for path, t := range total {
 		segs := strings.Split(path, "/")
-		out = append(out, model.ShelfNode{Path: path, Name: segs[len(segs)-1], Depth: len(segs) - 1, Count: direct[path], TotalCount: t})
+		hidden, hiddenDirectly := shelfVisibility(path, directHidden)
+		out = append(out, model.ShelfNode{
+			Path:           path,
+			Name:           segs[len(segs)-1],
+			Depth:          len(segs) - 1,
+			Count:          direct[path],
+			TotalCount:     t,
+			Hidden:         hidden,
+			HiddenDirectly: hiddenDirectly,
+		})
 	}
 	slices.SortFunc(out, func(a, b model.ShelfNode) int { return strings.Compare(a.Path, b.Path) })
-	return out, nil
+	return out, hiddenPaths, nil
 }
 
 // RenameShelf moves a shelf and its sub-shelves; an empty target unshelves the works.
 // Uses monotonic clocks `max(now, prev_clock + 1)`, converges `user_work_states` via `SyncWorkStateTx`,
+// migrates/cleans matching `user_hidden_shelves` rows in the same transaction,
 // and returns the number of moved works ([R2-1], #10).
 func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int, error) {
 	from, to = NormalizeShelf(from), NormalizeShelf(to)
@@ -1318,7 +1440,42 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 		if err := batchSetBookGroup(ctx, q, userID, groupItems, now); err != nil {
 			return err
 		}
-		return SyncWorkStatesTx(ctx, q, userID, touchedWorkOrder, now)
+		if err := SyncWorkStatesTx(ctx, q, userID, touchedWorkOrder, now); err != nil {
+			return err
+		}
+		hiddenPaths, err := q.ListUserHiddenShelves(ctx, userID)
+		if err != nil {
+			return err
+		}
+		var toDelete, toUpsert []string
+		for _, raw := range hiddenPaths {
+			norm := NormalizeShelf(raw)
+			if !shelfMatchesPrefix(norm, from) {
+				continue
+			}
+			toDelete = append(toDelete, raw)
+			if to != "" {
+				toUpsert = append(toUpsert, to+strings.TrimPrefix(norm, from))
+			}
+		}
+		for _, oldPath := range toDelete {
+			if err := q.DeleteUserHiddenShelf(ctx, db.DeleteUserHiddenShelfParams{
+				UserID: userID,
+				Path:   oldPath,
+			}); err != nil {
+				return err
+			}
+		}
+		for _, newPath := range toUpsert {
+			if err := q.UpsertUserHiddenShelf(ctx, db.UpsertUserHiddenShelfParams{
+				UserID:    userID,
+				Path:      newPath,
+				UpdatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return len(movedWorks), err
 }
