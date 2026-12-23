@@ -32,7 +32,7 @@ const (
 	maxHTTPBodyBytes          = 10 << 20
 	maxRuleSubBodyBytes       = 64 << 20
 	maxRuleSubJSBodyBytes     = 16 << 20
-	maxTocPages               = 50
+	maxTocPages               = 200
 	maxContentPages           = 20
 	defaultMaxRegexIn         = 4 << 20
 	tocPaginationBudget       = 2 * time.Minute
@@ -1381,14 +1381,26 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 	defer cancel()
 	dbook := toDomainBook(src, book, tocURL)
 	visited := map[string]bool{}
-	nextURL := tocURL
+	enqueued := map[string]bool{}
+	var queue []string
+	if startURL := strings.TrimSpace(tocURL); startURL != "" {
+		queue = append(queue, startURL)
+		enqueued[startURL] = true
+	}
 	var chapters []Chapter
 
-	for page := 0; page < maxTocPages && nextURL != "" && !visited[nextURL]; page++ {
+	for head, page := 0, 0; head < len(queue) && page < maxTocPages; head++ {
+		nextURL := queue[head]
+		if nextURL == "" || visited[nextURL] {
+			continue
+		}
 		if err := paginationCtx.Err(); err != nil {
 			return nil, err
 		}
 		visited[nextURL] = true
+		enqueued[nextURL] = true
+		page++
+
 		req, err := urlrule.BuildRequest(paginationCtx, nextURL, sr.baseURL, domain.FetchRequest{
 			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
 			ConcurrentRate: sr.dsrc.ConcurrentRate,
@@ -1401,6 +1413,15 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 		if err != nil {
 			return nil, mapScriptError(err)
 		}
+		finalURL := strings.TrimSpace(resp.URL)
+		if finalURL != "" && !urlrule.HasClientOptions(nextURL) {
+			if finalURL != nextURL && visited[finalURL] {
+				continue
+			}
+			visited[finalURL] = true
+			enqueued[finalURL] = true
+		}
+
 		stageCtx := script.WithStage(paginationCtx, "toc")
 		analyzer := rule.NewAnalyzer(rule.Context{
 			BaseURL:     resp.URL,
@@ -1454,16 +1475,22 @@ func (e *Engine) Toc(ctx context.Context, src *BookSource, tocURL string, bookOp
 				return nil, fmt.Errorf("legado: toc exceeds %d chapter limit", maxTocChapters)
 			}
 		}
-		nextURL = ""
 		if strings.TrimSpace(r.NextTocURL) != "" {
-			nu, err := analyzer.GetURL(stageCtx, r.NextTocURL, input)
+			nextURLs, err := analyzer.GetURLList(stageCtx, r.NextTocURL, input)
 			if err != nil {
 				if fe := wrapRuleFieldError("ruleToc.nextTocUrl", err); fe != nil {
 					return nil, mapScriptError(fe)
 				}
 			}
-			if nu != "" && !visited[nu] {
-				nextURL = nu
+			for _, nu := range nextURLs {
+				if nu == "" || visited[nu] || enqueued[nu] {
+					continue
+				}
+				if len(queue) >= maxTocPages*2 {
+					break
+				}
+				enqueued[nu] = true
+				queue = append(queue, nu)
 			}
 		}
 	}
@@ -1519,15 +1546,31 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 	dbook := toDomainBook(src, book, "")
 	dch := &domain.BookChapter{URL: chapterURL, BaseURL: sr.baseURL, BookURL: dbook.BookURL}
 
+	nextChapterBoundary := urlrule.Absolute(sr.baseURL, strings.TrimSpace(nextChapterURL))
+	tocBoundary := urlrule.Absolute(sr.baseURL, strings.TrimSpace(dbook.TocURL))
+	bookBoundary := urlrule.Absolute(sr.baseURL, strings.TrimSpace(dbook.BookURL))
+
 	visited := map[string]bool{}
-	curURL := chapterURL
+	enqueued := map[string]bool{}
+	var queue []string
+	if startURL := strings.TrimSpace(chapterURL); startURL != "" {
+		queue = append(queue, startURL)
+		enqueued[startURL] = true
+	}
 	var parts []string
 
-	for page := 0; page < maxContentPages && curURL != "" && !visited[curURL]; page++ {
+	for head, page := 0, 0; head < len(queue) && page < maxContentPages; head++ {
+		curURL := queue[head]
+		if curURL == "" || visited[curURL] {
+			continue
+		}
 		if err := paginationCtx.Err(); err != nil {
 			return "", err
 		}
 		visited[curURL] = true
+		enqueued[curURL] = true
+		page++
+
 		req, err := urlrule.BuildRequest(paginationCtx, curURL, sr.baseURL, domain.FetchRequest{
 			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
 			ConcurrentRate: sr.dsrc.ConcurrentRate,
@@ -1543,6 +1586,23 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 		if err != nil {
 			return "", mapScriptError(err)
 		}
+		finalURL := strings.TrimSpace(resp.URL)
+		if finalURL != "" && !urlrule.HasClientOptions(curURL) {
+			if finalURL != curURL && visited[finalURL] {
+				continue
+			}
+			if page > 1 {
+				if nextChapterBoundary != "" && (finalURL == nextChapterURL || samePageURL(finalURL, nextChapterBoundary)) {
+					continue
+				}
+				if nextChapterBoundary == "" && (samePageURL(finalURL, tocBoundary) || samePageURL(finalURL, bookBoundary)) {
+					continue
+				}
+			}
+			visited[finalURL] = true
+			enqueued[finalURL] = true
+		}
+
 		stageCtx := script.WithStage(paginationCtx, "content")
 		analyzer := rule.NewAnalyzer(rule.Context{
 			BaseURL:     resp.URL,
@@ -1563,16 +1623,28 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 		if cleaned != "" {
 			parts = append(parts, cleaned)
 		}
-		curURL = ""
 		if strings.TrimSpace(r.NextContentURL) != "" {
-			nu, err := analyzer.GetURL(stageCtx, r.NextContentURL, input)
+			nextURLs, err := analyzer.GetURLList(stageCtx, r.NextContentURL, input)
 			if err != nil {
 				if fe := wrapRuleFieldError("ruleContent.nextContentUrl", err); fe != nil {
 					return "", mapScriptError(fe)
 				}
 			}
-			if nu != "" && nu != nextChapterURL && !visited[nu] {
-				curURL = nu
+			for _, nu := range nextURLs {
+				if nu == "" || visited[nu] || enqueued[nu] {
+					continue
+				}
+				if nextChapterBoundary != "" && (nu == nextChapterURL || samePageURL(nu, nextChapterBoundary)) {
+					continue
+				}
+				if nextChapterBoundary == "" && (samePageURL(nu, tocBoundary) || samePageURL(nu, bookBoundary)) {
+					continue
+				}
+				if len(queue) >= maxContentPages*2 {
+					break
+				}
+				enqueued[nu] = true
+				queue = append(queue, nu)
 			}
 		}
 	}

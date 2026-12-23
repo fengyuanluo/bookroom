@@ -25,6 +25,28 @@ func ParseCustom(raw string) CustomURL {
 	return out
 }
 
+// ParseSingleCustom parses raw as a single Legado custom URL (`url,{...}`) only when
+// the base URL contains no line breaks and the JSON attribute object consumes the
+// entire remainder of raw. Multi-line lists of URLs return ok=false so callers do
+// not silently drop entries after the first custom URL.
+func ParseSingleCustom(raw string) (CustomURL, bool) {
+	raw = trimControlSpace(raw)
+	base, attrRaw, ok := splitAttribute(raw)
+	if !ok || strings.ContainsAny(base, "\r\n") {
+		return CustomURL{}, false
+	}
+	attrRaw = strings.TrimSpace(attrRaw)
+	obj, ok := firstJSONObject(attrRaw)
+	if !ok || trimControlSpace(attrRaw[len(obj):]) != "" {
+		return CustomURL{}, false
+	}
+	attr := ParseAttributeObject(obj)
+	if len(attr) == 0 {
+		return CustomURL{}, false
+	}
+	return CustomURL{URL: trimControlSpace(base), Attribute: attr}, true
+}
+
 func ParseHeaderObject(raw string) map[string]any {
 	out := map[string]any{}
 	if headers, ok := parseOrderedObject(raw); ok {

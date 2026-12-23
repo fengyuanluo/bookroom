@@ -471,15 +471,28 @@ func stringList(input any, normalizeCustomURL bool) []string {
 			return nil
 		}
 		if normalizeCustomURL {
-			if parsed := urlrule.ParseCustom(trimmed); len(parsed.Attribute) > 0 {
+			if parsed, ok := urlrule.ParseSingleCustom(trimmed); ok {
 				return []string{parsed.String()}
 			}
+			lines := strings.Split(value, "\n")
+			for i, line := range lines {
+				if parsed, ok := urlrule.ParseSingleCustom(line); ok {
+					lines[i] = parsed.String()
+				}
+			}
+			return lines
 		}
 		return strings.Split(value, "\n")
 	case []any:
 		out := make([]string, 0, len(value))
 		for _, item := range value {
-			out = append(out, asString(item))
+			s := asString(item)
+			if normalizeCustomURL {
+				if parsed, ok := urlrule.ParseSingleCustom(s); ok {
+					s = parsed.String()
+				}
+			}
+			out = append(out, s)
 		}
 		return out
 	default:
