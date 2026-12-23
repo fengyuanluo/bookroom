@@ -230,7 +230,20 @@ func apiMetadataFieldsToModel(fs []api.MetadataField) []model.MetadataField {
 }
 
 func modelShelvesToAPI(items []model.ShelfNode) []api.Shelf {
-	return mapSlice(items, func(s model.ShelfNode) api.Shelf { return api.Shelf(s) })
+	if items == nil {
+		return []api.Shelf{}
+	}
+	return mapSlice(items, func(s model.ShelfNode) api.Shelf {
+		return api.Shelf{
+			Count:          s.Count,
+			Depth:          s.Depth,
+			Hidden:         new(s.Hidden),
+			HiddenDirectly: new(s.HiddenDirectly),
+			Name:           s.Name,
+			Path:           s.Path,
+			TotalCount:     s.TotalCount,
+		}
+	})
 }
 
 func modelTagsToAPI(items []model.TagCount) []api.Tag {

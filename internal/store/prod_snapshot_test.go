@@ -129,7 +129,7 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 
 	var gooseVer int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT MAX(version_id) FROM goose_db_version WHERE is_applied = 1`).Scan(&gooseVer))
-	require.Equal(t, 27, gooseVer)
+	require.Equal(t, 28, gooseVer)
 
 	var originSubCol string
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('legado_sources') WHERE name = 'origin_sub_id'`).Scan(&originSubCol))
@@ -167,4 +167,8 @@ func TestFreshMigrationsTo00014SchemaAndIndexes(t *testing.T) {
 	var bvCount int
 	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM legado_book_vars`).Scan(&bvCount))
 	require.Equal(t, 0, bvCount)
+
+	var hsCount int
+	require.NoError(t, st.R.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_hidden_shelves`).Scan(&hsCount))
+	require.Equal(t, 0, hsCount)
 }

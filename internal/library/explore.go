@@ -782,18 +782,23 @@ func BuildExploreKinds(facets ExploreFacets) []model.ExploreKind {
 		mkChip("status:finished", "Finished", "status", "finished"),
 	}
 
-	if len(facets.Shelves) > 0 {
+	visibleShelves := make([]model.ShelfNode, 0, len(facets.Shelves))
+	for _, sh := range facets.Shelves {
+		if !sh.Hidden {
+			visibleShelves = append(visibleShelves, sh)
+		}
+	}
+	if len(visibleShelves) > 0 {
 		out = append(out, model.ExploreKind{
 			Id: "section:shelves", Title: "Shelves", Type: model.ExploreKindTypeText, Style: headerStyle(),
 		})
-		shelves := slices.Clone(facets.Shelves)
-		slices.SortFunc(shelves, func(a, b model.ShelfNode) int {
+		slices.SortFunc(visibleShelves, func(a, b model.ShelfNode) int {
 			if c := cmp.Compare(b.TotalCount, a.TotalCount); c != 0 {
 				return c
 			}
 			return cmp.Compare(a.Path, b.Path)
 		})
-		for _, sh := range shelves[:min(maxExploreKindItems, len(shelves))] {
+		for _, sh := range visibleShelves[:min(maxExploreKindItems, len(visibleShelves))] {
 			out = append(out, mkChip("shelf:"+sh.Path, sh.Path, "shelf", sh.Path))
 		}
 	}

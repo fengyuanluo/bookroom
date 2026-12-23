@@ -73,6 +73,20 @@ func (q *Queries) DeleteLibraryBooksByWork(ctx context.Context, workID string) (
 	return result.RowsAffected()
 }
 
+const deleteUserHiddenShelf = `-- name: DeleteUserHiddenShelf :exec
+DELETE FROM user_hidden_shelves WHERE user_id = ? AND path = ?
+`
+
+type DeleteUserHiddenShelfParams struct {
+	UserID string
+	Path   string
+}
+
+func (q *Queries) DeleteUserHiddenShelf(ctx context.Context, arg DeleteUserHiddenShelfParams) error {
+	_, err := q.db.ExecContext(ctx, deleteUserHiddenShelf, arg.UserID, arg.Path)
+	return err
+}
+
 const deleteUserWorkState = `-- name: DeleteUserWorkState :exec
 DELETE FROM user_work_states WHERE user_id = ? AND work_id = ?
 `
@@ -938,6 +952,33 @@ func (q *Queries) ListLibraryBooksByWorks(ctx context.Context, workIds []string)
 	return items, nil
 }
 
+const listUserHiddenShelves = `-- name: ListUserHiddenShelves :many
+SELECT path FROM user_hidden_shelves WHERE user_id = ? ORDER BY path ASC
+`
+
+func (q *Queries) ListUserHiddenShelves(ctx context.Context, userID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listUserHiddenShelves, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		items = append(items, path)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const moveAllLibraryBooksWork = `-- name: MoveAllLibraryBooksWork :exec
 UPDATE library_books SET work_id = ?, updated_at = ? WHERE work_id = ?
 `
@@ -1170,6 +1211,24 @@ func (q *Queries) UpdateWorkPrimary(ctx context.Context, arg UpdateWorkPrimaryPa
 		arg.UpdatedAt,
 		arg.ID,
 	)
+	return err
+}
+
+const upsertUserHiddenShelf = `-- name: UpsertUserHiddenShelf :exec
+INSERT INTO user_hidden_shelves (user_id, path, updated_at)
+VALUES (?, ?, ?)
+ON CONFLICT (user_id, path) DO UPDATE SET
+  updated_at = excluded.updated_at
+`
+
+type UpsertUserHiddenShelfParams struct {
+	UserID    string
+	Path      string
+	UpdatedAt int64
+}
+
+func (q *Queries) UpsertUserHiddenShelf(ctx context.Context, arg UpsertUserHiddenShelfParams) error {
+	_, err := q.db.ExecContext(ctx, upsertUserHiddenShelf, arg.UserID, arg.Path, arg.UpdatedAt)
 	return err
 }
 

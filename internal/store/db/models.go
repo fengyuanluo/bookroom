@@ -324,6 +324,12 @@ type User struct {
 	TokenVersion int64
 }
 
+type UserHiddenShelf struct {
+	UserID    string
+	Path      string
+	UpdatedAt int64
+}
+
 type UserWorkState struct {
 	UserID                 string
 	WorkID                 string

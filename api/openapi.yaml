@@ -1020,6 +1020,12 @@ paths:
       operationId: listShelves
       summary: The current user's shelf tree, flattened
       description: Every path segment appears as its own entry; `count` counts works directly in the shelf, `totalCount` includes sub-shelves.
+      parameters:
+        - name: includeHidden
+          in: query
+          required: false
+          schema: {type: boolean, default: true}
+          description: When false, omits shelves where hidden=true from items; hiddenPaths is still returned.
       responses:
         '200':
           description: Shelves sorted by path.
@@ -1027,6 +1033,26 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/ShelfList'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/shelves/visibility:
+    put:
+      tags: [shelves]
+      operationId: setShelfVisibility
+      summary: Hide or show a shelf path for the current user
+      description: Marks the normalized shelf path (and its nested sub-shelves via prefix inheritance) as hidden or visible for the current user. Idempotent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ShelfVisibilityRequest'}
+      responses:
+        '200':
+          description: Updated visibility state and current sorted list of directly hidden shelf paths.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ShelfVisibilityResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '413': {$ref: '#/components/responses/TooLarge'}
   /api/v1/shelves/rename:
     post:
       tags: [shelves]
@@ -3702,6 +3728,12 @@ components:
         depth: {type: integer}
         count: {type: integer}
         totalCount: {type: integer}
+        hidden:
+          type: boolean
+          description: True when the shelf is hidden directly or via an ancestor shelf.
+        hiddenDirectly:
+          type: boolean
+          description: True when this exact shelf path is explicitly hidden by the user.
     ShelfList:
       type: object
       required: [items]
@@ -3709,6 +3741,29 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/Shelf'}
+        hiddenPaths:
+          type: array
+          items: {type: string}
+          description: Sorted list of normalized shelf paths explicitly hidden by the current user.
+    ShelfVisibilityRequest:
+      type: object
+      required: [path, hidden]
+      properties:
+        path:
+          type: string
+          minLength: 1
+          maxLength: 512
+        hidden:
+          type: boolean
+    ShelfVisibilityResult:
+      type: object
+      required: [path, hidden, hiddenPaths]
+      properties:
+        path: {type: string}
+        hidden: {type: boolean}
+        hiddenPaths:
+          type: array
+          items: {type: string}
     RenameShelfRequest:
       type: object
       required: [from, to]
