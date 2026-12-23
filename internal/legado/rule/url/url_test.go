@@ -54,3 +54,29 @@ func TestReplacePagePlaceholdersMultiPageList(t *testing.T) {
 		t.Fatalf("non page-list token changed: %q", got)
 	}
 }
+
+func TestParseSingleCustom(t *testing.T) {
+	t.Parallel()
+
+	single, ok := urlrule.ParseSingleCustom("https://example.com/toc,{\n  \"method\": \"POST\",\n  \"body\": \"p=2\"\n}")
+	if !ok {
+		t.Fatal("expected single multi-line custom URL to parse")
+	}
+	if single.URL != "https://example.com/toc" || single.Attribute["method"] != "POST" || single.Attribute["body"] != "p=2" {
+		t.Fatalf("unexpected single custom URL: %+v", single)
+	}
+
+	multiCustom := "https://example.com/toc,{\"method\":\"POST\",\"body\":\"p=1\"}\nhttps://example.com/toc,{\"method\":\"POST\",\"body\":\"p=2\"}"
+	if _, ok := urlrule.ParseSingleCustom(multiCustom); ok {
+		t.Fatal("expected newline-separated list of custom URLs to return ok=false")
+	}
+
+	mixed := "https://example.com/toc/1\nhttps://example.com/toc/2,{\"method\":\"POST\",\"body\":\"p=2\"}"
+	if _, ok := urlrule.ParseSingleCustom(mixed); ok {
+		t.Fatal("expected mixed plain + custom URL list to return ok=false")
+	}
+
+	if _, ok := urlrule.ParseSingleCustom("https://example.com/toc/1"); ok {
+		t.Fatal("expected plain URL without options to return ok=false")
+	}
+}

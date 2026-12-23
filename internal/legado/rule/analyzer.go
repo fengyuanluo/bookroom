@@ -164,6 +164,10 @@ func (a *Analyzer) GetURLList(ctx context.Context, rule string, input any) ([]st
 	out := make([]string, 0, len(values))
 	seen := make(map[string]struct{}, len(values))
 	for _, value := range values {
+		value = strings.TrimSpace(unescapeHTMLEntities(value))
+		if value == "" || strings.HasPrefix(value, "#") {
+			continue
+		}
 		absolute := strings.TrimSpace(urlrule.Absolute(a.ctx.RedirectURL, value))
 		if absolute == "" {
 			continue
