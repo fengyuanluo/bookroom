@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"bookroom/internal/model"
 )
 
 // Service-wide bounds (F-13/F-37): a global provider-call semaphore caps
@@ -131,6 +133,62 @@ func sanitizeCandidates(in []Candidate) []Candidate {
 	return out
 }
 
+func cloneWebnovelInfo(w *model.WebnovelInfo) *model.WebnovelInfo {
+	if w == nil {
+		return nil
+	}
+	cp := &model.WebnovelInfo{}
+	if w.ChapterCount != nil {
+		v := *w.ChapterCount
+		cp.ChapterCount = &v
+	}
+	if w.LatestChapter != nil {
+		v := *w.LatestChapter
+		cp.LatestChapter = &v
+	}
+	if w.LatestUpdate != nil {
+		v := *w.LatestUpdate
+		cp.LatestUpdate = &v
+	}
+	if w.SourceUrl != nil {
+		v := *w.SourceUrl
+		cp.SourceUrl = &v
+	}
+	if w.Status != nil {
+		v := *w.Status
+		cp.Status = &v
+	}
+	if w.WordCount != nil {
+		v := *w.WordCount
+		cp.WordCount = &v
+	}
+	return cp
+}
+
+func sanitizeWebnovelInfo(w *model.WebnovelInfo) *model.WebnovelInfo {
+	if w == nil {
+		return nil
+	}
+	cp := cloneWebnovelInfo(w)
+	if cp.LatestChapter != nil {
+		v := truncateRunes(*cp.LatestChapter, maxCandidateField)
+		cp.LatestChapter = &v
+	}
+	if cp.LatestUpdate != nil {
+		v := truncateRunes(*cp.LatestUpdate, 64)
+		cp.LatestUpdate = &v
+	}
+	if cp.SourceUrl != nil {
+		v := truncateRunes(*cp.SourceUrl, maxCandidateURL)
+		cp.SourceUrl = &v
+	}
+	if cp.Status != nil {
+		v := model.WebnovelInfoStatus(truncateRunes(string(*cp.Status), 32))
+		cp.Status = &v
+	}
+	return cp
+}
+
 func sanitizeCandidate(c Candidate) Candidate {
 	c.Title = truncateRunes(c.Title, maxCandidateTitle)
 	c.Series = truncateRunes(c.Series, maxCandidateField)
@@ -142,6 +200,7 @@ func sanitizeCandidate(c Candidate) Candidate {
 	c.ProviderID = truncateRunes(c.ProviderID, maxCandidateField)
 	c.CoverURL = truncateRunes(c.CoverURL, maxCandidateURL)
 	c.SourceURL = truncateRunes(c.SourceURL, maxCandidateURL)
+	c.Webnovel = sanitizeWebnovelInfo(c.Webnovel)
 	if len(c.Authors) > 10 {
 		c.Authors = c.Authors[:10]
 	}
@@ -169,6 +228,7 @@ func cloneCandidates(in []Candidate) []Candidate {
 		c.Authors = slices.Clone(c.Authors)
 		c.Tags = slices.Clone(c.Tags)
 		c.Cover = slices.Clone(c.Cover)
+		c.Webnovel = cloneWebnovelInfo(c.Webnovel)
 		out[i] = c
 	}
 	return out
@@ -184,6 +244,21 @@ func candidatesSize(cands []Candidate) int {
 		}
 		for _, t := range c.Tags {
 			n += len(t)
+		}
+		if w := c.Webnovel; w != nil {
+			n += 64
+			if w.LatestChapter != nil {
+				n += len(*w.LatestChapter)
+			}
+			if w.LatestUpdate != nil {
+				n += len(*w.LatestUpdate)
+			}
+			if w.SourceUrl != nil {
+				n += len(*w.SourceUrl)
+			}
+			if w.Status != nil {
+				n += len(*w.Status)
+			}
 		}
 	}
 	return n

@@ -597,7 +597,12 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 				targetWork = &w
 				allWorkFiles = []db.LibraryBook{lb}
 				if s.autoScrape {
-					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: w.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
+					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+						WorkID:      w.ID,
+						NextRunAt:   now,
+						UpdatedAt:   now,
+						StaleBefore: now - scrapeJobLeaseMs,
+					}); err != nil {
 						return err
 					}
 					queuedScrape = true
@@ -668,7 +673,12 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 					}
 				}
 				if s.autoScrape && (HasCoreMetadataGaps(targetWork) || (hasEmptyUnlockedFields(targetWork) && metaChanged)) {
-					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: targetWork.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
+					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+						WorkID:      targetWork.ID,
+						NextRunAt:   now,
+						UpdatedAt:   now,
+						StaleBefore: now - scrapeJobLeaseMs,
+					}); err != nil {
 						return err
 					}
 					queuedScrape = true
@@ -771,7 +781,12 @@ func (s *Service) completeExistingIngest(ctx context.Context, hash string, incom
 			return err
 		}
 		if s.autoScrape && HasCoreMetadataGaps(&latest.Work) {
-			if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: latest.Work.ID, NextRunAt: now, UpdatedAt: now}); err != nil {
+			if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+				WorkID:      latest.Work.ID,
+				NextRunAt:   now,
+				UpdatedAt:   now,
+				StaleBefore: now - scrapeJobLeaseMs,
+			}); err != nil {
 				return err
 			}
 			queuedScrape = true
@@ -971,35 +986,56 @@ func placeFile(src, dest string, owned bool) error {
 	return copyFile(src, dest)
 }
 
+const scrapeJobLeaseMs = int64((10 * time.Minute) / time.Millisecond)
+
+// workCoverPropagateMode returns the tri-state cover_mode for PropagateWorkMetadata:
+// -1 clears Readest cover_hash when the work has no cover file;
+// 1 updates cover_hash when both CoverFile and CoverHash are present;
+// 0 preserves existing Readest cover_hash when CoverFile exists without a stored CoverHash.
+func workCoverPropagateMode(w *db.Work) int64 {
+	if w.CoverFile == "" {
+		return -1
+	}
+	if w.CoverHash != "" {
+		return 1
+	}
+	return 0
+}
+
 func copyFile(src, dest string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dest + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	out, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".part-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = out.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := out.Chmod(0o640); err != nil {
+		return err
+	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Sync(); err != nil {
-		out.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
 		return err
 	}
+	cleanup = false
 	return nil
 }
 
@@ -1089,29 +1125,34 @@ func (s *Service) prepareCoverFile(workID string, data []byte, ext string) (*pre
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return nil, err
 	}
-	tmp := p + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	f, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".part-*")
 	if err != nil {
 		return nil, err
 	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o640); err != nil {
+		return nil, err
+	}
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return nil, err
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return nil, err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return nil, err
 	}
 	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
 		return nil, err
 	}
+	cleanup = false
 	return &preparedCover{workID: workID, name: name, coverHash: coverHash, path: p, createdPath: p}, nil
 }
 
@@ -1713,18 +1754,16 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 				}); err != nil {
 					return err
 				}
-				coverMode := int64(-1)
-				if workC.CoverHash != "" {
-					coverMode = 1
-				}
+				coverMode := workCoverPropagateMode(&workC)
 				if err := propagateWork(ctx, q, &workC, "", "", now, coverMode); err != nil {
 					return err
 				}
 				if s.autoScrape {
 					if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
-						WorkID:    workC.ID,
-						NextRunAt: now,
-						UpdatedAt: now,
+						WorkID:      workC.ID,
+						NextRunAt:   now,
+						UpdatedAt:   now,
+						StaleBefore: now - scrapeJobLeaseMs,
 					}); err != nil {
 						return err
 					}
@@ -1774,18 +1813,16 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 					return err
 				}
 			}
-			coverMode := int64(-1)
-			if workB.CoverHash != "" {
-				coverMode = 1
-			}
+			coverMode := workCoverPropagateMode(&workB)
 			if err := propagateWork(ctx, q, &workB, "", "", now, coverMode); err != nil {
 				return err
 			}
 			if s.autoScrape && hasEmptyUnlockedFields(&workB) {
 				if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
-					WorkID:    workB.ID,
-					NextRunAt: now,
-					UpdatedAt: now,
+					WorkID:      workB.ID,
+					NextRunAt:   now,
+					UpdatedAt:   now,
+					StaleBefore: now - scrapeJobLeaseMs,
 				}); err != nil {
 					return err
 				}

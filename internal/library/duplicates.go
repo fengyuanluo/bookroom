@@ -805,19 +805,17 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 				return err
 			}
 
-			coverMode := int64(-1)
-			if target.CoverHash != "" {
-				coverMode = 1
-			}
+			coverMode := workCoverPropagateMode(&target)
 			if err := propagateWork(ctx, q, &target, "", "", now, coverMode); err != nil {
 				return err
 			}
 
 			if s.autoScrape && hasEmptyUnlockedFields(&target) {
 				if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
-					WorkID:    tID,
-					NextRunAt: now,
-					UpdatedAt: now,
+					WorkID:      tID,
+					NextRunAt:   now,
+					UpdatedAt:   now,
+					StaleBefore: now - scrapeJobLeaseMs,
 				}); err != nil {
 					return err
 				}
@@ -862,95 +860,112 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 	}, nil
 }
 
-// mergeWorkFieldsFromSource complements empty UNLOCKED fields of dst from src (tags are unioned only when
-// tags is unlocked on dst; locks from src are carried over ONLY for fields actually adopted from src).
-// Reports whether src.CoverFile was zero-copy adopted by dst.
+// mergeWorkFieldsFromSource complements semantically empty UNLOCKED fields of dst from src (tags are
+// unioned only when tags is unlocked on dst; locks and field_sources from src are carried over ONLY for
+// fields actually adopted from src). Reports whether src.CoverFile was zero-copy adopted by dst.
 func mergeWorkFieldsFromSource(dst, src *db.Work) (adoptedCover bool) {
 	dstLocks := decodeFields(dst.LockedFields)
 	srcLocks := decodeFields(src.LockedFields)
+	dstSources := DecodeFieldSources(dst.FieldSources)
+	srcSources := DecodeFieldSources(src.FieldSources)
 	isDstLocked := func(f model.MetadataField) bool {
 		return slices.Contains(dstLocks, f)
 	}
-	addSrcLockIfPresent := func(f model.MetadataField) {
+	adoptMeta := func(f model.MetadataField) {
 		if slices.Contains(srcLocks, f) {
 			dstLocks = append(dstLocks, f)
 		}
+		if s := srcSources[string(f)]; s != "" {
+			dstSources[string(f)] = s
+		}
 	}
 
-	if !isDstLocked(model.MetadataFieldTitle) && dst.Title == "" && src.Title != "" {
+	if !isDstLocked(model.MetadataFieldTitle) && empty(dst, model.MetadataFieldTitle) && !empty(src, model.MetadataFieldTitle) {
 		dst.Title = src.Title
-		addSrcLockIfPresent(model.MetadataFieldTitle)
+		adoptMeta(model.MetadataFieldTitle)
 	}
-	if !isDstLocked(model.MetadataFieldAuthors) && (dst.Authors == "" || dst.Authors == "[]") && src.Authors != "" && src.Authors != "[]" {
+	if !isDstLocked(model.MetadataFieldAuthors) && empty(dst, model.MetadataFieldAuthors) && !empty(src, model.MetadataFieldAuthors) {
 		dst.Authors = src.Authors
-		addSrcLockIfPresent(model.MetadataFieldAuthors)
+		adoptMeta(model.MetadataFieldAuthors)
 	}
-	if !isDstLocked(model.MetadataFieldSeries) && dst.Series == "" && src.Series != "" {
+	if !isDstLocked(model.MetadataFieldSeries) && empty(dst, model.MetadataFieldSeries) && !empty(src, model.MetadataFieldSeries) {
 		dst.Series = src.Series
-		addSrcLockIfPresent(model.MetadataFieldSeries)
+		adoptMeta(model.MetadataFieldSeries)
 	}
-	if !isDstLocked(model.MetadataFieldSeriesIndex) && !(isDstLocked(model.MetadataFieldSeries) && dst.Series == "") &&
-		dst.SeriesIndex == nil && src.SeriesIndex != nil {
+	if !isDstLocked(model.MetadataFieldSeriesIndex) && !(isDstLocked(model.MetadataFieldSeries) && empty(dst, model.MetadataFieldSeries)) &&
+		empty(dst, model.MetadataFieldSeriesIndex) && !empty(src, model.MetadataFieldSeriesIndex) {
 		v := *src.SeriesIndex
 		dst.SeriesIndex = &v
-		addSrcLockIfPresent(model.MetadataFieldSeriesIndex)
+		adoptMeta(model.MetadataFieldSeriesIndex)
 	}
-	if !isDstLocked(model.MetadataFieldDescription) && dst.Description == "" && src.Description != "" {
+	if !isDstLocked(model.MetadataFieldDescription) && empty(dst, model.MetadataFieldDescription) && !empty(src, model.MetadataFieldDescription) {
 		dst.Description = src.Description
-		addSrcLockIfPresent(model.MetadataFieldDescription)
+		adoptMeta(model.MetadataFieldDescription)
 	}
-	if !isDstLocked(model.MetadataFieldPublisher) && dst.Publisher == "" && src.Publisher != "" {
+	if !isDstLocked(model.MetadataFieldPublisher) && empty(dst, model.MetadataFieldPublisher) && !empty(src, model.MetadataFieldPublisher) {
 		dst.Publisher = src.Publisher
-		addSrcLockIfPresent(model.MetadataFieldPublisher)
+		adoptMeta(model.MetadataFieldPublisher)
 	}
-	if !isDstLocked(model.MetadataFieldPublished) && dst.Published == "" && src.Published != "" {
+	if !isDstLocked(model.MetadataFieldPublished) && empty(dst, model.MetadataFieldPublished) && !empty(src, model.MetadataFieldPublished) {
 		dst.Published = src.Published
-		addSrcLockIfPresent(model.MetadataFieldPublished)
+		adoptMeta(model.MetadataFieldPublished)
 	}
-	if !isDstLocked(model.MetadataFieldLanguage) && dst.Language == "" && src.Language != "" {
+	if !isDstLocked(model.MetadataFieldLanguage) && empty(dst, model.MetadataFieldLanguage) && !empty(src, model.MetadataFieldLanguage) {
 		dst.Language = src.Language
-		addSrcLockIfPresent(model.MetadataFieldLanguage)
+		adoptMeta(model.MetadataFieldLanguage)
 	}
-	if !isDstLocked(model.MetadataFieldIsbn) && dst.Isbn == "" && src.Isbn != "" {
+	if !isDstLocked(model.MetadataFieldIsbn) && empty(dst, model.MetadataFieldIsbn) && !empty(src, model.MetadataFieldIsbn) {
 		dst.Isbn = src.Isbn
-		addSrcLockIfPresent(model.MetadataFieldIsbn)
+		adoptMeta(model.MetadataFieldIsbn)
 	}
 
-	// Union tags preserving dst order first, ONLY when tags is not locked on dst.
+	// Union non-placeholder tags preserving dst order first, ONLY when tags is not locked on dst.
 	if !isDstLocked(model.MetadataFieldTags) {
+		dstWasEmpty := empty(dst, model.MetadataFieldTags)
 		dstTags := decodeList(dst.Tags)
 		srcTags := decodeList(src.Tags)
-		if len(srcTags) > 0 {
-			mergedTags := cleanList(append(dstTags, srcTags...))
+		var meaningfulSrc []string
+		for _, t := range srcTags {
+			if !IsPlaceholderTag(t) {
+				meaningfulSrc = append(meaningfulSrc, t)
+			}
+		}
+		if len(meaningfulSrc) > 0 {
+			mergedTags := cleanList(append(dstTags, meaningfulSrc...))
 			if len(mergedTags) > len(dstTags) {
 				dst.Tags = encodeList(mergedTags)
-				addSrcLockIfPresent(model.MetadataFieldTags)
+				if slices.Contains(srcLocks, model.MetadataFieldTags) {
+					dstLocks = append(dstLocks, model.MetadataFieldTags)
+				}
+				if s := srcSources[string(model.MetadataFieldTags)]; s != "" && (dstWasEmpty || dstSources[string(model.MetadataFieldTags)] == "") {
+					dstSources[string(model.MetadataFieldTags)] = s
+				}
 			}
 		}
 	}
 
-	if !isDstLocked(model.MetadataFieldWorkType) && (dst.WorkType == "" || dst.WorkType == string(model.WorkTypeUnknown)) &&
-		src.WorkType != "" && src.WorkType != string(model.WorkTypeUnknown) {
+	if !isDstLocked(model.MetadataFieldWorkType) && empty(dst, model.MetadataFieldWorkType) && !empty(src, model.MetadataFieldWorkType) {
 		dst.WorkType = src.WorkType
-		addSrcLockIfPresent(model.MetadataFieldWorkType)
+		adoptMeta(model.MetadataFieldWorkType)
 	}
 	if !isDstLocked(model.MetadataFieldWorkType) && dst.Webnovel == nil && src.Webnovel != nil && dst.WorkType == string(model.WorkTypeWebnovel) {
 		cp := *src.Webnovel
 		dst.Webnovel = &cp
 	}
-	if !isDstLocked(model.MetadataFieldCover) && dst.CoverFile == "" && src.CoverFile != "" {
+	if !isDstLocked(model.MetadataFieldCover) && empty(dst, model.MetadataFieldCover) && !empty(src, model.MetadataFieldCover) {
 		dst.CoverFile = src.CoverFile
 		dst.CoverHash = src.CoverHash
 		adoptedCover = true
-		addSrcLockIfPresent(model.MetadataFieldCover)
+		adoptMeta(model.MetadataFieldCover)
 	}
 	if dst.MetadataSource == "" && src.MetadataSource != "" {
 		dst.MetadataSource = src.MetadataSource
 	}
-	if !isDstLocked(model.MetadataFieldWorkType) && dst.Isbn != "" && (dst.WorkType == "" || dst.WorkType == string(model.WorkTypeUnknown)) {
+	if !isDstLocked(model.MetadataFieldWorkType) && dst.Isbn != "" && empty(dst, model.MetadataFieldWorkType) {
 		dst.WorkType = string(model.WorkTypePublished)
 	}
 	dst.LockedFields = encodeFields(dstLocks)
+	dst.FieldSources = EncodeFieldSources(dstSources)
 	refreshWorkNorms(dst)
 	return adoptedCover
 }

@@ -13,7 +13,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"runtime/debug"
 	"slices"
@@ -26,6 +25,7 @@ import (
 	"bookroom/internal/apperr"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
+	"bookroom/internal/netutil"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
@@ -1838,6 +1838,8 @@ func (s *Service) fetchCoverUncached(ctx context.Context, p Provider, parsed *ur
 }
 
 // Enqueue schedules automatic gap filling now while guarding against resetting attempts in tight failure loops.
+// The read-check-write runs inside a single write transaction so a concurrently claimed 'running' lease
+// cannot be overwritten back to 'pending' (S8-07).
 func (s *Service) Enqueue(ctx context.Context, hash string) (model.ScrapeJob, error) {
 	if !s.lib.AutoScrape() {
 		return model.ScrapeJob{}, apperr.Conflict("automatic metadata scraping is disabled")
@@ -1847,57 +1849,80 @@ func (s *Service) Enqueue(ctx context.Context, hash string) (model.ScrapeJob, er
 		return model.ScrapeJob{}, err
 	}
 	now := time.Now()
-	if s.st != nil {
-		existing, getErr := s.st.Q.GetScrapeJob(ctx, workID)
-		if getErr == nil && existing.Status == scrapeJobRunning &&
-			now.Sub(time.UnixMilli(existing.UpdatedAt)) < scrapeJobLease {
-			// Already being filled by a worker; do not reset it to pending
-			// and duplicate the work (F-12). Internal "running" is reported
-			// as pending.
-			nextRun := time.UnixMilli(existing.NextRunAt)
-			return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &nextRun}, nil
-		}
+	nowMs := now.UnixMilli()
+	staleBefore := now.Add(-scrapeJobLease).UnixMilli()
+	if s.st == nil {
+		return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}, nil
+	}
+	var out model.ScrapeJob
+	var shouldWake bool
+	err = s.st.Tx(ctx, func(q *db.Queries) error {
+		existing, getErr := q.GetScrapeJob(ctx, workID)
 		if getErr == nil {
+			if existing.Status == scrapeJobRunning && existing.UpdatedAt > staleBefore {
+				// Already being filled by a worker; do not reset it to pending
+				// and duplicate the work (F-12). Internal "running" is reported
+				// as pending.
+				nextRun := time.UnixMilli(existing.NextRunAt)
+				out = model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &nextRun}
+				return nil
+			}
 			updatedAt := time.UnixMilli(existing.UpdatedAt)
 			if (existing.Status == string(model.ScrapeJobFailed) || existing.Attempts >= maxAttempts) && now.Sub(updatedAt) < enqueueFailedCooldown {
-				return model.ScrapeJob{}, apperr.Conflict("metadata scrape job recently failed repeatedly; retry later")
+				return apperr.Conflict("metadata scrape job recently failed repeatedly; retry later")
 			}
 			if existing.Attempts > 0 {
 				if now.Sub(updatedAt) < enqueueRetryCooldown {
 					nextRun := time.UnixMilli(existing.NextRunAt)
-					return model.ScrapeJob{
+					out = model.ScrapeJob{
 						Hash:      hash,
 						WorkId:    &workID,
 						Status:    scrapeJobStatusForAPI(existing.Status),
 						NextRunAt: &nextRun,
-					}, nil
+					}
+					return nil
 				}
 				nextAttempts := existing.Attempts
 				if existing.Status == string(model.ScrapeJobFailed) || nextAttempts >= maxAttempts {
 					nextAttempts = maxAttempts - 1
 				}
-				if err := s.st.WQ.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
-					WorkID:    workID,
-					Status:    string(model.ScrapeJobPending),
-					Attempts:  nextAttempts,
-					NextRunAt: now.UnixMilli(),
-					LastError: existing.LastError,
-					UpdatedAt: now.UnixMilli(),
+				if err := q.UpdateScrapeJob(ctx, db.UpdateScrapeJobParams{
+					WorkID:      workID,
+					Status:      string(model.ScrapeJobPending),
+					Attempts:    nextAttempts,
+					NextRunAt:   nowMs,
+					LastError:   existing.LastError,
+					UpdatedAt:   nowMs,
+					StaleBefore: staleBefore,
 				}); err != nil {
-					return model.ScrapeJob{}, err
+					return err
 				}
-				s.Wake()
-				return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}, nil
+				shouldWake = true
+				out = model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}
+				return nil
 			}
 		} else if !store.IsNotFound(getErr) {
-			return model.ScrapeJob{}, getErr
+			return getErr
 		}
-	}
-	if err := s.st.WQ.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{WorkID: workID, NextRunAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}); err != nil {
+		if err := q.EnqueueScrapeJob(ctx, db.EnqueueScrapeJobParams{
+			WorkID:      workID,
+			NextRunAt:   nowMs,
+			UpdatedAt:   nowMs,
+			StaleBefore: staleBefore,
+		}); err != nil {
+			return err
+		}
+		shouldWake = true
+		out = model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}
+		return nil
+	})
+	if err != nil {
 		return model.ScrapeJob{}, err
 	}
-	s.Wake()
-	return model.ScrapeJob{Hash: hash, WorkId: &workID, Status: model.ScrapeJobPending, NextRunAt: &now}, nil
+	if shouldWake {
+		s.Wake()
+	}
+	return out, nil
 }
 
 func rateLimitedError(qe *PauseError) *apperr.Error {
@@ -2057,6 +2082,7 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 				WorkID: job.WorkID, Status: string(model.ScrapeJobPending),
 				Attempts: job.Attempts, NextRunAt: now.UnixMilli(),
 				LastError: job.LastError, UpdatedAt: now.UnixMilli(),
+				StaleBefore: now.Add(-scrapeJobLease).UnixMilli(),
 			})
 		}
 		if uerr != nil {
@@ -2104,6 +2130,7 @@ func (s *Service) process(ctx context.Context, job db.ScrapeJob) {
 		uerr = s.st.WQ.UpdateScrapeJob(writeCtx, db.UpdateScrapeJobParams{
 			WorkID: job.WorkID, Status: finalStatus, Attempts: finalAttempts,
 			NextRunAt: finalNextRun, LastError: finalLastError, UpdatedAt: now.UnixMilli(),
+			StaleBefore: now.Add(-scrapeJobLease).UnixMilli(),
 		})
 	}
 	if uerr != nil && writeCtx.Err() == nil {
@@ -2474,6 +2501,8 @@ func scoreWithRank(c *Candidate, q Query, supportsISBN bool, rank, total int) in
 	return int(math.Round(math.Max(0, math.Min(100, s))))
 }
 
+var baseURLGuard = netutil.MustGuard(netutil.Policy{})
+
 func validateBaseURL(raw string) error {
 	parsed, err := url.Parse(raw)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
@@ -2483,14 +2512,8 @@ func validateBaseURL(raw string) error {
 	if host == "" || strings.Contains(host, "%") {
 		return errors.New("baseUrl host is invalid")
 	}
-	lowerHost := strings.ToLower(host)
-	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
-		return errors.New("baseUrl must not point to localhost")
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-			return errors.New("baseUrl must not point to loopback or private network addresses")
-		}
+	if err := baseURLGuard.ValidateURL(parsed); err != nil {
+		return errors.New("baseUrl must not point to prohibited, cloud metadata, loopback, or private network addresses")
 	}
 	return nil
 }
