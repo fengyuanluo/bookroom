@@ -5041,6 +5041,10 @@ components:
           type: object
           additionalProperties: {type: string}
         action: {type: string}
+        actionIndex:
+          type: integer
+          minimum: 0
+          description: "Zero-based index of the button row in the source's loginUi to execute."
     LegadoLoginActionResponse:
       type: object
       required: [ok]

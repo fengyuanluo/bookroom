@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -23,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -170,8 +172,9 @@ const (
 	resolveImportPreviewMaxBytes          = 16 << 20
 	discoverImportTotalBudget             = 30 * time.Minute
 	discoverRuleSubRefreshTimeout         = 2 * time.Minute
-	// discoverChapterImportAttempts is the total per-chapter budget: initial try + 2 replays.
-	discoverChapterImportAttempts = 3
+	// discoverChapterImportAttempts is the total per-chapter budget: initial try + 4 replays.
+	// Fetcher-level chapter Retry is 0 so total attempts stay bounded at 5 instead of 3x3=9 (S7-01).
+	discoverChapterImportAttempts = 5
 	// discoverChapterRetryBase scales 400ms → 1200ms; each step adds up to 25% jitter.
 	discoverChapterRetryBase = 400 * time.Millisecond
 )
@@ -351,9 +354,33 @@ func mapWorkerErr(err error) error {
 		return apperr.New(http.StatusUnprocessableEntity, "unsupported_browser_capability", err.Error())
 	}
 	if netutil.IsBlocked(err) {
-		return apperr.New(http.StatusForbidden, "ssrf_blocked", err.Error())
+		return apperr.New(http.StatusForbidden, "ssrf_blocked", dedupeSSRFBlockedDetail(err.Error()))
 	}
 	return apperr.New(http.StatusBadGateway, "upstream_error", err.Error())
+}
+
+func dedupeSSRFBlockedDetail(detail string) string {
+	cleaned := strings.TrimSpace(detail)
+	for {
+		trimmed := cleaned
+		for _, prefix := range []string{
+			netutil.ErrBlocked.Error() + ":",
+			"ssrfnet: target address not allowed:",
+			"fetch blocked:",
+		} {
+			if strings.HasPrefix(trimmed, prefix) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+			}
+		}
+		if trimmed == cleaned {
+			break
+		}
+		cleaned = trimmed
+	}
+	if cleaned == "" {
+		return netutil.ErrBlocked.Error()
+	}
+	return netutil.ErrBlocked.Error() + ": " + cleaned
 }
 
 // upstreamErrorCode is the closed-set fallback for upstream problems that arrive without a code.
@@ -963,7 +990,7 @@ func transientChapterError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, legado.ErrUnsupportedBrowser) || netutil.IsBlocked(err) {
 		return false
 	}
-	if errors.Is(err, legadoworker.ErrWorkerCrashed) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, legadoworker.ErrWorkerCrashed) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, legado.ErrEmptyChapterContent) {
 		return true
 	}
 	var prob *legado.UpstreamProblem
@@ -973,7 +1000,7 @@ func transientChapterError(err error) bool {
 			"unsupported_browser_capability", "ssrf_blocked", "challenge_required",
 			"script_failed", "canceled":
 			return false
-		case "upstream_error", "timeout", "rate_limited", "worker_error":
+		case "upstream_error", "timeout", "rate_limited", "worker_error", "chapter_empty":
 			return true
 		}
 		switch {
@@ -1010,8 +1037,15 @@ func (s *Server) fetchChapterWithRetry(ctx context.Context, src *legado.BookSour
 			}
 		}
 		text, err := s.Worker.Chapter(ctx, src, chapterURL, nextURL, info)
-		if err == nil {
+		if err == nil && strings.TrimSpace(text) != "" {
 			return text, nil
+		}
+		if err == nil {
+			err = &legado.UpstreamProblem{
+				Status: http.StatusBadGateway,
+				Code:   legado.ErrEmptyChapterContent.Error(),
+				Detail: "book source returned empty chapter content",
+			}
 		}
 		lastErr = err
 		if !transientChapterError(err) {
@@ -1518,7 +1552,7 @@ func (s *Server) ImportDiscoverBook(ctx context.Context, r api.ImportDiscoverBoo
 				status := http.StatusBadGateway
 				detail := err.Error()
 				if ae, ok := apperr.As(err); ok {
-					code = ae.Code
+					code = sseErrorCode(ae)
 					detail = ae.Detail
 					if ae.Status > 0 {
 						status = ae.Status
@@ -1895,9 +1929,14 @@ func (s *Server) startCoverFetchAsync(ctx context.Context, src *legado.BookSourc
 		}
 		hctx, hcancel := context.WithTimeout(ctx, 10*time.Second)
 		defer hcancel()
+		var allowedPorts []uint16
+		if !s.importFetcher().allowLoopback {
+			allowedPorts = []uint16{80, 443}
+		}
 		resp, err := s.importFetcher().FetchBookStream(hctx, importFetchRequest{
-			URL:      metaRes.hintCoverURL,
-			MaxBytes: maxHintCoverBytes,
+			URL:          metaRes.hintCoverURL,
+			MaxBytes:     maxHintCoverBytes,
+			AllowedPorts: allowedPorts,
 		})
 		if err != nil {
 			slog.WarnContext(ctx, "discover import: hint coverUrl fetch failed", "url", metaRes.hintCoverURL, "err", err)
@@ -2038,7 +2077,8 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *lega
 	}
 	if wantFmt == "EPUB" && s.Serial != nil {
 		if existing, derr := s.Serial.FindSerialBySourceBook(ctx, src.SourceID, bookURL); derr == nil && existing != nil &&
-			existing.ChapterCount >= len(slots) && strings.EqualFold(existing.Format, wantFmt) {
+			existing.ChapterCount >= len(slots) && strings.EqualFold(existing.Format, wantFmt) &&
+			s.serialChaptersHealthy(ctx, existing.WorkID, len(slots)) {
 			notify("packaging", len(slots), len(slots), "作品已在书库中，直接关联…")
 			res, perr := s.Serial.EnsureSerialUserProjection(ctx, existing, userID, shelf)
 			if perr != nil {
@@ -2137,14 +2177,14 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *lega
 				fromDraft := false
 				text := ""
 				if drafts != nil {
-					if d, ok := drafts[sl.idx]; ok && d.Content != "" && (sl.ch.URL == "" || d.URL == sl.ch.URL) {
+					if d, ok := drafts[sl.idx]; ok && strings.TrimSpace(d.Content) != "" && draftMatchesChapter(d, sl.ch) {
 						text = d.Content
 						fromDraft = true
 					}
 				}
 				if text == "" && fetchedMap != nil {
 					fetchedMu.Lock()
-					if t, ok := fetchedMap[sl.ch.URL]; ok {
+					if t, ok := fetchedMap[sl.ch.URL]; ok && strings.TrimSpace(t) != "" {
 						text = t
 						delete(fetchedMap, sl.ch.URL)
 					}
@@ -2162,6 +2202,17 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *lega
 						return
 					}
 					text = t
+				}
+				if strings.TrimSpace(text) == "" {
+					errOnce.Do(func() {
+						firstErr = &legado.UpstreamProblem{
+							Status: http.StatusBadGateway,
+							Code:   legado.ErrEmptyChapterContent.Error(),
+							Detail: "book source returned empty chapter content",
+						}
+						cancelImport()
+					})
+					return
 				}
 				if totalRawBytes.Add(int64(len(text))) > serial.MaxTotalChapterBytes {
 					errOnce.Do(func() {
@@ -2326,7 +2377,12 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 		spoolSHA string
 		dlErr    error
 	)
-	for i, rawDL := range info.DownloadURLs {
+	const maxFileImportMirrors = 8
+	mirrors := info.DownloadURLs
+	if len(mirrors) > maxFileImportMirrors {
+		mirrors = mirrors[:maxFileImportMirrors]
+	}
+	for i, rawDL := range mirrors {
 		dlURL := stripClientURLOptions(rawDL)
 		if dlURL == "" {
 			continue
@@ -2340,6 +2396,7 @@ func (s *Server) importFileSourceBook(ctx context.Context, userID string, src *l
 			Headers:             hdrs,
 			MaxBytes:            s.Cfg.MaxUpload,
 			TrustedSourceOrigin: trustedOrigin,
+			SourceOrigin:        src.BookSourceURL,
 		})
 		if err != nil {
 			dlErr = err
@@ -2694,7 +2751,11 @@ WHERE s.work_id = ?`, workID).Scan(&workType, &sourceID, &bookURL, &tocURL, &exi
 }
 
 func (s *Server) RescrapeSerialWork(ctx context.Context, r api.RescrapeSerialWorkRequestObject) (api.RescrapeSerialWorkResponseObject, error) {
-	userID := currentUser(ctx).ID
+	u := currentUser(ctx)
+	if !u.IsAdmin {
+		return nil, apperr.Forbidden("admin privileges required to rescrape a shared serial work")
+	}
+	userID := u.ID
 	key := "serial-rescrape\x00" + strings.TrimSpace(r.WorkId)
 	val, _, err := runDeduped(rc(ctx), key, serialWorkTotalTimeout, nil, func(leaderCtx context.Context) (any, error) {
 		release, aerr := s.acquireLongTask(leaderCtx, userID, longTaskWeightSerial)
@@ -2986,7 +3047,10 @@ func (s *Server) RunLegadoLoginAction(ctx context.Context, r api.RunLegadoLoginA
 	if r.Body.InfoMap != nil {
 		infoMap = *r.Body.InfoMap
 	}
-	action := derefStr(r.Body.Action)
+	action, err := s.resolveAllowedLoginAction(rctx, src, r.Body.ActionIndex, derefStr(r.Body.Action))
+	if err != nil {
+		return nil, err
+	}
 	actx, acancel := context.WithTimeout(rctx, discoverSingleCallTimeout)
 	res, err := s.Worker.RunLoginAction(actx, src, infoMap, action)
 	acancel()
@@ -2996,7 +3060,133 @@ func (s *Server) RunLegadoLoginAction(ctx context.Context, r api.RunLegadoLoginA
 	// State changes (cookies/variables additions and deletions) are already persisted transactionally
 	// via Supervisor's OnStateChange delta callback; avoid overwriting with a full snapshot.
 	s.kindsCache.delete(src.SourceID)
-	return jsonDiscoverResp(http.StatusOK, map[string]any{"ok": true, "message": res.Message}), nil
+	return jsonDiscoverResp(http.StatusOK, map[string]any{"ok": true, "message": sanitizeLoginActionMessage(res.Message)}), nil
+}
+
+func (s *Server) resolveAllowedLoginAction(ctx context.Context, src *legado.BookSource, actionIndex *int, rawAction string) (string, error) {
+	reqAction := strings.TrimSpace(rawAction)
+	if actionIndex == nil && reqAction == "" {
+		return "", nil
+	}
+	rows, err := s.loadDeclaredLoginUIRows(ctx, src)
+	if err != nil {
+		return "", err
+	}
+	if actionIndex != nil {
+		idx := *actionIndex
+		if idx < 0 || idx >= len(rows) {
+			return "", apperr.BadRequest("invalid loginUi actionIndex")
+		}
+		row := rows[idx]
+		if !strings.EqualFold(strings.TrimSpace(row.Type), "button") || strings.TrimSpace(row.Action) == "" {
+			return "", apperr.BadRequest("selected loginUi row is not an executable button")
+		}
+		return strings.TrimSpace(row.Action), nil
+	}
+	for _, row := range rows {
+		if strings.EqualFold(strings.TrimSpace(row.Type), "button") && strings.TrimSpace(row.Action) == reqAction {
+			return reqAction, nil
+		}
+	}
+	return "", apperr.BadRequest("login action is not declared in source loginUi")
+}
+
+func (s *Server) loadDeclaredLoginUIRows(ctx context.Context, src *legado.BookSource) ([]legado.RowUI, error) {
+	rawUI := strings.TrimSpace(src.LoginUI)
+	if rawUI != "" && strings.HasPrefix(rawUI, "[") {
+		var rows []legado.RowUI
+		if err := json.Unmarshal([]byte(rawUI), &rows); err == nil {
+			return rows, nil
+		}
+	}
+	if rawUI == "" && !strings.Contains(src.MainJS, "loginUi") {
+		return nil, nil
+	}
+	uictx, uicancel := context.WithTimeout(ctx, discoverSingleCallTimeout)
+	defer uicancel()
+	uiRes, err := s.Worker.LoginUI(uictx, src)
+	if err != nil {
+		return nil, mapWorkerErr(err)
+	}
+	return uiRes.Rows, nil
+}
+
+func sanitizeLoginActionMessage(msg string) string {
+	s := strings.TrimSpace(msg)
+	if s == "" {
+		return ""
+	}
+	s = importDetailURLRe.ReplaceAllStringFunc(s, func(m string) string {
+		trimmed := strings.TrimRight(m, ".,);:")
+		suffix := m[len(trimmed):]
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" {
+			return "[redacted-url]" + suffix
+		}
+		host := netutil.NormalizeHost(u.Hostname())
+		isInternal := host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+			strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+			strings.HasSuffix(host, ".lan") || !strings.Contains(host, ".")
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			isInternal = addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified()
+		}
+		if isInternal {
+			return "[redacted-url]" + suffix
+		}
+		return netutil.SanitizeURL(trimmed) + suffix
+	})
+	s = strings.Join(strings.Fields(s), " ")
+	const maxMsgBytes = 500
+	if len(s) > maxMsgBytes {
+		cut := maxMsgBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = strings.TrimSpace(s[:cut])
+	}
+	return s
+}
+
+func sseErrorCode(ae *apperr.Error) string {
+	if ae == nil {
+		return "import_error"
+	}
+	raw := strings.TrimSpace(ae.Code)
+	if raw == "" || strings.Contains(raw, "-") || api.ProblemCode(raw).Valid() {
+		return string(problemCode(ae))
+	}
+	switch raw {
+	case "upstream", "internal", "unavailable", "gone", "legado_unavailable":
+		return string(problemCode(ae))
+	}
+	return raw
+}
+
+func draftMatchesChapter(d serial.ChapterInput, ch legado.Chapter) bool {
+	if strings.TrimSpace(ch.URL) != "" {
+		return d.URL == ch.URL
+	}
+	return strings.TrimSpace(d.URL) == "" && normalizeDraftTitle(d.Title) == normalizeDraftTitle(ch.Title)
+}
+
+func normalizeDraftTitle(title string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(title)), " "))
+}
+
+func (s *Server) serialChaptersHealthy(ctx context.Context, workID string, wantCount int) bool {
+	if s.Store == nil || workID == "" {
+		return true
+	}
+	var nonEmpty, empty int
+	if err := s.Store.R.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(CASE WHEN LENGTH(TRIM(content)) > 0 THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN LENGTH(TRIM(content)) = 0 THEN 1 ELSE 0 END), 0)
+FROM serial_chapters
+WHERE work_id = ?`, workID).Scan(&nonEmpty, &empty); err != nil {
+		return true
+	}
+	return empty == 0 && nonEmpty >= wantCount
 }
 
 func (s *Server) ListLegadoRuleSubs(ctx context.Context, _ api.ListLegadoRuleSubsRequestObject) (api.ListLegadoRuleSubsResponseObject, error) {
