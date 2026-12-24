@@ -5,14 +5,19 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/md5"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"bookroom/internal/apperr"
 	"bookroom/internal/library"
+	"bookroom/internal/store"
+	"bookroom/internal/store/db"
 )
 
 const (
@@ -29,9 +34,12 @@ func IsCompressedChapterPayload(raw []byte) bool {
 }
 
 // CompressChapterPayload gzip-compresses raw with a BRGZ: prefix whenever
-// compression reduces size (or already starts with BRGZ:).
+// compression reduces size, and ALWAYS gzip-wraps payloads that literally begin
+// with the BRGZ: prefix so DecompressChapterPayload never confuses literal text
+// for a gzip header.
 func CompressChapterPayload(raw []byte) []byte {
-	if len(raw) < 64 || IsCompressedChapterPayload(raw) {
+	mustWrap := IsCompressedChapterPayload(raw)
+	if !mustWrap && len(raw) < 64 {
 		return raw
 	}
 	var buf bytes.Buffer
@@ -43,7 +51,7 @@ func CompressChapterPayload(raw []byte) []byte {
 	if err := zw.Close(); err != nil {
 		return raw
 	}
-	if buf.Len() >= len(raw) {
+	if !mustWrap && buf.Len() >= len(raw) {
 		return raw
 	}
 	return buf.Bytes()
@@ -60,11 +68,11 @@ func DecompressChapterPayload(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer zr.Close()
-	out, err := io.ReadAll(io.LimitReader(zr, int64(MaxChapterBytes*4)+1))
+	out, err := io.ReadAll(io.LimitReader(zr, MaxDecompressedChapterBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(out)) > int64(MaxChapterBytes*4) {
+	if int64(len(out)) > MaxDecompressedChapterBytes {
 		return nil, fmt.Errorf("serial: decompressed chapter exceeds safety cap")
 	}
 	return out, nil
@@ -131,6 +139,25 @@ func (s *Service) SaveDraftChapterBatch(ctx context.Context, sourceID, bookURL s
 	if s == nil || s.st == nil || sourceID == "" || bookURL == "" || len(chapters) == 0 {
 		return nil
 	}
+	if len(chapters) > MaxChapters {
+		return apperr.TooLarge("serial: draft chapter count exceeds limit")
+	}
+	var totalBytes int64
+	for _, ch := range chapters {
+		if ch.Index < 0 {
+			return apperr.BadRequest("serial: negative draft chapter index")
+		}
+		if len(ch.Content) > MaxChapterBytes {
+			return apperr.TooLarge("serial: draft chapter content exceeds limit")
+		}
+		if len(ch.Title) > maxChapterTitleBytes || len(ch.URL) > maxChapterURLBytes {
+			return apperr.TooLarge("serial: draft chapter title or URL exceeds limit")
+		}
+		totalBytes += int64(len(ch.Content))
+		if totalBytes > MaxTotalChapterBytes {
+			return apperr.TooLarge("serial: draft chapter batch exceeds total byte limit")
+		}
+	}
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -193,8 +220,11 @@ JOIN library_books lb ON lb.hash = w.primary_hash AND lb.superseded_at IS NULL
 WHERE ss.source_id = ? AND ss.book_url = ?
 ORDER BY ss.last_updated_at DESC
 LIMIT 1`, sourceID, bookURL).Scan(&m.WorkID, &m.BookHash, &m.Format, &m.ChapterCount, &m.Title, &authorsJSON)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var authors []string
 	if err := json.Unmarshal([]byte(authorsJSON), &authors); err == nil {
@@ -204,45 +234,95 @@ LIMIT 1`, sourceID, bookURL).Scan(&m.WorkID, &m.BookHash, &m.Format, &m.ChapterC
 }
 
 // EnsureSerialUserProjection attaches an already-ingested serial work to userID/shelf without re-fetching chapters.
+// It locks the work and re-reads the current live primary_hash and work metadata inside the transaction so
+// concurrent AppendChapters updates never cause the user to be projected onto a superseded hash.
 func (s *Service) EnsureSerialUserProjection(ctx context.Context, m *ExistingSerialMatch, userID, shelf string) (IngestResult, error) {
 	if m == nil {
 		return IngestResult{}, fmt.Errorf("serial: nil match")
 	}
-	identifier := StableIdentifier(m.WorkID)
-	metaHash := ComputeMetaHash(m.Title, m.Author, identifier)
-	if userID != "" {
-		tx, err := s.st.W.BeginTx(ctx, nil)
-		if err != nil {
-			return IngestResult{}, err
+	unlock := s.workLocks.lock(m.WorkID)
+	defer unlock()
+
+	tx, err := s.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		return IngestResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	qTx := db.New(tx)
+	wRow, err := qTx.GetWork(ctx, m.WorkID)
+	if err != nil {
+		if store.IsNotFound(err) {
+			return IngestResult{}, apperr.NotFound("serial work not found")
 		}
-		defer func() { _ = tx.Rollback() }()
+		return IngestResult{}, err
+	}
+	var activeFormat string
+	var liveChapterCount int
+	if err := tx.QueryRowContext(ctx, `
+SELECT lb.format, ss.chapter_count
+FROM library_books lb
+JOIN serial_sources ss ON ss.work_id = lb.work_id
+WHERE lb.work_id = ? AND lb.hash = ? AND lb.superseded_at IS NULL`,
+		wRow.ID, wRow.PrimaryHash).Scan(&activeFormat, &liveChapterCount); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return IngestResult{}, apperr.NotFound("active serial work file not found")
+		}
+		return IngestResult{}, err
+	}
+
+	var projAuthors []string
+	_ = json.Unmarshal([]byte(wRow.Authors), &projAuthors)
+	projAuthorStr := strings.Join(projAuthors, ", ")
+	identifier := StableIdentifier(wRow.ID)
+	metaHash := ComputeMetaHash(wRow.Title, projAuthorStr, identifier)
+
+	if userID != "" {
 		now := time.Now().UnixMilli()
+		shelfNorm := store.NormalizeShelf(shelf)
 		var groupID, groupName any
 		var groupUpdatedAt any
-		if shelf != "" {
-			gidSum := md5.Sum([]byte(shelf))
-			groupID = hex.EncodeToString(gidSum[:])[:8]
-			groupName = shelf
+		if shelfNorm != "" {
+			gidSum := md5.Sum([]byte(shelfNorm))
+			groupID = hex.EncodeToString(gidSum[:])[:7]
+			groupName = shelfNorm
 			groupUpdatedAt = now
 		}
-		origName := sanitizeFileName(m.Title) + "." + strings.ToLower(m.Format)
+		var projCovHash, projCovAt any
+		if wRow.CoverHash != "" {
+			projCovHash = wRow.CoverHash
+			projCovAt = now
+		}
+		tagsJSON := wRow.Tags
+		if strings.TrimSpace(tagsJSON) == "" {
+			tagsJSON = "[]"
+		}
+		origName := sanitizeFileName(wRow.Title) + "." + strings.ToLower(activeFormat)
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, original_filename, author,
+  tags, cover_hash, cover_updated_at, metadata, metadata_updated_at,
   group_id, group_name, group_updated_at, created_at, updated_at, synced_at, deleted_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 ON CONFLICT(user_id, book_hash) DO UPDATE SET
   meta_hash = excluded.meta_hash,
   format = excluded.format,
   title = excluded.title,
+  original_filename = excluded.original_filename,
   author = excluded.author,
+  tags = excluded.tags,
+  cover_hash = COALESCE(excluded.cover_hash, books.cover_hash),
+  cover_updated_at = COALESCE(excluded.cover_updated_at, books.cover_updated_at),
+  metadata = excluded.metadata,
+  metadata_updated_at = excluded.metadata_updated_at,
   group_id = COALESCE(excluded.group_id, books.group_id),
   group_name = COALESCE(excluded.group_name, books.group_name),
   group_updated_at = COALESCE(excluded.group_updated_at, books.group_updated_at),
   updated_at = excluded.updated_at,
-  synced_at = excluded.synced_at,
+  synced_at = MAX(excluded.synced_at, books.synced_at + 1),
   deleted_at = NULL`,
-			userID, m.BookHash, metaHash, m.Format, m.Title, origName, m.Author,
+			userID, wRow.PrimaryHash, metaHash, activeFormat, wRow.Title, origName, projAuthorStr,
+			tagsJSON, projCovHash, projCovAt, serialReadestWorkMeta(&wRow), now,
 			groupID, groupName, groupUpdatedAt, now, now, now); err != nil {
 			return IngestResult{}, err
 		}
@@ -255,19 +335,19 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
   group_name = CASE WHEN excluded.group_name != '' THEN excluded.group_name ELSE user_work_states.group_name END,
   group_updated_at = CASE WHEN excluded.group_name != '' THEN excluded.group_updated_at ELSE user_work_states.group_updated_at END,
   updated_at = excluded.updated_at`,
-			userID, m.WorkID, shelf, groupUpdatedAtValue(shelf, now), now); err != nil {
-			return IngestResult{}, err
-		}
-		if err := tx.Commit(); err != nil {
+			userID, wRow.ID, shelfNorm, groupUpdatedAtValue(shelfNorm, now), now); err != nil {
 			return IngestResult{}, err
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return IngestResult{}, err
+	}
 	return IngestResult{
-		WorkID:       m.WorkID,
-		Hash:         m.BookHash,
+		WorkID:       wRow.ID,
+		Hash:         wRow.PrimaryHash,
 		MetaHash:     metaHash,
-		Format:       m.Format,
-		ChapterCount: m.ChapterCount,
+		Format:       activeFormat,
+		ChapterCount: liveChapterCount,
 		AddedCount:   0,
 		IsSerial:     true,
 	}, nil

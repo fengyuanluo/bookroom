@@ -16,13 +16,26 @@ ON CONFLICT (user_id, kind, replica_id) DO UPDATE SET
 SELECT * FROM replicas
 WHERE user_id = sqlc.arg(user_id) AND kind = sqlc.arg(kind)
   AND (sqlc.narg(since) IS NULL OR updated_at_ts > sqlc.narg(since))
-ORDER BY updated_at_ts
+ORDER BY updated_at_ts ASC, replica_id ASC
+LIMIT 1000;
+
+-- name: PullReplicasAfter :many
+SELECT * FROM replicas
+WHERE user_id = sqlc.arg(user_id) AND kind = sqlc.arg(kind)
+  AND (
+    updated_at_ts > sqlc.arg(since_ts)
+    OR (updated_at_ts = sqlc.arg(since_ts) AND replica_id > sqlc.arg(after_id))
+  )
+ORDER BY updated_at_ts ASC, replica_id ASC
 LIMIT 1000;
 
 -- name: ReplicasAtUpdatedAt :many
 SELECT * FROM replicas
 WHERE user_id = sqlc.arg(user_id) AND kind = sqlc.arg(kind)
-  AND updated_at_ts = sqlc.arg(updated_at_ts);
+  AND updated_at_ts = sqlc.arg(updated_at_ts)
+  AND replica_id > sqlc.arg(after_id)
+ORDER BY replica_id ASC
+LIMIT sqlc.arg(lim);
 
 -- name: ListUserReplicas :many
 SELECT * FROM replicas WHERE user_id = ?;

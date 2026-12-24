@@ -19,9 +19,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 
 	"bookroom/internal/auth"
 	"bookroom/internal/library"
@@ -36,15 +38,30 @@ const signedURLTTL = 30 * time.Minute
 // unlimitedQuota is reported as the storage quota; BookRoom does not meter storage.
 const unlimitedQuota = int64(1) << 50
 
+const (
+	maxConcurrentUploads     = 8
+	maxUserConcurrentUploads = 4
+	maxTrackedPutGrants      = 65536
+	staleReservationGrace    = 5 * time.Minute
+	staleReservationPruneInt = 5 * time.Minute
+)
+
 // Storage implements /api/storage. Book files resolve to the shared library; every other object (fonts,
 // textures, replica files) is stored per user under DATA_DIR/objects.
 type Storage struct {
-	st        *store.Store
-	lib       *library.Service
-	objDir    string
-	publicURL string
-	secret    []byte
-	locks     [1024]sync.Mutex
+	st                *store.Store
+	lib               *library.Service
+	objDir            string
+	publicURL         string
+	secret            []byte
+	locks             [1024]sync.Mutex
+	putMu             sync.Mutex
+	usedPutGrants     map[string]time.Time
+	inFlightPutGrants map[string]struct{}
+	uploadSlots       chan struct{}
+	uploadMu          sync.Mutex
+	userUploads       map[string]int
+	lastPruneMs       atomic.Int64
 }
 
 // SetPublicURL pins signed object URLs to an explicit configured origin, ignoring request-derived baseURLs.
@@ -64,7 +81,16 @@ func (s *Storage) lock(userID, key string) func() {
 
 // NewStorage builds the storage service.
 func NewStorage(st *store.Store, lib *library.Service, dataDir, secret string) (*Storage, error) {
-	s := &Storage{st: st, lib: lib, objDir: filepath.Join(dataDir, "objects"), secret: []byte("storage:" + secret)}
+	s := &Storage{
+		st:                st,
+		lib:               lib,
+		objDir:            filepath.Join(dataDir, "objects"),
+		secret:            []byte("storage:" + secret),
+		usedPutGrants:     make(map[string]time.Time),
+		inFlightPutGrants: make(map[string]struct{}),
+		uploadSlots:       make(chan struct{}, maxConcurrentUploads),
+		userUploads:       make(map[string]int),
+	}
 	return s, os.MkdirAll(s.objDir, 0o750)
 }
 
@@ -140,6 +166,9 @@ func (s *Storage) sign(userID, key, op string, size int64, ttl time.Duration, to
 	g := grant{
 		RegisteredClaims: jwt.RegisteredClaims{Subject: userID, IssuedAt: jwt.NewNumericDate(iat), ExpiresAt: jwt.NewNumericDate(exp)},
 		Key:              key, Op: op, Size: size,
+	}
+	if op == "put" {
+		g.ID = uuid.NewString()
 	}
 	if len(tokenVersion) > 0 {
 		g.TokenVersion = new(tokenVersion[0])
@@ -247,6 +276,7 @@ func (s *Storage) UploadURL(ctx context.Context, user auth.User, req model.Uploa
 	kind, hash := classify(fileName)
 	now := time.Now().UnixMilli()
 	if kind == kindObject {
+		s.maybePruneStaleReservations(ctx, now)
 		if err := s.st.WQ.ReserveFile(ctx, db.ReserveFileParams{
 			UserID: user.ID, FileKey: fileKey, BookHash: nonEmptyPtr(req.BookHash), ReplicaKind: nonEmptyPtr(req.ReplicaKind),
 			ReplicaID: nonEmptyPtr(req.ReplicaId), FileSize: req.FileSize, CreatedAt: now, UpdatedAt: now,
@@ -301,8 +331,104 @@ func (e *exactSizeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (s *Storage) maybePruneStaleReservations(ctx context.Context, nowMs int64) {
+	last := s.lastPruneMs.Load()
+	if last != 0 && nowMs-last < staleReservationPruneInt.Milliseconds() {
+		return
+	}
+	if !s.lastPruneMs.CompareAndSwap(last, nowMs) {
+		return
+	}
+	_ = s.pruneStaleReservations(ctx, nowMs)
+}
+
+func (s *Storage) pruneStaleReservations(ctx context.Context, nowMs int64) error {
+	cutoff := nowMs - (signedURLTTL + staleReservationGrace).Milliseconds()
+	_, err := s.st.W.ExecContext(ctx, `DELETE FROM files WHERE stored = 0 AND updated_at < ?`, cutoff)
+	return err
+}
+
+func (s *Storage) claimPutGrant(token string, g *grant) (func(succeeded bool), error) {
+	grantID := g.ID
+	if grantID == "" {
+		sum := sha256.Sum256([]byte(token))
+		grantID = hex.EncodeToString(sum[:])
+	}
+	now := time.Now()
+	exp := now.Add(signedURLTTL)
+	if g.ExpiresAt != nil && g.ExpiresAt.Time.After(now) {
+		exp = g.ExpiresAt.Time
+	}
+	s.putMu.Lock()
+	defer s.putMu.Unlock()
+	if s.usedPutGrants == nil {
+		s.usedPutGrants = make(map[string]time.Time)
+	}
+	if s.inFlightPutGrants == nil {
+		s.inFlightPutGrants = make(map[string]struct{})
+	}
+	if existingExp, used := s.usedPutGrants[grantID]; used && now.Before(existingExp) {
+		return nil, Fail(http.StatusForbidden, "Upload grant already used")
+	}
+	if _, active := s.inFlightPutGrants[grantID]; active {
+		return nil, Fail(http.StatusForbidden, "Upload grant already in use")
+	}
+	if len(s.usedPutGrants) >= maxTrackedPutGrants {
+		for k, e := range s.usedPutGrants {
+			if !now.Before(e) {
+				delete(s.usedPutGrants, k)
+			}
+		}
+		// If still full of unexpired grants, reject to avoid forgetting consumed nonces.
+		if len(s.usedPutGrants) >= maxTrackedPutGrants {
+			return nil, Fail(http.StatusTooManyRequests, "Too many active upload grants")
+		}
+	}
+	s.inFlightPutGrants[grantID] = struct{}{}
+	return func(succeeded bool) {
+		s.putMu.Lock()
+		delete(s.inFlightPutGrants, grantID)
+		if succeeded {
+			s.usedPutGrants[grantID] = exp
+		}
+		s.putMu.Unlock()
+	}, nil
+}
+
+func (s *Storage) acquireUploadSlot(userID string) (func(), error) {
+	if s.uploadSlots == nil {
+		return func() {}, nil
+	}
+	select {
+	case s.uploadSlots <- struct{}{}:
+	default:
+		return nil, Fail(http.StatusTooManyRequests, "Too many concurrent uploads")
+	}
+	s.uploadMu.Lock()
+	if s.userUploads == nil {
+		s.userUploads = make(map[string]int)
+	}
+	if s.userUploads[userID] >= maxUserConcurrentUploads {
+		s.uploadMu.Unlock()
+		<-s.uploadSlots
+		return nil, Fail(http.StatusTooManyRequests, "Too many concurrent uploads for user")
+	}
+	s.userUploads[userID]++
+	s.uploadMu.Unlock()
+	return func() {
+		s.uploadMu.Lock()
+		if n := s.userUploads[userID] - 1; n <= 0 {
+			delete(s.userUploads, userID)
+		} else {
+			s.userUploads[userID] = n
+		}
+		s.uploadMu.Unlock()
+		<-s.uploadSlots
+	}, nil
+}
+
 // Put receives the bytes of a signed upload.
-func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
+func (s *Storage) Put(ctx context.Context, token string, body io.Reader) (retErr error) {
 	g, err := s.verify(token, "put")
 	if err != nil {
 		return err
@@ -312,6 +438,16 @@ func (s *Storage) Put(ctx context.Context, token string, body io.Reader) error {
 		return Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("File exceeds %d bytes", maxUpload))
 	}
 	userID, fileName, _ := strings.Cut(g.Key, "/")
+	releaseSlot, err := s.acquireUploadSlot(userID)
+	if err != nil {
+		return err
+	}
+	defer releaseSlot()
+	finishGrant, err := s.claimPutGrant(token, g)
+	if err != nil {
+		return err
+	}
+	defer func() { finishGrant(retErr == nil) }()
 	switch kind, hash := classify(fileName); kind {
 	case kindBook:
 		if g.Size > 0 {
@@ -363,6 +499,9 @@ func (s *Storage) objectPath(userID, key string) string {
 }
 
 func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.Reader, bookHash *string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	tmp, err := s.lib.Spool(body)
 	if err != nil {
 		return err
@@ -414,19 +553,24 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 	hadExisting := prevErr == nil
 	if hadExisting {
 		backup = p + ".bak"
-		if err := os.Rename(p, backup); err != nil {
-			if !store.IsNotFound(err) && !os.IsNotExist(err) {
-				return err
+		_ = os.Remove(backup)
+		// Preserve the existing inode via a hard link (no rename away from p!) so concurrent
+		// readers never observe an ENOENT visibility gap before the single atomic Rename(staging, p).
+		if err := os.Link(p, backup); err != nil {
+			if os.IsNotExist(err) {
+				hadExisting = false
+				backup = ""
+			} else if cerr := copyStagingFile(p, backup); cerr != nil {
+				if os.IsNotExist(cerr) {
+					hadExisting = false
+					backup = ""
+				} else {
+					return cerr
+				}
 			}
-			hadExisting = false
-			backup = ""
 		}
 	}
 	if err := os.Rename(staging, p); err != nil {
-		if hadExisting {
-			_ = os.Rename(backup, p)
-			backup = ""
-		}
 		return err
 	}
 	staging = ""
@@ -440,11 +584,12 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 		}
 		return q.MarkFileStored(ctx, db.MarkFileStoredParams{FileSize: st.Size(), UpdatedAt: now, UserID: userID, FileKey: key})
 	}); err != nil {
-		// DB commit failed: roll back the finalized disk object (restoring the previous object if any).
-		_ = os.Remove(p)
-		if hadExisting {
+		// DB commit failed: roll back the finalized disk object atomically.
+		if hadExisting && backup != "" {
 			_ = os.Rename(backup, p)
 			backup = ""
+		} else {
+			_ = os.Remove(p)
 		}
 		return err
 	}
@@ -646,10 +791,10 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	if p.PageSize < 1 || p.PageSize > 1000 {
 		p.PageSize = 50
 	}
-	// F-35: bound deep OFFSET; pages beyond the cap return an empty page (total
-	// is still reported) instead of scanning arbitrarily far.
+	// F-35: bound deep OFFSET using overflow-safe division; pages beyond the cap return an
+	// empty page (total is still reported) instead of wrapping int64 or scanning arbitrarily far.
 	const maxStorageOffset = 100000
-	deepPage := int64(p.Page-1)*int64(p.PageSize) > maxStorageOffset
+	deepPage := p.Page-1 > maxStorageOffset/p.PageSize
 	col := map[string]string{"created_at": "created_at", "updated_at": "updated_at", "file_size": "file_size", "file_key": "file_key"}[p.SortBy]
 	if col == "" {
 		col = "created_at"
@@ -672,9 +817,9 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	if err := s.st.R.QueryRowContext(ctx, "SELECT COUNT(*) FROM files WHERE "+where, args...).Scan(&total); err != nil {
 		return model.StorageListResponse{}, err
 	}
-	limitArg, offsetArg := p.PageSize, (p.Page-1)*p.PageSize
-	if deepPage {
-		limitArg, offsetArg = 0, 0
+	limitArg, offsetArg := 0, 0
+	if !deepPage {
+		limitArg, offsetArg = p.PageSize, (p.Page-1)*p.PageSize
 	}
 	rows, err := s.st.R.QueryContext(ctx, fmt.Sprintf("SELECT user_id, file_key, book_hash, replica_kind, replica_id, file_size, stored, created_at, updated_at FROM files WHERE %s ORDER BY %s %s LIMIT ? OFFSET ?", where, col, dir),
 		append(args, limitArg, offsetArg)...)
@@ -696,7 +841,7 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 		return model.StorageListResponse{}, err
 	}
 	pageSize := p.PageSize
-	offset := (p.Page - 1) * pageSize
+	offset := offsetArg
 	baseTotal := total
 	occupied := make(map[string]bool, len(order)+2)
 	for _, k := range order {
@@ -738,11 +883,13 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 	// so they are paginated and counted consistently on every page instead of only page 1.
 	total = baseTotal + len(synthetic)
 	var syntheticPage []model.StorageFile
-	for i, sf := range synthetic {
-		pos := baseTotal + i
-		if pos >= offset && pos < offset+pageSize {
-			syntheticPage = append(syntheticPage, sf)
-			occupied[sf.FileKey] = true
+	if !deepPage {
+		for i, sf := range synthetic {
+			pos := baseTotal + i
+			if pos >= offset && pos < offset+pageSize {
+				syntheticPage = append(syntheticPage, sf)
+				occupied[sf.FileKey] = true
+			}
 		}
 	}
 

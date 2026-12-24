@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -160,6 +161,9 @@ func ValidateBookReaderAtContext(ctx context.Context, r io.ReaderAt, size int64,
 			}
 			return nil
 		}
+		if hasIllegalTextControl(head) {
+			return apperr.Unsupported("text file contains illegal control characters")
+		}
 		if hasNonWhitespace(head) {
 			return nil
 		}
@@ -250,6 +254,9 @@ func ValidateZipEntries(ctx context.Context, zr *zip.Reader, archiveSize int64) 
 		if entry.FileInfo().IsDir() {
 			continue
 		}
+		if archiveSize > 0 && entry.CompressedSize64 > uint64(archiveSize) {
+			return errArchiveBomb("archive entry compressed size exceeds archive size")
+		}
 		if entry.UncompressedSize64 > uint64(MaxZipEntryBytes) {
 			return errArchiveBomb("archive entry exceeds max allowed size")
 		}
@@ -323,6 +330,27 @@ func detectBinaryMagic(head []byte) string {
 	}
 }
 
+func hasIllegalTextControl(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			return true
+		}
+	}
+	if prefixLooksUTF8(b) {
+		for len(b) > 0 {
+			r, sz := utf8.DecodeRune(b)
+			if r == 0xFFFE || r == 0xFFFF {
+				return true
+			}
+			if sz <= 0 {
+				break
+			}
+			b = b[sz:]
+		}
+	}
+	return false
+}
+
 func scanForNonWhitespace(r io.Reader) error {
 	var buf [4096]byte
 	for {
@@ -330,6 +358,9 @@ func scanForNonWhitespace(r io.Reader) error {
 		if n > 0 {
 			if bytes.IndexByte(buf[:n], 0) >= 0 {
 				return apperr.Unsupported("text file contains binary NUL bytes")
+			}
+			if hasIllegalTextControl(buf[:n]) {
+				return apperr.Unsupported("text file contains illegal control characters")
 			}
 			if hasNonWhitespace(buf[:n]) {
 				return nil
@@ -434,8 +465,36 @@ func copyBoundedStream(r io.Reader, out io.Writer, maxBytes int64) (int64, error
 	}
 }
 
+func countDecodePenaltyRunes(b []byte) int {
+	n := 0
+	for len(b) > 0 {
+		r, sz := utf8.DecodeRune(b)
+		if (r == utf8.RuneError && sz > 0) || (r >= 0xE000 && r <= 0xF8FF) {
+			n++
+		}
+		if sz <= 0 {
+			break
+		}
+		b = b[sz:]
+	}
+	return n
+}
+
+// pickLegacyChineseEncoding compares GB18030 and Big5 decoding quality (replacement and PUA
+// runes) on sample so valid Big5 bytes are not masked by GB18030's lossless error-replacing decoder.
+func pickLegacyChineseEncoding(sample []byte) encoding.Encoding {
+	gbDec, _, gbErr := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), sample)
+	big5Dec, _, big5Err := transform.Bytes(traditionalchinese.Big5.NewDecoder(), sample)
+	gbOK := gbErr == nil && utf8.Valid(gbDec)
+	big5OK := big5Err == nil && utf8.Valid(big5Dec)
+	if big5OK && (!gbOK || countDecodePenaltyRunes(big5Dec) < countDecodePenaltyRunes(gbDec)) {
+		return traditionalchinese.Big5
+	}
+	return simplifiedchinese.GB18030
+}
+
 func detectStreamTextTransformer(br *bufio.Reader) transform.Transformer {
-	head, _ := br.Peek(4096)
+	head, _ := br.Peek(32 * 1024)
 	if len(head) == 0 {
 		return nil
 	}
@@ -452,13 +511,7 @@ func detectStreamTextTransformer(br *bufio.Reader) transform.Transformer {
 	if prefixLooksUTF8(head) {
 		return nil
 	}
-	if dec, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), head); err == nil && utf8.Valid(dec) {
-		return simplifiedchinese.GB18030.NewDecoder()
-	}
-	if dec, _, err := transform.Bytes(traditionalchinese.Big5.NewDecoder(), head); err == nil && utf8.Valid(dec) {
-		return traditionalchinese.Big5.NewDecoder()
-	}
-	return simplifiedchinese.GB18030.NewDecoder()
+	return pickLegacyChineseEncoding(head).NewDecoder()
 }
 
 func prefixLooksUTF8(head []byte) bool {
@@ -495,10 +548,11 @@ func DecodeTextBytesToUTF8(raw []byte) []byte {
 	if utf8.Valid(raw) {
 		return raw
 	}
-	if dec, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), raw); err == nil && utf8.Valid(dec) {
-		return dec
+	sample := raw
+	if len(sample) > 32*1024 {
+		sample = sample[:32*1024]
 	}
-	if dec, _, err := transform.Bytes(traditionalchinese.Big5.NewDecoder(), raw); err == nil && utf8.Valid(dec) {
+	if dec, _, err := transform.Bytes(pickLegacyChineseEncoding(sample).NewDecoder(), raw); err == nil && utf8.Valid(dec) {
 		return dec
 	}
 	return raw

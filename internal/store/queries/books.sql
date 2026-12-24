@@ -88,24 +88,29 @@ WHERE user_id = sqlc.arg(user_id)
     OR (CAST(sqlc.arg(allow_expected_match) AS INTEGER) = 1 AND progress IS sqlc.narg(expected_progress))
   );
 
+-- name: MaxUserBookSyncedAt :one
+SELECT CAST(COALESCE(MAX(synced_at), 0) AS INTEGER) FROM books WHERE user_id = ?;
+
 -- name: BatchSetBookProgressIfOlder :exec
 UPDATE books SET
-  progress = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".progress'),
-  updated_at = MAX(COALESCE(updated_at, 0), COALESCE(CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') AS INTEGER), 0)),
+  progress = (SELECT json_extract(j.value, '$.progress') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  updated_at = MAX(COALESCE(books.updated_at, 0), COALESCE(CAST((SELECT json_extract(j.value, '$.updated_at') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1) AS INTEGER), 0)),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)))
-  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object')
   AND books.deleted_at IS NULL
   AND (
     books.updated_at IS NULL
-    OR (
-      json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') IS NOT NULL
-      AND CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".updated_at') AS INTEGER) >= books.updated_at
-    )
-    OR (
-      CAST(json_extract(sqlc.arg(items), '$."' || books.book_hash || '".allow_expected_match') AS INTEGER) = 1
-      AND books.progress IS json_extract(sqlc.arg(items), '$."' || books.book_hash || '".expected_progress')
+    OR EXISTS (
+      SELECT 1 FROM json_each(sqlc.arg(items)) AS j
+      WHERE j.key = books.book_hash
+        AND j.type = 'object'
+        AND (
+          (json_extract(j.value, '$.updated_at') IS NOT NULL
+           AND CAST(json_extract(j.value, '$.updated_at') AS INTEGER) >= books.updated_at)
+          OR (CAST(json_extract(j.value, '$.allow_expected_match') AS INTEGER) = 1
+              AND books.progress IS json_extract(j.value, '$.expected_progress'))
+        )
     )
   );
 
@@ -161,22 +166,20 @@ WHERE user_id = sqlc.arg(user_id) AND book_hash = sqlc.arg(book_hash);
 
 -- name: BatchSetBookGroup :exec
 UPDATE books SET
-  group_id = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_id'),
-  group_name = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_name'),
-  group_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".clock'),
+  group_id = (SELECT json_extract(j.value, '$.group_id') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  group_name = (SELECT json_extract(j.value, '$.group_name') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  group_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)))
-  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL;
+  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object');
 
 -- name: BatchSetBookReadingStatus :exec
 UPDATE books SET
-  reading_status = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status'),
-  reading_status_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".clock'),
+  reading_status = (SELECT json_extract(j.value, '$.reading_status') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  reading_status_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)))
-  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL;
+  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object');
 
 -- name: SetWorkLiveBooksGroup :execrows
 UPDATE books SET
@@ -192,15 +195,14 @@ WHERE user_id = sqlc.arg(user_id) AND deleted_at IS NULL
 
 -- name: BatchSyncSiblingBookStates :exec
 UPDATE books SET
-  group_id = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_id'),
-  group_name = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_name'),
-  group_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".group_updated_at'),
-  reading_status = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status'),
-  reading_status_updated_at = json_extract(sqlc.arg(items), '$."' || books.book_hash || '".reading_status_updated_at'),
+  group_id = (SELECT json_extract(j.value, '$.group_id') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  group_name = (SELECT json_extract(j.value, '$.group_name') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  group_updated_at = (SELECT json_extract(j.value, '$.group_updated_at') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  reading_status = (SELECT json_extract(j.value, '$.reading_status') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
+  reading_status_updated_at = (SELECT json_extract(j.value, '$.reading_status_updated_at') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)))
-  AND json_type(sqlc.arg(items), '$."' || books.book_hash || '"') IS NOT NULL
+  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object')
   AND books.deleted_at IS NULL;
 
 -- name: DistinctUserShelves :many
@@ -246,7 +248,7 @@ ON CONFLICT (user_id, book_hash, id) DO UPDATE SET
   deleted_at = excluded.deleted_at;
 
 -- name: PullConfigsPage :many
--- Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION arm owns
+-- Oldest-first page by effective timestamp max(c.updated_at, c.deleted_at); each UNION ALL arm owns
 -- exactly one effective-timestamp source so a tombstone whose updated_at is small cannot crowd
 -- live rows out of an arm's pre-limit (books.sql PR #18 review fix). Arm 1 owns rows where
 -- updated_at >= deleted_at (or deleted_at IS NULL); arm 2 owns rows where deleted_at > updated_at.
@@ -258,7 +260,7 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -279,7 +281,7 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.book_hash ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.updated_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -287,7 +289,7 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.updated_at ASC, c.book_hash ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at = CAST(sqlc.arg(since) AS INTEGER) AND c.book_hash > sqlc.arg(after_hash)
@@ -295,7 +297,7 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
   ORDER BY c.book_hash ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id) AND c.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -316,7 +318,7 @@ SELECT * FROM (
     AND c.updated_at = CAST(sqlc.arg(effective_at) AS INTEGER)
     AND (c.deleted_at IS NULL OR c.updated_at >= c.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR c.book_hash = sqlc.narg(book) OR c.meta_hash = sqlc.narg(meta))
-  UNION
+  UNION ALL
   SELECT c.* FROM book_configs c
   WHERE c.user_id = sqlc.arg(user_id)
     AND c.deleted_at = CAST(sqlc.arg(effective_at) AS INTEGER)
@@ -335,7 +337,7 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -351,12 +353,13 @@ LIMIT sqlc.arg(lim);
 SELECT * FROM (
 SELECT * FROM (
   SELECT n.* FROM book_notes n
-  WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at = CAST(sqlc.arg(since) AS INTEGER) AND n.book_hash > sqlc.arg(after_hash)
+  WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at = CAST(sqlc.arg(since) AS INTEGER)
+    AND (n.book_hash > sqlc.arg(after_hash) OR (n.book_hash = sqlc.arg(after_hash) AND n.id > sqlc.arg(after_id)))
     AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id) AND n.updated_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -364,15 +367,16 @@ SELECT * FROM (
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.updated_at ASC, n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT n.* FROM book_notes n
-  WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at = CAST(sqlc.arg(since) AS INTEGER) AND n.book_hash > sqlc.arg(after_hash)
+  WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at = CAST(sqlc.arg(since) AS INTEGER)
+    AND (n.book_hash > sqlc.arg(after_hash) OR (n.book_hash = sqlc.arg(after_hash) AND n.id > sqlc.arg(after_id)))
     AND n.deleted_at > COALESCE(n.updated_at, 0)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
   ORDER BY n.book_hash ASC, n.id ASC LIMIT sqlc.arg(lim)
 )
-UNION
+UNION ALL
 SELECT * FROM (
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id) AND n.deleted_at > CAST(sqlc.arg(since) AS INTEGER)
@@ -392,7 +396,7 @@ SELECT * FROM (
     AND n.updated_at = CAST(sqlc.arg(effective_at) AS INTEGER)
     AND (n.deleted_at IS NULL OR n.updated_at >= n.deleted_at)
     AND ((sqlc.narg(book) IS NULL AND sqlc.narg(meta) IS NULL) OR n.book_hash = sqlc.narg(book) OR n.meta_hash = sqlc.narg(meta))
-  UNION
+  UNION ALL
   SELECT n.* FROM book_notes n
   WHERE n.user_id = sqlc.arg(user_id)
     AND n.deleted_at = CAST(sqlc.arg(effective_at) AS INTEGER)

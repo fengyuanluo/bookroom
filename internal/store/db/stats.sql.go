@@ -363,30 +363,37 @@ const pullStatPagesPageAfter = `-- name: PullStatPagesPageAfter :many
 SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
 SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
   SELECT p.user_id, p.book_hash, p.page, p.start_time, p.duration, p.total_pages, p.ext, p.updated_at, p.deleted_at FROM stat_pages p
-  WHERE p.user_id = ?1 AND p.updated_at = ?2 AND p.book_hash > ?3
-    AND (?4 IS NULL OR p.book_hash = ?4)
+  WHERE p.user_id = ?1 AND p.updated_at = ?2
+    AND (
+      p.book_hash > ?3
+      OR (p.book_hash = ?3 AND p.page > CAST(?4 AS INTEGER))
+      OR (p.book_hash = ?3 AND p.page = CAST(?4 AS INTEGER) AND p.start_time > CAST(?5 AS INTEGER))
+    )
+    AND (?6 IS NULL OR p.book_hash = ?6)
   ORDER BY p.book_hash ASC, p.page ASC, p.start_time ASC
-  LIMIT ?5
+  LIMIT ?7
 )
 UNION ALL
 SELECT user_id, book_hash, page, start_time, duration, total_pages, ext, updated_at, deleted_at FROM (
   SELECT p.user_id, p.book_hash, p.page, p.start_time, p.duration, p.total_pages, p.ext, p.updated_at, p.deleted_at FROM stat_pages p
   WHERE p.user_id = ?1 AND p.updated_at > ?2
-    AND (?4 IS NULL OR p.book_hash = ?4)
+    AND (?6 IS NULL OR p.book_hash = ?6)
   ORDER BY p.updated_at ASC, p.book_hash ASC, p.page ASC, p.start_time ASC
-  LIMIT ?5
+  LIMIT ?7
 )
 )
 ORDER BY updated_at ASC, book_hash ASC, page ASC, start_time ASC
-LIMIT ?5
+LIMIT ?7
 `
 
 type PullStatPagesPageAfterParams struct {
-	UserID    string
-	Since     int64
-	AfterHash string
-	Book      interface{}
-	Lim       int64
+	UserID         string
+	Since          int64
+	AfterHash      string
+	AfterPage      int64
+	AfterStartTime int64
+	Book           interface{}
+	Lim            int64
 }
 
 func (q *Queries) PullStatPagesPageAfter(ctx context.Context, arg PullStatPagesPageAfterParams) ([]StatPage, error) {
@@ -394,6 +401,8 @@ func (q *Queries) PullStatPagesPageAfter(ctx context.Context, arg PullStatPagesP
 		arg.UserID,
 		arg.Since,
 		arg.AfterHash,
+		arg.AfterPage,
+		arg.AfterStartTime,
 		arg.Book,
 		arg.Lim,
 	)
