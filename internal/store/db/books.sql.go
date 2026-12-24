@@ -17,7 +17,7 @@ UPDATE books SET
   group_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(?1) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = ?3
-  AND books.book_hash IN (SELECT j.key FROM json_each(?1) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(?1) WHERE type = 'object')
 `
 
 type BatchSetBookGroupParams struct {
@@ -37,7 +37,7 @@ UPDATE books SET
   updated_at = MAX(COALESCE(books.updated_at, 0), COALESCE(CAST((SELECT json_extract(j.value, '$.updated_at') FROM json_each(?1) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1) AS INTEGER), 0)),
   synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = ?3
-  AND books.book_hash IN (SELECT j.key FROM json_each(?1) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(?1) WHERE type = 'object')
   AND books.deleted_at IS NULL
   AND (
     books.updated_at IS NULL
@@ -72,7 +72,7 @@ UPDATE books SET
   reading_status_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(?1) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = ?3
-  AND books.book_hash IN (SELECT j.key FROM json_each(?1) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(?1) WHERE type = 'object')
 `
 
 type BatchSetBookReadingStatusParams struct {
@@ -95,7 +95,7 @@ UPDATE books SET
   reading_status_updated_at = (SELECT json_extract(j.value, '$.reading_status_updated_at') FROM json_each(?1) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(?2 AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = ?3
-  AND books.book_hash IN (SELECT j.key FROM json_each(?1) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(?1) WHERE type = 'object')
   AND books.deleted_at IS NULL
 `
 

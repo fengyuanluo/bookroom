@@ -97,7 +97,7 @@ UPDATE books SET
   updated_at = MAX(COALESCE(books.updated_at, 0), COALESCE(CAST((SELECT json_extract(j.value, '$.updated_at') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1) AS INTEGER), 0)),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)) WHERE type = 'object')
   AND books.deleted_at IS NULL
   AND (
     books.updated_at IS NULL
@@ -171,7 +171,7 @@ UPDATE books SET
   group_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object');
+  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)) WHERE type = 'object');
 
 -- name: BatchSetBookReadingStatus :exec
 UPDATE books SET
@@ -179,7 +179,7 @@ UPDATE books SET
   reading_status_updated_at = (SELECT json_extract(j.value, '$.clock') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object');
+  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)) WHERE type = 'object');
 
 -- name: SetWorkLiveBooksGroup :execrows
 UPDATE books SET
@@ -202,7 +202,7 @@ UPDATE books SET
   reading_status_updated_at = (SELECT json_extract(j.value, '$.reading_status_updated_at') FROM json_each(sqlc.arg(items)) AS j WHERE j.key = books.book_hash AND j.type = 'object' LIMIT 1),
   synced_at = MAX(CAST(sqlc.arg(synced_at) AS INTEGER), books.synced_at + 1)
 WHERE books.user_id = sqlc.arg(user_id)
-  AND books.book_hash IN (SELECT j.key FROM json_each(sqlc.arg(items)) AS j WHERE j.type = 'object')
+  AND books.book_hash IN (SELECT key FROM json_each(sqlc.arg(items)) WHERE type = 'object')
   AND books.deleted_at IS NULL;
 
 -- name: DistinctUserShelves :many
