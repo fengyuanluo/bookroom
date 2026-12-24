@@ -102,10 +102,10 @@ const (
 	// MaxTotalChapterBytes caps cumulative raw chapter content per book.
 	MaxTotalChapterBytes int64 = 256 << 20
 	// MaxSerialFileBytes caps the packaged EPUB/TXT written to disk.
-	MaxSerialFileBytes   int64 = 512 << 20
-	maxChapterTitleBytes       = 16 << 10
-	maxChapterURLBytes         = 8 << 10
-	maxSanitizedNameBytes      = 120
+	MaxSerialFileBytes    int64 = 512 << 20
+	maxChapterTitleBytes        = 16 << 10
+	maxChapterURLBytes          = 8 << 10
+	maxSanitizedNameBytes       = 120
 )
 
 // validateChapterInputs enforces count/per-chapter/total budgets against

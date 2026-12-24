@@ -22,13 +22,13 @@ import (
 
 // Limits from Readest's libs/replicaSchemas.ts and libs/replicaSyncServer.ts.
 const (
-	maxPushBatch     = 100
-	maxPullBatch     = 50
-	maxFieldCount    = 64
-	maxFieldsBytes   = 64 * 1024
-	maxFilenameLen   = 255
-	maxManifestBytes = 1 << 20
-	maxManifestFiles = 4096
+	maxPushBatch        = 100
+	maxPullBatch        = 50
+	maxFieldCount       = 64
+	maxFieldsBytes      = 64 * 1024
+	maxFilenameLen      = 255
+	maxManifestBytes    = 1 << 20
+	maxManifestFiles    = 4096
 	maxReplicaIDLen     = 256
 	maxKindLen          = 64
 	hlcSkewTolerance    = 60 * time.Second
@@ -634,11 +634,11 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 		return nil, replicaErr(http.StatusUnprocessableEntity, "UNKNOWN_KIND", fmt.Sprintf("kind=%s is not in the server allowlist", kind), nil)
 	}
 	var (
-		rows        []db.Replica
-		err         error
-		hasAfterID  bool
-		sinceHLC    string
-		afterID     string
+		rows       []db.Replica
+		err        error
+		hasAfterID bool
+		sinceHLC   string
+		afterID    string
 	)
 	if since != nil && *since != "" {
 		s := *since
