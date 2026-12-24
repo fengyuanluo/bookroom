@@ -60,6 +60,13 @@ type HotCacheOpenResult struct {
 	Cached bool
 }
 
+type hotCacheResolved struct {
+	servePath string
+	gzPath    string
+	gzSize    int64
+	cached    bool
+}
+
 // HotCache is a content-addressed local SSD LRU disk cache for immutable library book files,
 // with optional pre-compressed .gz sidecars for compressible text books (TXT/MD/FB2).
 type HotCache struct {
@@ -67,12 +74,13 @@ type HotCache struct {
 	maxBytes     int64
 	maxFileBytes int64
 
-	mu         sync.Mutex
-	entries    map[string]*list.Element
-	lru        *list.List // front = MRU
-	totalBytes int64
-	gen        map[string]uint64
-	genBase    uint64
+	mu          sync.Mutex
+	entries     map[string]*list.Element
+	lru         *list.List // front = MRU
+	totalBytes  int64
+	gen         map[string]uint64
+	genBase     uint64
+	pinnedPaths map[string]int // active pin counts by deterministic file path
 
 	sf   singleflight.Group
 	gzSF singleflight.Group
@@ -87,6 +95,7 @@ func NewHotCache(dir string, maxBytes int64) (*HotCache, error) {
 		entries:      make(map[string]*list.Element),
 		lru:          list.New(),
 		gen:          make(map[string]uint64),
+		pinnedPaths:  make(map[string]int),
 	}
 	if maxBytes <= 0 {
 		hc.maxBytes = 0
@@ -153,21 +162,69 @@ func (hc *HotCache) bumpGenLocked(hash string) {
 	hc.gen[hash]++
 }
 
-func (hc *HotCache) unpin(ent *hotCacheEntry) {
+func (hc *HotCache) pinLocked(ent *hotCacheEntry) (binPath, gzPath string) {
+	ent.refCount++
+	if hc.pinnedPaths == nil {
+		hc.pinnedPaths = make(map[string]int)
+	}
+	if ent.binPath != "" {
+		binPath = ent.binPath
+		hc.pinnedPaths[binPath]++
+	}
+	if ent.gzPath != "" {
+		gzPath = ent.gzPath
+		hc.pinnedPaths[gzPath]++
+	}
+	return binPath, gzPath
+}
+
+func (hc *HotCache) livePathsForHashLocked(hash string) (binPath, gzPath string) {
+	if el, ok := hc.entries[hash]; ok {
+		live := el.Value.(*hotCacheEntry)
+		return live.binPath, live.gzPath
+	}
+	return "", ""
+}
+
+func (hc *HotCache) filterRemovableLocked(hash string, paths ...string) []string {
+	liveBin, liveGZ := hc.livePathsForHashLocked(hash)
+	var out []string
+	for _, p := range paths {
+		if p == "" || hc.pinnedPaths[p] > 0 || p == liveBin || p == liveGZ {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (hc *HotCache) unpin(ent *hotCacheEntry, pinnedBin, pinnedGZ string) {
 	if ent == nil {
 		return
 	}
-	var removeBin, removeGZ string
+	var toRemove []string
 	hc.mu.Lock()
 	if ent.refCount > 0 {
 		ent.refCount--
 	}
+	decPin := func(p string) {
+		if p == "" {
+			return
+		}
+		if n := hc.pinnedPaths[p]; n <= 1 {
+			delete(hc.pinnedPaths, p)
+		} else {
+			hc.pinnedPaths[p] = n - 1
+		}
+	}
+	decPin(pinnedBin)
+	decPin(pinnedGZ)
 	if ent.evicted && ent.refCount == 0 {
-		removeBin, removeGZ = ent.binPath, ent.gzPath
+		toRemove = hc.filterRemovableLocked(ent.hash, ent.binPath, ent.gzPath)
 		ent.binPath, ent.gzPath = "", ""
 	}
 	hc.mu.Unlock()
-	removeFiles(removeBin, removeGZ)
+	removeFiles(toRemove...)
 }
 
 func removeFiles(paths ...string) {
@@ -327,7 +384,7 @@ func (hc *HotCache) ResolveOpen(ctx context.Context, hash, srcPath string, origS
 			return nil, false
 		}
 		hc.lru.MoveToFront(el)
-		ent.refCount++
+		pinnedBin, pinnedGZ := hc.pinLocked(ent)
 		binPath, gzPath, gzSize := ent.binPath, ent.gzPath, ent.gzSize
 		hc.mu.Unlock()
 
@@ -338,12 +395,12 @@ func (hc *HotCache) ResolveOpen(ctx context.Context, hash, srcPath string, origS
 		}
 		if preferGzip && gzPath != "" && gzSize > 0 {
 			if gzf, gerr := os.Open(gzPath); gerr == nil {
-				hc.unpin(ent)
+				hc.unpin(ent, pinnedBin, pinnedGZ)
 				return &HotCacheOpenResult{File: gzf, Size: gzSize, IsGzip: true, Cached: true}, true
 			}
 		}
 		bf, berr := os.Open(binPath)
-		hc.unpin(ent)
+		hc.unpin(ent, pinnedBin, pinnedGZ)
 		if berr == nil {
 			return &HotCacheOpenResult{File: bf, Size: origSize, IsGzip: false, Cached: true}, true
 		}
@@ -418,12 +475,6 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 		return srcPath, "", 0, false, nil
 	}
 
-	type resolved struct {
-		servePath string
-		gzPath    string
-		gzSize    int64
-		cached    bool
-	}
 	ch := hc.sf.DoChan(hash, func() (any, error) {
 		// Re-check after winning singleflight.
 		hc.mu.Lock()
@@ -439,7 +490,7 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 							gp, gs = ngp, ngs
 						}
 					}
-					return resolved{servePath: sp, gzPath: gp, gzSize: gs, cached: true}, nil
+					return hotCacheResolved{servePath: sp, gzPath: gp, gzSize: gs, cached: true}, nil
 				}
 			}
 			removed := hc.evictElementLocked(el)
@@ -459,16 +510,21 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 			return nil, popErr
 		}
 		if !stored {
-			return resolved{servePath: srcPath, cached: false}, nil
+			return hotCacheResolved{servePath: srcPath, cached: false}, nil
 		}
-		return resolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}, nil
+		return hotCacheResolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}, nil
 	})
 	select {
 	case res := <-ch:
 		if res.Err != nil {
 			return "", "", 0, false, res.Err
 		}
-		r := res.Val.(resolved)
+		r, ok := res.Val.(hotCacheResolved)
+		if !ok || r.servePath == "" {
+			// Singleflight leader (e.g. StoreFromLocalFile) did not store a usable path;
+			// fall back cleanly to srcPath without panicking.
+			return srcPath, "", 0, false, nil
+		}
 		// If a non-gzip leader won singleflight while a gzip follower joined, build the sidecar now.
 		if r.cached && wantGzipSidecar && r.gzPath == "" {
 			if gp, gs, gerr := hc.ensureGzipSidecar(hash, r.servePath, origSize); gerr == nil {
@@ -499,15 +555,30 @@ func (hc *HotCache) StoreFromLocalFile(hash, localPath string, origSize int64, c
 	}
 	_, _, _ = hc.sf.Do(hash, func() (any, error) {
 		hc.mu.Lock()
-		if _, ok := hc.entries[hash]; ok {
+		if el, ok := hc.entries[hash]; ok {
+			ent := el.Value.(*hotCacheEntry)
+			if ent.binSize == origSize {
+				if _, serr := os.Stat(ent.binPath); serr == nil {
+					hc.lru.MoveToFront(el)
+					r := hotCacheResolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}
+					hc.mu.Unlock()
+					return r, nil
+				}
+			}
 			hc.mu.Unlock()
-			return nil, nil
+			return hotCacheResolved{servePath: "", cached: false}, nil
 		}
 		hc.mu.Unlock()
 		workCtx, cancel := context.WithTimeout(context.Background(), hotCachePopulateTimeout)
 		defer cancel()
-		_, _, err := hc.populateFromFile(workCtx, hash, localPath, origSize, compressible)
-		return nil, err
+		ent, stored, err := hc.populateFromFile(workCtx, hash, localPath, origSize, compressible)
+		if err != nil {
+			return nil, err
+		}
+		if !stored {
+			return hotCacheResolved{servePath: "", cached: false}, nil
+		}
+		return hotCacheResolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}, nil
 	})
 }
 
@@ -525,7 +596,7 @@ func (hc *HotCache) Delete(hash string) {
 		toRemove = hc.evictElementLocked(el)
 	} else {
 		binPath, gzPath := hc.entryPaths(hash)
-		toRemove = []string{binPath, gzPath}
+		toRemove = hc.filterRemovableLocked(hash, binPath, gzPath)
 	}
 	hc.mu.Unlock()
 	removeFiles(toRemove...)
@@ -713,9 +784,9 @@ func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (str
 			return res, nil
 		}
 		// Pin entry while reading binPath so eviction/Delete cannot unlink it mid-compression.
-		ent.refCount++
+		pinnedBin, pinnedGZ := hc.pinLocked(ent)
 		hc.mu.Unlock()
-		defer hc.unpin(ent)
+		defer hc.unpin(ent, pinnedBin, pinnedGZ)
 
 		in, err := os.Open(binPath)
 		if err != nil {
@@ -849,14 +920,7 @@ func (hc *HotCache) evictElementLocked(el *list.Element) []string {
 		ent.evicted = true
 		return nil
 	}
-	var out []string
-	if ent.binPath != "" {
-		out = append(out, ent.binPath)
-	}
-	if ent.gzPath != "" {
-		out = append(out, ent.gzPath)
-	}
-	return out
+	return hc.filterRemovableLocked(ent.hash, ent.binPath, ent.gzPath)
 }
 
 func (hc *HotCache) evictLocked() []string {

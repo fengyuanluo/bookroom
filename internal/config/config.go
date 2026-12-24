@@ -146,7 +146,7 @@ func (c *Config) finish() error {
 		}
 		c.JWTSecret = secret
 	}
-	if len(c.JWTSecret) < 32 {
+	if len(c.JWTSecret) < minSecretLen {
 		return errors.New("config: BOOKROOM_JWT_SECRET must be at least 32 characters")
 	}
 	if c.StorageSecret == "" {
@@ -156,7 +156,7 @@ func (c *Config) finish() error {
 		}
 		c.StorageSecret = secret
 	}
-	if len(c.StorageSecret) < 32 {
+	if len(c.StorageSecret) < minSecretLen {
 		return errors.New("config: BOOKROOM_STORAGE_SECRET must be at least 32 characters")
 	}
 	if c.StorageSecret == c.JWTSecret {
@@ -330,14 +330,14 @@ func (c *Config) normalizeTrustedProxies() error {
 // DBPath is the SQLite database file.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "bookroom.db") }
 
-const generatedSecretMinLen = 64
+const minSecretLen = 32
 
 func loadOrCreateSecret(path string) (string, error) {
 	for attempt := 0; attempt < 4; attempt++ {
-		if secret, err := readSecretFile(path); err == nil && len(secret) >= generatedSecretMinLen {
+		if secret, err := readSecretFile(path); err == nil && len(secret) >= minSecretLen {
 			return secret, nil
 		} else if err == nil {
-			// Empty/short/truncated file: crashed first boot or lost create race (B2-22, S3-09).
+			// Empty/short/truncated file (< minSecretLen bytes): crashed first boot or lost create race (B2-22, S3-09).
 			// Remove and regenerate instead of persisting a low-entropy secret or crash-looping.
 			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				return "", rmErr
