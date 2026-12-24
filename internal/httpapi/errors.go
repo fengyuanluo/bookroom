@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -51,7 +53,9 @@ func familyOf(path string) family {
 // handler can leak SQL, file paths, resolved IPs or upstream URLs by formatting err.Error().
 func (s *Server) renderError(c *gin.Context, err error) {
 	if c.Writer.Written() {
-		s.Log.Warn("error after response started", "path", canonicalPath(c), "err", err)
+		if s.Log != nil {
+			s.Log.Warn("error after response started", "path", canonicalPath(c), "err", err)
+		}
 		return
 	}
 	var mbe *http.MaxBytesError
@@ -69,11 +73,18 @@ func (s *Server) renderError(c *gin.Context, err error) {
 		ae = apperr.New(http.StatusServiceUnavailable, "worker-closed", "legado worker is shutting down")
 	} else if parsed, ok := apperr.As(err); ok {
 		ae = parsed
-		if ae.Status >= 500 {
+		if ae.Status >= 500 && s.Log != nil {
 			s.Log.Error("request failed", "method", c.Request.Method, "path", canonicalPath(c), "err", err)
 		}
+	} else if errors.Is(err, context.Canceled) {
+		if s.Log != nil {
+			s.Log.Debug("request canceled by client", "method", c.Request.Method, "path", canonicalPath(c))
+		}
+		ae = apperr.New(499, "client-closed", "request canceled")
 	} else {
-		s.Log.Error("request failed", "method", c.Request.Method, "path", canonicalPath(c), "err", err)
+		if s.Log != nil {
+			s.Log.Error("request failed", "method", c.Request.Method, "path", canonicalPath(c), "err", err)
+		}
 		ae = apperr.New(http.StatusInternalServerError, "internal", "internal server error")
 	}
 	detail := sanitizeErrorDetail(ae.Detail, ae.Status)
@@ -128,8 +139,12 @@ func (s *Server) renderError(c *gin.Context, err error) {
 		c.Data(ae.Status, "text/plain; charset=utf-8", []byte(detail))
 	default:
 		code := problemCode(ae)
+		title := http.StatusText(ae.Status)
+		if title == "" && ae.Status == 499 {
+			title = "Client Closed Request"
+		}
 		prob := api.Problem{
-			Type: "/problems/" + ae.Code, Title: http.StatusText(ae.Status), Status: ae.Status,
+			Type: "/problems/" + ae.Code, Title: title, Status: ae.Status,
 			Code: &code, Detail: &detail, Instance: new(redactPath(c.Request.URL.Path)),
 			Retryable: problemRetryable(ae),
 		}
@@ -172,7 +187,7 @@ func problemCode(ae *apperr.Error) api.ProblemCode {
 		return api.ProblemCodeUnsupportedMediaType
 	case "upstream":
 		return api.ProblemCodeUpstreamError
-	case "upstream-timeout":
+	case "upstream-timeout", "client-closed":
 		return api.ProblemCodeTimeout
 	case "rate-limited":
 		return api.ProblemCodeRateLimited
@@ -226,17 +241,18 @@ func problemCode(ae *apperr.Error) api.ProblemCode {
 }
 
 var (
-	errURLRe     = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	errIPPortRe  = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
-	errIPv6Re    = regexp.MustCompile(`\[[0-9a-fA-F:]+\](?::\d+)?`)
-	errAbsPathRe = regexp.MustCompile(`(?:/[A-Za-z0-9._~!$&'()*+,;=:@%-]+){2,}`)
-	errDialRe    = regexp.MustCompile(`(?i)\b(dial|connect|lookup|read|write) (tcp|udp)[^:]*:\s*`)
+	errURLRe      = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	errIPPortRe   = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b`)
+	errIPv6Re     = regexp.MustCompile(`\[[0-9a-fA-F:]+(?:%[A-Za-z0-9._-]+)?\](?::\d+)?`)
+	errBareIPv6Re = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:%[A-Za-z0-9._-]+)?`)
+	errAbsPathRe  = regexp.MustCompile(`(?:/[A-Za-z0-9._~!$&'()*+,;=:@%-]+){2,}`)
+	errDialRe     = regexp.MustCompile(`(?i)\b(dial|connect|lookup|read|write) (tcp|udp)[^:]*:\s*`)
 )
 
 // sanitizeErrorDetail makes a detail safe to show clients: credentials and signed URLs are
-// scrubbed, upstream URLs lose their path/query, IPs and filesystem paths are masked, database
-// internals collapse to a generic message, and the result is capped at 512 bytes. Other handlers
-// in this package that write errors directly (SSE, per-item results) should call it too.
+// scrubbed, upstream URLs lose their path/query, IPs (IPv4 and bracketed/bare IPv6) and
+// filesystem paths are masked, netutil/prohibited-ip and database internals collapse to a
+// fixed generic message on all status codes, and the result is capped at 512 bytes.
 func sanitizeErrorDetail(detail string, status int) string {
 	detail = strings.TrimSpace(redactSensitiveText(detail))
 	lower := strings.ToLower(detail)
@@ -246,8 +262,14 @@ func sanitizeErrorDetail(detail string, status int) string {
 		strings.Contains(lower, "database is locked") || strings.Contains(lower, "sql:") {
 		return genericDetail(status)
 	}
-	if status >= 500 && (strings.Contains(lower, "netutil:") || strings.Contains(lower, "dial tcp") ||
-		strings.Contains(lower, "prohibited ip") || strings.Contains(lower, "goroutine ") ||
+	if strings.Contains(lower, "netutil:") || strings.Contains(lower, "prohibited ip") {
+		if status >= 500 {
+			return genericDetail(status)
+		}
+		return "target address not allowed"
+	}
+	if status >= 500 && (strings.Contains(lower, "dial tcp") ||
+		strings.Contains(lower, "goroutine ") ||
 		strings.Contains(lower, "panic:")) {
 		return genericDetail(status)
 	}
@@ -270,8 +292,14 @@ func sanitizeErrorDetail(detail string, status int) string {
 		return scheme + "://" + host + "/[redacted]"
 	})
 	detail = errDialRe.ReplaceAllString(detail, "")
-	detail = errIPPortRe.ReplaceAllString(detail, "[ip]")
 	detail = errIPv6Re.ReplaceAllString(detail, "[ip]")
+	detail = errBareIPv6Re.ReplaceAllStringFunc(detail, func(cand string) string {
+		if addr, err := netip.ParseAddr(cand); err == nil && addr.Is6() {
+			return "[ip]"
+		}
+		return cand
+	})
+	detail = errIPPortRe.ReplaceAllString(detail, "[ip]")
 	detail = errAbsPathRe.ReplaceAllStringFunc(detail, func(p string) string {
 		// API route shapes are fine to show; filesystem paths are not.
 		if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/problems/") ||

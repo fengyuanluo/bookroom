@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"math"
 	"strings"
 
 	"bookroom/internal/api"
@@ -170,7 +169,7 @@ func (s *Server) ListExploreBooks(ctx context.Context, r api.ListExploreBooksReq
 		lim = 50
 	}
 	if p.Page != nil {
-		if *p.Page < 1 || *p.Page > 1_000_000 || (*p.Page-1) > math.MaxInt/lim {
+		if *p.Page < 1 || (*p.Page-1) > library.MaxListOffset/lim {
 			return nil, apperr.BadRequest("page is out of range")
 		}
 		if lq.Cursor == "" && *p.Page > 1 {

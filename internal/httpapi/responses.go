@@ -107,41 +107,40 @@ func (f fileResponse) write(w http.ResponseWriter) error {
 		return nil
 	}
 
-	servePath := f.file.Path
 	if f.file.HotCache != nil && f.file.Hash != "" {
 		reqCtx := context.Background()
 		if f.req != nil {
 			reqCtx = f.req.Context()
 		}
-		resolvedPath, gzPath, gzSize, _, err := f.file.HotCache.Resolve(reqCtx, f.file.Hash, f.file.Path, f.file.Size, compressibleText)
+		preferGzip := compressibleText && f.req != nil && f.req.Method == http.MethodGet &&
+			f.req.Header.Get("Range") == "" && acceptsGzip(f.req.Header.Get("Accept-Encoding"))
+		res, err := f.file.HotCache.ResolveOpen(reqCtx, f.file.Hash, f.file.Path, f.file.Size, compressibleText, preferGzip)
 		if err != nil {
 			writeOpenFileError(w, f.file.Path, err)
 			return nil
 		}
-		servePath = resolvedPath
-		if gzPath != "" && gzSize > 0 && f.req != nil && f.req.Method == http.MethodGet &&
-			f.req.Header.Get("Range") == "" && acceptsGzip(f.req.Header.Get("Accept-Encoding")) {
-			if gzFile, gerr := os.Open(gzPath); gerr == nil {
-				defer gzFile.Close()
-				h.Set("Content-Encoding", "gzip")
-				addVaryHeader(h, "Accept-Encoding")
-				h.Set("Content-Length", strconv.FormatInt(gzSize, 10))
-				if f.etag != "" {
-					h.Set("ETag", `W/"`+f.etag+`"`)
-				}
-				if !f.file.Modified.IsZero() {
-					h.Set("Last-Modified", f.file.Modified.UTC().Format(http.TimeFormat))
-				}
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.Copy(w, gzFile)
-				return nil
+		defer res.File.Close()
+		if res.IsGzip {
+			h.Set("Content-Encoding", "gzip")
+			addVaryHeader(h, "Accept-Encoding")
+			h.Set("Content-Length", strconv.FormatInt(res.Size, 10))
+			if f.etag != "" {
+				h.Set("ETag", `W/"`+f.etag+`"`)
 			}
+			if !f.file.Modified.IsZero() {
+				h.Set("Last-Modified", f.file.Modified.UTC().Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.Copy(w, res.File)
+			return nil
 		}
+		http.ServeContent(w, f.req, f.file.Name, f.file.Modified, res.File)
+		return nil
 	}
 
-	fh, err := os.Open(servePath)
+	fh, err := os.Open(f.file.Path)
 	if err != nil {
-		writeOpenFileError(w, servePath, err)
+		writeOpenFileError(w, f.file.Path, err)
 		return nil
 	}
 	defer fh.Close()

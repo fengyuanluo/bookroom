@@ -8,9 +8,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -22,7 +20,6 @@ import (
 	"net/url"
 	"path"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +32,7 @@ import (
 	"github.com/getkin/kin-openapi/routers"
 	"github.com/gin-contrib/requestid"
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	ginmiddleware "github.com/oapi-codegen/gin-middleware"
 	sloggin "github.com/samber/slog-gin"
 	"golang.org/x/sync/singleflight"
@@ -248,10 +246,30 @@ func toGinPath(p string) string {
 func (s *Server) Handler() http.Handler {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	if s.Cfg != nil && len(s.Cfg.TrustedProxies) > 0 {
-		_ = r.SetTrustedProxies(s.Cfg.TrustedProxies)
+	proxies := s.trustedProxies
+	if len(proxies) == 0 && s.Cfg != nil && len(s.Cfg.TrustedProxies) > 0 {
+		var perr error
+		proxies, perr = parseTrustedProxies(s.Cfg.TrustedProxies)
+		if perr != nil && s.Log != nil {
+			s.Log.Error("invalid trusted proxies configuration", "err", perr)
+		}
+	}
+	if len(proxies) > 0 {
+		norm := make([]string, len(proxies))
+		for i, p := range proxies {
+			if p.Bits() == p.Addr().BitLen() {
+				norm[i] = p.Addr().String()
+			} else {
+				norm[i] = p.String()
+			}
+		}
+		if err := r.SetTrustedProxies(norm); err != nil && s.Log != nil {
+			s.Log.Error("set trusted proxies failed", "err", err)
+		}
 	} else {
-		_ = r.SetTrustedProxies(nil)
+		if err := r.SetTrustedProxies(nil); err != nil && s.Log != nil {
+			s.Log.Error("disable trusted proxies failed", "err", err)
+		}
 	}
 	// readest.koplugin joins "<supabase_url>/auth/v1/" with "/token", producing "//token".
 	r.RemoveExtraSlash = true
@@ -312,7 +330,7 @@ func (s *Server) Close() {
 
 func (s *Server) defaultNoStoreMiddleware(c *gin.Context) {
 	p := c.Request.URL.Path
-	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") || strings.HasPrefix(p, "/opds/") || p == "/opds" {
+	if strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "/auth/") || strings.HasPrefix(p, "/opds/") || p == "/opds" || strings.HasPrefix(p, "/kosync/") {
 		c.Header("Cache-Control", "private, no-store")
 	}
 	c.Next()
@@ -355,6 +373,15 @@ func (s *Server) corsMiddleware(c *gin.Context) {
 		return
 	}
 	if isPreflight {
+		if s.isSameOriginRequest(c, origin) {
+			c.Header("Vary", "Origin")
+			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+			c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Range, apikey, x-auth-user, x-auth-key, x-notion-token, X-Upstream-Authorization, X-Request-ID")
+			c.Header("Access-Control-Max-Age", "43200")
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
 		c.Header("Vary", "Origin")
 		c.AbortWithStatus(http.StatusForbidden)
 		return
@@ -377,29 +404,59 @@ func isUnsafeCORSMethod(method string) bool {
 	}
 }
 
-func (s *Server) isSameOriginRequest(c *gin.Context, origin string) bool {
-	if origin == "" {
+func firstForwardedProto(raw string) string {
+	first, _, _ := strings.Cut(raw, ",")
+	p := strings.ToLower(strings.TrimSpace(first))
+	if p == "https" || p == "http" {
+		return p
+	}
+	return ""
+}
+
+func parseCleanHTTPOrigin(raw string) (*url.URL, bool) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(raw), "/"))
+	if err != nil {
+		return nil, false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" ||
+		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, false
+	}
+	return u, true
+}
+
+func sameOriginEqual(expected, origin string) bool {
+	eu, ok1 := parseCleanHTTPOrigin(expected)
+	ou, ok2 := parseCleanHTTPOrigin(origin)
+	if !ok1 || !ok2 {
 		return false
 	}
-	if s.Cfg != nil && s.Cfg.PublicURL != "" && strings.EqualFold(s.Cfg.PublicURL, origin) {
-		return true
+	return strings.EqualFold(eu.Scheme, ou.Scheme) && strings.EqualFold(eu.Host, ou.Host)
+}
+
+func (s *Server) isSameOriginRequest(c *gin.Context, origin string) bool {
+	ou, ok := parseCleanHTTPOrigin(origin)
+	if !ok {
+		return false
 	}
-	if s.Cfg != nil {
-		if base := s.baseURL(c); base != "" && strings.EqualFold(base, origin) {
-			return true
-		}
+	// When PublicURL is configured, it is the sole authoritative external origin; never fall back to Host or http downgrade.
+	if s.Cfg != nil && strings.TrimSpace(s.Cfg.PublicURL) != "" {
+		return sameOriginEqual(s.Cfg.PublicURL, origin)
 	}
-	if host := strings.TrimSpace(c.Request.Host); host != "" {
-		u, err := url.Parse(origin)
-		if err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) &&
-			u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" &&
-			strings.EqualFold(u.Host, host) {
-			if c.Request.TLS == nil || strings.EqualFold(u.Scheme, "https") {
-				return true
-			}
-		}
+	// Behind a trusted proxy, the proxy-derived baseURL (including X-Forwarded-Proto/Host) is authoritative.
+	if s.fromTrustedProxy(c.Request.RemoteAddr) {
+		base := s.baseURL(c)
+		return base != "" && sameOriginEqual(base, origin)
 	}
-	return false
+	host := strings.TrimSpace(c.Request.Host)
+	if host == "" || !strings.EqualFold(ou.Host, host) {
+		return false
+	}
+	if c.Request.TLS != nil || firstForwardedProto(c.GetHeader("X-Forwarded-Proto")) == "https" {
+		return strings.EqualFold(ou.Scheme, "https")
+	}
+	return true
 }
 
 func (s *Server) corsOriginAllowed(origin string) (allowed, wildcard bool) {
@@ -829,13 +886,18 @@ func (s *Server) maxUpload() int64 {
 	return s.Cfg.MaxUpload
 }
 
-// isPreAuthRoute reports the credential endpoints that get the smallest body tier and a bounded
-// concurrency slot, so unauthenticated traffic cannot amplify memory (F-02).
+// isPreAuthRoute reports the public/credential endpoints that get the smallest body tier and a
+// bounded concurrency slot, so unauthenticated traffic cannot amplify memory (F-02, S7-06).
 func isPreAuthRoute(method, cp string) bool {
 	switch cp {
 	case "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout",
 		"/auth/v1/token", "/kosync/users/create":
 		return method == http.MethodPost
+	case "/api/v1/audio/stream/:token":
+		return method == http.MethodGet || method == http.MethodHead
+	}
+	if strings.HasPrefix(cp, "/api/v1/audio/stream/") {
+		return method == http.MethodGet || method == http.MethodHead
 	}
 	return false
 }
@@ -1182,7 +1244,9 @@ func (s *Server) recovery(c *gin.Context) {
 			if err, ok := r.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 				panic(r)
 			}
-			s.Log.Error("panic", "path", canonicalPath(c), "panic", r)
+			if s.Log != nil {
+				s.Log.Error("panic", "path", redactPath(canonicalPath(c)), "panic", redactSensitiveText(fmt.Sprint(r)))
+			}
 			s.renderError(c, errors.New("internal error"))
 			c.Abort()
 		}
@@ -1249,34 +1313,51 @@ func bodyBudgetExceeded(c *gin.Context) bool {
 	return false
 }
 
-// checkStorageGrantAccount rejects signed storage URLs whose account was deleted or whose
-// credentials changed (password reset / RevokeAll bump users.updated_at) after the URL was issued.
-// The grant claims are read unverified here only to find the account: a forged token still fails
-// signature verification in the storage service, and a token naming a live unchanged account gains
-// nothing from passing this check. The durable fix is a token_version claim in the grant itself
-// (cross-group request: internal/readest/storage.go sign/verify).
+// storageGrantClaims mirrors readest.Storage's signed JWT grant payload so HMAC verification runs
+// before any SQLite account lookup (S1-05).
+type storageGrantClaims struct {
+	jwt.RegisteredClaims
+	Key          string `json:"key"`
+	Op           string `json:"op"`
+	TokenVersion *int64 `json:"tv,omitempty"`
+}
+
+func (s *Server) storageSigningSecret() string {
+	if s.Cfg == nil {
+		return ""
+	}
+	if s.Cfg.StorageSecret != "" {
+		return s.Cfg.StorageSecret
+	}
+	return s.Cfg.JWTSecret
+}
+
+// checkStorageGrantAccount verifies the signed storage JWT's HMAC signature BEFORE querying
+// the account cache/store, then rejects grants whose account was deleted or whose credentials
+// changed after issuance (F-48, S1-05).
 func (s *Server) checkStorageGrantAccount(c *gin.Context) {
 	if s.Auth == nil {
 		return
 	}
 	token := c.Param("token")
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return // malformed: the storage service answers 403
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
+	secret := s.storageSigningSecret()
+	if secret == "" {
 		return
 	}
-	var claims struct {
-		Subject      string `json:"sub"`
-		IssuedAt     int64  `json:"iat"`
-		TokenVersion *int64 `json:"tv"`
+	expectedOp := "get"
+	if c.Request.Method == http.MethodPut {
+		expectedOp = "put"
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Subject == "" {
+	var claims storageGrantClaims
+	_, err := jwt.ParseWithClaims(token, &claims, func(*jwt.Token) (any, error) {
+		return []byte("storage:" + secret), nil
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
+	if err != nil || claims.Op != expectedOp || claims.Subject == "" || !strings.HasPrefix(claims.Key, claims.Subject+"/") {
+		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
+		c.Abort()
 		return
 	}
-	u, err := s.Auth.User(c.Request.Context(), claims.Subject)
+	u, err := s.Auth.UserCached(c.Request.Context(), claims.Subject)
 	if err != nil {
 		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
 		c.Abort()
@@ -1292,7 +1373,7 @@ func (s *Server) checkStorageGrantAccount(c *gin.Context) {
 	}
 	// Legacy tokens without tv: iat has one-second granularity; only reject when the credential
 	// change is unambiguously after the issuance second.
-	if claims.IssuedAt > 0 && u.UpdatedAt.UnixMilli() > (claims.IssuedAt+1)*1000 {
+	if claims.IssuedAt != nil && claims.IssuedAt.Unix() > 0 && u.UpdatedAt.UnixMilli() > (claims.IssuedAt.Unix()+1)*1000 {
 		s.renderError(c, apperr.Forbidden("Invalid or expired signature"))
 		c.Abort()
 	}
@@ -1302,6 +1383,7 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 	var user auth.User
 	var callerTok string
 	var kosyncUserRequired string
+	var refunds []func()
 	ctx := c.Request.Context()
 	for scheme, scopes := range req {
 		var u auth.User
@@ -1346,11 +1428,7 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 				if !ok {
 					return user, "", rateLimitedError(retryAfter)
 				}
-				defer func() {
-					if err == nil {
-						refund()
-					}
-				}()
+				refunds = append(refunds, refund)
 			}
 			u, err = s.Auth.UserByDeviceKeyMD5(ctx, rawKey)
 		case "kosyncUser":
@@ -1371,10 +1449,8 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 			if !ok {
 				return user, "", rateLimitedError(retryAfter)
 			}
+			refunds = append(refunds, refund)
 			u, err = s.Auth.Basic(ctx, name, pass)
-			if err == nil {
-				refund()
-			}
 		default:
 			return user, "", apperr.Unauthorized("unsupported security scheme " + scheme)
 		}
@@ -1394,6 +1470,9 @@ func (s *Server) satisfy(c *gin.Context, req openapi3.SecurityRequirement) (auth
 	}
 	if kosyncUserRequired != "" && !strings.EqualFold(user.Username, kosyncUserRequired) {
 		return auth.User{}, "", apperr.Unauthorized("Unauthorized")
+	}
+	for _, rf := range refunds {
+		rf()
 	}
 	return user, callerTok, nil
 }
@@ -1439,7 +1518,7 @@ func (s *Server) baseURL(ctx context.Context) string {
 	}
 	host := c.Request.Host
 	if s.fromTrustedProxy(c.Request.RemoteAddr) {
-		if p := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); p == "https" || p == "http" {
+		if p := firstForwardedProto(c.GetHeader("X-Forwarded-Proto")); p != "" {
 			scheme = p
 		}
 		if h := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); validForwardedHost(h) {
@@ -1634,22 +1713,30 @@ func looksLikeToken(v string) bool {
 }
 
 // redactPath masks credential segments of a URL path, keeping the route shape for debugging.
+// Unescapes segments and ignores duplicate slashes so percent-encoded or double-slashed
+// /api/storage/objects/<token> and /api/v1/audio/stream/<token> paths are always masked (S1-12).
 func redactPath(p string) string {
 	if p == "" {
 		return p
 	}
 	segs := strings.Split(p, "/")
+	var nonEmpty []string
 	for i, seg := range segs {
-		if i > 0 && segs[i-1] == "objects" && strings.Contains(p, "/api/storage/objects/") {
-			segs[i] = "[REDACTED]"
+		if seg == "" {
 			continue
 		}
-		if dec, err := url.PathUnescape(seg); err == nil {
-			seg = dec
+		dec := seg
+		if u, err := url.PathUnescape(seg); err == nil {
+			dec = u
 		}
-		if looksLikeToken(seg) {
+		low := strings.ToLower(dec)
+		n := len(nonEmpty)
+		isStorageObjTok := n >= 3 && nonEmpty[n-3] == "api" && nonEmpty[n-2] == "storage" && nonEmpty[n-1] == "objects"
+		isAudioStreamTok := n >= 4 && nonEmpty[n-4] == "api" && nonEmpty[n-3] == "v1" && nonEmpty[n-2] == "audio" && nonEmpty[n-1] == "stream"
+		if isStorageObjTok || isAudioStreamTok || looksLikeToken(dec) {
 			segs[i] = "[REDACTED]"
 		}
+		nonEmpty = append(nonEmpty, low)
 	}
 	return strings.Join(segs, "/")
 }
@@ -1710,16 +1797,22 @@ func queryValueLoggable(key, value string) bool {
 
 var (
 	jwtLikeRe     = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	storageObjRe  = regexp.MustCompile(`/api/storage/objects/[^/\s"'?]+`)
-	bearerRe      = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]+=*`)
+	storageObjRe  = regexp.MustCompile(`/api/+storage/+objects/+[^/\s"'?]+`)
+	audioStreamRe = regexp.MustCompile(`/api/+v1/+audio/+stream/+[^/\s"'?]+`)
+	bearerRe      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*`)
+	basicAuthRe   = regexp.MustCompile(`(?i)\bbasic\s+[A-Za-z0-9+/=._-]+`)
+	xAuthKeyRe    = regexp.MustCompile(`(?i)(x-auth-key\s*[:=]\s*)[^\s"',;]+`)
 	querySecretRe = regexp.MustCompile(`(?i)(access_token|refresh_token|token|password|secret|api_?key|signature)=[^&\s"']+`)
 )
 
-// redactSensitiveText scrubs credential-shaped substrings from free-form log text (errors).
+// redactSensitiveText scrubs credential-shaped substrings from free-form log text (errors/panics).
 func redactSensitiveText(msg string) string {
 	msg = jwtLikeRe.ReplaceAllString(msg, "[REDACTED]")
 	msg = storageObjRe.ReplaceAllString(msg, "/api/storage/objects/[REDACTED]")
+	msg = audioStreamRe.ReplaceAllString(msg, "/api/v1/audio/stream/[REDACTED]")
 	msg = bearerRe.ReplaceAllString(msg, "Bearer [REDACTED]")
+	msg = basicAuthRe.ReplaceAllString(msg, "Basic [REDACTED]")
+	msg = xAuthKeyRe.ReplaceAllString(msg, "${1}[REDACTED]")
 	msg = querySecretRe.ReplaceAllString(msg, "$1=[REDACTED]")
 	return msg
 }
@@ -1768,7 +1861,6 @@ func newAuthRateLimiter() *authRateLimiter {
 		l.shards[i].lru = list.New()
 	}
 	go l.sweepLoop()
-	runtime.SetFinalizer(l, func(l *authRateLimiter) { l.Close() })
 	return l
 }
 
