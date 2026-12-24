@@ -285,6 +285,21 @@ func (s *Service) User(ctx context.Context, id string) (User, error) {
 	return fromRow(r), nil
 }
 
+// UserCached loads an account using the short-TTL epoch-guarded user cache backed by VerifyAccess.
+// Password changes, RevokeAll and account deletion invalidate cached entries immediately.
+func (s *Service) UserCached(ctx context.Context, id string) (User, error) {
+	if u, ok := s.cachedUser(id); ok {
+		return u, nil
+	}
+	epoch := s.userEpoch.Load()
+	u, err := s.User(ctx, id)
+	if err != nil {
+		return User{}, err
+	}
+	s.storeCachedUserIfEpoch(u, epoch)
+	return u, nil
+}
+
 // ListUsers returns every account.
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.st.Q.ListUsers(ctx)
@@ -691,6 +706,9 @@ func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string
 	if jti, exp, ok := s.parseAccessJTI(accessToken); ok && exp.After(now) {
 		toRevoke = append(toRevoke, jtiExp{jti: jti, exp: exp})
 	}
+	if refresh == "" && len(toRevoke) == 0 {
+		return nil
+	}
 	var pairedJTI string
 	var pairedExp time.Time
 	var logoutUser string
@@ -961,7 +979,7 @@ func (s *Service) RevokeLocalSession(ctx context.Context, userID, accessToken st
 // RevokeOtherSessions revokes all other web sessions for userID while preserving
 // the caller's active session (accessToken + paired refresh token) and device keys.
 func (s *Service) RevokeOtherSessions(ctx context.Context, userID, accessToken string) error {
-	if s.st == nil {
+	if s.st == nil || s.st.W == nil {
 		return nil
 	}
 	keepJTI, _, _ := s.parseAccessJTI(accessToken)
@@ -971,41 +989,47 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, accessToken s
 		exp time.Time
 	}
 	var toRevoke []otherJTI
-	if s.st.R != nil {
-		rows, err := s.st.R.QueryContext(ctx,
-			`SELECT access_jti, access_expires_at FROM refresh_tokens
-			 WHERE user_id = ? AND access_jti != ? AND access_jti != '' AND access_expires_at > ?`,
-			userID, keepJTI, nowMs)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var j string
-			var expMs int64
-			if err := rows.Scan(&j, &expMs); err == nil && j != "" {
-				toRevoke = append(toRevoke, otherJTI{jti: j, exp: time.UnixMilli(expMs)})
-			}
-		}
-		_ = rows.Close()
-	}
-	err := s.st.Tx(ctx, func(q *db.Queries) error {
-		for _, item := range toRevoke {
-			if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
-				Jti: item.jti, ExpiresAt: item.exp.UnixMilli(),
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if s.st.W != nil {
-		if _, err := s.st.W.ExecContext(ctx,
-			`DELETE FROM refresh_tokens WHERE user_id = ? AND access_jti != ?`, userID, keepJTI); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`DELETE FROM refresh_tokens WHERE user_id = ? AND access_jti != ?
+		 RETURNING access_jti, access_expires_at`,
+		userID, keepJTI)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var j string
+		var expMs int64
+		if err := rows.Scan(&j, &expMs); err != nil {
+			_ = rows.Close()
 			return err
 		}
+		if j != "" && expMs > nowMs {
+			toRevoke = append(toRevoke, otherJTI{jti: j, exp: time.UnixMilli(expMs)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	q := db.New(tx)
+	for _, item := range toRevoke {
+		if err := q.InsertRevokedJTI(ctx, db.InsertRevokedJTIParams{
+			Jti: item.jti, ExpiresAt: item.exp.UnixMilli(),
+		}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	for _, item := range toRevoke {
 		s.cacheRevokedJTI(item.jti, item.exp)
@@ -1210,8 +1234,11 @@ func (s *Service) VerifyCurrentPassword(ctx context.Context, userID, password st
 
 // ChangePassword verifies the current password, sets a new one and revokes refresh tokens.
 func (s *Service) ChangePassword(ctx context.Context, userID, current, next string) error {
-	if len(current) > 1024 || len(next) > 1024 {
+	if len(current) > 1024 {
 		return apperr.BadRequest("password too long")
+	}
+	if len(next) < 8 || len(next) > 1024 {
+		return apperr.BadRequest("password must be 8 to 1024 characters")
 	}
 	u, err := s.User(ctx, userID)
 	if err != nil {

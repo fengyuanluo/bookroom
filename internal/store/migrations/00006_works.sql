@@ -246,6 +246,8 @@ SELECT l.hash AS hash, s.status, s.attempts, s.next_run_at, s.last_error, s.upda
 FROM scrape_jobs s
 JOIN library_books l ON l.work_id = s.work_id;
 
+-- NOTE: Down drops user_work_states without back-writing work-state changes into books;
+-- books rows retain their own per-book group_name/reading_status/progress columns.
 DROP TABLE user_work_states;
 DROP TABLE scrape_jobs;
 DROP TABLE library_books;

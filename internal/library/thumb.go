@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
@@ -365,21 +366,28 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 		return CoverResult{}, err
 	}
 
-	v, err, _ := s.thumbs.sf.Do(thumbKey, func() (any, error) {
+	ch := s.thumbs.sf.DoChan(thumbKey, func() (any, error) {
 		if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 			return ent, nil
 		}
-		ent, err := renderCoverThumbnail(ctx, thumbKey, origFile.Path, coverData.raw, bucket)
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		ent, err := renderCoverThumbnail(workCtx, thumbKey, origFile.Path, coverData.raw, bucket)
 		if err != nil {
 			return nil, err
 		}
 		s.thumbs.putThumb(ent)
 		return ent, nil
 	})
-	if err != nil {
-		return CoverResult{}, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return CoverResult{}, res.Err
+		}
+		return thumbResult(origFile, coverHash, bucket, res.Val.(thumbEntry)), nil
+	case <-ctx.Done():
+		return CoverResult{}, ctx.Err()
 	}
-	return thumbResult(origFile, coverHash, bucket, v.(thumbEntry)), nil
 }
 
 func thumbResult(origFile File, coverHash string, bucket int, ent thumbEntry) CoverResult {

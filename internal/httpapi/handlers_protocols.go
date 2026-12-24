@@ -76,9 +76,6 @@ func (s *Server) OpdsRoot(ctx context.Context, _ api.OpdsRootRequestObject) (api
 func (s *Server) OpdsBooks(ctx context.Context, r api.OpdsBooksRequestObject) (api.OpdsBooksResponseObject, error) {
 	q := opds.BookQuery{Tag: deref(r.Params.Tag), Page: page(r.Params.Page), Cursor: deref(r.Params.Cursor)}
 	params := url.Values{}
-	if q.Cursor != "" {
-		params.Set("cursor", q.Cursor)
-	}
 	var titleParts []string
 	idParts := []string{"books"}
 	if r.Params.Sort != nil {

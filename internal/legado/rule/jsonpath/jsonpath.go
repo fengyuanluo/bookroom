@@ -24,28 +24,46 @@ var (
 	errEmptyTraversal = errors.New("jsonpath empty traversal")
 )
 
-var regexMatchOperator = gval.InfixOperator("=~", func(a, b any) (any, error) {
-	left := ""
-	if a != nil {
-		if s, ok := a.(string); ok {
-			left = s
-		} else {
-			left = fmt.Sprint(a)
+var regexMatchOperator = gval.InfixEvalOperator("=~", func(a, b gval.Evaluable) (gval.Evaluable, error) {
+	return func(ctx context.Context, v any) (any, error) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-	}
-	pattern := ""
-	if b != nil {
-		if s, ok := b.(string); ok {
-			pattern = s
-		} else {
-			pattern = fmt.Sprint(b)
+		av, err := a(ctx, v)
+		if err != nil {
+			return nil, err
 		}
-	}
-	matched, err := regex.MatchString(strings.TrimSpace(pattern), left)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
-	}
-	return matched, nil
+		bv, err := b(ctx, v)
+		if err != nil {
+			return nil, err
+		}
+		left := ""
+		if av != nil {
+			if s, ok := av.(string); ok {
+				left = s
+			} else {
+				left = fmt.Sprint(av)
+			}
+		}
+		pattern := ""
+		if bv != nil {
+			if s, ok := bv.(string); ok {
+				pattern = s
+			} else {
+				pattern = fmt.Sprint(bv)
+			}
+		}
+		matched, err := regex.MatchStringCtx(ctx, strings.TrimSpace(pattern), left)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
+		}
+		return matched, nil
+	}, nil
 })
 
 var regexFilterPattern = regexp.MustCompile(`(=~)\s*/((?:[^/\\]|\\.)*)/([a-zA-Z]*)`)

@@ -341,7 +341,7 @@ func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
 	eng := legado.NewEngine([]string{u.Host})
 	eng.SetAllowLoopbackForTest(true)
 
-	// Unowned source (`sub_id=''`) may be claimed cleanly by a subscription.
+	// Manual source (`sub_id=''` and `origin_sub_id=''`) must NEVER be hijacked by a subscription (S6-13).
 	_, err = repo.UpsertSource(ctx, legado.BookSource{
 		BookSourceName: "Unowned Legacy",
 		BookSourceURL:  "https://legacy-unowned.example.com",
@@ -415,7 +415,7 @@ func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
 	assert.Equal(t, dupSrc.SourceID, patchedPage.Items[0].SourceID)
 	assert.True(t, patchedPage.Items[0].IsTrusted)
 
-	// SubB tries to overwrite shared URL owned by subA -> conflict counted, subA remains owner.
+	// SubB tries to overwrite shared URL owned by subA and manual legacy source -> both counted as conflicts.
 	subB, err := repo.UpsertRuleSub(ctx, legado.RuleSub{
 		Name:           "Sub B",
 		URL:            srv.URL + "/subB.json",
@@ -425,17 +425,18 @@ func TestRuleSubDedupOwnershipIsolationPatchAndCleanup(t *testing.T) {
 	resB, err := repo.RefreshRuleSubConditional(ctx, subB.ID, eng.FetchRuleSubWithMeta)
 	require.NoError(t, err)
 	assert.Equal(t, 2, resB.Imported)
-	assert.Equal(t, 1, resB.Updated)
-	assert.Equal(t, 1, resB.Conflicts)
+	assert.Equal(t, 0, resB.Updated)
+	assert.Equal(t, 2, resB.Conflicts)
 
 	sharedSrc, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://shared.example.com"))
 	require.NoError(t, err)
 	assert.Equal(t, subA.ID, sharedSrc.SubID)
 	assert.Equal(t, "Shared Owner A", sharedSrc.BookSourceName)
 
-	claimedLegacy, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://legacy-unowned.example.com"))
+	manualPreserved, err := repo.GetSource(ctx, legado.SourceIDFromURL("https://legacy-unowned.example.com"))
 	require.NoError(t, err)
-	assert.Equal(t, subB.ID, claimedLegacy.SubID)
+	assert.Equal(t, "", manualPreserved.SubID)
+	assert.Equal(t, "Unowned Legacy", manualPreserved.BookSourceName)
 
 	// Editing defaultEnabled via UpsertRuleSub on existing ID must update defaultEnabled without losing ETag.
 	defTrue := true
@@ -561,11 +562,12 @@ func TestRuleSubCleanupAndPrunePreserveManualAndSharedSources(t *testing.T) {
 	subB, err := repo.UpsertRuleSub(ctx, legado.RuleSub{Name: "Sub B", URL: srv.URL + "/subB.json", DefaultEnabled: &defFalse})
 	require.NoError(t, err)
 
-	// SubA claims manual + imports shared, exclusive-drop, exclusive-keep.
+	// SubA imports shared, exclusive-drop, exclusive-keep; manual source is protected as a conflict (S6-13).
 	resA1, err := repo.RefreshRuleSubConditional(ctx, subA.ID, eng.FetchRuleSubWithMeta)
 	require.NoError(t, err)
 	require.Equal(t, 3, resA1.Imported)
-	require.Equal(t, 1, resA1.Updated)
+	require.Equal(t, 0, resA1.Updated)
+	require.Equal(t, 1, resA1.Conflicts)
 
 	// SubB tries to import https://shared.example.com -> conflict recorded + saves ETag/SHA.
 	resB1, err := repo.RefreshRuleSubConditional(ctx, subB.ID, eng.FetchRuleSubWithMeta)

@@ -1,6 +1,7 @@
 package script
 
 import (
+	"errors"
 	"reflect"
 	"sort"
 	"strconv"
@@ -10,6 +11,10 @@ import (
 	"github.com/dop251/goja/parser"
 	"github.com/dop251/goja/token"
 )
+
+const maxASTRewriteDepth = 256
+
+var errASTDepthExceeded = errors.New("script AST nesting depth limit exceeded")
 
 type astRewriteKind uint8
 
@@ -41,28 +46,50 @@ type astRewriteNode struct {
 }
 
 func rewriteRegExpAndConcat(script string) string {
+	out, err := rewriteRegExpAndConcatErr(script)
+	if err != nil {
+		return `throw new RangeError("script AST nesting depth limit exceeded");`
+	}
+	return out
+}
+
+func rewriteRegExpAndConcatErr(script string) (string, error) {
 	if !strings.ContainsAny(script, "/+`") {
-		return script
+		return script, nil
 	}
 	if len(script) > maxScriptSourceBytes { // >2MiB hard-rejected at compile; never skip guards (F-04)
-		return script
+		return script, nil
 	}
 	program, err := parser.ParseFile(nil, "", script, 0)
 	if err != nil {
-		return script
+		return script, nil
 	}
-	nodes := collectASTRewriteNodes(script, program)
+	nodes, err := collectASTRewriteNodes(script, program)
+	if err != nil {
+		return "", err
+	}
 	if len(nodes) == 0 {
-		return script
+		return script, nil
 	}
 	roots := buildASTRewriteForest(nodes)
 	if len(roots) == 0 {
-		return script
+		return script, nil
 	}
 	return renderASTRewriteRange(script, 0, len(script), roots, 0)
 }
 
-func collectASTRewriteNodes(script string, program *ast.Program) []*astRewriteNode {
+func isCompoundBlockOwner(v any) bool {
+	switch v.(type) {
+	case *ast.IfStatement, *ast.ForStatement, *ast.ForInStatement, *ast.ForOfStatement,
+		*ast.WhileStatement, *ast.DoWhileStatement, *ast.WithStatement,
+		*ast.TryStatement, *ast.CatchStatement, *ast.FunctionLiteral, *ast.ArrowFunctionLiteral:
+		return true
+	default:
+		return false
+	}
+}
+
+func collectASTRewriteNodes(script string, program *ast.Program) ([]*astRewriteNode, error) {
 	var exprNodes []ast.Expression
 	var nodes []*astRewriteNode
 	seen := make(map[[3]int]struct{})
@@ -75,30 +102,60 @@ func collectASTRewriteNodes(script string, program *ast.Program) []*astRewriteNo
 		nodes = append(nodes, n)
 	}
 
-	var walk func(v reflect.Value, depth int)
-	walk = func(v reflect.Value, depth int) {
-		if !v.IsValid() || depth > 256 {
+	depthExceeded := false
+	var walk func(v reflect.Value, depth int, parentCompound bool)
+	walk = func(v reflect.Value, depth int, parentCompound bool) {
+		if depthExceeded || !v.IsValid() {
 			return
 		}
-		if v.Kind() == reflect.Interface {
-			if v.IsNil() {
-				return
-			}
-			v = v.Elem()
+		if depth > maxASTRewriteDepth {
+			depthExceeded = true
+			return
 		}
-		if v.Kind() == reflect.Pointer {
+		for v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer {
 			if v.IsNil() {
 				return
 			}
-			if lit, ok := v.Interface().(*ast.RegExpLiteral); ok {
-				s, e := int(lit.Idx0())-1, int(lit.Idx1())-1
-				if s >= 0 && e <= len(script) && s < e && script[s:e] == lit.Literal {
-					add(&astRewriteNode{kind: astRewriteRegExp, start: s, end: e, pattern: lit.Pattern, flags: lit.Flags})
+			if v.Kind() == reflect.Pointer {
+				if lit, ok := v.Interface().(*ast.RegExpLiteral); ok {
+					s, e := int(lit.Idx0())-1, int(lit.Idx1())-1
+					if s >= 0 && e <= len(script) && s < e && script[s:e] == lit.Literal {
+						add(&astRewriteNode{kind: astRewriteRegExp, start: s, end: e, pattern: lit.Pattern, flags: lit.Flags})
+					}
+					return
 				}
-				return
-			}
-			if expr, ok := v.Interface().(ast.Expression); ok {
-				exprNodes = append(exprNodes, expr)
+				if expr, ok := v.Interface().(ast.Expression); ok {
+					exprNodes = append(exprNodes, expr)
+				}
+				// Count logical AST nesting depth: skip double-counting a BlockStatement
+				// directly owned by a compound statement (if/for/while/try/function).
+				_, isBlock := v.Interface().(*ast.BlockStatement)
+				nextDepth := depth
+				if !isBlock || !parentCompound {
+					nextDepth = depth + 1
+				}
+				if nextDepth > maxASTRewriteDepth {
+					depthExceeded = true
+					return
+				}
+				compound := isCompoundBlockOwner(v.Interface())
+				elem := v.Elem()
+				if elem.Kind() == reflect.Struct {
+					t := elem.Type()
+					for i := 0; i < elem.NumField(); i++ {
+						name := t.Field(i).Name
+						if name == "DeclarationList" || name == "File" {
+							continue
+						}
+						walk(elem.Field(i), nextDepth, compound)
+						if depthExceeded {
+							return
+						}
+					}
+					return
+				}
+				v = elem
+				continue
 			}
 			v = v.Elem()
 		}
@@ -110,15 +167,24 @@ func collectASTRewriteNodes(script string, program *ast.Program) []*astRewriteNo
 				if name == "DeclarationList" || name == "File" {
 					continue
 				}
-				walk(v.Field(i), depth+1)
+				walk(v.Field(i), depth+1, false)
+				if depthExceeded {
+					return
+				}
 			}
 		case reflect.Slice, reflect.Array:
 			for i := 0; i < v.Len(); i++ {
-				walk(v.Index(i), depth+1)
+				walk(v.Index(i), depth, false)
+				if depthExceeded {
+					return
+				}
 			}
 		}
 	}
-	walk(reflect.ValueOf(program), 0)
+	walk(reflect.ValueOf(program), 0, false)
+	if depthExceeded {
+		return nil, errASTDepthExceeded
+	}
 
 	// Expand post-order (children first because AST parent nodes were appended before children).
 	bounds := make(map[ast.Expression][2]int, len(exprNodes))
@@ -206,7 +272,7 @@ func collectASTRewriteNodes(script string, program *ast.Program) []*astRewriteNo
 			}
 		}
 	}
-	return nodes
+	return nodes, nil
 }
 
 func findDotBefore(s string, minPos, idStart int) int {
@@ -407,46 +473,68 @@ func buildASTRewriteForest(nodes []*astRewriteNode) []*astRewriteNode {
 	return roots
 }
 
-func renderASTRewriteRange(script string, start, end int, children []*astRewriteNode, depth int) string {
-	if depth > 256 || len(children) == 0 {
-		return script[start:end]
+func renderASTRewriteRange(script string, start, end int, children []*astRewriteNode, depth int) (string, error) {
+	if depth > maxASTRewriteDepth {
+		return "", errASTDepthExceeded
+	}
+	if len(children) == 0 {
+		return script[start:end], nil
 	}
 	var b strings.Builder
 	b.Grow(end - start + len(children)*12)
 	pos := start
 	for _, c := range children {
 		if c.start < pos || c.end > end {
-			return script[start:end]
+			return script[start:end], nil
 		}
 		b.WriteString(script[pos:c.start])
-		b.WriteString(renderASTRewriteNode(script, c, depth+1))
+		rendered, err := renderASTRewriteNode(script, c, depth+1)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(rendered)
 		pos = c.end
 	}
 	b.WriteString(script[pos:end])
-	return b.String()
+	return b.String(), nil
 }
 
-func renderASTRewriteNode(script string, n *astRewriteNode, depth int) string {
-	if depth > 256 {
-		return script[n.start:n.end]
+func renderASTRewriteNode(script string, n *astRewriteNode, depth int) (string, error) {
+	if depth > maxASTRewriteDepth {
+		return "", errASTDepthExceeded
 	}
 	switch n.kind {
 	case astRewriteRegExp:
-		return "(new RegExp(" + strconv.Quote(n.pattern) + "," + strconv.Quote(n.flags) + "))"
+		return "(new RegExp(" + strconv.Quote(n.pattern) + "," + strconv.Quote(n.flags) + "))", nil
 	case astRewritePlus:
 		leftChildren, rightChildren := splitASTChildren(n.children, n.lStart, n.lEnd, n.rStart, n.rEnd)
-		lStr := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
-		rStr := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
-		return "__brsAdd(" + lStr + "," + rStr + ")"
+		lStr, err := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		rStr, err := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		return "__brsAdd(" + lStr + "," + rStr + ")", nil
 	case astRewritePlusAssign:
 		_, rightChildren := splitASTChildren(n.children, n.start, n.start, n.rStart, n.rEnd)
-		rStr := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
-		return n.ident + "=__brsAdd(" + n.ident + "," + rStr + ")"
+		rStr, err := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		return n.ident + "=__brsAdd(" + n.ident + "," + rStr + ")", nil
 	case astRewritePlusAssignDot:
 		leftChildren, rightChildren := splitASTChildren(n.children, n.lStart, n.lEnd, n.rStart, n.rEnd)
-		lStr := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
-		rStr := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
-		return "__brsAddProp(" + lStr + "," + strconv.Quote(n.ident) + "," + rStr + ")"
+		lStr, err := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		rStr, err := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		return "__brsAddProp(" + lStr + "," + strconv.Quote(n.ident) + "," + rStr + ")", nil
 	case astRewritePlusAssignBracket:
 		var leftChildren, keyChildren, rightChildren []*astRewriteNode
 		for _, c := range n.children {
@@ -458,10 +546,19 @@ func renderASTRewriteNode(script string, n *astRewriteNode, depth int) string {
 				rightChildren = append(rightChildren, c)
 			}
 		}
-		lStr := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
-		kStr := renderASTRewriteRange(script, n.kStart, n.kEnd, keyChildren, depth+1)
-		rStr := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
-		return "__brsAddProp(" + lStr + "," + kStr + "," + rStr + ")"
+		lStr, err := renderASTRewriteRange(script, n.lStart, n.lEnd, leftChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		kStr, err := renderASTRewriteRange(script, n.kStart, n.kEnd, keyChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		rStr, err := renderASTRewriteRange(script, n.rStart, n.rEnd, rightChildren, depth+1)
+		if err != nil {
+			return "", err
+		}
+		return "__brsAddProp(" + lStr + "," + kStr + "," + rStr + ")", nil
 	case astRewriteTemplate:
 		var parts []string
 		childIdx := 0
@@ -479,15 +576,19 @@ func renderASTRewriteNode(script string, n *astRewriteNode, depth int) string {
 					sub = append(sub, n.children[childIdx])
 					childIdx++
 				}
-				parts = append(parts, renderASTRewriteRange(script, es, ee, sub, depth+1))
+				subStr, err := renderASTRewriteRange(script, es, ee, sub, depth+1)
+				if err != nil {
+					return "", err
+				}
+				parts = append(parts, subStr)
 			}
 		}
 		if len(parts) == 0 {
-			return `""`
+			return `""`, nil
 		}
-		return "__brsCat(" + strings.Join(parts, ",") + ")"
+		return "__brsCat(" + strings.Join(parts, ",") + ")", nil
 	default:
-		return script[n.start:n.end]
+		return script[n.start:n.end], nil
 	}
 }
 

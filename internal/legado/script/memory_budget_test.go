@@ -59,12 +59,9 @@ func TestScriptBindingsRespectMemoryBudget(t *testing.T) {
 	t.Run("java.ajax single response exceeds execution budget", func(t *testing.T) {
 		budget := script.NewMemoryBudget(128 << 10)
 		rt := script.NewRuntime(script.Policy{Fetcher: f, Timeout: 2 * time.Second, MemoryBudget: budget})
-		out, err := rt.EvalWithBindings(context.Background(), `java.ajax(url)`, script.Bindings{"url": srv.URL + "/big"})
-		if err != nil {
-			t.Fatalf("eval: %v", err)
-		}
-		if !strings.Contains(out.(string), "memory_budget_exceeded") {
-			t.Fatalf("expected memory budget error string, got %q", out)
+		_, err := rt.EvalWithBindings(context.Background(), `java.ajax(url)`, script.Bindings{"url": srv.URL + "/big"})
+		if err == nil || !errors.Is(err, script.ErrMemoryBudget) {
+			t.Fatalf("expected ErrMemoryBudget propagated from java.ajax (S6-15), got %v", err)
 		}
 		if budget.Used() != 0 {
 			t.Fatalf("budget leaked after failed eval: %d", budget.Used())

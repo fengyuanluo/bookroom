@@ -124,9 +124,11 @@ func (r *Runtime) fetchScriptCall(runCtx evalContext, vm *goja.Runtime, method s
 			return nil, err
 		}
 		mergeHeaders(req.Headers, merged)
-		if proxy, ok := req.Headers["proxy"]; ok {
-			delete(req.Headers, "proxy")
-			req.Proxy = strings.TrimSpace(proxy)
+		for k, v := range req.Headers {
+			if strings.EqualFold(strings.TrimSpace(k), "proxy") {
+				delete(req.Headers, k)
+				req.Proxy = strings.TrimSpace(v)
+			}
 		}
 	}
 	if ms := optionalInt64(call, timeoutIndex); ms > 0 {

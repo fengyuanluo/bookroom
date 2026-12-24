@@ -109,10 +109,15 @@ type ImportFetchOptions struct {
 
 // NewImportFetcher constructs an SSRF-guarded ImportFetcher backed by internal/netutil.
 func NewImportFetcher(opts ImportFetchOptions) *ImportFetcher {
-	g := netutil.MustGuard(netutil.Policy{
+	untrustedPolicy := netutil.Policy{
 		AllowLoopback: opts.AllowLoopback,
 		DialTimeout:   15 * time.Second,
-	})
+	}
+	if !opts.AllowLoopback {
+		// Enforce standard HTTP/HTTPS ports across initial hop and redirects for untrusted fetches (S7-12).
+		untrustedPolicy.AllowedPorts = []uint16{80, 443}
+	}
+	g := netutil.MustGuard(untrustedPolicy)
 	trusted := netutil.MustGuard(netutil.Policy{
 		AllowLoopback:        opts.AllowLoopback,
 		AllowTrustedInternal: len(opts.TrustedHosts) > 0,
@@ -170,6 +175,13 @@ type importFetchRequest struct {
 	// may use the trusted guard; everything else is untrusted. Never set this
 	// from client input.
 	TrustedSourceOrigin string
+	// SourceOrigin, when set, is the BookSourceURL of any (trusted or untrusted)
+	// book source whose headers are attached; headers are stripped whenever URL
+	// does not match SourceOrigin (S7-11).
+	SourceOrigin string
+	// AllowedPorts, when non-empty, restricts every hop (initial + redirects)
+	// to those effective ports (S7-12).
+	AllowedPorts []uint16
 }
 
 // guardFor returns the guard allowed for target under this request's trust
@@ -208,16 +220,27 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 		return nil, apperr.New(http.StatusUnprocessableEntity, "ssrf-blocked", "only http(s) URLs are supported")
 	}
 	reqHeaders := r.Headers
-	if strings.TrimSpace(r.TrustedSourceOrigin) != "" {
-		// Source headers (may carry credentials for the获信 origin) must not
-		// leak to a download host on a different origin.
-		if origin, oerr := url.Parse(strings.TrimSpace(r.TrustedSourceOrigin)); oerr != nil || !netutil.SameOrigin(origin, start) {
+	originRaw := strings.TrimSpace(r.TrustedSourceOrigin)
+	if originRaw == "" {
+		originRaw = strings.TrimSpace(r.SourceOrigin)
+	}
+	if originRaw != "" {
+		// Source headers (may carry credentials for the source origin) must not
+		// leak to a download host on a different origin or over an https->http downgrade (S7-11).
+		if origin, oerr := url.Parse(originRaw); oerr != nil || !netutil.SameOrigin(origin, start) {
 			reqHeaders = nil
 		}
 	}
 	header, err := buildImportHeaders(ctx, reqHeaders, r.Accept)
 	if err != nil {
 		return nil, err
+	}
+	// When no trusted origin or explicit authenticated caller binding exists, never send
+	// credentials in cleartext over plain HTTP (S7-11).
+	if strings.TrimSpace(r.TrustedSourceOrigin) == "" && strings.EqualFold(start.Scheme, "http") {
+		if strings.TrimSpace(r.SourceOrigin) != "" || callerTokenFromContext(ctx) == "" {
+			stripSensitiveImportHeaders(header)
+		}
 	}
 	hadCreds := netutil.HasSensitiveHeaders(header) || len(reqHeaders) > 0
 
@@ -227,6 +250,10 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 	var resp *http.Response
 
 	for hop := 0; ; hop++ {
+		if err := checkImportAllowedPorts(curURL, r.AllowedPorts); err != nil {
+			cancel()
+			return nil, mapImportNetErr(err)
+		}
 		hopGuard := f.guardFor(r, curURL)
 		if err := hopGuard.ValidateURL(curURL); err != nil {
 			cancel()
@@ -334,6 +361,30 @@ func (f *ImportFetcher) FetchBookStream(ctx context.Context, r importFetchReques
 		Body:     wrapImportBody(resp.Body, cancel, f.idleTimeout(), r.MaxBytes),
 		FinalURL: netutil.SanitizeURL(curURL.String()),
 	}, nil
+}
+
+func stripSensitiveImportHeaders(h http.Header) {
+	for k := range h {
+		ck := http.CanonicalHeaderKey(k)
+		switch ck {
+		case "User-Agent", "Accept", "Accept-Language", "Accept-Encoding":
+			continue
+		}
+		h.Del(k)
+	}
+}
+
+func checkImportAllowedPorts(u *url.URL, allowed []uint16) error {
+	if len(allowed) == 0 || u == nil {
+		return nil
+	}
+	portStr := netutil.EffectivePort(u)
+	for _, p := range allowed {
+		if portStr == fmt.Sprintf("%d", p) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: port %s not allowed", netutil.ErrBlocked, portStr)
 }
 
 func buildImportHeaders(ctx context.Context, src map[string]string, accept string) (http.Header, error) {

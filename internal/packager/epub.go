@@ -22,18 +22,20 @@ var FixedEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // EPUBMeta carries bibliographic metadata embedded in OPF and front-matter.
 type EPUBMeta struct {
-	Identifier  string // stable non-UUID identifier, e.g. "urn:bookroom:serial:wk_..."
-	Title       string
-	Author      string
-	Authors     []string
-	Description string
-	Language    string
-	Publisher   string
-	Published   string
-	ISBN        string
-	Tags        []string
-	CoverBytes  []byte
-	CoverMIME   string // e.g. "image/jpeg" or "image/png"
+	Identifier   string // stable non-UUID identifier, e.g. "urn:bookroom:serial:wk_..."
+	Title        string
+	Author       string
+	Authors      []string
+	Description  string
+	Language     string
+	Publisher    string
+	Published    string
+	ISBN         string
+	Tags         []string
+	CoverBytes   []byte
+	CoverMIME    string // e.g. "image/jpeg", "image/png", "image/gif", "image/webp"
+	ChapterCount int    // optional: embedded in container.xml comment so serial appends never self-collide on partialMD5
+	ContentTag   string // optional: deterministic content disambiguator for same-chapter-count rebuilds
 }
 
 // EPUBChapter represents one finalized chapter ready for deterministic EPUB packing.
@@ -196,7 +198,8 @@ func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta
 	if strings.TrimSpace(meta.Title) == "" {
 		meta.Title = "未命名作品"
 	}
-	if strings.TrimSpace(meta.Language) == "" {
+	meta.Language = strings.TrimSpace(cleanXMLText(meta.Language))
+	if meta.Language == "" {
 		meta.Language = "zh-CN"
 	}
 	if strings.TrimSpace(meta.Identifier) == "" {
@@ -227,13 +230,47 @@ func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta
 	}
 
 	// 2. META-INF/container.xml
-	const containerXML = `<?xml version="1.0" encoding="utf-8"?>
+	// When ChapterCount (or ContentTag) is provided for serial EPUBs, embed a deterministic
+	// XML comment inside container.xml (byte offset ~70, inside partialMD5's [0, 1024) window)
+	// so appending a short chapter never produces a partialMD5 self-collision against an older revision.
+	var containerXML string
+	switch {
+	case meta.ChapterCount > 0 && meta.ContentTag != "":
+		containerXML = fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<!-- bookroom:chapters=%d rev=%s -->
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+`, meta.ChapterCount, sanitizeXMLComment(meta.ContentTag))
+	case meta.ChapterCount > 0:
+		containerXML = fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<!-- bookroom:chapters=%d -->
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+`, meta.ChapterCount)
+	case meta.ContentTag != "":
+		containerXML = fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<!-- bookroom:rev=%s -->
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>
+`, sanitizeXMLComment(meta.ContentTag))
+	default:
+		containerXML = `<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
     <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
   </rootfiles>
 </container>
 `
+	}
 	if err := writeEntry("META-INF/container.xml", []byte(containerXML)); err != nil {
 		return err
 	}
@@ -245,7 +282,7 @@ func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta
 
 	// 4. Optional cover image & adaptive SVG cover page
 	hasCover := len(meta.CoverBytes) > 0
-	coverExt, coverMIME := normalizeCoverMIME(meta.CoverMIME)
+	coverExt, coverMIME := detectCoverFormat(meta.CoverBytes, meta.CoverMIME)
 	coverImgHref := "images/cover." + coverExt
 	if hasCover {
 		if err := writeEntry("OEBPS/"+coverImgHref, meta.CoverBytes); err != nil {
@@ -257,7 +294,7 @@ func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta
 <head><meta charset="utf-8"/><title>封面</title><style>html,body{margin:0;padding:0;height:100%%;text-align:center;}svg{width:100%%;height:100%%;}</style></head>
 <body><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 600 900" preserveAspectRatio="xMidYMid meet"><image width="600" height="900" xlink:href="%s"/></svg></body>
 </html>
-`, html.EscapeString(meta.Language), coverImgHref)
+`, html.EscapeString(cleanXMLText(meta.Language)), coverImgHref)
 		if err := writeEntry("OEBPS/cover.xhtml", []byte(coverXHTML)); err != nil {
 			return err
 		}
@@ -310,11 +347,34 @@ func WriteReproducibleEPUBStream(ctx context.Context, w io.Writer, meta EPUBMeta
 	return zw.Close()
 }
 
+func sanitizeXMLComment(s string) string {
+	s = cleanXMLText(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "--", "-")
+	s = strings.TrimRight(s, "-")
+	return s
+}
+
+func detectCoverFormat(data []byte, mime string) (string, string) {
+	switch {
+	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+		return "png", "image/png"
+	case bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}):
+		return "jpg", "image/jpeg"
+	case bytes.HasPrefix(data, []byte("GIF87a")), bytes.HasPrefix(data, []byte("GIF89a")):
+		return "gif", "image/gif"
+	case len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+		return "webp", "image/webp"
+	}
+	return normalizeCoverMIME(mime)
+}
+
 func normalizeCoverMIME(mime string) (string, string) {
 	m := strings.ToLower(strings.TrimSpace(mime))
 	switch {
 	case strings.Contains(m, "png"):
 		return "png", "image/png"
+	case strings.Contains(m, "gif"):
+		return "gif", "image/gif"
 	case strings.Contains(m, "webp"):
 		return "webp", "image/webp"
 	default:

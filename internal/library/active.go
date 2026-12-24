@@ -146,9 +146,10 @@ type activeContentScanner struct {
 
 	piBuf []byte
 
-	rawTag    string // lower-case raw-text element name, "" if none
-	rawMatch  int    // rolling match of "</"+rawTag
-	styleTail string
+	rawTag               string // lower-case raw-text element name, "" if none
+	rawMatch             int    // rolling match of "</"+rawTag
+	rawMatchNeedBoundary bool   // matched "</"+rawTag at chunk end; awaiting boundary byte
+	styleTail            string
 
 	// current tag
 	phase      int
@@ -212,15 +213,37 @@ func (s *activeContentScanner) writeRawText(b []byte) []byte {
 	// matches </dc:title> and </title> cannot close it.
 	pat := "</" + s.rawTag
 	for len(b) > 0 {
+		if s.rawMatchNeedBoundary {
+			s.rawMatchNeedBoundary = false
+			if isSpaceByte(b[0]) || b[0] == '/' || b[0] == '>' {
+				s.rawMatch = 0
+				s.rawTag = ""
+				s.styleTail = ""
+				s.state = scanEndTag
+				s.tagName = s.tagName[:0]
+				return b
+			}
+			// Not a real closing tag: the partial match was literal content.
+			if s.rawTag == "style" {
+				s.feedStyleText([]byte(pat))
+			}
+			s.rawMatch = 0
+			continue // retry b[0]
+		}
 		c := b[0]
 		want := pat[s.rawMatch]
 		if lowerByte(c) == want {
 			s.rawMatch++
 			b = b[1:]
 			if s.rawMatch == len(pat) {
+				if len(b) == 0 {
+					// Chunk ended right after "</rawTag"; defer boundary decision to next chunk.
+					s.rawMatchNeedBoundary = true
+					return b
+				}
 				// Require an ASCII whitespace, '/', or '>' after the closing tag
 				// name so "</stylex" cannot exit <style> raw-text mode early.
-				if len(b) > 0 && (isSpaceByte(b[0]) || b[0] == '/' || b[0] == '>') {
+				if isSpaceByte(b[0]) || b[0] == '/' || b[0] == '>' {
 					s.rawMatch = 0
 					s.rawTag = ""
 					s.styleTail = ""
@@ -670,6 +693,7 @@ func (s *activeContentScanner) endTag() {
 		s.rawTag = s.pendingRaw
 		s.pendingRaw = ""
 		s.rawMatch = 0
+		s.rawMatchNeedBoundary = false
 		s.styleTail = ""
 		s.state = scanRawText
 		return

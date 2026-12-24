@@ -281,7 +281,7 @@ func decodeDataURI(raw string) ([]byte, error) {
 	if strings.HasSuffix(strings.ToLower(meta), ";base64") {
 		return base64.StdEncoding.DecodeString(payload)
 	}
-	decoded, err := url.QueryUnescape(payload)
+	decoded, err := url.PathUnescape(payload)
 	if err != nil {
 		return nil, err
 	}

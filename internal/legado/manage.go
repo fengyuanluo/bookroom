@@ -154,10 +154,15 @@ func RenameGroupToken(raw, from, to string) (string, bool) {
 	return JoinGroupTokens(out), true
 }
 
-// IsInvalidGroupToken matches Legado BookSource.removeInvalidGroups(): tokens containing "失效"
-// or equal to "校验超时".
+// IsInvalidGroupToken matches Legado BookSource.removeInvalidGroups(): tokens containing "失效",
+// check timeout/empty-rule markers, or fixed check-exception markers (BR-XST-006).
 func IsInvalidGroupToken(tok string) bool {
-	return strings.Contains(tok, "失效") || tok == "校验超时"
+	return strings.Contains(tok, "失效") ||
+		tok == "校验超时" ||
+		tok == "搜索链接规则为空" ||
+		tok == "发现规则为空" ||
+		tok == "搜索检查异常" ||
+		tok == "发现检查异常"
 }
 
 // RemoveInvalidGroupTokens strips all Legado check-failure markers from raw.
@@ -254,38 +259,45 @@ type GroupCount struct {
 	Count int    `json:"count"`
 }
 
+const sqlInChunkSize = 500
+
 // ListSourcesByIDs returns full BookSources matching ids, preserving the requested ID order
-// (ignoring missing IDs and deduplicating).
+// (ignoring missing IDs and deduplicating). Queries are chunked below SQLite's variable cap (S6-13).
 func (r *Repo) ListSourcesByIDs(ctx context.Context, ids []string) ([]BookSource, error) {
 	clean := dedupStrings(ids)
 	if len(clean) == 0 {
 		return []BookSource{}, nil
 	}
-	placeholders := strings.Repeat("?,", len(clean))
-	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, len(clean))
-	for i, id := range clean {
-		args[i] = id
-	}
-	rows, err := r.st.R.QueryContext(ctx,
-		`SELECT `+sourceRowColumns+` FROM legado_sources WHERE source_id IN (`+placeholders+`)`,
-		args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	byID := make(map[string]BookSource, len(clean))
-	for rows.Next() {
-		src, ok, err := scanSourceRow(rows)
+	for start := 0; start < len(clean); start += sqlInChunkSize {
+		chunk := clean[start:min(start+sqlInChunkSize, len(clean))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := r.st.R.QueryContext(ctx,
+			`SELECT `+sourceRowColumns+` FROM legado_sources WHERE source_id IN (`+placeholders+`)`,
+			args...)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			byID[src.SourceID] = src
+		for rows.Next() {
+			src, ok, err := scanSourceRow(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if ok {
+				byID[src.SourceID] = src
+			}
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 	out := make([]BookSource, 0, len(byID))
 	for _, id := range clean {
@@ -633,41 +645,47 @@ func (r *Repo) UpdateSourceCheckResults(ctx context.Context, updates []SourceChe
 }
 
 // ListReplaceRulesByIDs returns ReplaceRules matching ids in the requested order.
+// Queries are chunked below SQLite's variable cap (S6-13).
 func (r *Repo) ListReplaceRulesByIDs(ctx context.Context, ids []string) ([]ReplaceRule, error) {
 	clean := dedupStrings(ids)
 	if len(clean) == 0 {
 		return []ReplaceRule{}, nil
 	}
-	placeholders := strings.Repeat("?,", len(clean))
-	placeholders = placeholders[:len(placeholders)-1]
-	args := make([]any, len(clean))
-	for i, id := range clean {
-		args[i] = id
-	}
-	rows, err := r.st.R.QueryContext(ctx,
-		`SELECT id, name, group_name, pattern, replacement, scope, scope_title, scope_content,
-		        exclude_scope, is_enabled, is_regex, timeout_ms, custom_order
-		 FROM legado_replace_rules WHERE id IN (`+placeholders+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	byID := make(map[string]ReplaceRule, len(clean))
-	for rows.Next() {
-		var rl ReplaceRule
-		var st, sc, en, rx int
-		if err := rows.Scan(&rl.ID, &rl.Name, &rl.Group, &rl.Pattern, &rl.Replacement, &rl.Scope,
-			&st, &sc, &rl.ExcludeScope, &en, &rx, &rl.TimeoutMs, &rl.Order); err != nil {
+	for start := 0; start < len(clean); start += sqlInChunkSize {
+		chunk := clean[start:min(start+sqlInChunkSize, len(clean))]
+		placeholders := strings.Repeat("?,", len(chunk))
+		placeholders = placeholders[:len(placeholders)-1]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := r.st.R.QueryContext(ctx,
+			`SELECT id, name, group_name, pattern, replacement, scope, scope_title, scope_content,
+			        exclude_scope, is_enabled, is_regex, timeout_ms, custom_order
+			 FROM legado_replace_rules WHERE id IN (`+placeholders+`)`, args...)
+		if err != nil {
 			return nil, err
 		}
-		rl.ScopeTitle = st == 1
-		rl.ScopeContent = sc == 1
-		rl.IsEnabled = en == 1
-		rl.IsRegex = rx == 1
-		byID[rl.ID] = rl
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		for rows.Next() {
+			var rl ReplaceRule
+			var st, sc, en, rx int
+			if err := rows.Scan(&rl.ID, &rl.Name, &rl.Group, &rl.Pattern, &rl.Replacement, &rl.Scope,
+				&st, &sc, &rl.ExcludeScope, &en, &rx, &rl.TimeoutMs, &rl.Order); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			rl.ScopeTitle = st == 1
+			rl.ScopeContent = sc == 1
+			rl.IsEnabled = en == 1
+			rl.IsRegex = rx == 1
+			byID[rl.ID] = rl
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
 	}
 	out := make([]ReplaceRule, 0, len(byID))
 	for _, id := range clean {
@@ -1237,6 +1255,14 @@ func (r *Repo) CommitReplaceRuleImport(ctx context.Context, rules []ReplaceRule,
 	for i, rl := range rules {
 		if strings.TrimSpace(rl.Pattern) == "" {
 			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: rl.Name, Error: "replace rule pattern is required"})
+			continue
+		}
+		if len(rl.Pattern) > maxReplacePatternBytes {
+			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: rl.Name, Error: fmt.Sprintf("replace rule pattern exceeds %d bytes", maxReplacePatternBytes)})
+			continue
+		}
+		if len(rl.Replacement) > maxReplaceReplBytes {
+			itemErrs = append(itemErrs, BatchImportError{Index: i, Name: rl.Name, Error: fmt.Sprintf("replace rule replacement exceeds %d bytes", maxReplaceReplBytes)})
 			continue
 		}
 		if rl.ID == "" {

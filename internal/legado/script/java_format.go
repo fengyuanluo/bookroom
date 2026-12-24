@@ -3,7 +3,6 @@ package script
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 )
@@ -200,19 +200,71 @@ func javaStringCompat(vm *goja.Runtime, value string) *goja.Object {
 	_ = obj.Set("valueOf", func() string { return value })
 	_ = obj.Set("toString", func() *goja.Object { return javaStringCompat(vm, value) })
 	_ = obj.Set("replace", func(oldValue, newValue any) *goja.Object {
-		return javaStringCompat(vm, strings.ReplaceAll(value, fmt.Sprint(oldValue), fmt.Sprint(newValue)))
+		oldStr, newStr := fmt.Sprint(oldValue), fmt.Sprint(newValue)
+		if len(value) > maxJSAllocBytes || len(newStr) > maxJSAllocBytes {
+			throwRangeError(vm, "java.lang.String.replace allocation limit exceeded")
+		}
+		var count int64
+		if oldStr == "" {
+			count = int64(utf8.RuneCountInString(value)) + 1
+		} else {
+			count = int64(strings.Count(value, oldStr))
+		}
+		outLen := int64(len(value)) + count*(int64(len(newStr))-int64(len(oldStr)))
+		if outLen < 0 || outLen > maxJSAllocBytes {
+			throwRangeError(vm, "java.lang.String.replace allocation limit exceeded")
+		}
+		if outLen >= 4096 {
+			chargeVMAlloc(vm, outLen)
+		}
+		return javaStringCompat(vm, strings.ReplaceAll(value, oldStr, newStr))
 	})
 	_ = obj.Set("getBytes", func(charset ...any) []byte {
+		if len(value) > maxJSAllocBytes {
+			throwRangeError(vm, "java.lang.String.getBytes allocation limit exceeded")
+		}
 		cs := ""
 		if len(charset) > 0 {
 			cs = fmt.Sprint(charset[0])
 		}
-		return encodeStringBytes(value, cs)
+		encoded := encodeStringBytes(value, cs)
+		if len(encoded) > maxJSAllocBytes {
+			throwRangeError(vm, "java.lang.String.getBytes allocation limit exceeded")
+		}
+		if len(encoded) >= 4096 {
+			chargeVMAlloc(vm, int64(len(encoded)))
+		}
+		return encoded
 	})
-	_ = obj.Set("toLowerCase", func() string { return strings.ToLower(value) })
-	_ = obj.Set("toUpperCase", func() *goja.Object { return javaStringCompat(vm, strings.ToUpper(value)) })
+	_ = obj.Set("toLowerCase", func() string {
+		res := strings.ToLower(value)
+		if len(res) >= 4096 {
+			chargeVMAlloc(vm, int64(len(res)))
+		}
+		return res
+	})
+	_ = obj.Set("toUpperCase", func() *goja.Object {
+		res := strings.ToUpper(value)
+		if len(res) >= 4096 {
+			chargeVMAlloc(vm, int64(len(res)))
+		}
+		return javaStringCompat(vm, res)
+	})
 	_ = obj.Set("trim", func() *goja.Object { return javaStringCompat(vm, strings.TrimSpace(value)) })
-	_ = obj.Set("split", func(sep any) []string { return strings.Split(value, fmt.Sprint(sep)) })
+	_ = obj.Set("split", func(sep any) []string {
+		if len(value) > maxJSAllocBytes {
+			throwRangeError(vm, "java.lang.String.split input exceeds size limit")
+		}
+		sepStr := fmt.Sprint(sep)
+		parts := strings.SplitN(value, sepStr, maxJSSplitElements+1)
+		if len(parts) > maxJSSplitElements {
+			throwRangeError(vm, "java.lang.String.split element limit exceeded")
+		}
+		if len(parts) > 0 {
+			chargeVMAlloc(vm, int64(len(parts))*16)
+		}
+		return parts
+	})
 	return obj
 }
 
@@ -258,7 +310,7 @@ func (s *javaByteArrayOutputStream) write(call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) == 0 {
 		return goja.Undefined()
 	}
-	data := bytesFromJSVMCtx(context.Background(), s.vm, call.Argument(0))
+	data := bytesFromJSVMCtx(vmContext(s.vm), s.vm, call.Argument(0))
 	off := 0
 	length := len(data)
 	if len(call.Arguments) >= 3 {
@@ -301,9 +353,9 @@ type javaGZIPInputStream struct {
 func newJavaGZIPInputStream(vm *goja.Runtime, input any) *javaGZIPInputStream {
 	var data []byte
 	if m, ok := input.(map[string]any); ok {
-		data = bytesFromJSVMCtx(context.Background(), vm, m["data"])
+		data = bytesFromJSVMCtx(vmContext(vm), vm, m["data"])
 	} else {
-		data = bytesFromJSVMCtx(context.Background(), vm, input)
+		data = bytesFromJSVMCtx(vmContext(vm), vm, input)
 	}
 	reader, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -163,6 +165,12 @@ func (s *Service) SetCover(ctx context.Context, userID, hash string, data []byte
 	ext := SniffImage(data)
 	if ext == "" {
 		return model.Book{}, apperr.Unsupported("unsupported cover image format")
+	}
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+		if cfg.Width > maxThumbSrcDim || cfg.Height > maxThumbSrcDim ||
+			int64(cfg.Width)*int64(cfg.Height) > maxThumbSrcPixels {
+			return model.Book{}, apperr.New(http.StatusUnprocessableEntity, "image-too-large", "cover image dimensions exceed maximum limit")
+		}
 	}
 	if _, err := s.saveMetadataByHash(ctx, hash, &Metadata{Cover: data, CoverExt: ext}, []model.MetadataField{model.MetadataFieldCover}, applyLock, ""); err != nil {
 		return model.Book{}, err

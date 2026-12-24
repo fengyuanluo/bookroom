@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,19 +22,22 @@ import (
 
 // Limits from Readest's libs/replicaSchemas.ts and libs/replicaSyncServer.ts.
 const (
-	maxPushBatch     = 100
-	maxPullBatch     = 50
-	maxFieldCount    = 64
-	maxFieldsBytes   = 64 * 1024
-	maxFilenameLen   = 255
-	maxManifestBytes = 1 << 20
-	maxManifestFiles = 4096
-	maxReplicaIDLen  = 256
-	maxKindLen       = 64
-	hlcSkewTolerance = 60 * time.Second
-	pullPageSize     = 1000
-	replicaKeyAlg    = "pbkdf2-600k-sha256"
-	forgetKeysBatch  = 100
+	maxPushBatch        = 100
+	maxPullBatch        = 50
+	maxFieldCount       = 64
+	maxFieldsBytes      = 64 * 1024
+	maxFilenameLen      = 255
+	maxManifestBytes    = 1 << 20
+	maxManifestFiles    = 4096
+	maxReplicaIDLen     = 256
+	maxKindLen          = 64
+	hlcSkewTolerance    = 60 * time.Second
+	pullPageSize        = 1000
+	maxReplicaTieExtra  = 500
+	maxReplicaPullBytes = 16 << 20 // 16 MiB cumulative response payload budget
+	maxManifestFileSize = float64(int64(1) << 40)
+	replicaKeyAlg       = "pbkdf2-600k-sha256"
+	forgetKeysBatch     = 100
 )
 
 // replicaKinds is the server allowlist; every kind is at schema version 1 in Readest v0.12.20.
@@ -179,6 +183,9 @@ func validateRowParsed(row *model.ReplicaRow) (string, string, map[string]json.R
 	if len(row.Kind) > maxKindLen {
 		return "VALIDATION", fmt.Sprintf("kind length %d exceeds MAX_KIND_LEN=%d", len(row.Kind), maxKindLen), nil, nil
 	}
+	if row.ReplicaId == "" {
+		return "VALIDATION", "replica_id must not be empty", nil, nil
+	}
 	if len(row.ReplicaId) > maxReplicaIDLen {
 		return "VALIDATION", fmt.Sprintf("replica_id length %d exceeds MAX_REPLICA_ID_LEN=%d", len(row.ReplicaId), maxReplicaIDLen), nil, nil
 	}
@@ -226,12 +233,19 @@ func validateRowParsed(row *model.ReplicaRow) (string, string, map[string]json.R
 		if json.Unmarshal(row.ManifestJsonb, &m) != nil || m.Files == nil || m.SchemaVersion == nil {
 			return "VALIDATION", "malformed manifest_jsonb", nil, nil
 		}
+		if math.IsNaN(*m.SchemaVersion) || math.IsInf(*m.SchemaVersion, 0) || *m.SchemaVersion < 1 || math.Trunc(*m.SchemaVersion) != *m.SchemaVersion {
+			return "VALIDATION", "malformed manifest_jsonb schemaVersion", nil, nil
+		}
 		if len(m.Files) > maxManifestFiles {
 			return "VALIDATION", fmt.Sprintf("manifest file count %d exceeds MAX_MANIFEST_FILES=%d", len(m.Files), maxManifestFiles), nil, nil
 		}
 		for _, f := range m.Files {
 			if f.Filename == nil || f.ByteSize == nil || f.PartialMd5 == nil {
 				return "VALIDATION", "malformed manifest_jsonb", nil, nil
+			}
+			bs := *f.ByteSize
+			if math.IsNaN(bs) || math.IsInf(bs, 0) || bs < 0 || bs > maxManifestFileSize || math.Trunc(bs) != bs {
+				return "VALIDATION", "manifest byteSize must be a non-negative integer", nil, nil
 			}
 			if reason := filenameProblem(*f.Filename); reason != "" {
 				return "VALIDATION", fmt.Sprintf("manifest filename invalid: %s (%s)", *f.Filename, reason), nil, nil
@@ -596,7 +610,22 @@ func replicaRow(r *db.Replica) model.ReplicaRow {
 	return out
 }
 
-// Pull returns up to 1000 rows of one kind after an HLC cursor.
+func replicaRowByteSize(r *db.Replica) int64 {
+	n := int64(len(r.UserID) + len(r.Kind) + len(r.ReplicaID) + len(r.FieldsJsonb) + len(r.UpdatedAtTs))
+	if r.ManifestJsonb != nil {
+		n += int64(len(*r.ManifestJsonb))
+	}
+	if r.DeletedAtTs != nil {
+		n += int64(len(*r.DeletedAtTs))
+	}
+	if r.Reincarnation != nil {
+		n += int64(len(*r.Reincarnation))
+	}
+	return n
+}
+
+// Pull returns up to 1000 rows of one kind after an HLC cursor (or composite `<hlc>|<replica_id>` cursor),
+// bounded by both tie-completion row cap and cumulative response byte budget.
 func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string) ([]model.ReplicaRow, error) {
 	if kind == "" {
 		return nil, replicaErr(http.StatusBadRequest, "VALIDATION", "kind query parameter required", nil)
@@ -604,32 +633,103 @@ func (r *Replicas) Pull(ctx context.Context, userID, kind string, since *string)
 	if !replicaKinds[kind] {
 		return nil, replicaErr(http.StatusUnprocessableEntity, "UNKNOWN_KIND", fmt.Sprintf("kind=%s is not in the server allowlist", kind), nil)
 	}
-	var cursor any
+	var (
+		rows       []db.Replica
+		err        error
+		hasAfterID bool
+		sinceHLC   string
+		afterID    string
+	)
 	if since != nil && *since != "" {
-		cursor = *since
+		s := *since
+		if hlcPart, idPart, ok := strings.Cut(s, "|"); ok {
+			if _, valid := parseHLC(hlcPart); !valid || idPart == "" || len(idPart) > maxReplicaIDLen {
+				return nil, replicaErr(http.StatusBadRequest, "VALIDATION", "malformed since HLC cursor", nil)
+			}
+			hasAfterID = true
+			sinceHLC = hlcPart
+			afterID = idPart
+		} else {
+			if _, valid := parseHLC(s); !valid {
+				return nil, replicaErr(http.StatusBadRequest, "VALIDATION", "malformed since HLC cursor", nil)
+			}
+			sinceHLC = s
+		}
 	}
-	rows, err := r.st.Q.PullReplicas(ctx, db.PullReplicasParams{UserID: userID, Kind: kind, Since: cursor})
+	if hasAfterID {
+		rows, err = r.st.Q.PullReplicasAfter(ctx, db.PullReplicasAfterParams{
+			UserID: userID, Kind: kind, SinceTs: sinceHLC, AfterID: afterID,
+		})
+	} else {
+		var cursor any
+		if sinceHLC != "" {
+			cursor = sinceHLC
+		}
+		rows, err = r.st.Q.PullReplicas(ctx, db.PullReplicasParams{UserID: userID, Kind: kind, Since: cursor})
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == pullPageSize {
-		// Complete the page to its trailing updated_at_ts so a strict `> cursor` skips nothing.
+
+	// Enforce cumulative response byte budget across the fetched page (always keeping at least 1 row).
+	var totalBytes int64
+	byteCapHit := false
+	for i := range rows {
+		sz := replicaRowByteSize(&rows[i])
+		if i > 0 && totalBytes+sz > maxReplicaPullBytes {
+			rows = rows[:i]
+			byteCapHit = true
+			break
+		}
+		totalBytes += sz
+	}
+
+	tieCapHit := false
+	if !byteCapHit && !hasAfterID && len(rows) == pullPageSize {
+		// Complete the page to its trailing updated_at_ts with a strict SQL LIMIT and byte budget.
+		trailing := rows[len(rows)-1]
 		extra, err := r.st.Q.ReplicasAtUpdatedAt(ctx, db.ReplicasAtUpdatedAtParams{
-			UserID: userID, Kind: kind, UpdatedAtTs: rows[len(rows)-1].UpdatedAtTs,
+			UserID:      userID,
+			Kind:        kind,
+			UpdatedAtTs: trailing.UpdatedAtTs,
+			AfterID:     trailing.ReplicaID,
+			Lim:         maxReplicaTieExtra + 1,
 		})
 		if err != nil {
 			return nil, err
 		}
-		seen := make(map[string]bool, len(rows))
-		for _, row := range rows {
-			seen[row.ReplicaID] = true
-		}
-		for _, row := range extra {
-			if !seen[row.ReplicaID] {
-				rows = append(rows, row)
+		if len(extra) > maxReplicaTieExtra {
+			tieCapHit = true
+		} else {
+			for i := range extra {
+				sz := replicaRowByteSize(&extra[i])
+				if totalBytes+sz > maxReplicaPullBytes {
+					byteCapHit = true
+					break
+				}
+				totalBytes += sz
+				rows = append(rows, extra[i])
 			}
 		}
 	}
+
+	// If an incomplete trailing HLC tie group hit either the row cap or byte budget, withhold
+	// the trailing HLC group when earlier rows exist so a strict `> cursor` skips nothing.
+	// When the entire page shares a single HLC (cut == 0), return the bounded slice (<= pullPageSize
+	// and <= maxReplicaPullBytes) so callers make progress via composite `<hlc>|<replica_id>` cursors.
+	if (tieCapHit || byteCapHit) && len(rows) > 0 {
+		trailingTS := rows[len(rows)-1].UpdatedAtTs
+		cut := len(rows)
+		for cut > 0 && rows[cut-1].UpdatedAtTs == trailingTS {
+			cut--
+		}
+		if cut > 0 {
+			rows = rows[:cut]
+		} else if len(rows) > pullPageSize {
+			rows = rows[:pullPageSize]
+		}
+	}
+
 	nowMs := r.now().UnixMilli()
 	out := make([]model.ReplicaRow, len(rows))
 	for i := range rows {

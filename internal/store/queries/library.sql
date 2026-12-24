@@ -168,7 +168,13 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
 
 -- name: EnqueueScrapeJob :exec
 INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
-VALUES (?, 'pending', 0, ?, '', ?)
+SELECT sqlc.arg(work_id), 'pending', 0, sqlc.arg(next_run_at), '', sqlc.arg(updated_at)
+WHERE NOT EXISTS (
+  SELECT 1 FROM scrape_jobs AS existing
+  WHERE existing.work_id = sqlc.arg(work_id)
+    AND existing.status = 'running'
+    AND existing.updated_at > sqlc.arg(stale_before)
+)
 ON CONFLICT (work_id) DO UPDATE SET
   status = 'pending',
   attempts = CASE WHEN scrape_jobs.status IN ('pending', 'failed') THEN scrape_jobs.attempts ELSE 0 END,
@@ -183,7 +189,9 @@ SELECT * FROM scrape_jobs WHERE work_id = ?;
 SELECT * FROM scrape_jobs WHERE status = 'pending' AND next_run_at <= ? ORDER BY next_run_at LIMIT 1;
 
 -- name: UpdateScrapeJob :exec
-UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?;
+UPDATE scrape_jobs
+SET status = sqlc.arg(status), attempts = sqlc.arg(attempts), next_run_at = sqlc.arg(next_run_at), last_error = sqlc.arg(last_error), updated_at = sqlc.arg(updated_at)
+WHERE work_id = sqlc.arg(work_id) AND (status != 'running' OR updated_at <= sqlc.arg(stale_before));
 
 -- name: UpdateScrapeJobIfRunning :execrows
 UPDATE scrape_jobs

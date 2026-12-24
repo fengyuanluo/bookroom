@@ -64,6 +64,12 @@ func (s *Server) ListMetadataProviders(ctx context.Context, _ api.ListMetadataPr
 	if items == nil {
 		items = []api.MetadataProvider{}
 	}
+	if !currentUser(ctx).IsAdmin {
+		for i := range items {
+			items[i].AuthEnvVars = nil
+			items[i].Configured = nil
+		}
+	}
 	return api.ListMetadataProviders200JSONResponse{Items: items}, nil
 }
 

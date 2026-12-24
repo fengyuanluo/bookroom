@@ -156,6 +156,17 @@ func boundedSearchTokens(q string) []string {
 	return tokens
 }
 
+// boundedSearchQuery applies the same token cap and 1-char ASCII drop as buildListFilters so
+// searchrank.PrepareQuery scores the exact same bounded token set used by SQL LIKE prefiltering.
+// Single-token queries avoid extra allocations on the hot listRelevance path.
+func boundedSearchQuery(raw string) string {
+	q := strings.TrimSpace(raw)
+	if q == "" || !strings.ContainsAny(q, " \t\n\r\f\v") {
+		return q
+	}
+	return strings.Join(boundedSearchTokens(q), " ")
+}
+
 func buildRelevancePreFilterArms(rawQuery string) []filter {
 	q := strings.TrimSpace(rawQuery)
 	if q == "" {
@@ -403,7 +414,7 @@ func (s *Service) listRelevance(ctx context.Context, userID string, lq ListQuery
 		}
 	}
 
-	pq := searchrank.PrepareQuery(lq.Q)
+	pq := searchrank.PrepareQuery(boundedSearchQuery(lq.Q))
 	listCache := make(map[string][]string, 128)
 	type scoredRow struct {
 		id        string
@@ -539,7 +550,7 @@ func scoreFilterAndRankBooks(rawQuery string, books []model.Book, precision, sor
 	if len(books) == 0 || strings.TrimSpace(rawQuery) == "" {
 		return books
 	}
-	pq := searchrank.PrepareQuery(rawQuery)
+	pq := searchrank.PrepareQuery(boundedSearchQuery(rawQuery))
 	scored := make([]scoredBook, 0, len(books))
 	for _, b := range books {
 		detail := searchrank.ScorePrepared(pq, bookRelevanceCandidate(b))
@@ -832,6 +843,9 @@ func BuildExploreFilters(facets ExploreFacets) []model.ExploreFilterGroup {
 
 	shelfOpts := make([]model.ExploreFilterOption, 0, len(facets.Shelves))
 	for _, sh := range facets.Shelves {
+		if sh.Hidden {
+			continue
+		}
 		shelfOpts = append(shelfOpts, model.ExploreFilterOption{
 			Value: sh.Path,
 			Label: sh.Path,

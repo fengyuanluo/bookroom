@@ -8,7 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
@@ -447,9 +447,10 @@ func (s *Server) resolveImportPreviewBytes(ctx context.Context, body *api.Legado
 	fctx, cancel := context.WithTimeout(ctx, discoverSingleCallTimeout)
 	defer cancel()
 	raw, err := s.Worker.FetchRuleSub(fctx, legado.RuleSub{
-		Name:      "import-preview",
-		URL:       rawURL,
-		IsTrusted: false,
+		Name:         "import-preview",
+		URL:          rawURL,
+		IsTrusted:    false,
+		MaxBodyBytes: resolveImportPreviewMaxBytes,
 	})
 	if err != nil {
 		return nil, mapWorkerErr(err)
@@ -1048,27 +1049,71 @@ func (h *hostSemaphore) acquire(ctx context.Context, host string) (func(), error
 	}
 }
 
+const defaultHostBreakerCooldown = 30 * time.Second
+
 type hostBreaker struct {
 	mu          sync.Mutex
 	threshold   int
+	cooldown    time.Duration
+	now         func() time.Time
 	consecutive map[string]int
+	trippedAt   map[string]time.Time
+	probing     map[string]bool
 }
 
 func newHostBreaker(threshold int) *hostBreaker {
-	return &hostBreaker{threshold: threshold, consecutive: make(map[string]int)}
+	return &hostBreaker{
+		threshold:   threshold,
+		cooldown:    defaultHostBreakerCooldown,
+		now:         time.Now,
+		consecutive: make(map[string]int),
+		trippedAt:   make(map[string]time.Time),
+		probing:     make(map[string]bool),
+	}
+}
+
+func normalizeBreakerHost(host string) string {
+	return strings.TrimSpace(strings.ToLower(host))
 }
 
 func (b *hostBreaker) isTripped(host string) bool {
 	if b == nil || b.threshold <= 0 {
 		return false
 	}
+	host = normalizeBreakerHost(host)
+	if host == "" {
+		// Never fold empty/invalid URL hosts into a shared "" bucket (S7-09).
+		return false
+	}
+	nowFn := b.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cooldown := b.cooldown
+	if cooldown <= 0 {
+		cooldown = defaultHostBreakerCooldown
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.consecutive[host] >= b.threshold
+	if b.consecutive[host] < b.threshold {
+		return false
+	}
+	// Half-open cooldown recovery: after cooldown expires, admit one probe request.
+	if tripped, ok := b.trippedAt[host]; ok && nowFn().Sub(tripped) >= cooldown {
+		if !b.probing[host] {
+			b.probing[host] = true
+			return false
+		}
+	}
+	return true
 }
 
 func (b *hostBreaker) record(host string, res singleCheckResult) {
 	if b == nil || b.threshold <= 0 {
+		return
+	}
+	host = normalizeBreakerHost(host)
+	if host == "" {
 		return
 	}
 	networkFailure := false
@@ -1078,11 +1123,20 @@ func (b *hostBreaker) record(host string, res singleCheckResult) {
 			networkFailure = true
 		}
 	}
+	nowFn := b.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	b.mu.Lock()
+	delete(b.probing, host)
 	if networkFailure {
 		b.consecutive[host]++
+		if b.consecutive[host] >= b.threshold {
+			b.trippedAt[host] = nowFn()
+		}
 	} else {
 		b.consecutive[host] = 0
+		delete(b.trippedAt, host)
 	}
 	b.mu.Unlock()
 }
@@ -1292,7 +1346,8 @@ func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.
 				defer wg.Done()
 				defer func() {
 					if rec := recover(); rec != nil {
-						searchInv.add(fmt.Sprintf("搜索检查异常(%v)", rec))
+						slog.ErrorContext(checkCtx, "legado source check search panic", "source_id", src.SourceID, "panic", rec)
+						searchInv.add("搜索检查异常")
 					}
 				}()
 				runSearch(searchInv)
@@ -1301,7 +1356,8 @@ func (s *Server) checkSingleLegadoSource(parentCtx context.Context, src *legado.
 				defer wg.Done()
 				defer func() {
 					if rec := recover(); rec != nil {
-						discoveryInv.add(fmt.Sprintf("发现检查异常(%v)", rec))
+						slog.ErrorContext(checkCtx, "legado source check discovery panic", "source_id", src.SourceID, "panic", rec)
+						discoveryInv.add("发现检查异常")
 					}
 				}()
 				runDiscovery(discoveryInv)
@@ -1436,6 +1492,11 @@ func (s *Server) checkSourceBook(
 	content, err := s.Worker.Chapter(cctx, src, filtered[0].URL, nextURL, &info)
 	ccancel()
 	if err != nil {
+		var prob *legado.UpstreamProblem
+		if errors.Is(err, legado.ErrEmptyChapterContent) || (errors.As(err, &prob) && prob.Code == legado.ErrEmptyChapterContent.Error()) {
+			inv.add(bookType + "正文失效")
+			return
+		}
 		inv.classify(err)
 		return
 	}

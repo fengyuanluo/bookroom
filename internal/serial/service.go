@@ -22,7 +22,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -93,12 +95,17 @@ const (
 	MaxChapters = 20000
 	// MaxChapterBytes caps one chapter's raw fetched content.
 	MaxChapterBytes = 8 << 20
+	// MaxDecompressedChapterBytes caps one stored/decompressed XHTML chapter payload.
+	// Sized at 8x MaxChapterBytes (64 MiB) so worst-case 5x HTML entity escaping plus
+	// paragraph markup on a valid 8 MiB chapter never trips the decompression guard.
+	MaxDecompressedChapterBytes int64 = int64(MaxChapterBytes) * 8
 	// MaxTotalChapterBytes caps cumulative raw chapter content per book.
 	MaxTotalChapterBytes int64 = 256 << 20
 	// MaxSerialFileBytes caps the packaged EPUB/TXT written to disk.
-	MaxSerialFileBytes   int64 = 512 << 20
-	maxChapterTitleBytes       = 16 << 10
-	maxChapterURLBytes         = 8 << 10
+	MaxSerialFileBytes    int64 = 512 << 20
+	maxChapterTitleBytes        = 16 << 10
+	maxChapterURLBytes          = 8 << 10
+	maxSanitizedNameBytes       = 120
 )
 
 // validateChapterInputs enforces count/per-chapter/total budgets against
@@ -113,6 +120,9 @@ func validateChapterInputs(ctx context.Context, chapters []ChapterInput, existin
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+		}
+		if strings.TrimSpace(ch.Content) == "" {
+			return apperr.BadRequest("serial: chapter content must not be empty")
 		}
 		if len(ch.Content) > MaxChapterBytes {
 			return apperr.TooLarge("serial: chapter content exceeds limit")
@@ -142,6 +152,9 @@ VALUES (?, ?, ?, ?, ?, ?)`)
 	}
 	defer stmt.Close()
 	for _, ch := range rows {
+		if int64(len(ch.cleanXHTML)) > MaxDecompressedChapterBytes {
+			return apperr.TooLarge("serial: formatted chapter exceeds safety cap")
+		}
 		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, CompressChapterPayload(ch.cleanXHTML), ch.contentHash); err != nil {
 			return fmt.Errorf("serial: insert serial_chapter %d: %w", ch.idx, err)
 		}
@@ -199,7 +212,8 @@ type Service struct {
 	// new EPUB3 has been fsync'd to FUSE/disk, verifying orphan-file cleanup.
 	TestHookFailBeforeCommit func() error
 
-	workLocks keyedMutex
+	workLocks     keyedMutex
+	repairRunning atomic.Bool
 }
 
 // New creates a serial Service writing physical books under filepath.Join(dataDir, "library").
@@ -345,6 +359,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 				Description: in.Description, Language: epubLang, Publisher: in.Publisher,
 				Published: in.Published, ISBN: isbnNorm, Tags: cleanTags,
 				CoverBytes: in.CoverBytes, CoverMIME: in.CoverMIME,
+				ChapterCount: len(in.Chapters),
 			}, func() (packager.EPUBChapter, bool, error) {
 				if i >= len(in.Chapters) {
 					return packager.EPUBChapter{}, false, nil
@@ -428,30 +443,71 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	fnMD5Sum := md5.Sum([]byte(origName))
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
 
-	tx, err := s.st.W.BeginTx(ctx, nil)
-	if err != nil {
-		cleanupNewFiles()
-		return IngestResult{}, err
-	}
-	committed := false
+	// Serialize reuseWork against concurrent AppendChapters / RebuildAllChapters / IngestBook
+	// by acquiring the target work's per-work lock whenever this content hash already exists.
+	var (
+		lockedWorkID string
+		unlockWork   func()
+	)
 	defer func() {
-		if !committed {
+		if unlockWork != nil {
+			unlockWork()
+		}
+	}()
+	var peekWorkID string
+	if perr := s.st.R.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&peekWorkID); perr == nil && peekWorkID != "" {
+		unlockWork = s.workLocks.lock(peekWorkID)
+		lockedWorkID = peekWorkID
+	}
+
+	var (
+		tx           *sql.Tx
+		committed    bool
+		reuseWork    bool
+		projWork     db.Work
+		queuedScrape bool
+		resultChCnt  = len(in.Chapters)
+		addedChCnt   = len(in.Chapters)
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		tx, err = s.st.W.BeginTx(ctx, nil)
+		if err != nil {
+			cleanupNewFiles()
+			return IngestResult{}, err
+		}
+		var existingWorkID string
+		var supersededAt sql.NullInt64
+		lookupErr := tx.QueryRowContext(ctx, `SELECT work_id, superseded_at FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID, &supersededAt)
+		if lookupErr == nil && existingWorkID != lockedWorkID {
+			_ = tx.Rollback()
+			if unlockWork != nil {
+				unlockWork()
+			}
+			unlockWork = s.workLocks.lock(existingWorkID)
+			lockedWorkID = existingWorkID
+			continue
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			_ = tx.Rollback()
+			cleanupNewFiles()
+			return IngestResult{}, fmt.Errorf("serial: lookup library_book: %w", lookupErr)
+		}
+		reuseWork = lookupErr == nil
+		break
+	}
+	defer func() {
+		if !committed && tx != nil {
 			_ = tx.Rollback()
 			cleanupNewFiles()
 		}
 	}()
 
-	// Content-addressed dedupe: the exact same EPUB/TXT bytes (same partialMD5) may already
-	// be owned by another work (e.g. a second user, or a duplicate re-import). Reusing that
-	// work keeps library_books.hash unique instead of crashing on INSERT.
-	var existingWorkID string
-	lookupErr := tx.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID)
-	reuseWork := false
-	var projWork db.Work
-	queuedScrape := false
-	switch {
-	case lookupErr == nil:
-		reuseWork = true
+	if reuseWork {
+		var existingWorkID string
+		var supersededAt sql.NullInt64
+		if lerr := tx.QueryRowContext(ctx, `SELECT work_id, superseded_at FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID, &supersededAt); lerr != nil {
+			return IngestResult{}, fmt.Errorf("serial: reload reused library_book: %w", lerr)
+		}
 		workID = existingWorkID
 		qTx := db.New(tx)
 		wRow, werr := qTx.GetWork(ctx, workID)
@@ -512,35 +568,82 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 				return IngestResult{}, fmt.Errorf("serial: propagate reused work: %w", err)
 			}
 		}
-		if format == "EPUB" && in.SourceID != "" && in.BookURL != "" {
+
+		var existingSrcID, existingBookURL string
+		var existingChCount int
+		hasSerialSource := false
+		serr := tx.QueryRowContext(ctx, `SELECT source_id, book_url, chapter_count FROM serial_sources WHERE work_id = ? LIMIT 1`, workID).
+			Scan(&existingSrcID, &existingBookURL, &existingChCount)
+		switch {
+		case serr == nil:
+			hasSerialSource = true
+		case errors.Is(serr, sql.ErrNoRows):
+			hasSerialSource = false
+		default:
+			return IngestResult{}, fmt.Errorf("serial: check serial_sources: %w", serr)
+		}
+
+		if supersededAt.Valid {
+			// Matched a superseded historical revision: attach the caller to the work's current
+			// active primary revision and NEVER overwrite live serial_sources.
+			if wRow.PrimaryHash != "" && wRow.PrimaryHash != bookHash {
+				var liveFmt string
+				if ferr := tx.QueryRowContext(ctx, `SELECT format FROM library_books WHERE hash = ? AND superseded_at IS NULL`, wRow.PrimaryHash).Scan(&liveFmt); ferr == nil {
+					bookHash = wRow.PrimaryHash
+					format = liveFmt
+					dstPath = s.libraryFilePath(bookHash, strings.ToLower(liveFmt))
+				}
+			}
+			isSerial = hasSerialSource
+			if hasSerialSource {
+				resultChCnt = existingChCount
+				addedChCnt = 0
+			}
+		} else if hasSerialSource {
+			// Live serial work: never let another source hijack serial_sources.source_id / book_url.
+			if format == "EPUB" && in.SourceID != "" && in.BookURL != "" &&
+				existingSrcID == in.SourceID && existingBookURL == in.BookURL {
+				if _, uerr := tx.ExecContext(ctx, `
+UPDATE serial_sources
+SET toc_url = CASE WHEN toc_url = '' AND ? != '' THEN ? ELSE toc_url END,
+    last_checked_at = ?
+WHERE work_id = ?`, in.TocURL, in.TocURL, now, workID); uerr != nil {
+					return IngestResult{}, fmt.Errorf("serial: refresh serial_sources: %w", uerr)
+				}
+			}
+			isSerial = true
+			resultChCnt = existingChCount
+			addedChCnt = 0
+		} else if format == "EPUB" && in.SourceID != "" && in.BookURL != "" && len(cachedChs) > 0 {
+			// Static EPUB work being promoted to a serial: populate BOTH serial_sources and
+			// serial_chapters atomically so chapter_count never diverges from COUNT(serial_chapters).
+			var cachedCount int
+			if cerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM serial_chapters WHERE work_id = ?`, workID).Scan(&cachedCount); cerr != nil {
+				return IngestResult{}, fmt.Errorf("serial: count existing serial_chapters: %w", cerr)
+			}
+			if cachedCount == 0 {
+				if err := insertCachedChapters(ctx, tx, workID, cachedChs); err != nil {
+					return IngestResult{}, err
+				}
+				cachedCount = len(cachedChs)
+			}
 			if _, serr := tx.ExecContext(ctx, `
 INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(work_id) DO UPDATE SET
-  source_id = excluded.source_id,
-  book_url = excluded.book_url,
-  toc_url = CASE WHEN excluded.toc_url != '' THEN excluded.toc_url ELSE serial_sources.toc_url END,
-  last_checked_at = excluded.last_checked_at`,
-				workID, in.SourceID, in.BookURL, in.TocURL, len(cachedChs), now, now); serr != nil {
-				return IngestResult{}, fmt.Errorf("serial: upsert serial_sources: %w", serr)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				workID, in.SourceID, in.BookURL, in.TocURL, cachedCount, now, now); serr != nil {
+				return IngestResult{}, fmt.Errorf("serial: insert serial_sources: %w", serr)
 			}
+			isSerial = true
+			resultChCnt = cachedCount
+			addedChCnt = 0
+		} else {
+			isSerial = false
 		}
+
 		projWork = wRow
 		var projAuthors []string
 		_ = json.Unmarshal([]byte(wRow.Authors), &projAuthors)
 		metaHash = ComputeMetaHash(wRow.Title, strings.Join(projAuthors, ", "), StableIdentifier(workID))
-		var one int
-		if serr := tx.QueryRowContext(ctx, `SELECT 1 FROM serial_sources WHERE work_id = ? LIMIT 1`, workID).Scan(&one); serr == nil {
-			isSerial = true
-		} else if errors.Is(serr, sql.ErrNoRows) {
-			isSerial = false
-		} else {
-			return IngestResult{}, fmt.Errorf("serial: check serial_sources: %w", serr)
-		}
-	case errors.Is(lookupErr, sql.ErrNoRows):
-		// Fresh import, including a re-import after DELETE /api/v1/books/<hash>.
-	default:
-		return IngestResult{}, fmt.Errorf("serial: lookup library_book: %w", lookupErr)
 	}
 
 	if !reuseWork {
@@ -650,8 +753,8 @@ INSERT INTO user_work_states (
   progress, progress_book_hash, last_read_at, updated_at
 ) VALUES (?, ?, ?, ?, '', 0, NULL, NULL, NULL, ?)
 ON CONFLICT (user_id, work_id) DO UPDATE SET
-  group_name = excluded.group_name,
-  group_updated_at = excluded.group_updated_at,
+  group_name = CASE WHEN excluded.group_name != '' THEN excluded.group_name ELSE user_work_states.group_name END,
+  group_updated_at = CASE WHEN excluded.group_name != '' THEN excluded.group_updated_at ELSE user_work_states.group_updated_at END,
   updated_at = excluded.updated_at`,
 			in.UserID, workID, shelf, groupUpdatedAtValue(shelf, now), now)
 		if err != nil {
@@ -700,9 +803,37 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				return IngestResult{}, err
 			}
 			cleanupCommittedWork := func() {
-				_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM works WHERE id = ?`, workID)
+				cctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				ctxTx, terr := s.st.W.BeginTx(cctx, nil)
+				if terr != nil {
+					return
+				}
+				ok := true
+				exec := func(q string, args ...any) {
+					if !ok {
+						return
+					}
+					if _, err := ctxTx.ExecContext(cctx, q, args...); err != nil {
+						ok = false
+					}
+				}
 				if in.UserID != "" {
-					_, _ = s.st.W.ExecContext(context.Background(), `DELETE FROM books WHERE user_id = ? AND book_hash = ?`, in.UserID, bookHash)
+					exec(`DELETE FROM books WHERE user_id = ? AND book_hash = ?`, in.UserID, bookHash)
+				}
+				exec(`DELETE FROM user_work_states WHERE work_id = ?`, workID)
+				exec(`DELETE FROM scrape_jobs WHERE work_id = ?`, workID)
+				exec(`DELETE FROM serial_chapters WHERE work_id = ?`, workID)
+				exec(`DELETE FROM serial_sources WHERE work_id = ?`, workID)
+				exec(`DELETE FROM book_versions WHERE work_id = ?`, workID)
+				exec(`DELETE FROM library_books WHERE work_id = ?`, workID)
+				exec(`DELETE FROM works WHERE id = ?`, workID)
+				if !ok {
+					_ = ctxTx.Rollback()
+					return
+				}
+				if err := ctxTx.Commit(); err != nil {
+					return
 				}
 				cleanupNewFiles()
 			}
@@ -778,8 +909,8 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		Hash:         bookHash,
 		MetaHash:     metaHash,
 		Format:       format,
-		ChapterCount: len(in.Chapters),
-		AddedCount:   len(in.Chapters),
+		ChapterCount: resultChCnt,
+		AddedCount:   addedChCnt,
 		IsSerial:     isSerial,
 		FilePath:     dstPath,
 	}, nil
@@ -930,12 +1061,13 @@ func (s *Service) AppendChapters(
 	defer unlock()
 
 	// Load existing work metadata & immutable cached chapters from local SQLite.
-	var title, authorsJSON, desc, tagsJSON, coverFile string
+	var title, authorsJSON, desc, tagsJSON, coverFile, lang, publisher, published, isbn string
 	err := s.st.R.QueryRowContext(ctx, `
-SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, '')
+SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, ''),
+       COALESCE(w.language, ''), COALESCE(w.publisher, ''), COALESCE(w.published, ''), COALESCE(w.isbn, '')
 FROM works w
 JOIN serial_sources s ON s.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile)
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile, &lang, &publisher, &published, &isbn)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IngestResult{}, errors.New("serial: work is not an EPUB3 serial")
 	}
@@ -947,6 +1079,10 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 	_ = json.Unmarshal([]byte(authorsJSON), &authors)
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
+	epubLang := strings.TrimSpace(lang)
+	if epubLang == "" {
+		epubLang = "zh-CN"
+	}
 	coverBytes, coverMIME := s.loadWorkCover(coverFile)
 
 	// Aggregate first so budgets are enforced before streaming anything.
@@ -984,9 +1120,10 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	newIdx := 0
 	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
 		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
-			Identifier: identifier, Title: title, Author: author,
-			Description: desc, Language: "zh-CN", Tags: tags,
-			CoverBytes: coverBytes, CoverMIME: coverMIME,
+			Identifier: identifier, Title: title, Author: author, Authors: authors,
+			Description: desc, Language: epubLang, Publisher: publisher, Published: published, ISBN: isbn,
+			Tags: tags, CoverBytes: coverBytes, CoverMIME: coverMIME,
+			ChapterCount: totalChapters,
 		}, func() (packager.EPUBChapter, bool, error) {
 			if rows.Next() {
 				var idx int
@@ -1127,48 +1264,64 @@ func (s *Service) RebuildAllChapters(ctx context.Context, workID string, allChap
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
 
-	var title, authorsJSON, desc, tagsJSON, coverFile string
+	var title, authorsJSON, desc, tagsJSON, coverFile, lang, publisher, published, isbn string
 	if err := s.st.R.QueryRowContext(ctx, `
-SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, '')
+SELECT w.title, w.authors, w.description, w.tags, COALESCE(w.cover_file, ''),
+       COALESCE(w.language, ''), COALESCE(w.publisher, ''), COALESCE(w.published, ''), COALESCE(w.isbn, '')
 FROM works w
 JOIN serial_sources ss ON ss.work_id = w.id
-WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile); err != nil {
+WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile, &lang, &publisher, &published, &isbn); err != nil {
 		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
 	}
 	var authors, tags []string
 	_ = json.Unmarshal([]byte(authorsJSON), &authors)
 	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	author := strings.Join(authors, ", ")
+	epubLang := strings.TrimSpace(lang)
+	if epubLang == "" {
+		epubLang = "zh-CN"
+	}
 	coverBytes, coverMIME := s.loadWorkCover(coverFile)
 
 	if err := validateChapterInputs(ctx, allChapters, 0, 0); err != nil {
 		return IngestResult{}, err
 	}
-	rows := make([]cachedChapterRow, 0, len(allChapters))
 	identifier := StableIdentifier(workID)
 	metaHash := ComputeMetaHash(title, author, identifier)
-	i := 0
-	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
-		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
-			Identifier: identifier, Title: title, Author: author,
-			Description: desc, Language: "zh-CN", Tags: tags,
-			CoverBytes: coverBytes, CoverMIME: coverMIME,
-		}, func() (packager.EPUBChapter, bool, error) {
-			if i >= len(allChapters) {
-				return packager.EPUBChapter{}, false, nil
-			}
-			ch := allChapters[i]
-			idx := i
-			i++
-			cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
-			cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
-			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
-			rows = append(rows, cachedChapterRow{idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
-			return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+	buildRebuild := func(contentTag string) ([]cachedChapterRow, string, string, string, int64, bool, error) {
+		rows := make([]cachedChapterRow, 0, len(allChapters))
+		i := 0
+		h, sha, p, sz, created, berr := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
+			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
+				Identifier: identifier, Title: title, Author: author, Authors: authors,
+				Description: desc, Language: epubLang, Publisher: publisher, Published: published, ISBN: isbn,
+				Tags: tags, CoverBytes: coverBytes, CoverMIME: coverMIME,
+				ChapterCount: len(allChapters), ContentTag: contentTag,
+			}, func() (packager.EPUBChapter, bool, error) {
+				if i >= len(allChapters) {
+					return packager.EPUBChapter{}, false, nil
+				}
+				ch := allChapters[i]
+				idx := i
+				i++
+				cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
+				cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
+				xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+				rows = append(rows, cachedChapterRow{idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
+				return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+			})
 		})
-	})
+		return rows, h, sha, p, sz, created, berr
+	}
+	rows, newHash, fullSHA, dstPath, fileSize, createdFile, err := buildRebuild("")
 	if err != nil {
-		return IngestResult{}, err
+		var selfCol *selfPartialMD5CollisionError
+		if errors.As(err, &selfCol) && len(selfCol.fullSHA) >= 16 {
+			rows, newHash, fullSHA, dstPath, fileSize, createdFile, err = buildRebuild(selfCol.fullSHA[:16])
+		}
+		if err != nil {
+			return IngestResult{}, err
+		}
 	}
 	now := time.Now().UnixMilli()
 	origName := sanitizeFileName(title) + ".epub"
@@ -1290,6 +1443,14 @@ func (c *cappedHashWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type selfPartialMD5CollisionError struct {
+	fullSHA string
+	err     error
+}
+
+func (e *selfPartialMD5CollisionError) Error() string { return e.err.Error() }
+func (e *selfPartialMD5CollisionError) Unwrap() error { return e.err }
+
 // buildAndPublishLibraryFile streams a packaged book to a temp file under the
 // library dir (hashing and size-capping as it writes, fsync before publish),
 // then publishes it to its content-addressed path without ever clobbering an
@@ -1352,11 +1513,17 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 				return "", "", "", 0, false, apperr.Conflict("file hash already belongs to another work")
 			}
 			if existing.Size != fileSize {
-				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different file size")
+				return "", "", "", 0, false, &selfPartialMD5CollisionError{
+					fullSHA: fullSHA,
+					err:     apperr.Conflict("partial MD5 collision: existing book has different file size"),
+				}
 			}
 			if existing.FullSha256 != "" {
 				if existing.FullSha256 != fullSHA {
-					return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing book has different content")
+					return "", "", "", 0, false, &selfPartialMD5CollisionError{
+						fullSHA: fullSHA,
+						err:     apperr.Conflict("partial MD5 collision: existing book has different content"),
+					}
 				}
 				existingVerifiedSHA = true
 			}
@@ -1485,23 +1652,20 @@ func (s *Service) prepareCoverFile(workID string, data []byte, mime string) (cov
 	if err != nil {
 		return "", "", false, err
 	}
+	defer func() { _ = os.Remove(tmp) }()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return "", "", false, err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return "", "", false, err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return "", "", false, err
 	}
 	published, err := publishFileNoClobber(tmp, dst)
 	if err != nil {
-		_ = os.Remove(tmp)
 		return "", "", false, err
 	}
 	return coverFile, coverHash, published, nil
@@ -1656,6 +1820,8 @@ UPDATE library_books SET superseded_at = ?, updated_at = ? WHERE hash = ? AND su
 	}
 
 	// Migrate books rows from old_hash -> new_hash for all live user bookshelves, tombstoning old_hash.
+	// On PK conflict (e.g. v1 -> v2 -> v1), merge fields by LWW clock (and always prefer the active
+	// migrated revision when the target row at newHash is tombstoned).
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO books (
   user_id, book_hash, meta_hash, format, title, source_title, original_filename, author,
@@ -1667,15 +1833,41 @@ SELECT
   user_id, ?, ?, 'EPUB', title, source_title, original_filename, author,
   group_id, group_name, group_updated_at, tags, progress, reading_status, reading_status_updated_at,
   cover_hash, cover_updated_at, page_count, metadata, metadata_updated_at,
-  created_at, ?, NULL, uploaded_at, ?
+  created_at, COALESCE(updated_at, ?), NULL, uploaded_at, ?
 FROM books WHERE book_hash = ? AND deleted_at IS NULL
 ON CONFLICT(user_id, book_hash) DO UPDATE SET
-  meta_hash=excluded.meta_hash, updated_at=excluded.updated_at, deleted_at=NULL, synced_at=excluded.synced_at`,
-		newHash, metaHash, now, now, oldHash); err != nil {
+  meta_hash = excluded.meta_hash,
+  format = excluded.format,
+  title = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.metadata_updated_at, excluded.updated_at, 0) >= COALESCE(books.metadata_updated_at, books.updated_at, 0) THEN excluded.title ELSE books.title END,
+  source_title = COALESCE(excluded.source_title, books.source_title),
+  original_filename = COALESCE(excluded.original_filename, books.original_filename),
+  author = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.metadata_updated_at, excluded.updated_at, 0) >= COALESCE(books.metadata_updated_at, books.updated_at, 0) THEN excluded.author ELSE books.author END,
+  group_id = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.group_updated_at, 0) >= COALESCE(books.group_updated_at, 0) THEN excluded.group_id ELSE books.group_id END,
+  group_name = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.group_updated_at, 0) >= COALESCE(books.group_updated_at, 0) THEN excluded.group_name ELSE books.group_name END,
+  group_updated_at = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.group_updated_at, 0) >= COALESCE(books.group_updated_at, 0) THEN excluded.group_updated_at ELSE books.group_updated_at END,
+  tags = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.metadata_updated_at, excluded.updated_at, 0) >= COALESCE(books.metadata_updated_at, books.updated_at, 0) THEN excluded.tags ELSE books.tags END,
+  progress = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(books.updated_at, 0) THEN excluded.progress ELSE books.progress END,
+  reading_status = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.reading_status_updated_at, 0) >= COALESCE(books.reading_status_updated_at, 0) THEN excluded.reading_status ELSE books.reading_status END,
+  reading_status_updated_at = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.reading_status_updated_at, 0) >= COALESCE(books.reading_status_updated_at, 0) THEN excluded.reading_status_updated_at ELSE books.reading_status_updated_at END,
+  cover_hash = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.cover_updated_at, 0) >= COALESCE(books.cover_updated_at, 0) THEN excluded.cover_hash ELSE books.cover_hash END,
+  cover_updated_at = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.cover_updated_at, 0) >= COALESCE(books.cover_updated_at, 0) THEN excluded.cover_updated_at ELSE books.cover_updated_at END,
+  page_count = COALESCE(excluded.page_count, books.page_count),
+  metadata = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.metadata_updated_at, excluded.updated_at, 0) >= COALESCE(books.metadata_updated_at, books.updated_at, 0) THEN COALESCE(excluded.metadata, books.metadata) ELSE books.metadata END,
+  metadata_updated_at = CASE WHEN books.deleted_at IS NOT NULL OR COALESCE(excluded.metadata_updated_at, excluded.updated_at, 0) >= COALESCE(books.metadata_updated_at, books.updated_at, 0) THEN excluded.metadata_updated_at ELSE books.metadata_updated_at END,
+  uploaded_at = COALESCE(excluded.uploaded_at, books.uploaded_at),
+  updated_at = MAX(COALESCE(books.updated_at, 0), COALESCE(excluded.updated_at, 0), ?),
+  deleted_at = NULL,
+  synced_at = MAX(excluded.synced_at, books.synced_at + 1)`,
+		newHash, metaHash, now, now, oldHash, now); err != nil {
 		return fmt.Errorf("serial: migrate books: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
-UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ?, meta_hash = ? WHERE book_hash = ? AND deleted_at IS NULL`,
+UPDATE books SET updated_at = MAX(COALESCE(updated_at, 0), ?), synced_at = MAX(?, synced_at + 1) WHERE book_hash = ? AND deleted_at IS NULL`,
+		now, now, newHash); err != nil {
+		return fmt.Errorf("serial: bump migrated books clock: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = MAX(?, synced_at + 1), meta_hash = ? WHERE book_hash = ? AND deleted_at IS NULL`,
 		now, now, now, metaHash, oldHash); err != nil {
 		return fmt.Errorf("serial: tombstone old books: %w", err)
 	}
@@ -1683,7 +1875,7 @@ UPDATE books SET deleted_at = ?, updated_at = ?, synced_at = ?, meta_hash = ? WH
 		return fmt.Errorf("serial: update books meta_hash: %w", err)
 	}
 
-	// Migrate book_configs (reading progress / location / xpointer / view_settings) -> new_hash.
+	// Migrate book_configs (reading progress / location / xpointer / view_settings / tts_packs) -> new_hash.
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO book_configs (
   user_id, book_hash, meta_hash, location, xpointer, progress, rsvp_position,
@@ -1691,13 +1883,24 @@ INSERT INTO book_configs (
 )
 SELECT
   user_id, ?, ?, location, xpointer, progress, rsvp_position,
-  search_config, view_settings, tts_packs, created_at, ?, NULL
+  search_config, view_settings, tts_packs, created_at, COALESCE(updated_at, ?), NULL
 FROM book_configs WHERE book_hash = ? AND deleted_at IS NULL
 ON CONFLICT(user_id, book_hash) DO UPDATE SET
-  meta_hash=excluded.meta_hash, location=excluded.location, xpointer=excluded.xpointer,
-  progress=excluded.progress, updated_at=excluded.updated_at, deleted_at=NULL`,
-		newHash, metaHash, now, oldHash); err != nil {
+  meta_hash = excluded.meta_hash,
+  location = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN excluded.location ELSE book_configs.location END,
+  xpointer = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN excluded.xpointer ELSE book_configs.xpointer END,
+  progress = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN excluded.progress ELSE book_configs.progress END,
+  rsvp_position = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN COALESCE(excluded.rsvp_position, book_configs.rsvp_position) ELSE book_configs.rsvp_position END,
+  search_config = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN COALESCE(excluded.search_config, book_configs.search_config) ELSE book_configs.search_config END,
+  view_settings = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN COALESCE(excluded.view_settings, book_configs.view_settings) ELSE book_configs.view_settings END,
+  tts_packs = CASE WHEN book_configs.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_configs.updated_at, 0) THEN COALESCE(excluded.tts_packs, book_configs.tts_packs) ELSE book_configs.tts_packs END,
+  updated_at = MAX(COALESCE(book_configs.updated_at, 0), COALESCE(excluded.updated_at, 0), ?),
+  deleted_at = NULL`,
+		newHash, metaHash, now, oldHash, now); err != nil {
 		return fmt.Errorf("serial: migrate book_configs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE book_configs SET updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE book_hash = ? AND deleted_at IS NULL`, now, newHash); err != nil {
+		return fmt.Errorf("serial: bump migrated book_configs clock: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE book_configs SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
 		return fmt.Errorf("serial: tombstone old book_configs: %w", err)
@@ -1711,12 +1914,29 @@ INSERT INTO book_notes (
 )
 SELECT
   user_id, ?, id, ?, type, cfi, xpointer0, xpointer1, page,
-  text, style, color, note, global, ink, crosspoint, created_at, ?, NULL
+  text, style, color, note, global, ink, crosspoint, created_at, COALESCE(updated_at, ?), NULL
 FROM book_notes WHERE book_hash = ? AND deleted_at IS NULL
 ON CONFLICT(user_id, book_hash, id) DO UPDATE SET
-  meta_hash=excluded.meta_hash, cfi=excluded.cfi, text=excluded.text, note=excluded.note, updated_at=excluded.updated_at, deleted_at=NULL`,
-		newHash, metaHash, now, oldHash); err != nil {
+  meta_hash = excluded.meta_hash,
+  type = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.type ELSE book_notes.type END,
+  cfi = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.cfi ELSE book_notes.cfi END,
+  xpointer0 = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.xpointer0 ELSE book_notes.xpointer0 END,
+  xpointer1 = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.xpointer1 ELSE book_notes.xpointer1 END,
+  page = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.page ELSE book_notes.page END,
+  text = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.text ELSE book_notes.text END,
+  style = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.style ELSE book_notes.style END,
+  color = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.color ELSE book_notes.color END,
+  note = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN excluded.note ELSE book_notes.note END,
+  global = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN COALESCE(excluded.global, book_notes.global) ELSE book_notes.global END,
+  ink = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN COALESCE(excluded.ink, book_notes.ink) ELSE book_notes.ink END,
+  crosspoint = CASE WHEN book_notes.deleted_at IS NOT NULL OR COALESCE(excluded.updated_at, 0) >= COALESCE(book_notes.updated_at, 0) THEN COALESCE(excluded.crosspoint, book_notes.crosspoint) ELSE book_notes.crosspoint END,
+  updated_at = MAX(COALESCE(book_notes.updated_at, 0), COALESCE(excluded.updated_at, 0), ?),
+  deleted_at = NULL`,
+		newHash, metaHash, now, oldHash, now); err != nil {
 		return fmt.Errorf("serial: migrate book_notes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE book_notes SET updated_at = MAX(COALESCE(updated_at, 0), ?) WHERE book_hash = ? AND deleted_at IS NULL`, now, newHash); err != nil {
+		return fmt.Errorf("serial: bump migrated book_notes clock: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE book_notes SET deleted_at = ?, updated_at = ? WHERE book_hash = ? AND deleted_at IS NULL`, now, now, oldHash); err != nil {
 		return fmt.Errorf("serial: tombstone old book_notes: %w", err)
@@ -1800,8 +2020,23 @@ func nullableStr(s string) any {
 }
 
 func sanitizeFileName(name string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, name)
 	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", `"`, "_", "<", "_", ">", "_", "|", "_")
-	out := strings.TrimSpace(r.Replace(name))
+	out := strings.TrimSpace(r.Replace(cleaned))
+	out = strings.Trim(out, ".")
+	if len(out) > maxSanitizedNameBytes {
+		end := maxSanitizedNameBytes
+		for end > 0 && !utf8.RuneStart(out[end]) {
+			end--
+		}
+		out = strings.TrimSpace(out[:end])
+		out = strings.Trim(out, ".")
+	}
 	if out == "" {
 		return "book"
 	}

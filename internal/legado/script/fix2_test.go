@@ -123,10 +123,13 @@ func TestFix2CookieExactHostBuckets(t *testing.T) {
 }
 
 // Sibling subdomains under the same registrable parent must NOT receive cookies
-// set on a host-specific bucket; parent-domain cookies remain visible and public
-// suffixes are denied.
+// set on a host-specific bucket; subdomain sources must NOT write cookies to their
+// parent domain (S6-04), parent-domain cookies seeded on the parent remain readable,
+// and public suffixes are denied.
 func TestFix2CookieSiblingSubdomainDeniedAndPublicSuffixDenied(t *testing.T) {
 	shared := fetcher.NewSessionCookieStore()
+	// Host-side parent cookie remains readable by subdomains, while subdomain JS cannot write to parent.
+	shared.Save("example.com", []*http.Cookie{{Name: "p", Value: "1"}})
 	src := &domain.BookSource{SourceID: "sib", BookSourceURL: "https://www.example.com"}
 	rt := script.NewRuntime(script.Policy{
 		Source: src, SourceKey: src.BookSourceURL, BaseURL: src.BookSourceURL,
@@ -135,7 +138,7 @@ func TestFix2CookieSiblingSubdomainDeniedAndPublicSuffixDenied(t *testing.T) {
 	ctx := context.Background()
 	out, err := rt.Eval(ctx, `
 		cookie.setCookie("https://www.example.com/", "tok=abc");
-		cookie.setCookie("https://example.com/", "p=1");
+		cookie.setCookie("https://example.com/", "poison=1");
 		[
 			cookie.getCookie("https://www.example.com/"),
 			cookie.getCookie("https://api.example.com/"),
@@ -149,6 +152,9 @@ func TestFix2CookieSiblingSubdomainDeniedAndPublicSuffixDenied(t *testing.T) {
 	}
 	if out != "p=1; tok=abc||||" && out != "tok=abc; p=1||||" {
 		t.Fatalf("sibling subdomain isolation failed: %q", out)
+	}
+	if got := shared.List("example.com")["poison"]; got != "" {
+		t.Fatalf("subdomain www.example.com poisoned parent example.com cookie jar: %q", got)
 	}
 
 	// Public suffix entries must not act as shared parents. Under the PSL,

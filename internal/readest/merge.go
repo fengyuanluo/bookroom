@@ -5,7 +5,6 @@ package readest
 
 import (
 	"encoding/json"
-	"slices"
 
 	"bookroom/internal/store/db"
 )
@@ -163,6 +162,64 @@ func sanitizeBookClocks(b *db.Book, now, maxSkew int64, legacyStored bool) *db.B
 	return &out
 }
 
+// sanitizeConfigClocks clamps future-skewed timestamps on a BookConfig row.
+func sanitizeConfigClocks(c *db.BookConfig, now, maxSkew int64, legacyStored bool) *db.BookConfig {
+	if c == nil {
+		return nil
+	}
+	limit := now + maxSkew
+	replacement := limit
+	if legacyStored {
+		replacement = now
+	}
+	clampPtr := func(p *int64) *int64 {
+		if p == nil || *p <= limit {
+			return p
+		}
+		return new(replacement)
+	}
+	out := *c
+	out.CreatedAt = clampPtr(c.CreatedAt)
+	out.UpdatedAt = clampPtr(c.UpdatedAt)
+	out.DeletedAt = clampPtr(c.DeletedAt)
+	return &out
+}
+
+// sanitizeNoteClocks clamps future-skewed timestamps on a BookNote row.
+func sanitizeNoteClocks(n *db.BookNote, now, maxSkew int64, legacyStored bool) *db.BookNote {
+	if n == nil {
+		return nil
+	}
+	limit := now + maxSkew
+	replacement := limit
+	if legacyStored {
+		replacement = now
+	}
+	clampPtr := func(p *int64) *int64 {
+		if p == nil || *p <= limit {
+			return p
+		}
+		return new(replacement)
+	}
+	out := *n
+	out.CreatedAt = clampPtr(n.CreatedAt)
+	out.UpdatedAt = clampPtr(n.UpdatedAt)
+	out.DeletedAt = clampPtr(n.DeletedAt)
+	return &out
+}
+
+// rowClientIsNewer compares rows by their effective change timestamp max(updated_at, deleted_at),
+// breaking same-millisecond ties in favor of a tombstone so stale live rows cannot resurrect a
+// newer deletion and ancient tombstones cannot delete a newer live row.
+func rowClientIsNewer(clientUpdated, clientDeleted, serverUpdated, serverDeleted *int64) bool {
+	cAt := latestChangeMs(clientUpdated, clientDeleted)
+	sAt := latestChangeMs(serverUpdated, serverDeleted)
+	if cAt != sAt {
+		return cAt > sAt
+	}
+	return ms(clientDeleted) > ms(serverDeleted)
+}
+
 // mergeBook resolves a pushed books row against the stored one. It returns the row to write, or nil when the
 // stored row stays authoritative.
 func mergeBook(client, server *db.Book) *db.Book {
@@ -176,7 +233,7 @@ func mergeBookAt(client, server *db.Book, now int64) *db.Book {
 		client = sanitizeBookClocks(client, now, maxConfigFutureSkewMs, false)
 		server = sanitizeBookClocks(server, now, maxConfigFutureSkewMs, true)
 	}
-	clientIsNewer := ms(client.DeletedAt) > ms(server.DeletedAt) || ms(client.UpdatedAt) > ms(server.UpdatedAt)
+	clientIsNewer := rowClientIsNewer(client.UpdatedAt, client.DeletedAt, server.UpdatedAt, server.DeletedAt)
 	status, statusAt := resolveReadingStatusMerge(client, server)
 	cover, coverAt := resolveCoverMerge(client, server)
 	meta := resolveMetadataMerge(client, server, clientIsNewer)
@@ -240,7 +297,14 @@ func keepOmittedConfigColumns(client, server *db.BookConfig, om configOmitted) *
 	return &out
 }
 
-// parseTTSPacks decodes one packs JSON blob into destination->ordered unique names.
+const (
+	maxTTSPackDests        = 64
+	maxTTSPackNamesPerDest = 2048
+	maxTTSPackTotalNames   = 4096
+)
+
+// parseTTSPacks decodes one packs JSON blob into destination->ordered unique names in O(N) time
+// with bounded destination and item caps.
 func parseTTSPacks(raw *string) map[string][]string {
 	merged := map[string][]string{}
 	if raw == nil {
@@ -250,19 +314,31 @@ func parseTTSPacks(raw *string) map[string][]string {
 	if json.Unmarshal([]byte(*raw), &packs) != nil {
 		return merged
 	}
+	totalNames := 0
 	for dest, rawVal := range packs {
+		if len(merged) >= maxTTSPackDests {
+			break
+		}
 		var names []any
 		if json.Unmarshal(rawVal, &names) != nil {
 			continue
 		}
-		list := merged[dest]
-		if list == nil {
-			list = []string{}
-		}
+		list := make([]string, 0, min(len(names), maxTTSPackNamesPerDest))
+		seen := make(map[string]struct{}, min(len(names), maxTTSPackNamesPerDest))
 		for _, n := range names {
-			if s, ok := n.(string); ok && !slices.Contains(list, s) {
-				list = append(list, s)
+			s, ok := n.(string)
+			if !ok {
+				continue
 			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			if len(list) >= maxTTSPackNamesPerDest || totalNames >= maxTTSPackTotalNames {
+				break
+			}
+			seen[s] = struct{}{}
+			list = append(list, s)
+			totalNames++
 		}
 		merged[dest] = list
 	}
@@ -275,15 +351,32 @@ func encodeTTSPacks(packs map[string][]string) string {
 }
 
 func mergeParsedTTSPacks(dst, src map[string][]string) {
+	totalNames := 0
+	for _, list := range dst {
+		totalNames += len(list)
+	}
 	for dest, names := range src {
-		list := dst[dest]
-		if list == nil {
-			list = []string{}
+		list, exists := dst[dest]
+		if !exists {
+			if len(dst) >= maxTTSPackDests {
+				continue
+			}
+			list = make([]string, 0, min(len(names), maxTTSPackNamesPerDest))
+		}
+		seen := make(map[string]struct{}, len(list))
+		for _, s := range list {
+			seen[s] = struct{}{}
 		}
 		for _, s := range names {
-			if !slices.Contains(list, s) {
-				list = append(list, s)
+			if _, dup := seen[s]; dup {
+				continue
 			}
+			if len(list) >= maxTTSPackNamesPerDest || totalNames >= maxTTSPackTotalNames {
+				break
+			}
+			seen[s] = struct{}{}
+			list = append(list, s)
+			totalNames++
 		}
 		dst[dest] = list
 	}
@@ -331,7 +424,7 @@ func resolveTTSPacksMerge(client, server *string) (*string, bool) {
 
 // mergeConfig resolves a pushed book config. packOnly marks a pack-only seed (updatedAt 0 with packs).
 func mergeConfig(client, server *db.BookConfig, om configOmitted) *db.BookConfig {
-	clientIsNewer := ms(client.DeletedAt) > ms(server.DeletedAt) || ms(client.UpdatedAt) > ms(server.UpdatedAt)
+	clientIsNewer := rowClientIsNewer(client.UpdatedAt, client.DeletedAt, server.UpdatedAt, server.DeletedAt)
 	packs, packsChanged := resolveTTSPacksMerge(client.TtsPacks, server.TtsPacks)
 	if clientIsNewer {
 		out := keepOmittedConfigColumns(client, server, om)
@@ -378,7 +471,7 @@ func takesNoteAnchor(client, server *db.BookNote) bool {
 
 // mergeNote resolves a pushed note against the stored one.
 func mergeNote(client, server *db.BookNote, om noteOmitted) *db.BookNote {
-	clientIsNewer := ms(client.DeletedAt) > ms(server.DeletedAt) || ms(client.UpdatedAt) > ms(server.UpdatedAt)
+	clientIsNewer := rowClientIsNewer(client.UpdatedAt, client.DeletedAt, server.UpdatedAt, server.DeletedAt)
 	if clientIsNewer {
 		return keepOmittedNoteColumns(client, server, om)
 	}

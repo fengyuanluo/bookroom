@@ -22,6 +22,10 @@ const (
 	DefaultHotCacheMaxBytes int64 = 4 << 30
 	// DefaultHotCacheMaxFileBytes bypasses caching for oversized single files.
 	DefaultHotCacheMaxFileBytes int64 = 256 << 20
+	// hotCachePopulateTimeout bounds detached singleflight population copies so a
+	// canceled leader cannot poison followers while a hung FUSE mount still times out.
+	hotCachePopulateTimeout = 5 * time.Minute
+	hotCacheMaxGenEntries   = 65536
 )
 
 // IsCompressibleTextMIME reports whether mime is a text book format (TXT, MD, FB2)
@@ -33,15 +37,27 @@ func IsCompressibleTextMIME(mime string) bool {
 }
 
 type hotCacheEntry struct {
-	hash    string
-	binPath string
-	binSize int64
-	gzPath  string
-	gzSize  int64
+	hash     string
+	binPath  string
+	binSize  int64
+	gzPath   string
+	gzSize   int64
+	refCount int
+	evicted  bool
 }
 
 func (e *hotCacheEntry) totalBytes() int64 {
 	return e.binSize + e.gzSize
+}
+
+// HotCacheOpenResult holds an already-opened file handle returned by HotCache.ResolveOpen.
+// Because the handle is opened while the cache entry is pinned under hc.mu, concurrent LRU
+// eviction or Delete cannot cause an ENOENT race between path resolution and os.Open.
+type HotCacheOpenResult struct {
+	File   *os.File
+	Size   int64
+	IsGzip bool
+	Cached bool
 }
 
 // HotCache is a content-addressed local SSD LRU disk cache for immutable library book files,
@@ -55,6 +71,8 @@ type HotCache struct {
 	entries    map[string]*list.Element
 	lru        *list.List // front = MRU
 	totalBytes int64
+	gen        map[string]uint64
+	genBase    uint64
 
 	sf   singleflight.Group
 	gzSF singleflight.Group
@@ -68,11 +86,14 @@ func NewHotCache(dir string, maxBytes int64) (*HotCache, error) {
 		maxFileBytes: DefaultHotCacheMaxFileBytes,
 		entries:      make(map[string]*list.Element),
 		lru:          list.New(),
+		gen:          make(map[string]uint64),
 	}
 	if maxBytes <= 0 {
 		hc.maxBytes = 0
+		hc.maxFileBytes = 0
 		return hc, nil
 	}
+	hc.maxFileBytes = clampHotCacheFileBytes(hc.maxFileBytes, hc.maxBytes)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
@@ -80,24 +101,95 @@ func NewHotCache(dir string, maxBytes int64) (*HotCache, error) {
 	return hc, nil
 }
 
+// clampHotCacheFileBytes guarantees a single cached entry stays strictly below the
+// total cache budget so one file cannot immediately self-evict or cause 1-slot thrashing.
+func clampHotCacheFileBytes(maxFile, maxBytes int64) int64 {
+	if maxBytes <= 1 {
+		return 0
+	}
+	ceiling := maxBytes - 1
+	if maxFile <= 0 || maxFile > ceiling {
+		return ceiling
+	}
+	return maxFile
+}
+
 // Enabled reports whether the hot cache has a positive byte budget.
 func (hc *HotCache) Enabled() bool {
 	return hc != nil && hc.maxBytes > 0
 }
 
-// SetMaxFileBytes overrides the per-file cache threshold (primarily for tests).
+// SetMaxFileBytes overrides the per-file cache threshold (clamped below maxBytes).
 func (hc *HotCache) SetMaxFileBytes(n int64) {
 	if hc == nil {
 		return
 	}
 	hc.mu.Lock()
-	hc.maxFileBytes = n
+	if hc.maxBytes > 0 {
+		hc.maxFileBytes = clampHotCacheFileBytes(n, hc.maxBytes)
+	} else {
+		hc.maxFileBytes = 0
+	}
 	hc.mu.Unlock()
 }
 
 func (hc *HotCache) entryPaths(hash string) (binPath, gzPath string) {
 	sub := filepath.Join(hc.dir, hash[:2])
 	return filepath.Join(sub, hash+".bin"), filepath.Join(sub, hash+".gz")
+}
+
+func (hc *HotCache) currentGenLocked(hash string) uint64 {
+	return hc.genBase + hc.gen[hash]
+}
+
+func (hc *HotCache) bumpGenLocked(hash string) {
+	if hc.gen == nil {
+		hc.gen = make(map[string]uint64)
+	}
+	if len(hc.gen) >= hotCacheMaxGenEntries {
+		hc.genBase++
+		clear(hc.gen)
+	}
+	hc.gen[hash]++
+}
+
+func (hc *HotCache) unpin(ent *hotCacheEntry) {
+	if ent == nil {
+		return
+	}
+	var removeBin, removeGZ string
+	hc.mu.Lock()
+	if ent.refCount > 0 {
+		ent.refCount--
+	}
+	if ent.evicted && ent.refCount == 0 {
+		removeBin, removeGZ = ent.binPath, ent.gzPath
+		ent.binPath, ent.gzPath = "", ""
+	}
+	hc.mu.Unlock()
+	removeFiles(removeBin, removeGZ)
+}
+
+func removeFiles(paths ...string) {
+	for _, p := range paths {
+		if p != "" {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func validGzipFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return false
+	}
+	_ = zr.Close()
+	return true
 }
 
 func (hc *HotCache) scanExisting() {
@@ -119,13 +211,20 @@ func (hc *HotCache) scanExisting() {
 		if err != nil {
 			continue
 		}
+		validBins := make(map[string]os.FileInfo)
+		var gzFiles []string
 		for _, f := range files {
 			if f.IsDir() {
 				continue
 			}
 			name := f.Name()
+			full := filepath.Join(shDir, name)
 			if strings.Contains(name, ".part-") {
-				_ = os.Remove(filepath.Join(shDir, name))
+				_ = os.Remove(full)
+				continue
+			}
+			if strings.HasSuffix(name, ".gz") {
+				gzFiles = append(gzFiles, name)
 				continue
 			}
 			if !strings.HasSuffix(name, ".bin") {
@@ -136,15 +235,39 @@ func (hc *HotCache) scanExisting() {
 				continue
 			}
 			info, err := f.Info()
-			if err != nil || info.Size() <= 0 {
+			if err != nil {
 				continue
 			}
+			if info.Size() <= 0 || (hc.maxFileBytes > 0 && info.Size() > hc.maxFileBytes) || info.Size() >= hc.maxBytes {
+				_ = os.Remove(full)
+				continue
+			}
+			validBins[hash] = info
+		}
+		// Clean orphan, 0-byte, or corrupt .gz files before accounting live entries.
+		validGZs := make(map[string]int64)
+		for _, name := range gzFiles {
+			full := filepath.Join(shDir, name)
+			hash := strings.TrimSuffix(name, ".gz")
+			binInfo, hasBin := validBins[hash]
+			if !hasBin {
+				_ = os.Remove(full)
+				continue
+			}
+			ginfo, gerr := os.Stat(full)
+			if gerr != nil || ginfo.IsDir() || ginfo.Size() <= 0 || binInfo.Size()+ginfo.Size() > hc.maxBytes || !validGzipFile(full) {
+				_ = os.Remove(full)
+				continue
+			}
+			validGZs[hash] = ginfo.Size()
+		}
+		for hash, info := range validBins {
 			binPath, gzPath := hc.entryPaths(hash)
 			var gzSize int64
 			var actualGZ string
-			if ginfo, gerr := os.Stat(gzPath); gerr == nil && !ginfo.IsDir() && ginfo.Size() > 0 {
+			if gs, ok := validGZs[hash]; ok {
 				actualGZ = gzPath
-				gzSize = ginfo.Size()
+				gzSize = gs
 			}
 			items = append(items, diskItem{
 				entry: hotCacheEntry{
@@ -163,25 +286,109 @@ func (hc *HotCache) scanExisting() {
 		return items[i].modTime.Before(items[j].modTime)
 	})
 	hc.mu.Lock()
-	defer hc.mu.Unlock()
 	for i := range items {
 		ent := items[i].entry
 		el := hc.lru.PushFront(&ent)
 		hc.entries[ent.hash] = el
 		hc.totalBytes += ent.totalBytes()
 	}
-	hc.evictLocked()
+	toRemove := hc.evictLocked()
+	hc.mu.Unlock()
+	removeFiles(toRemove...)
+}
+
+// ResolveOpen returns an open file handle for hash (preferring the pre-compressed .gz
+// sidecar when preferGzip is true and available), falling back transparently to srcPath
+// if caching is disabled, bypassed, or evicted concurrently.
+func (hc *HotCache) ResolveOpen(ctx context.Context, hash, srcPath string, origSize int64, wantGzipSidecar, preferGzip bool) (*HotCacheOpenResult, error) {
+	openSource := func() (*HotCacheOpenResult, error) {
+		f, err := os.Open(srcPath)
+		if err != nil {
+			return nil, err
+		}
+		return &HotCacheOpenResult{File: f, Size: origSize, IsGzip: false, Cached: false}, nil
+	}
+	if hc == nil || !hc.Enabled() || !IsHash(hash) || origSize <= 0 {
+		return openSource()
+	}
+
+	tryOpenPinned := func() (*HotCacheOpenResult, bool) {
+		hc.mu.Lock()
+		el, ok := hc.entries[hash]
+		if !ok {
+			hc.mu.Unlock()
+			return nil, false
+		}
+		ent := el.Value.(*hotCacheEntry)
+		if ent.binSize != origSize {
+			removed := hc.evictElementLocked(el)
+			hc.mu.Unlock()
+			removeFiles(removed...)
+			return nil, false
+		}
+		hc.lru.MoveToFront(el)
+		ent.refCount++
+		binPath, gzPath, gzSize := ent.binPath, ent.gzPath, ent.gzSize
+		hc.mu.Unlock()
+
+		if wantGzipSidecar && gzPath == "" {
+			if gp, gs, gerr := hc.ensureGzipSidecar(hash, binPath, origSize); gerr == nil {
+				gzPath, gzSize = gp, gs
+			}
+		}
+		if preferGzip && gzPath != "" && gzSize > 0 {
+			if gzf, gerr := os.Open(gzPath); gerr == nil {
+				hc.unpin(ent)
+				return &HotCacheOpenResult{File: gzf, Size: gzSize, IsGzip: true, Cached: true}, true
+			}
+		}
+		bf, berr := os.Open(binPath)
+		hc.unpin(ent)
+		if berr == nil {
+			return &HotCacheOpenResult{File: bf, Size: origSize, IsGzip: false, Cached: true}, true
+		}
+		if errors.Is(berr, os.ErrNotExist) {
+			hc.mu.Lock()
+			if curEl, ok := hc.entries[hash]; ok && curEl == el {
+				removed := hc.evictElementLocked(curEl)
+				hc.mu.Unlock()
+				removeFiles(removed...)
+			} else {
+				hc.mu.Unlock()
+			}
+		}
+		return nil, false
+	}
+
+	if res, ok := tryOpenPinned(); ok {
+		return res, nil
+	}
+
+	_, _, _, cached, err := hc.Resolve(ctx, hash, srcPath, origSize, wantGzipSidecar)
+	if err != nil {
+		return nil, err
+	}
+	if cached {
+		if res, ok := tryOpenPinned(); ok {
+			return res, nil
+		}
+	}
+	return openSource()
 }
 
 // Resolve returns a local SSD path (and optional .gz sidecar path + size) for hash,
 // streaming from srcPath into the cache on miss via singleflight.
-// Files exceeding maxFileBytes or when caching is disabled bypass the cache and return srcPath.
+// Files exceeding maxFileBytes (always clamped below maxBytes) or when caching is disabled
+// bypass the cache and return srcPath.
 func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize int64, wantGzipSidecar bool) (servePath, gzPath string, gzSize int64, cached bool, err error) {
 	if hc == nil || !hc.Enabled() || !IsHash(hash) || origSize <= 0 {
 		return srcPath, "", 0, false, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", "", 0, false, err
+	}
 	hc.mu.Lock()
-	maxFile := hc.maxFileBytes
+	maxFile := clampHotCacheFileBytes(hc.maxFileBytes, hc.maxBytes)
 	el, ok := hc.entries[hash]
 	if ok {
 		ent := el.Value.(*hotCacheEntry)
@@ -201,10 +408,13 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 			}
 		}
 		// Stale or missing on disk; drop entry and repopulate.
-		hc.removeElementLocked(el)
+		removed := hc.evictElementLocked(el)
+		hc.mu.Unlock()
+		removeFiles(removed...)
+	} else {
+		hc.mu.Unlock()
 	}
-	hc.mu.Unlock()
-	if maxFile > 0 && origSize > maxFile {
+	if maxFile <= 0 || origSize > maxFile || origSize >= hc.maxBytes {
 		return srcPath, "", 0, false, nil
 	}
 
@@ -214,10 +424,7 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 		gzSize    int64
 		cached    bool
 	}
-	v, err, _ := hc.sf.Do(hash, func() (any, error) {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+	ch := hc.sf.DoChan(hash, func() (any, error) {
 		// Re-check after winning singleflight.
 		hc.mu.Lock()
 		if el, ok := hc.entries[hash]; ok {
@@ -235,21 +442,43 @@ func (hc *HotCache) Resolve(ctx context.Context, hash, srcPath string, origSize 
 					return resolved{servePath: sp, gzPath: gp, gzSize: gs, cached: true}, nil
 				}
 			}
-			hc.removeElementLocked(el)
+			removed := hc.evictElementLocked(el)
+			hc.mu.Unlock()
+			removeFiles(removed...)
+		} else {
+			hc.mu.Unlock()
 		}
-		hc.mu.Unlock()
 
-		ent, popErr := hc.populateFromFile(hash, srcPath, origSize, wantGzipSidecar)
+		// Detached bounded context prevents one canceled leader from poisoning followers
+		// while still bounding hung reads.
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hotCachePopulateTimeout)
+		defer cancel()
+
+		ent, stored, popErr := hc.populateFromFile(workCtx, hash, srcPath, origSize, wantGzipSidecar)
 		if popErr != nil {
 			return nil, popErr
 		}
+		if !stored {
+			return resolved{servePath: srcPath, cached: false}, nil
+		}
 		return resolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}, nil
 	})
-	if err != nil {
-		return "", "", 0, false, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return "", "", 0, false, res.Err
+		}
+		r := res.Val.(resolved)
+		// If a non-gzip leader won singleflight while a gzip follower joined, build the sidecar now.
+		if r.cached && wantGzipSidecar && r.gzPath == "" {
+			if gp, gs, gerr := hc.ensureGzipSidecar(hash, r.servePath, origSize); gerr == nil {
+				r.gzPath, r.gzSize = gp, gs
+			}
+		}
+		return r.servePath, r.gzPath, r.gzSize, r.cached, nil
+	case <-ctx.Done():
+		return "", "", 0, false, ctx.Err()
 	}
-	r := v.(resolved)
-	return r.servePath, r.gzPath, r.gzSize, r.cached, nil
 }
 
 // StoreFromLocalFile warms the hot cache from an already-local temporary file (e.g. during ingest)
@@ -259,13 +488,13 @@ func (hc *HotCache) StoreFromLocalFile(hash, localPath string, origSize int64, c
 		return
 	}
 	hc.mu.Lock()
-	maxFile := hc.maxFileBytes
+	maxFile := clampHotCacheFileBytes(hc.maxFileBytes, hc.maxBytes)
 	if _, ok := hc.entries[hash]; ok {
 		hc.mu.Unlock()
 		return
 	}
 	hc.mu.Unlock()
-	if maxFile > 0 && origSize > maxFile {
+	if maxFile <= 0 || origSize > maxFile || origSize >= hc.maxBytes {
 		return
 	}
 	_, _, _ = hc.sf.Do(hash, func() (any, error) {
@@ -275,43 +504,65 @@ func (hc *HotCache) StoreFromLocalFile(hash, localPath string, origSize int64, c
 			return nil, nil
 		}
 		hc.mu.Unlock()
-		_, err := hc.populateFromFile(hash, localPath, origSize, compressible)
+		workCtx, cancel := context.WithTimeout(context.Background(), hotCachePopulateTimeout)
+		defer cancel()
+		_, _, err := hc.populateFromFile(workCtx, hash, localPath, origSize, compressible)
 		return nil, err
 	})
 }
 
 // Delete evicts hash from memory and removes its cached files from disk.
+// A per-hash generation counter prevents concurrent in-flight populateFromFile or
+// ensureGzipSidecar calls from resurrecting the deleted entry.
 func (hc *HotCache) Delete(hash string) {
 	if hc == nil || !IsHash(hash) {
 		return
 	}
 	hc.mu.Lock()
+	hc.bumpGenLocked(hash)
+	var toRemove []string
 	if el, ok := hc.entries[hash]; ok {
-		hc.removeElementLocked(el)
+		toRemove = hc.evictElementLocked(el)
+	} else {
+		binPath, gzPath := hc.entryPaths(hash)
+		toRemove = []string{binPath, gzPath}
 	}
 	hc.mu.Unlock()
-	binPath, gzPath := hc.entryPaths(hash)
-	_ = os.Remove(binPath)
-	_ = os.Remove(gzPath)
-	_ = os.Remove(filepath.Dir(binPath))
+	removeFiles(toRemove...)
 }
 
-func (hc *HotCache) populateFromFile(hash, srcPath string, origSize int64, makeGZ bool) (hotCacheEntry, error) {
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func (hc *HotCache) populateFromFile(ctx context.Context, hash, srcPath string, origSize int64, makeGZ bool) (hotCacheEntry, bool, error) {
+	hc.mu.Lock()
+	startGen := hc.currentGenLocked(hash)
+	hc.mu.Unlock()
+
 	in, err := os.Open(srcPath)
 	if err != nil {
-		return hotCacheEntry{}, err
+		return hotCacheEntry{}, false, err
 	}
 	defer in.Close()
 
 	binPath, gzPath := hc.entryPaths(hash)
 	if err := os.MkdirAll(filepath.Dir(binPath), 0o750); err != nil {
-		return hotCacheEntry{}, err
+		return hotCacheEntry{}, false, err
 	}
 	suffix := ".part-" + uuid.NewString()[:8]
 	binTmp := binPath + suffix
 	binOut, err := os.OpenFile(binTmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
-		return hotCacheEntry{}, err
+		return hotCacheEntry{}, false, err
 	}
 	cleanupBin := true
 	defer func() {
@@ -356,34 +607,76 @@ func (hc *HotCache) populateFromFile(hash, srcPath string, origSize int64, makeG
 		}
 	}()
 
-	n, copyErr := io.Copy(dst, in)
+	n, copyErr := io.Copy(dst, ctxReader{ctx: ctx, r: in})
 	if copyErr != nil {
-		return hotCacheEntry{}, copyErr
+		return hotCacheEntry{}, false, copyErr
 	}
 	if origSize > 0 && n != origSize {
-		return hotCacheEntry{}, errors.New("hotcache: source size mismatch")
+		return hotCacheEntry{}, false, errors.New("hotcache: source size mismatch")
+	}
+	if err := binOut.Sync(); err != nil {
+		return hotCacheEntry{}, false, err
 	}
 	if err := binOut.Close(); err != nil {
-		return hotCacheEntry{}, err
+		return hotCacheEntry{}, false, err
 	}
-	if err := os.Rename(binTmp, binPath); err != nil {
-		return hotCacheEntry{}, err
-	}
-	cleanupBin = false
 
-	var actualGZ string
+	var gzReady bool
 	var gzSize int64
 	if gzWriter != nil {
 		if err := gzWriter.Close(); err == nil {
-			if err := gzOut.Close(); err == nil {
-				if st, serr := os.Stat(gzTmp); serr == nil && st.Size() > 0 {
-					if rerr := os.Rename(gzTmp, gzPath); rerr == nil {
-						cleanupGZ = false
-						actualGZ = gzPath
+			gzWriter = nil
+			if err := gzOut.Sync(); err == nil {
+				if err := gzOut.Close(); err == nil {
+					gzOut = nil
+					if st, serr := os.Stat(gzTmp); serr == nil && st.Size() > 0 {
+						gzReady = true
 						gzSize = st.Size()
 					}
 				}
 			}
+		}
+	}
+
+	// Atomically check generation, budget fit, and rename under hc.mu so Delete() cannot race
+	// between generation check and rename, and an entry that exceeds maxBytes is never inserted
+	// only to be immediately evicted.
+	hc.mu.Lock()
+	if hc.currentGenLocked(hash) != startGen {
+		hc.mu.Unlock()
+		return hotCacheEntry{}, false, nil
+	}
+	maxFile := clampHotCacheFileBytes(hc.maxFileBytes, hc.maxBytes)
+	if maxFile <= 0 || n > maxFile || n >= hc.maxBytes {
+		hc.mu.Unlock()
+		return hotCacheEntry{}, false, nil
+	}
+	if gzReady && n+gzSize > hc.maxBytes {
+		// Drop .gz sidecar rather than exceeding total cache budget.
+		gzReady = false
+		gzSize = 0
+	}
+	needBytes := n
+	if gzReady {
+		needBytes += gzSize
+	}
+	if !hc.canAccommodateLocked(hash, needBytes) {
+		hc.mu.Unlock()
+		return hotCacheEntry{}, false, nil
+	}
+	if err := os.Rename(binTmp, binPath); err != nil {
+		hc.mu.Unlock()
+		return hotCacheEntry{}, false, err
+	}
+	cleanupBin = false
+
+	var actualGZ string
+	var actualGZSize int64
+	if gzReady {
+		if rerr := os.Rename(gzTmp, gzPath); rerr == nil {
+			cleanupGZ = false
+			actualGZ = gzPath
+			actualGZSize = gzSize
 		}
 	}
 
@@ -392,10 +685,12 @@ func (hc *HotCache) populateFromFile(hash, srcPath string, origSize int64, makeG
 		binPath: binPath,
 		binSize: n,
 		gzPath:  actualGZ,
-		gzSize:  gzSize,
+		gzSize:  actualGZSize,
 	}
-	hc.upsertEntry(ent)
-	return ent, nil
+	toRemove := hc.upsertEntryLocked(ent)
+	hc.mu.Unlock()
+	removeFiles(toRemove...)
+	return ent, true, nil
 }
 
 func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (string, int64, error) {
@@ -405,15 +700,22 @@ func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (str
 	}
 	v, err, _ := hc.gzSF.Do(hash, func() (any, error) {
 		hc.mu.Lock()
-		if el, ok := hc.entries[hash]; ok {
-			ent := el.Value.(*hotCacheEntry)
-			if ent.gzPath != "" && ent.gzSize > 0 {
-				res := gzRes{path: ent.gzPath, size: ent.gzSize}
-				hc.mu.Unlock()
-				return res, nil
-			}
+		startGen := hc.currentGenLocked(hash)
+		el, ok := hc.entries[hash]
+		if !ok {
+			hc.mu.Unlock()
+			return nil, os.ErrNotExist
 		}
+		ent := el.Value.(*hotCacheEntry)
+		if ent.gzPath != "" && ent.gzSize > 0 {
+			res := gzRes{path: ent.gzPath, size: ent.gzSize}
+			hc.mu.Unlock()
+			return res, nil
+		}
+		// Pin entry while reading binPath so eviction/Delete cannot unlink it mid-compression.
+		ent.refCount++
 		hc.mu.Unlock()
+		defer hc.unpin(ent)
 
 		in, err := os.Open(binPath)
 		if err != nil {
@@ -446,6 +748,9 @@ func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (str
 		if err := gw.Close(); err != nil {
 			return nil, err
 		}
+		if err := gzOut.Sync(); err != nil {
+			return nil, err
+		}
 		if err := gzOut.Close(); err != nil {
 			return nil, err
 		}
@@ -456,21 +761,30 @@ func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (str
 		if err != nil {
 			return nil, err
 		}
+
+		// Commit rename under hc.mu only if the entry is still live, same generation, and fits budget.
+		hc.mu.Lock()
+		curEl, stillLive := hc.entries[hash]
+		if !stillLive || curEl != el || hc.currentGenLocked(hash) != startGen {
+			hc.mu.Unlock()
+			return nil, os.ErrNotExist
+		}
+		if ent.binSize+st.Size() > hc.maxBytes || !hc.canAccommodateLocked(hash, ent.binSize+st.Size()) {
+			hc.mu.Unlock()
+			return nil, errors.New("hotcache: gzip sidecar exceeds cache budget")
+		}
 		if err := os.Rename(gzTmp, gzPath); err != nil {
+			hc.mu.Unlock()
 			return nil, err
 		}
 		cleanup = false
-
-		hc.mu.Lock()
-		if el, ok := hc.entries[hash]; ok {
-			ent := el.Value.(*hotCacheEntry)
-			hc.totalBytes -= ent.gzSize
-			ent.gzPath = gzPath
-			ent.gzSize = st.Size()
-			hc.totalBytes += ent.gzSize
-			hc.evictLocked()
-		}
+		hc.totalBytes -= ent.gzSize
+		ent.gzPath = gzPath
+		ent.gzSize = st.Size()
+		hc.totalBytes += ent.gzSize
+		toRemove := hc.evictLocked()
 		hc.mu.Unlock()
+		removeFiles(toRemove...)
 		return gzRes{path: gzPath, size: st.Size()}, nil
 	})
 	if err != nil {
@@ -480,13 +794,33 @@ func (hc *HotCache) ensureGzipSidecar(hash, binPath string, origSize int64) (str
 	return res.path, res.size, nil
 }
 
-func (hc *HotCache) upsertEntry(ent hotCacheEntry) {
-	hc.mu.Lock()
-	defer hc.mu.Unlock()
+// canAccommodateLocked reports whether pinned entries (excluding any existing entry for hash)
+// leave enough room in maxBytes for needBytes.
+func (hc *HotCache) canAccommodateLocked(hash string, needBytes int64) bool {
+	if needBytes > hc.maxBytes {
+		return false
+	}
+	var pinned int64
+	for el := hc.lru.Front(); el != nil; el = el.Next() {
+		ent := el.Value.(*hotCacheEntry)
+		if ent.hash == hash {
+			continue
+		}
+		if ent.refCount > 0 {
+			pinned += ent.totalBytes()
+		}
+	}
+	return pinned+needBytes <= hc.maxBytes
+}
+
+func (hc *HotCache) upsertEntryLocked(ent hotCacheEntry) []string {
 	if el, ok := hc.entries[ent.hash]; ok {
 		old := el.Value.(*hotCacheEntry)
 		hc.totalBytes -= old.totalBytes()
-		*old = ent
+		old.binPath = ent.binPath
+		old.binSize = ent.binSize
+		old.gzPath = ent.gzPath
+		old.gzSize = ent.gzSize
 		hc.totalBytes += old.totalBytes()
 		hc.lru.MoveToFront(el)
 	} else {
@@ -495,7 +829,7 @@ func (hc *HotCache) upsertEntry(ent hotCacheEntry) {
 		hc.entries[ent.hash] = el
 		hc.totalBytes += cp.totalBytes()
 	}
-	hc.evictLocked()
+	return hc.evictLocked()
 }
 
 func (hc *HotCache) removeElementLocked(el *list.Element) {
@@ -508,20 +842,39 @@ func (hc *HotCache) removeElementLocked(el *list.Element) {
 	}
 }
 
-func (hc *HotCache) evictLocked() {
+func (hc *HotCache) evictElementLocked(el *list.Element) []string {
+	ent := el.Value.(*hotCacheEntry)
+	hc.removeElementLocked(el)
+	if ent.refCount > 0 {
+		ent.evicted = true
+		return nil
+	}
+	var out []string
+	if ent.binPath != "" {
+		out = append(out, ent.binPath)
+	}
+	if ent.gzPath != "" {
+		out = append(out, ent.gzPath)
+	}
+	return out
+}
+
+func (hc *HotCache) evictLocked() []string {
+	var toRemove []string
 	for hc.totalBytes > hc.maxBytes && hc.lru.Len() > 0 {
-		back := hc.lru.Back()
-		if back == nil {
+		var victim *list.Element
+		for el := hc.lru.Back(); el != nil; el = el.Prev() {
+			if el.Value.(*hotCacheEntry).refCount == 0 {
+				victim = el
+				break
+			}
+		}
+		if victim == nil {
 			break
 		}
-		ent := back.Value.(*hotCacheEntry)
-		hc.removeElementLocked(back)
-		_ = os.Remove(ent.binPath)
-		if ent.gzPath != "" {
-			_ = os.Remove(ent.gzPath)
-		}
-		_ = os.Remove(filepath.Dir(ent.binPath))
+		toRemove = append(toRemove, hc.evictElementLocked(victim)...)
 	}
+	return toRemove
 }
 
 // TotalBytes reports the current cached bytes tracked by the LRU (for tests/metrics).

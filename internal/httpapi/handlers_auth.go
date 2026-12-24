@@ -51,26 +51,22 @@ func (s *Server) checkLoginRateLimit(ctx context.Context, login string) error {
 	return nil
 }
 
-// credentialFailureLimiter bounds online guessing against an authenticated endpoint (change
-// password, device creation): failures are penalized per user and per IP (F-48).
-func (s *Server) credentialFailureCheck(ctx context.Context, scope, userID string) error {
+// credentialFailureReserve pre-consumes a slot from both IP and user buckets so concurrent
+// password-guessing attempts cannot bypass the cap via check-then-penalize TOCTOU (S1-02).
+// Callers invoke the returned refund function on success or non-credential failures.
+func (s *Server) credentialFailureReserve(ctx context.Context, scope, userID string) (func(), error) {
+	if s.authLimiter == nil {
+		return func() {}, nil
+	}
 	ip := "unknown"
 	if c := ginCtx(ctx); c != nil {
 		ip = c.ClientIP()
 	}
-	if retryAfter, ok := s.authLimiter.checkTwo(scope+":ip:"+ip, 10, 5*time.Second, scope+":user:"+shortHashKey(userID), 6, 5*time.Second); !ok {
-		return rateLimitedError(retryAfter)
+	retryAfter, refund, ok := s.authLimiter.reserveTwo(scope+":ip:"+ip, 10, 5*time.Second, scope+":user:"+shortHashKey(userID), 6, 5*time.Second)
+	if !ok {
+		return nil, rateLimitedError(retryAfter)
 	}
-	return nil
-}
-
-func (s *Server) credentialFailurePenalize(ctx context.Context, scope, userID string) {
-	ip := "unknown"
-	if c := ginCtx(ctx); c != nil {
-		ip = c.ClientIP()
-	}
-	s.authLimiter.penalize(scope+":ip:"+ip, 10, 5*time.Second)
-	s.authLimiter.penalize(scope+":user:"+shortHashKey(userID), 6, 5*time.Second)
+	return refund, nil
 }
 
 func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) error {
@@ -79,6 +75,24 @@ func (s *Server) checkRefreshRateLimit(ctx context.Context, refresh string) erro
 		ip = c.ClientIP()
 	}
 	if retryAfter, ok := s.authLimiter.allowTwo("refresh:ip:"+ip, 15, 2*time.Second, "refresh:tok:"+shortHashKey(refresh), 6, 5*time.Second); !ok {
+		return rateLimitedError(retryAfter)
+	}
+	return nil
+}
+
+func (s *Server) checkLogoutRateLimit(ctx context.Context, refresh string) error {
+	if s.authLimiter == nil {
+		return nil
+	}
+	ip := "unknown"
+	if c := ginCtx(ctx); c != nil {
+		ip = c.ClientIP()
+	}
+	tokKey := "logout:empty:" + ip
+	if refresh != "" {
+		tokKey = "logout:tok:" + shortHashKey(refresh)
+	}
+	if retryAfter, ok := s.authLimiter.allowTwo("logout:ip:"+ip, 15, 2*time.Second, tokKey, 6, 5*time.Second); !ok {
 		return rateLimitedError(retryAfter)
 	}
 	return nil
@@ -99,7 +113,7 @@ func (s *Server) isSecureCookieRequest(c *gin.Context) bool {
 	if c.Request.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")
+	return firstForwardedProto(c.GetHeader("X-Forwarded-Proto")) == "https"
 }
 
 func (s *Server) setAccessCookie(ctx context.Context, token string, maxAgeSec int) {
@@ -168,6 +182,9 @@ func (s *Server) RefreshToken(ctx context.Context, r api.RefreshTokenRequestObje
 }
 
 func (s *Server) Logout(ctx context.Context, r api.LogoutRequestObject) (api.LogoutResponseObject, error) {
+	if err := s.checkLogoutRateLimit(ctx, r.Body.RefreshToken); err != nil {
+		return nil, err
+	}
 	var accessToken string
 	if c := ginCtx(ctx); c != nil {
 		if tok, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer "); ok {
@@ -188,16 +205,22 @@ func (s *Server) GetMe(ctx context.Context, _ api.GetMeRequestObject) (api.GetMe
 }
 
 func (s *Server) ChangePassword(ctx context.Context, r api.ChangePasswordRequestObject) (api.ChangePasswordResponseObject, error) {
+	// Validate new password policy before consuming brute-force quota or running Argon2id (S1-02).
+	if len(r.Body.NewPassword) < 8 || len(r.Body.NewPassword) > 1024 {
+		return nil, apperr.BadRequest("password must be 8 to 1024 characters")
+	}
 	u := currentUser(ctx)
-	if err := s.credentialFailureCheck(ctx, "chpw", u.ID); err != nil {
+	refund, err := s.credentialFailureReserve(ctx, "chpw", u.ID)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.Auth.ChangePassword(rc(ctx), u.ID, r.Body.CurrentPassword, r.Body.NewPassword); err != nil {
-		if ae, ok := apperr.As(err); ok && ae.Status == http.StatusBadRequest {
-			s.credentialFailurePenalize(ctx, "chpw", u.ID)
+		if ae, ok := apperr.As(err); !ok || ae.Status != http.StatusBadRequest {
+			refund()
 		}
 		return nil, err
 	}
+	refund()
 	return api.ChangePassword204Response{}, nil
 }
 
@@ -284,15 +307,17 @@ func (s *Server) CreateDevice(ctx context.Context, r api.CreateDeviceRequestObje
 		// Only an explicit password attempt counts against the credential-guessing budget: a
 		// freshly password-authenticated session using recent-auth step-up must not inherit a
 		// wrong-password penalty.
-		if err := s.credentialFailureCheck(ctx, "device", u.ID); err != nil {
+		refund, err := s.credentialFailureReserve(ctx, "device", u.ID)
+		if err != nil {
 			return nil, err
 		}
 		if err := s.Auth.VerifyCurrentPassword(rc(ctx), u.ID, *r.Body.CurrentPassword); err != nil {
-			if ae, ok := apperr.As(err); ok && ae.Status == http.StatusUnauthorized {
-				s.credentialFailurePenalize(ctx, "device", u.ID)
+			if ae, ok := apperr.As(err); !ok || ae.Status != http.StatusUnauthorized {
+				refund()
 			}
 			return nil, err
 		}
+		refund()
 	} else if !s.recentlyAuthenticated(ctx) {
 		return nil, apperr.Unauthorized("current password required to create a device key")
 	}

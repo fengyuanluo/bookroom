@@ -46,22 +46,75 @@ func (r *Runtime) prepareBindingValue(vm *goja.Runtime, runCtx evalContext, key 
 	case "book":
 		if b, ok := value.(*domain.Book); ok && b != nil {
 			setBoundBook(vm, b) // host-side only; JS never sees the pointer (F-46)
-			return bookBindingMap(b)
+			return bookBindingMapWithVM(vm, b)
 		}
 		if sb, ok := value.(*domain.SearchBook); ok && sb != nil {
 			b := sb.ToBook()
 			setBoundBook(vm, &b)
-			return bookBindingMap(&b)
+			return bookBindingMapWithVM(vm, &b)
 		}
 	case "chapter":
 		if c, ok := value.(*domain.BookChapter); ok && c != nil {
-			return chapterBindingMap(c)
+			return chapterBindingMapWithVM(vm, c)
 		}
 	}
 	return value
 }
 
+const (
+	maxBigVarKeyBytes   = 256
+	maxBigVarValueBytes = 1 << 20 // 1 MiB per entry
+	maxBigVarEntries    = 64
+	maxBigVarTotalBytes = 4 << 20 // 4 MiB cumulative per entity
+)
+
+func putBoundedBigVariable(vm *goja.Runtime, store *map[string]string, name string, raw any) string {
+	v := variableValueString(raw)
+	if len(name) > maxBigVarKeyBytes || len(v) > maxBigVarValueBytes {
+		if vm != nil {
+			throwRangeError(vm, "putBigVariable entry exceeds size limit")
+		}
+		return ""
+	}
+	if *store == nil {
+		*store = map[string]string{}
+	}
+	if v == "" {
+		delete(*store, name)
+		return ""
+	}
+	prev, exists := (*store)[name]
+	if !exists && len(*store) >= maxBigVarEntries {
+		if vm != nil {
+			throwRangeError(vm, "putBigVariable entry count limit exceeded")
+		}
+		return ""
+	}
+	var total int64
+	for k, existing := range *store {
+		total += int64(len(k) + len(existing))
+	}
+	if exists {
+		total -= int64(len(name) + len(prev))
+	}
+	if total+int64(len(name)+len(v)) > maxBigVarTotalBytes {
+		if vm != nil {
+			throwRangeError(vm, "putBigVariable cumulative storage limit exceeded")
+		}
+		return ""
+	}
+	if vm != nil && len(v) > 0 {
+		chargeVMAlloc(vm, int64(len(v)))
+	}
+	(*store)[name] = v
+	return v
+}
+
 func bookBindingMap(b *domain.Book) map[string]any {
+	return bookBindingMapWithVM(nil, b)
+}
+
+func bookBindingMapWithVM(vm *goja.Runtime, b *domain.Book) map[string]any {
 	return map[string]any{
 		"name":               b.Name,
 		"author":             b.Author,
@@ -83,14 +136,18 @@ func bookBindingMap(b *domain.Book) map[string]any {
 		"getDisplayCover":    func() string { return b.GetDisplayCover() },
 		"getDisplayIntro":    func() string { return b.GetDisplayIntro() },
 		"getVariable":        func(name string) string { return compatGetVariable(&b.Variable, name) },
-		"putVariable":        func(name string, raw any) string { return compatPutVariable(&b.Variable, name, raw) },
-		"putBigVariable": func(name string, raw any) string {
-			if b.BigVariables == nil {
-				b.BigVariables = map[string]string{}
-			}
+		"putVariable": func(name string, raw any) string {
 			v := variableValueString(raw)
-			b.BigVariables[name] = v
-			return v
+			if len(name) > maxVariableNameBytes || len(v) > maxVariableValueBytes {
+				if vm != nil {
+					throwRangeError(vm, "putVariable exceeds size limit")
+				}
+				return ""
+			}
+			return compatPutVariable(&b.Variable, name, raw)
+		},
+		"putBigVariable": func(name string, raw any) string {
+			return putBoundedBigVariable(vm, &b.BigVariables, name, raw)
 		},
 		"getBigVariable": func(name string) string {
 			if b.BigVariables == nil {
@@ -102,6 +159,10 @@ func bookBindingMap(b *domain.Book) map[string]any {
 }
 
 func chapterBindingMap(c *domain.BookChapter) map[string]any {
+	return chapterBindingMapWithVM(nil, c)
+}
+
+func chapterBindingMapWithVM(vm *goja.Runtime, c *domain.BookChapter) map[string]any {
 	return map[string]any{
 		"url":         c.URL,
 		"title":       c.Title,
@@ -123,14 +184,18 @@ func chapterBindingMap(c *domain.BookChapter) map[string]any {
 		"putLyric":    func(l any) string { c.Lyric = fmt.Sprint(l); return c.Lyric },
 		"putDanmaku":  func(d any) string { c.Danmaku = fmt.Sprint(d); return c.Danmaku },
 		"getVariable": func(name string) string { return compatGetVariable(&c.Variable, name) },
-		"putVariable": func(name string, raw any) string { return compatPutVariable(&c.Variable, name, raw) },
-		"putBigVariable": func(name string, raw any) string {
-			if c.BigVariables == nil {
-				c.BigVariables = map[string]string{}
-			}
+		"putVariable": func(name string, raw any) string {
 			v := variableValueString(raw)
-			c.BigVariables[name] = v
-			return v
+			if len(name) > maxVariableNameBytes || len(v) > maxVariableValueBytes {
+				if vm != nil {
+					throwRangeError(vm, "putVariable exceeds size limit")
+				}
+				return ""
+			}
+			return compatPutVariable(&c.Variable, name, raw)
+		},
+		"putBigVariable": func(name string, raw any) string {
+			return putBoundedBigVariable(vm, &c.BigVariables, name, raw)
 		},
 		"getBigVariable": func(name string) string {
 			if c.BigVariables == nil {

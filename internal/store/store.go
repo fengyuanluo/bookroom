@@ -8,8 +8,10 @@ package store
 import (
 	"container/list"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -140,20 +142,32 @@ func Open(ctx context.Context, path string) (*Store, error) {
 			mmapBytes = v
 		}
 	}
-	if path == ":memory:" || strings.Contains(path, ":memory:") {
+	if path == ":memory:" {
+		var rnd [16]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, fmt.Errorf("store: random memory db name: %w", err)
+		}
+		path = "file:memdb_" + hex.EncodeToString(rnd[:]) + "?mode=memory&cache=shared"
+	}
+	isMem := strings.Contains(path, ":memory:") || strings.Contains(path, "mode=memory")
+	if isMem {
 		mmapBytes = 0
 	}
 	mkPragmas := func(cacheKiB int) url.Values {
 		v := url.Values{}
 		pragmas := []string{
 			"busy_timeout(10000)",
-			"journal_mode(WAL)",
 			"synchronous(NORMAL)",
 			"foreign_keys(1)",
 			"temp_store(MEMORY)",
 			fmt.Sprintf("cache_size(-%d)", cacheKiB),
-			"journal_size_limit(16777216)",
-			"wal_autocheckpoint(4000)",
+		}
+		if !isMem {
+			pragmas = append(pragmas,
+				"journal_mode(WAL)",
+				"journal_size_limit(16777216)",
+				"wal_autocheckpoint(4000)",
+			)
 		}
 		if mmapBytes > 0 {
 			pragmas = append(pragmas, fmt.Sprintf("mmap_size(%d)", mmapBytes))
@@ -248,8 +262,10 @@ func (s *Store) DataVersion(ctx context.Context) (int64, error) {
 func (s *Store) Backup(ctx context.Context, path string) error {
 	// F-43: VACUUM INTO only reads the source; running it on the read pool keeps
 	// the single writer free for application writes during the copy.
-	_, err := s.R.ExecContext(ctx, "VACUUM INTO ?", path)
-	return err
+	if _, err := s.R.ExecContext(ctx, "VACUUM INTO ?", path); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // Optimize refreshes planner statistics that went stale (run periodically and after bulk imports).
@@ -311,8 +327,15 @@ func (s *Store) CheckpointWALTruncate(ctx context.Context) error {
 		return nil
 	}
 	// Checkpointing does not need the writer connection (F-43).
-	_, err := s.R.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
-	return err
+	var busy, logFrames, checkpointed int
+	if err := s.R.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		slog.Warn("store: wal_checkpoint(TRUNCATE) incomplete due to busy readers",
+			"busy", busy, "log", logFrames, "checkpointed", checkpointed)
+	}
+	return nil
 }
 
 // Tx runs fn in one write transaction, committing when fn returns nil.

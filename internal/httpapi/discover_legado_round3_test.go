@@ -324,6 +324,7 @@ func TestRunLegadoLoginActionUsesDeltaPreservesBookVarsLRUAndDeletions(t *testin
 		BookSourceName: "LoginDelta",
 		BookSourceType: legado.SourceTypeText,
 		Enabled:        true,
+		LoginUI:        `[{"name":"清理","type":"button","action":"source.removeVariable(); cookie.removeCookie(baseUrl); source.put('fresh', 'yes'); 'done'"}]`,
 	}, false)
 	require.NoError(t, err)
 

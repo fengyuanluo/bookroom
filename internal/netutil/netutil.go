@@ -32,11 +32,19 @@ var (
 )
 
 var (
-	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
-	specialV4Strings = []string{
+	cgnatPrefix        = netip.MustParsePrefix("100.64.0.0/10")
+	cloudMetadataCIDRs = []string{
+		"169.254.0.0/16",
+		"fe80::/10",
+		"100.100.100.200/32",
+		"fd00:ec2::254/128",
+	}
+	cloudMetadataPrefixes = buildPrefixes(cloudMetadataCIDRs)
+	specialV4Strings      = []string{
 		"0.0.0.0/8",
 		"192.0.0.0/24",
 		"192.0.2.0/24",
+		"192.88.99.0/24",
 		"198.18.0.0/15",
 		"198.51.100.0/24",
 		"203.0.113.0/24",
@@ -44,7 +52,9 @@ var (
 	}
 	specialV6Strings = []string{
 		"::/128",
+		"::/96",
 		"64:ff9b::/96",
+		"64:ff9b:1::/48",
 		"100::/64",
 		"2001::/32",
 		"2001:db8::/32",
@@ -54,15 +64,55 @@ var (
 	blockedSpecialPrefixes = buildSpecialPrefixes()
 )
 
-func buildSpecialPrefixes() []netip.Prefix {
-	out := make([]netip.Prefix, 0, len(specialV4Strings)+len(specialV6Strings))
-	for _, s := range specialV4Strings {
-		out = append(out, netip.MustParsePrefix(s))
-	}
-	for _, s := range specialV6Strings {
+func buildPrefixes(raw []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
 		out = append(out, netip.MustParsePrefix(s))
 	}
 	return out
+}
+
+func buildSpecialPrefixes() []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(specialV4Strings)+len(specialV6Strings))
+	out = append(out, buildPrefixes(specialV4Strings)...)
+	out = append(out, buildPrefixes(specialV6Strings)...)
+	return out
+}
+
+func isCloudMetadataIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range cloudMetadataPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCloudMetadataHost(h string) bool {
+	h = NormalizeHost(h)
+	return h == "metadata.google.internal" ||
+		strings.HasSuffix(h, ".metadata.google.internal") ||
+		h == "metadata.goog" ||
+		strings.HasSuffix(h, ".metadata.goog") ||
+		h == "metadata.azure.internal"
+}
+
+func isSpecialPrefix(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	for _, p := range blockedSpecialPrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInternalHostname(h string) bool {
+	return strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal") ||
+		strings.HasSuffix(h, ".lan") ||
+		!strings.Contains(h, ".")
 }
 
 // IsBlocked reports whether err is (or wraps) an SSRF block or redirect downgrade sentinel.
@@ -81,8 +131,8 @@ type Policy struct {
 	AllowTrustedInternal bool          // permit explicit operator-whitelisted loopback/private entries in TrustedHosts ONLY
 	TrustedHosts         []string      // optional explicit host or host:port exceptions
 	StrictTrustedHosts   bool          // return an error on invalid/unsafe TrustedHosts entries when !AllowLoopback
-	AllowedPorts         []uint16      // optional allowlist; empty defaults to {80, 443} (see AllowAnyPort)
-	AllowAnyPort         bool          // explicit opt-in: permit any port (disables the default {80,443} restriction)
+	AllowedPorts         []uint16      // optional allowlist; empty denies well-known non-HTTP sensitivePorts and permits other ports (incl. 80/443/8080/8443)
+	AllowAnyPort         bool          // explicit opt-in: permit any non-zero port (disables the default sensitivePorts denylist)
 	DialTimeout          time.Duration // defaults to 10s when <= 0
 }
 
@@ -117,10 +167,16 @@ func NewGuard(p Policy) (*Guard, error) {
 		if raw == "" {
 			continue
 		}
-		if !p.AllowLoopback && !p.AllowTrustedInternal {
-			if err := ValidateTrustedHost(raw); err != nil {
+		if !p.AllowLoopback {
+			var verr error
+			if p.AllowTrustedInternal {
+				verr = validateTrustedInternalHost(raw)
+			} else {
+				verr = ValidateTrustedHost(raw)
+			}
+			if verr != nil {
 				if p.StrictTrustedHosts {
-					return nil, err
+					return nil, verr
 				}
 				continue
 			}
@@ -147,44 +203,82 @@ func MustGuard(p Policy) *Guard {
 	return g
 }
 
-// ValidateTrustedHost verifies a configured trusted-host entry (`host` or `host:port`) is
-// well-formed and does not name localhost, loopback, link-local, multicast, unspecified, private, or CGNAT IPs.
-func ValidateTrustedHost(raw string) error {
+func parseTrustedHostEntry(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return errors.New("empty trusted host entry")
+		return "", errors.New("empty trusted host entry")
 	}
 	host := raw
 	if strings.HasPrefix(raw, "[") {
 		if h, port, err := net.SplitHostPort(raw); err == nil {
 			if !validPortStr(port) {
-				return fmt.Errorf("invalid port in trusted host %q", raw)
+				return "", fmt.Errorf("invalid port in trusted host %q", raw)
 			}
 			host = h
 		} else if strings.HasSuffix(raw, "]") {
 			host = raw[1 : len(raw)-1]
 		} else {
-			return fmt.Errorf("invalid bracketed host %q", raw)
+			return "", fmt.Errorf("invalid bracketed host %q", raw)
 		}
 	} else if h, port, err := net.SplitHostPort(raw); err == nil {
 		if !validPortStr(port) {
-			return fmt.Errorf("invalid port in trusted host %q", raw)
+			return "", fmt.Errorf("invalid port in trusted host %q", raw)
 		}
 		host = h
 	}
 	h := NormalizeHost(host)
 	if h == "" {
-		return fmt.Errorf("empty host in trusted host %q", raw)
+		return "", fmt.Errorf("empty host in trusted host %q", raw)
+	}
+	return h, nil
+}
+
+// validateTrustedInternalHost allows operator-whitelisted loopback/private/internal hosts
+// under AllowTrustedInternal while still unconditionally rejecting cloud metadata targets,
+// link-local, unspecified, and multicast addresses.
+func validateTrustedInternalHost(raw string) error {
+	h, err := parseTrustedHostEntry(raw)
+	if err != nil {
+		return err
+	}
+	if isCloudMetadataHost(h) {
+		return fmt.Errorf("trusted host %q must not target cloud metadata", raw)
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		addr = addr.Unmap()
+		if isCloudMetadataIP(addr) || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() || addr.IsUnspecified() {
+			return fmt.Errorf("trusted host %q must not be a cloud metadata, link-local, multicast, or unspecified IP", raw)
+		}
+	}
+	return nil
+}
+
+// ValidateTrustedHost verifies a configured trusted-host entry (`host` or `host:port`) is
+// well-formed and does not name localhost, cloud metadata, internal suffixes, or loopback,
+// link-local, multicast, unspecified, private, CGNAT, or special-use IPs.
+func ValidateTrustedHost(raw string) error {
+	h, err := parseTrustedHostEntry(raw)
+	if err != nil {
+		return err
 	}
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return fmt.Errorf("trusted host %q must not target localhost", raw)
 	}
+	if isCloudMetadataHost(h) {
+		return fmt.Errorf("trusted host %q must not target cloud metadata", raw)
+	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-			addr.IsMulticast() || addr.IsUnspecified() || addr.IsPrivate() || cgnatPrefix.Contains(addr) {
-			return fmt.Errorf("trusted host %q must not be a loopback, link-local, or private IP", raw)
+		if isCloudMetadataIP(addr) || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() || addr.IsUnspecified() || addr.IsPrivate() || cgnatPrefix.Contains(addr) ||
+			isSpecialPrefix(addr) {
+			return fmt.Errorf("trusted host %q must not be a loopback, link-local, special-use, or private IP", raw)
 		}
+		return nil
+	}
+	if isInternalHostname(h) {
+		return fmt.Errorf("trusted host %q must not target an internal hostname", raw)
 	}
 	return nil
 }
@@ -335,16 +429,16 @@ func (g *Guard) IsBlockedHostname(host string) bool {
 	if _, err := netip.ParseAddr(h); err == nil {
 		return false
 	}
+	if isCloudMetadataHost(h) {
+		return true
+	}
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return !g.policy.AllowLoopback
 	}
 	if g.policy.AllowInternalNames {
 		return false
 	}
-	return strings.HasSuffix(h, ".local") ||
-		strings.HasSuffix(h, ".internal") ||
-		strings.HasSuffix(h, ".lan") ||
-		!strings.Contains(h, ".")
+	return isInternalHostname(h)
 }
 
 // sensitivePorts are well-known non-HTTP services denied by default.
@@ -390,6 +484,9 @@ func (g *Guard) CheckIP(addr netip.Addr) error {
 		return fmt.Errorf("%w: invalid ip", ErrProhibitedIP)
 	}
 	addr = addr.Unmap()
+	if isCloudMetadataIP(addr) {
+		return fmt.Errorf("%w: cloud metadata %s", ErrProhibitedIP, addr)
+	}
 	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
 		return fmt.Errorf("%w: %s", ErrProhibitedIP, addr)
 	}
@@ -436,6 +533,13 @@ func (g *Guard) ValidateURL(u *url.URL) error {
 	if err := ValidHTTPURL(u); err != nil {
 		return err
 	}
+	host := NormalizeHost(u.Hostname())
+	if isCloudMetadataHost(host) {
+		return fmt.Errorf("%w: cloud metadata hostname %q is blocked", ErrBlocked, host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && isCloudMetadataIP(addr) {
+		return fmt.Errorf("%w: cloud metadata %s", ErrProhibitedIP, addr.Unmap())
+	}
 	if g.IsTrustedURL(u) {
 		return nil
 	}
@@ -446,7 +550,6 @@ func (g *Guard) ValidateURL(u *url.URL) error {
 			}
 		}
 	}
-	host := NormalizeHost(u.Hostname())
 	if g.IsBlockedHostname(host) {
 		return fmt.Errorf("%w: hostname %q is blocked", ErrBlocked, host)
 	}
@@ -505,12 +608,25 @@ func (g *Guard) DialContext(ctx context.Context, network, addr string) (net.Conn
 	return g.dialContextForScheme(ctx, network, addr, "")
 }
 
+func trustedInternalDialControl(_ string, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: invalid endpoint %q", ErrProhibitedIP, address)
+	}
+	addr := ap.Addr().Unmap()
+	if isCloudMetadataIP(addr) || addr.IsUnspecified() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return fmt.Errorf("%w: %s", ErrProhibitedIP, addr)
+	}
+	return nil
+}
+
 // dialContextForScheme performs the trusted-host exemption for the given scheme
 // ("" = scheme-agnostic). Plain-host entries only exempt their scheme's default
 // port; host:port entries exempt exactly that port.
 func (g *Guard) dialContextForScheme(ctx context.Context, network, addr, scheme string) (net.Conn, error) {
 	if _, _, err := net.SplitHostPort(addr); err == nil && g.policy.AllowTrustedInternal && g.IsTrustedAddrForScheme(addr, scheme) {
-		d := &net.Dialer{Timeout: g.policy.DialTimeout}
+		d := &net.Dialer{Timeout: g.policy.DialTimeout, Control: trustedInternalDialControl}
 		return d.DialContext(ctx, network, addr)
 	}
 	return g.Dialer().DialContext(ctx, network, addr)
@@ -571,6 +687,8 @@ func (g *Guard) TrustedDialer() *net.Dialer {
 	d := &net.Dialer{Timeout: g.policy.DialTimeout}
 	if !g.policy.AllowLoopback && !g.policy.AllowTrustedInternal {
 		d.Control = g.DialControl
+	} else if !g.policy.AllowLoopback {
+		d.Control = trustedInternalDialControl
 	}
 	return d
 }

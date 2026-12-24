@@ -209,12 +209,38 @@ func Replace(input, pattern, replacement string, firstOnly bool) (string, error)
 }
 
 func MatchString(pattern, value string) (bool, error) {
+	return MatchStringCtx(context.Background(), pattern, value)
+}
+
+func MatchStringCtx(ctx context.Context, pattern, value string) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	re, err := compilePattern(pattern)
 	if err != nil {
 		return false, err
 	}
 	if re.std != nil {
 		return re.std.MatchString(value), nil
+	}
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return false, context.DeadlineExceeded
+			}
+			if rem < defaultRegexp2Timout {
+				// Avoid mutating cached *regexp2.Regexp concurrently; compile a local instance with remaining budget.
+				localRe, cerr := regexp2.Compile(pattern, regexp2.None)
+				if cerr != nil {
+					return false, errors.Join(ErrInvalidPattern, cerr)
+				}
+				localRe.MatchTimeout = rem
+				return localRe.MatchString(value)
+			}
+		}
 	}
 	return re.re2.MatchString(value)
 }
@@ -249,18 +275,40 @@ func (p compiledPattern) Replace(input, replacement string, firstOnly bool) (str
 	}
 	outCap := replaceOutputCap(len(input))
 	if p.std != nil {
-		// Replacement is literal on the std path. FindStringSubmatchIndex
-		// for firstOnly, else incremental ReplaceAllStringFunc bounded by
-		// outCap without materializing FindAllStringSubmatchIndex.
+		hasBackref := strings.Contains(replacement, "$")
 		if firstOnly {
 			loc := p.std.FindStringSubmatchIndex(input)
 			if loc == nil {
 				return input, nil
 			}
-			if len(input)-loc[1]+loc[0]+len(replacement) > outCap {
+			expanded := replacement
+			if hasBackref {
+				expanded = expandStdReplacement(p.std, input, loc, replacement)
+			}
+			if len(input)-(loc[1]-loc[0])+len(expanded) > outCap {
 				return input, ErrReplaceTooLarge
 			}
-			return input[:loc[0]] + replacement + input[loc[1]:], nil
+			return input[:loc[0]] + expanded + input[loc[1]:], nil
+		}
+		if hasBackref {
+			locs := p.std.FindAllStringSubmatchIndex(input, -1)
+			if len(locs) == 0 {
+				return input, nil
+			}
+			var b strings.Builder
+			b.Grow(min(len(input), outCap))
+			last := 0
+			for _, loc := range locs {
+				b.WriteString(input[last:loc[0]])
+				expanded := expandStdReplacement(p.std, input, loc, replacement)
+				if b.Len()+len(expanded)+(len(input)-loc[1]) > outCap {
+					return input, ErrReplaceTooLarge
+				}
+				b.WriteString(expanded)
+				last = loc[1]
+			}
+			b.WriteString(input[last:])
+			return b.String(), nil
 		}
 		var tooLarge bool
 		var out string
@@ -326,6 +374,78 @@ func (p compiledPattern) Replace(input, replacement string, firstOnly bool) (str
 		return input, ErrReplaceTooLarge
 	}
 	return out, nil
+}
+
+func expandStdReplacement(re *regexp.Regexp, input string, loc []int, replacement string) string {
+	if !strings.Contains(replacement, "$") {
+		return replacement
+	}
+	groupCount := len(loc) / 2
+	groupVal := func(idx int) string {
+		if idx < 0 || idx >= groupCount {
+			return ""
+		}
+		s, e := loc[2*idx], loc[2*idx+1]
+		if s < 0 || e < 0 || s > e || e > len(input) {
+			return ""
+		}
+		return input[s:e]
+	}
+	var b strings.Builder
+	b.Grow(len(replacement))
+	for i := 0; i < len(replacement); i++ {
+		if replacement[i] != '$' || i+1 >= len(replacement) {
+			b.WriteByte(replacement[i])
+			continue
+		}
+		next := replacement[i+1]
+		switch {
+		case next == '$':
+			b.WriteByte('$')
+			i++
+		case next == '&':
+			b.WriteString(groupVal(0))
+			i++
+		case next >= '0' && next <= '9':
+			num, j := 0, i+1
+			for j < len(replacement) && replacement[j] >= '0' && replacement[j] <= '9' {
+				num = num*10 + int(replacement[j]-'0')
+				j++
+			}
+			b.WriteString(groupVal(num))
+			i = j - 1
+		case next == '{':
+			end := strings.IndexByte(replacement[i+2:], '}')
+			if end < 0 {
+				b.WriteByte('$')
+				continue
+			}
+			name := replacement[i+2 : i+2+end]
+			if idx := re.SubexpIndex(name); idx >= 0 {
+				b.WriteString(groupVal(idx))
+			} else if n, ok := parseAllDigits(name); ok {
+				b.WriteString(groupVal(n))
+			}
+			i = i + 2 + end
+		default:
+			b.WriteByte('$')
+		}
+	}
+	return b.String()
+}
+
+func parseAllDigits(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
 }
 
 func expandReplacement(match regexp2.Match, replacement string) string {

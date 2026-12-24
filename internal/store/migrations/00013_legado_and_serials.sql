@@ -2,6 +2,10 @@
 -- Additive schema for full Legado text book sources (type=0/3 + mainJs), RuleSub,
 -- ReplaceRule, and crash-safe EPUB3 serial chapter versioning (v2.6 blueprint).
 -- Strictly preserves all existing tables and content-addressed library rows.
+-- NOTE (timestamp units): legado_sources.updated_at, legado_rule_subs.updated_at,
+-- legado_rule_subs.update_ts, and legado_replace_rules.updated_at store UTC Unix seconds
+-- (whereas core BookRoom tables store UTC Unix milliseconds; serial_sources/book_versions
+-- were converted to milliseconds in 00022_serial_ms_and_indexes.sql).
 
 CREATE TABLE IF NOT EXISTS legado_sources (
   source_id         TEXT PRIMARY KEY,

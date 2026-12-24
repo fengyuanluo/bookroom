@@ -400,6 +400,13 @@ func (c cursor) encode() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// MaxListOffset bounds offset-based cursors and explore page numbers so deep OFFSET
+// scans cannot exhaust CPU/I/O. Callers needing deeper traversal use keyset cursors.
+const (
+	MaxListOffset        = 100_000
+	maxPrecisionScanRows = 4000
+)
+
 // EncodeCursor is the opaque cursor of a list offset (OPDS pages).
 func EncodeCursor(offset int) string { return cursor{Offset: offset}.encode() }
 
@@ -409,7 +416,7 @@ func decodeCursor(s string) (cursor, error) {
 		return c, nil
 	}
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil || json.Unmarshal(b, &c) != nil || c.Offset < 0 {
+	if err != nil || json.Unmarshal(b, &c) != nil || c.Offset < 0 || c.Offset > MaxListOffset {
 		return c, apperr.BadRequest("invalid cursor")
 	}
 	if c.LegacyHash != "" || (c.WorkID != "" && !IsWorkID(c.WorkID)) {
@@ -621,7 +628,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 			state  workUserRow
 			detail searchrank.ScoreBreakdown
 		}
-		pq := searchrank.PrepareQuery(lq.Q)
+		pq := searchrank.PrepareQuery(boundedSearchQuery(lq.Q))
 		listCache := make(map[string][]string, 64)
 		matched := make([]matchedWork, 0, min(sqlTotal, maxRelevanceCandidate))
 		for rows.Next() {
@@ -699,14 +706,22 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		state  workUserRow
 		detail searchrank.ScoreBreakdown
 	}
-	pq := searchrank.PrepareQuery(lq.Q)
+	pq := searchrank.PrepareQuery(boundedSearchQuery(lq.Q))
 	listCache := make(map[string][]string, 64)
 	collected := make([]matchedWork, 0, lq.Limit+1)
 	curBatch := cur
 	useKeyset := keyset
 	sqlOffset := cur.Offset
+	scanned := 0
+	budgetExhausted := false
+	var lastScanned db.Work
+	var lastScannedState workUserRow
+	hasLastScanned := false
 
-	for len(collected) < lq.Limit+1 {
+	for len(collected) < lq.Limit+1 && scanned < maxPrecisionScanRows {
+		if err := ctx.Err(); err != nil {
+			return model.BookPage{}, err
+		}
 		page := filter{args: []any{userID}}
 		page.where = append(page.where, lib.where...)
 		page.args = append(page.args, lib.args...)
@@ -729,7 +744,8 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		if !useKeyset {
 			offsetArg = sqlOffset
 		}
-		rows, err := s.st.QueryRead(ctx, query, append(page.args, batchSize, offsetArg)...)
+		limitBatch := min(batchSize, maxPrecisionScanRows-scanned)
+		rows, err := s.st.QueryRead(ctx, query, append(page.args, limitBatch, offsetArg)...)
 		if err != nil {
 			return model.BookPage{}, err
 		}
@@ -761,7 +777,17 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		if err := rows.Close(); err != nil {
 			return model.BookPage{}, err
 		}
-		if fetched < batchSize {
+		scanned += fetched
+		if fetched > 0 {
+			lastScanned = lastRaw
+			lastScannedState = lastRawState
+			hasLastScanned = true
+		}
+		if fetched < limitBatch {
+			break
+		}
+		if len(collected) < lq.Limit+1 && scanned >= maxPrecisionScanRows {
+			budgetExhausted = true
 			break
 		}
 		if key.value != nil {
@@ -796,7 +822,7 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		attachRelevanceScore(&items[i], collected[i].detail)
 	}
 	outTotal := sqlTotal
-	if !more && cur.Offset == 0 && !keyset {
+	if !more && !budgetExhausted && cur.Offset == 0 && !keyset {
 		outTotal = len(items)
 	}
 	out := model.BookPage{Items: items, Total: outTotal}
@@ -805,6 +831,15 @@ func (s *Service) listKeysetPrecision(ctx context.Context, userID string, lq Lis
 		lastState := pageStates[len(pageStates)-1]
 		next := cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: last.ID}
 		switch v := key.value(&last, lastState).(type) {
+		case int64:
+			next.Num = &v
+		case string:
+			next.Str = v
+		}
+		out.NextCursor = new(next.encode())
+	} else if budgetExhausted && hasLastScanned {
+		next := cursor{Sort: lq.Sort, Desc: lq.Desc, WorkID: lastScanned.ID}
+		switch v := key.value(&lastScanned, lastScannedState).(type) {
 		case int64:
 			next.Num = &v
 		case string:
@@ -1276,7 +1311,7 @@ func (s *Service) SetShelfVisibility(ctx context.Context, userID, rawPath string
 	if norm == "" {
 		return "", nil, apperr.BadRequest("path is empty")
 	}
-	if len(norm) > maxShelfPathBytes {
+	if hidden && len(norm) > maxShelfPathBytes {
 		return "", nil, apperr.BadRequest("path is too long")
 	}
 	now := time.Now().UnixMilli()
@@ -1385,6 +1420,9 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 	if from == "" {
 		return 0, apperr.BadRequest("from is empty")
 	}
+	if len(to) > maxShelfPathBytes {
+		return 0, apperr.BadRequest("path is too long")
+	}
 	if to != "" && (to == from || strings.HasPrefix(to, from+"/")) {
 		if to == from {
 			return 0, nil
@@ -1406,7 +1444,31 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 			}
 			norm := NormalizeShelf(*raw)
 			if norm == from || strings.HasPrefix(norm, prefix) {
+				if to != "" {
+					if target := to + strings.TrimPrefix(norm, from); len(target) > maxShelfPathBytes {
+						return apperr.BadRequest("path is too long")
+					}
+				}
 				matched = append(matched, raw)
+			}
+		}
+		hiddenPaths, err := q.ListUserHiddenShelves(ctx, userID)
+		if err != nil {
+			return err
+		}
+		var toDelete, toUpsert []string
+		for _, raw := range hiddenPaths {
+			norm := NormalizeShelf(raw)
+			if !shelfMatchesPrefix(norm, from) {
+				continue
+			}
+			toDelete = append(toDelete, raw)
+			if to != "" {
+				newPath := to + strings.TrimPrefix(norm, from)
+				if len(newPath) > maxShelfPathBytes {
+					return apperr.BadRequest("path is too long")
+				}
+				toUpsert = append(toUpsert, newPath)
 			}
 		}
 		var touchedWorkOrder []string
@@ -1424,6 +1486,9 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 				target := ""
 				if to != "" {
 					target = to + strings.TrimPrefix(NormalizeShelf(*r.GroupName), from)
+					if len(target) > maxShelfPathBytes {
+						return apperr.BadRequest("path is too long")
+					}
 				}
 				clock := max(now, msPtr(r.GroupUpdatedAt)+1)
 				item := bookGroupBatchItem{BookHash: r.BookHash, Clock: clock}
@@ -1442,21 +1507,6 @@ func (s *Service) RenameShelf(ctx context.Context, userID, from, to string) (int
 		}
 		if err := SyncWorkStatesTx(ctx, q, userID, touchedWorkOrder, now); err != nil {
 			return err
-		}
-		hiddenPaths, err := q.ListUserHiddenShelves(ctx, userID)
-		if err != nil {
-			return err
-		}
-		var toDelete, toUpsert []string
-		for _, raw := range hiddenPaths {
-			norm := NormalizeShelf(raw)
-			if !shelfMatchesPrefix(norm, from) {
-				continue
-			}
-			toDelete = append(toDelete, raw)
-			if to != "" {
-				toUpsert = append(toUpsert, to+strings.TrimPrefix(norm, from))
-			}
 		}
 		for _, oldPath := range toDelete {
 			if err := q.DeleteUserHiddenShelf(ctx, db.DeleteUserHiddenShelfParams{

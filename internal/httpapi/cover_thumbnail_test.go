@@ -2,6 +2,7 @@ package httpapi_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -282,10 +283,18 @@ func TestCoverThumbnailVersioningAndSafety(t *testing.T) {
 	assert.Equal(t, "image/webp", fallbackResp.Header.Get("Content-Type"))
 	assert.Equal(t, corruptWebP, fallbackBody)
 
-	// 12. Decompression-bomb guard: >maxThumbSrcDim (20000x20000) and >maxThumbSrcPixels (6000x6000=36MP) reject with 422 before Decode.
+	// 12. Decompression-bomb guard: >maxThumbSrcDim (20000x20000) and >maxThumbSrcPixels (6000x6000=36MP)
+	// are rejected at upload time by SetCover (S2-09), and legacy/embedded bombs on disk also reject with 422 on ?w=320 before Decode.
 	for _, dims := range [][2]uint32{{20000, 20000}, {6000, 6000}} {
 		bombPNG := buildIHDRBombPNG(dims[0], dims[1])
-		e.expect(e.call("PUT", "/api/v1/books/"+b.Hash+"/cover", e.admin, bombPNG, "Content-Type", "image/png"), http.StatusOK, nil)
+		putBombBody := e.expect(e.call("PUT", "/api/v1/books/"+b.Hash+"/cover", e.admin, bombPNG, "Content-Type", "image/png"), http.StatusUnprocessableEntity, nil)
+		assert.True(t, strings.Contains(string(putBombBody), "image-too-large"), string(putBombBody))
+
+		// Plant via SetCoverIfMissing to exercise thumbnail rendering defense-in-depth for pre-existing/embedded covers.
+		e.expect(e.call("DELETE", "/api/v1/books/"+b.Hash+"/cover", e.admin, nil), http.StatusOK, nil)
+		taken, err := e.deps.Lib.SetCoverIfMissing(context.Background(), b.Hash, bombPNG)
+		require.NoError(t, err)
+		require.True(t, taken)
 
 		// Unresized GET still streams original stored bytes without decoding pixels.
 		origBombResp, origBombBody := doReq(http.MethodGet, "/api/v1/books/"+b.Hash+"/cover", alice)

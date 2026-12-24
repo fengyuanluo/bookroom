@@ -24,7 +24,50 @@ const (
 	vocabMaxPullRows    = 1000
 	vocabMaxRowBytes    = 64 * 1024
 	vocabMaxOccurrences = 20
+	maxSafeJSTimestamp  = float64((int64(1) << 53) - 1)
 )
+
+func validVocabTimestamp(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= maxSafeJSTimestamp
+}
+
+func clampVocabTimestamp(ts, now, maxSkew int64) int64 {
+	if ts < 0 {
+		return 0
+	}
+	if ts > now+maxSkew {
+		return now
+	}
+	return ts
+}
+
+func sanitizeVocabEntry(e vocabEntry, now, maxSkew int64) vocabEntry {
+	e.createdAt = clampVocabTimestamp(e.createdAt, now, maxSkew)
+	e.modifiedAt = clampVocabTimestamp(e.modifiedAt, now, maxSkew)
+	if e.deletedAt != nil && *e.deletedAt != 0 {
+		clamped := clampVocabTimestamp(*e.deletedAt, now, maxSkew)
+		e.deletedAt = &clamped
+	}
+	if len(e.occurrences) > 0 {
+		limit := float64(now + maxSkew)
+		occ := make([]vocabOccurrence, len(e.occurrences))
+		for i, o := range e.occurrences {
+			if !validVocabTimestamp(o.at) || o.at > limit {
+				o.at = float64(now)
+				var rawObj map[string]any
+				if json.Unmarshal(o.raw, &rawObj) == nil && rawObj != nil {
+					rawObj["at"] = now
+					if b, err := json.Marshal(rawObj); err == nil {
+						o.raw = b
+					}
+				}
+			}
+			occ[i] = o
+		}
+		e.occurrences = occ
+	}
+	return e
+}
 
 // vocabCursorFormat renders `updated_at` the way JavaScript's toISOString does, so the cursor a client echoes
 // back parses to the same millisecond.
@@ -109,49 +152,69 @@ func (v *Vocabulary) Push(ctx context.Context, userID string, body model.Vocabul
 		return res, nil
 	}
 
+	tx, err := v.st.W.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	q := db.New(tx)
+
+	// Ensure per-user updated_at is strictly monotonic across pushes (including different words
+	// pushed in the same millisecond) so keyset pulls never skip same-ms cross-word updates.
 	updatedAt := v.now().UnixMilli()
-	err := v.st.Tx(ctx, func(q *db.Queries) error {
-		ids := make([]string, 0, len(incoming))
-		for _, e := range incoming {
-			ids = append(ids, e.id)
+	var maxUpdated int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(updated_at), 0) FROM vocabulary WHERE user_id = ?`, userID).Scan(&maxUpdated); err != nil {
+		return res, err
+	}
+	if maxUpdated >= updatedAt {
+		updatedAt = maxUpdated + 1
+	}
+
+	ids := make([]string, 0, len(incoming))
+	for _, e := range incoming {
+		ids = append(ids, e.id)
+	}
+	stored, err := q.GetVocabulary(ctx, db.GetVocabularyParams{UserID: userID, Ids: ids})
+	if err != nil {
+		return res, err
+	}
+	prior := make(map[string]vocabEntry, len(stored))
+	for _, r := range stored {
+		pe, perr := entryFromStored(r)
+		if perr != nil {
+			return res, perr
 		}
-		stored, err := q.GetVocabulary(ctx, db.GetVocabularyParams{UserID: userID, Ids: ids})
-		if err != nil {
-			return err
+		prior[r.ID] = sanitizeVocabEntry(pe, updatedAt, maxConfigFutureSkewMs)
+	}
+	var order []string
+	merged := make(map[string]vocabEntry, len(incoming))
+	for _, e := range incoming {
+		e = sanitizeVocabEntry(e, updatedAt, maxConfigFutureSkewMs)
+		old, seen := merged[e.id]
+		if !seen {
+			old, seen = prior[e.id]
+			order = append(order, e.id)
 		}
-		prior := make(map[string]vocabEntry, len(stored))
-		for _, r := range stored {
-			if prior[r.ID], err = entryFromStored(r); err != nil {
-				return err
-			}
+		if seen {
+			e = mergeVocab(old, e)
 		}
-		var order []string
-		merged := make(map[string]vocabEntry, len(incoming))
-		for _, e := range incoming {
-			old, seen := merged[e.id]
-			if !seen {
-				old, seen = prior[e.id]
-				order = append(order, e.id)
-			}
-			if seen {
-				e = mergeVocab(old, e)
-			}
-			merged[e.id] = e
+		merged[e.id] = e
+	}
+	for _, id := range order {
+		e := merged[id]
+		if err := q.UpsertVocabulary(ctx, db.UpsertVocabularyParams{
+			UserID: userID, ID: e.id, Lang: e.lang, WordKey: e.key, Word: e.word, State: e.state,
+			Hint: nonEmptyPtr(&e.hint), Occurrences: string(occurrencesJSON(e.occurrences)),
+			CreatedAt: e.createdAt, ModifiedAt: e.modifiedAt, DeletedAt: e.deletedAt, UpdatedAt: updatedAt,
+		}); err != nil {
+			return res, err
 		}
-		for _, id := range order {
-			e := merged[id]
-			if err := q.UpsertVocabulary(ctx, db.UpsertVocabularyParams{
-				UserID: userID, ID: e.id, Lang: e.lang, WordKey: e.key, Word: e.word, State: e.state,
-				Hint: nonEmptyPtr(&e.hint), Occurrences: string(occurrencesJSON(e.occurrences)),
-				CreatedAt: e.createdAt, ModifiedAt: e.modifiedAt, DeletedAt: e.deletedAt, UpdatedAt: updatedAt,
-			}); err != nil {
-				return err
-			}
-			res.Rows = append(res.Rows, vocabRow(userID, e, updatedAt))
-		}
-		return nil
-	})
-	return res, err
+		res.Rows = append(res.Rows, vocabRow(userID, e, updatedAt))
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
 func vocabRow(userID string, e vocabEntry, updatedAt int64) model.VocabularyRow {
@@ -202,7 +265,7 @@ func parseOccurrence(raw json.RawMessage) (vocabOccurrence, bool) {
 		BookHash any      `json:"bookHash"`
 		At       *float64 `json:"at"`
 	}
-	if err := json.Unmarshal(raw, &o); err != nil || o.Sentence == nil || o.At == nil {
+	if err := json.Unmarshal(raw, &o); err != nil || o.Sentence == nil || o.At == nil || !validVocabTimestamp(*o.At) {
 		return vocabOccurrence{raw: raw}, false
 	}
 	hash, _ := o.BookHash.(string)
@@ -247,13 +310,13 @@ func parseVocabRow(raw json.RawMessage) (vocabEntry, bool) {
 	}
 	created, ok1 := r.CreatedAt.(float64)
 	modified, ok2 := r.ModifiedAt.(float64)
-	if !ok1 || !ok2 {
+	if !ok1 || !ok2 || !validVocabTimestamp(created) || !validVocabTimestamp(modified) {
 		return vocabEntry{}, false
 	}
 	var deletedAt *int64
 	if r.DeletedAt != nil {
 		d, ok := r.DeletedAt.(float64)
-		if !ok {
+		if !ok || !validVocabTimestamp(d) {
 			return vocabEntry{}, false
 		}
 		deletedAt = new(int64(d))

@@ -144,18 +144,14 @@ func deletedAtFromExtra(extra map[string]any, now int64) *int64 {
 	var msVal int64
 	switch v := raw.(type) {
 	case float64:
-		p := truthyMs(&v)
-		if p == nil {
-			return nil
-		}
-		msVal = *p
+		return clampOptionalFutureMs(&v, now, maxConfigFutureSkewMs)
 	case int64:
-		if v == 0 {
+		if v <= 0 {
 			return nil
 		}
 		msVal = v
 	case int:
-		if v == 0 {
+		if v <= 0 {
 			return nil
 		}
 		msVal = int64(v)
@@ -164,14 +160,10 @@ func deletedAtFromExtra(extra map[string]any, now int64) *int64 {
 		if err != nil {
 			return nil
 		}
-		p := truthyMs(&f)
-		if p == nil {
-			return nil
-		}
-		msVal = *p
+		return clampOptionalFutureMs(&f, now, maxConfigFutureSkewMs)
 	case string:
 		t, ok := parseISO(v)
-		if !ok || t == 0 {
+		if !ok || t <= 0 {
 			return nil
 		}
 		msVal = t

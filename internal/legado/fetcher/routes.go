@@ -2,6 +2,7 @@ package fetcher
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -173,10 +174,17 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 		DialTimeout:           min(headerTimeout, 15*time.Second),
 		ResponseHeaderTimeout: headerTimeout,
 		ProxyURL:              key.proxy,
+		GuardProxyHop:         usingSourceProxy,
 	})
 	if parsedProxy != nil && usingSourceProxy {
 		if err := guard.ValidateParsedURL(&url.URL{Scheme: "http", Host: parsedProxy.Host}); err != nil {
 			return nil, fmt.Errorf("%w: proxy target blocked: %v", domain.ErrFetchBlocked, err)
+		}
+		resolveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := guard.ValidateHost(resolveCtx, parsedProxy.Hostname())
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("%w: proxy host blocked: %v", domain.ErrFetchBlocked, err)
 		}
 	}
 	tr, err := guard.NewTransport()
@@ -184,11 +192,12 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 		return nil, err
 	}
 	if pinIP != nil && key.pinHost != "" {
-		if err := guard.ValidateParsedURL(&url.URL{Scheme: "http", Host: pinIP.String()}); err != nil {
+		if err := guard.ValidateParsedURL(&url.URL{Scheme: "http", Host: net.JoinHostPort(pinIP.String(), "80")}); err != nil {
 			tr.CloseIdleConnections()
 			return nil, fmt.Errorf("%w: dnsIp blocked: %v", domain.ErrFetchBlocked, err)
 		}
 		origDial := tr.DialContext
+		origDialTLS := tr.DialTLSContext
 		pinHost := key.pinHost
 		pinAddr := pinIP.String()
 		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -197,6 +206,37 @@ func (f *HTTPFetcher) routeFor(req domain.FetchRequest) (*routeEntry, error) {
 				addr = net.JoinHostPort(pinAddr, port)
 			}
 			return origDial(ctx, network, addr)
+		}
+		if origDialTLS != nil {
+			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, port, splitErr := net.SplitHostPort(addr)
+				if splitErr == nil && strings.EqualFold(host, pinHost) {
+					conn, dialErr := origDial(ctx, network, net.JoinHostPort(pinAddr, port))
+					if dialErr != nil {
+						return nil, dialErr
+					}
+					tlsCfg := &tls.Config{
+						ServerName: host,
+						NextProtos: []string{"h2", "http/1.1"},
+					}
+					if tr.TLSClientConfig != nil {
+						tlsCfg = tr.TLSClientConfig.Clone()
+						if tlsCfg.ServerName == "" {
+							tlsCfg.ServerName = host
+						}
+						if len(tlsCfg.NextProtos) == 0 {
+							tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+						}
+					}
+					tlsConn := tls.Client(conn, tlsCfg)
+					if hsErr := tlsConn.HandshakeContext(ctx); hsErr != nil {
+						_ = conn.Close()
+						return nil, hsErr
+					}
+					return tlsConn, nil
+				}
+				return origDialTLS(ctx, network, addr)
+			}
 		}
 	}
 	client := &http.Client{

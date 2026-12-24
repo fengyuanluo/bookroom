@@ -451,12 +451,12 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	_, err = rawDB.ExecContext(ctx, `INSERT INTO provider_state (provider, paused_until, updated_at) VALUES ('openlibrary', ?, ?)`, now+60_000, now)
 	require.NoError(t, err)
 
-	// Upgrade to latest schema (00008..00017).
+	// Upgrade to latest schema (00008..00029).
 	_, err = prov.Up(ctx)
 	require.NoError(t, err)
 	ver, err := prov.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(28), ver)
+	assert.Equal(t, int64(29), ver)
 	require.NoError(t, rawDB.Close())
 
 	st, err := store.Open(ctx, dbPath)
@@ -554,7 +554,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(28), ver)
+	assert.Equal(t, int64(29), ver)
 
 	// DownTo(18) cleanly restores idx_legado_sources_order and drops 00019 column/indexes, then Up restores 19.
 	_, err = prov2.DownTo(ctx, 18)
@@ -571,7 +571,7 @@ func TestMigration00008ProviderConfigsUpDownAndQueries(t *testing.T) {
 	require.NoError(t, err)
 	ver, err = prov2.GetDBVersion(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, int64(28), ver)
+	assert.Equal(t, int64(29), ver)
 }
 
 func TestStoreQueryReadCacheAndClose(t *testing.T) {

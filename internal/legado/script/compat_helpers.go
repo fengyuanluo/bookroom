@@ -172,12 +172,18 @@ func bytesFromJS(value any) []byte {
 }
 
 func bytesFromJSVMCtx(ctx context.Context, vm *goja.Runtime, value any) []byte {
+	if ctx == nil && vm != nil {
+		ctx = vmContext(vm)
+	}
 	switch t := value.(type) {
 	case nil:
 		return nil
 	case []byte:
 		if len(t) > maxJSByteArrayLen {
 			throwRangeError(vm, fmt.Sprintf("byte array length %d exceeds limit %d", len(t), maxJSByteArrayLen))
+		}
+		if vm != nil && len(t) >= 4096 {
+			chargeVMAlloc(vm, int64(len(t)))
 		}
 		return append([]byte(nil), t...)
 	case string:
@@ -196,30 +202,44 @@ func bytesFromJSVMCtx(ctx context.Context, vm *goja.Runtime, value any) []byte {
 			if len(raw) > maxJSByteArrayLen {
 				throwRangeError(vm, fmt.Sprintf("ArrayBuffer length %d exceeds limit %d", len(raw), maxJSByteArrayLen))
 			}
+			if vm != nil && len(raw) >= 4096 {
+				chargeVMAlloc(vm, int64(len(raw)))
+			}
 			return append([]byte(nil), raw...)
 		case []byte:
 			if len(ev) > maxJSByteArrayLen {
 				throwRangeError(vm, fmt.Sprintf("byte array length %d exceeds limit %d", len(ev), maxJSByteArrayLen))
+			}
+			if vm != nil && len(ev) >= 4096 {
+				chargeVMAlloc(vm, int64(len(ev)))
 			}
 			return append([]byte(nil), ev...)
 		}
 		if obj, ok := t.(*goja.Object); ok {
 			if lv := obj.Get("length"); lv != nil && !goja.IsUndefined(lv) && !goja.IsNull(lv) {
 				rawLen := lv.ToInteger()
-				if rawLen < 0 || rawLen > maxJSByteArrayLen {
+				if rawLen < 0 || rawLen > maxJSAllocBytes {
 					if vm != nil {
-						throwRangeError(vm, fmt.Sprintf("byte array length %d out of bounds [0, %d]", rawLen, maxJSByteArrayLen))
+						throwRangeError(vm, fmt.Sprintf("byte array length %d out of bounds [0, %d]", rawLen, maxJSAllocBytes))
 					}
 					return nil
+				}
+				if vm != nil && rawLen >= 4096 {
+					chargeVMAlloc(vm, rawLen)
 				}
 				length := int(rawLen)
 				out := make([]byte, 0, min(length, 4096))
 				for i := 0; i < length; i++ {
-					if i&4095 == 0 && ctx != nil && ctx.Err() != nil {
+					if i&255 == 0 {
 						if vm != nil {
-							throwJS(vm, ctx.Err())
+							checkVMGuard(vm)
 						}
-						return nil
+						if ctx != nil && ctx.Err() != nil {
+							if vm != nil {
+								throwJS(vm, ctx.Err())
+							}
+							return nil
+						}
 					}
 					elem := obj.Get(strconv.Itoa(i))
 					if elem == nil || goja.IsUndefined(elem) || goja.IsNull(elem) {
@@ -236,11 +256,25 @@ func bytesFromJSVMCtx(ctx context.Context, vm *goja.Runtime, value any) []byte {
 		}
 		return nil
 	case []any:
-		if len(t) > maxJSByteArrayLen {
-			throwRangeError(vm, fmt.Sprintf("byte slice length %d exceeds limit %d", len(t), maxJSByteArrayLen))
+		if len(t) > maxJSAllocBytes {
+			throwRangeError(vm, fmt.Sprintf("byte slice length %d exceeds limit %d", len(t), maxJSAllocBytes))
+		}
+		if vm != nil && len(t) >= 4096 {
+			chargeVMAlloc(vm, int64(len(t)))
 		}
 		out := make([]byte, 0, len(t))
-		for _, item := range t {
+		for i, item := range t {
+			if i&255 == 0 {
+				if vm != nil {
+					checkVMGuard(vm)
+				}
+				if ctx != nil && ctx.Err() != nil {
+					if vm != nil {
+						throwJS(vm, ctx.Err())
+					}
+					return nil
+				}
+			}
 			switch b := item.(type) {
 			case int:
 				out = append(out, byte(b))
@@ -457,13 +491,6 @@ func SourceNamespaceKey(sourceID, rawURL string) string {
 	}
 	sum := sha256.Sum256([]byte(raw))
 	return "url:" + hex.EncodeToString(sum[:])
-}
-
-func firstInt(values []int) int {
-	if len(values) == 0 {
-		return 0
-	}
-	return values[0]
 }
 
 var reservedBindings = map[string]bool{

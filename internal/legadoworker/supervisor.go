@@ -171,6 +171,7 @@ type workerProc struct {
 
 	killedByRSS   atomic.Bool
 	rssPaused     atomic.Bool
+	rssOverCount  atomic.Int32
 	sentSourcesMu sync.Mutex
 	sentSources   map[string]struct{}
 	terminateOne  sync.Once
@@ -211,11 +212,15 @@ func (p *workerProc) clearSentSource(key string) {
 	p.sentSourcesMu.Unlock()
 }
 
+func (p *workerProc) isRSSPaused() bool {
+	return p.rssPaused.Load() && p.rssOverCount.Load() >= 2
+}
+
 func (p *workerProc) registerPriority(id string, priority bool) (chan workerResult, bool) {
 	ch := make(chan workerResult, 1)
 	p.pendingMu.Lock()
 	defer p.pendingMu.Unlock()
-	if p.closed || (!priority && p.rssPaused.Load()) || len(p.pending) >= p.pendingCap {
+	if p.closed || (!priority && p.isRSSPaused()) || len(p.pending) >= p.pendingCap {
 		return nil, false
 	}
 	p.pending[id] = ch
@@ -715,8 +720,11 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 					continue
 				}
 				if rss > hardRSSBytes {
-					p.rssPaused.Store(true)
 					overCount++
+					p.rssOverCount.Store(int32(overCount))
+					if overCount >= 2 {
+						p.rssPaused.Store(true)
+					}
 					if overCount >= 3 {
 						p.killedByRSS.Store(true)
 						p.terminate(fmt.Errorf("%w: exceeded %d MiB hard RSS cap", ErrWorkerKilledOOM, s.opts.HardRSSMiB))
@@ -724,6 +732,7 @@ func (s *Supervisor) spawnLocked() (*workerProc, error) {
 					}
 				} else {
 					overCount = 0
+					p.rssOverCount.Store(0)
 					p.rssPaused.Store(false)
 				}
 			}
@@ -932,7 +941,7 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 
 		var p *workerProc
 		var respCh chan workerResult
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := 0; attempt < 4; attempt++ {
 			p, err = s.activeProc(callCtx)
 			if err != nil {
 				return 0, err
@@ -945,10 +954,19 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 			if s.isClosed() {
 				return p.pid, ErrWorkerClosed
 			}
-			if attempt == 1 {
+			if attempt == 3 {
 				return p.pid, ErrWorkerBusy
 			}
-			// Worker exited between activeProc and register; respawn once cleanly.
+			if p.isRSSPaused() {
+				timer := time.NewTimer(50 * time.Millisecond)
+				select {
+				case <-callCtx.Done():
+					timer.Stop()
+					return p.pid, callCtx.Err()
+				case <-timer.C:
+				}
+			}
+			// Worker exited or paused transiently between activeProc and register; retry cleanly.
 		}
 
 		sentCached := false
@@ -992,9 +1010,6 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 				}
 				return p.pid, fmt.Errorf("%w: write: %v", ErrWorkerCrashed, werr)
 			}
-			if !sentCached && fullSource != nil && req.SourceHash != "" {
-				p.markSentSource(req.SourceHash)
-			}
 		case <-callCtx.Done():
 			p.unregister(req.ID)
 			if w.trySkip() {
@@ -1027,6 +1042,14 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 				forceFull = true
 				continue
 			}
+			// Mark source cached only after the worker actually processed the request (not rejected/canceled/miss, S7-13).
+			if !sentCached && fullSource != nil && req.SourceHash != "" {
+				switch resp.ErrorCode {
+				case "worker_busy", "timeout", "canceled", "source_cache_miss", "bad_request":
+				default:
+					p.markSentSource(req.SourceHash)
+				}
+			}
 			if resp.State != nil && origSource != nil {
 				delta := cloneSourceState(*resp.State)
 				// Merge + callback under one lock so persistence observes deltas
@@ -1056,7 +1079,7 @@ func (s *Supervisor) call(ctx context.Context, req rpcRequest, out any) (int, er
 				case "unsupported_browser_capability":
 					return resp.WorkerPID, fmt.Errorf("%w: %s", legado.ErrUnsupportedBrowser, resp.Error)
 				case "ssrf_blocked":
-					return resp.WorkerPID, fmt.Errorf("%w: %s", netutil.ErrBlocked, resp.Error)
+					return resp.WorkerPID, wrapSSRFBlocked(resp.Error)
 				case "canceled":
 					return resp.WorkerPID, context.Canceled
 				case "timeout":
@@ -1237,6 +1260,11 @@ func (s *Supervisor) FetchRuleSubConditional(ctx context.Context, sub legado.Rul
 	if strings.TrimSpace(sub.JS) != "" {
 		maxDecodedBytes = 16 << 20
 	}
+	if sub.MaxBodyBytes > 0 && sub.MaxBodyBytes < maxDecodedBytes {
+		maxDecodedBytes = sub.MaxBodyBytes
+	} else if sub.MaxBodyBytes <= 0 && strings.TrimSpace(sub.Name) == "import-preview" && maxDecodedBytes > 16<<20 {
+		maxDecodedBytes = 16 << 20
+	}
 	raw, err := io.ReadAll(io.LimitReader(gz, maxDecodedBytes+1))
 	if err != nil {
 		return legado.RuleSubFetchResult{}, err
@@ -1262,6 +1290,30 @@ func (s *Supervisor) TriggerTestOversizeResponse(ctx context.Context) (int, erro
 func (s *Supervisor) TriggerTestOversizeRawFrame(ctx context.Context) (int, error) {
 	var out string
 	return s.call(ctx, rpcRequest{Method: "_test_oversize_raw"}, &out)
+}
+
+func wrapSSRFBlocked(detail string) error {
+	cleaned := strings.TrimSpace(detail)
+	for {
+		trimmed := cleaned
+		for _, prefix := range []string{
+			netutil.ErrBlocked.Error() + ":",
+			"ssrfnet: target address not allowed:",
+			"fetch blocked:",
+		} {
+			if strings.HasPrefix(trimmed, prefix) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+			}
+		}
+		if trimmed == cleaned {
+			break
+		}
+		cleaned = trimmed
+	}
+	if cleaned == "" {
+		return netutil.ErrBlocked
+	}
+	return fmt.Errorf("%w: %s", netutil.ErrBlocked, cleaned)
 }
 
 func applyStateDelta(src *legado.BookSource, delta legado.SourceState) {

@@ -863,7 +863,9 @@ func TestTextNodesNestedOnlyReturnsEmpty(t *testing.T) {
 	}
 
 	nestedTxt, err := eng.Chapter(ctx, src, srv.URL+"/nested-only", "")
-	require.NoError(t, err)
+	var emptyProb *legado.UpstreamProblem
+	require.ErrorAs(t, err, &emptyProb, "empty chapter content must return retryable chapter_empty problem (S7-01)")
+	assert.Equal(t, legado.ErrEmptyChapterContent.Error(), emptyProb.Code)
 	assert.Equal(t, "", nestedTxt, "textNodes on <div id=\"content\"><p>x</p></div> with zero direct text nodes must return empty string")
 
 	mixedTxt, err := eng.Chapter(ctx, src, srv.URL+"/mixed", "")

@@ -30,12 +30,13 @@ import (
 )
 
 const (
-	audioResolveCacheTTL  = 3 * time.Minute
-	audioResolveCacheCap  = 2048
-	audioStreamGrantTTL   = 2 * time.Hour
-	audioStreamGrantCap   = 8192
-	audioMaxPlaylistBytes = 2 << 20 // 2 MiB
-	audioMaxRedirects     = 5
+	audioResolveCacheTTL     = 3 * time.Minute
+	audioResolveCacheCap     = 2048
+	audioStreamGrantTTL      = 2 * time.Hour
+	audioStreamGrantCap      = 8192
+	audioMaxPlaylistBytes    = 2 << 20 // 2 MiB
+	audioMaxPlaylistSegments = 16384
+	audioMaxRedirects        = 5
 )
 
 func (f discoverWriter) VisitGetWorkAudioManifestResponse(w http.ResponseWriter) error { return f(w) }
@@ -152,6 +153,32 @@ func (g *audioGrantStore) mint(grant audioStreamGrant) (string, error) {
 	return payload + "." + sig, nil
 }
 
+func (g *audioGrantStore) mintDerivedBase(base audioStreamGrant) (string, int64, error) {
+	var idBytes [16]byte
+	if _, err := rand.Read(idBytes[:]); err != nil {
+		return "", 0, err
+	}
+	id := hex.EncodeToString(idBytes[:])
+	base.Headers = maps.Clone(base.Headers)
+	if base.Method == "" {
+		base.Method = http.MethodGet
+	}
+	if base.ExpiresAt.IsZero() {
+		base.ExpiresAt = time.Now().Add(audioStreamGrantTTL)
+	}
+	g.mu.Lock()
+	g.lru.Add(id, base)
+	g.mu.Unlock()
+	return id, base.ExpiresAt.UnixMilli(), nil
+}
+
+// signDerived mints a stateless HMAC-signed child token bound to a single playlist-base LRU entry (S7-04).
+// This keeps global LRU usage at O(1) per playlist regardless of segment count.
+func (g *audioGrantStore) signDerived(baseID string, expMs int64, targetURL string) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte("d." + baseID + "." + strconv.FormatInt(expMs, 10) + "." + targetURL))
+	return payload + "." + g.signPayload(payload)
+}
+
 func (g *audioGrantStore) verify(token string) (audioStreamGrant, bool) {
 	payloadB64, sigB64, ok := strings.Cut(strings.TrimSpace(token), ".")
 	if !ok || payloadB64 == "" || sigB64 == "" || strings.Contains(sigB64, ".") {
@@ -169,7 +196,40 @@ func (g *audioGrantStore) verify(token string) (audioStreamGrant, bool) {
 	if err != nil {
 		return audioStreamGrant{}, false
 	}
-	id, expStr, ok := strings.Cut(string(rawPayload), ".")
+	payloadStr := string(rawPayload)
+	if strings.HasPrefix(payloadStr, "d.") {
+		rest := payloadStr[2:]
+		baseID, rest2, ok1 := strings.Cut(rest, ".")
+		expStr, targetURL, ok2 := strings.Cut(rest2, ".")
+		if !ok1 || !ok2 || baseID == "" || expStr == "" || targetURL == "" {
+			return audioStreamGrant{}, false
+		}
+		expMs, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil || time.Now().UnixMilli() >= expMs {
+			return audioStreamGrant{}, false
+		}
+		resolved, err := url.Parse(strings.TrimSpace(targetURL))
+		if err != nil || resolved.Host == "" || resolved.User != nil {
+			return audioStreamGrant{}, false
+		}
+		sch := strings.ToLower(resolved.Scheme)
+		if sch != "http" && sch != "https" {
+			return audioStreamGrant{}, false
+		}
+		g.mu.Lock()
+		base, found := g.lru.Get(baseID)
+		if found && time.Now().After(base.ExpiresAt) {
+			g.lru.Remove(baseID)
+			found = false
+		}
+		g.mu.Unlock()
+		if !found {
+			return audioStreamGrant{}, false
+		}
+		baseURL, _ := url.Parse(strings.TrimSpace(base.URL))
+		return deriveChildAudioGrant(baseURL, base, resolved), true
+	}
+	id, expStr, ok := strings.Cut(payloadStr, ".")
 	if !ok || id == "" || expStr == "" {
 		return audioStreamGrant{}, false
 	}
@@ -189,6 +249,47 @@ func (g *audioGrantStore) verify(token string) (audioStreamGrant, bool) {
 	}
 	ent.Headers = maps.Clone(ent.Headers)
 	return ent, true
+}
+
+func deriveChildAudioGrant(baseURL *url.URL, parentGrant audioStreamGrant, resolved *url.URL) audioStreamGrant {
+	childTrusted := false
+	childOrigin := ""
+	if parentGrant.IsTrusted && parentGrant.TrustedOrigin != "" {
+		if originU, oerr := url.Parse(parentGrant.TrustedOrigin); oerr == nil && netutil.SameOrigin(originU, resolved) {
+			childTrusted = true
+			childOrigin = parentGrant.TrustedOrigin
+		}
+	}
+	childHdrs := map[string]string{}
+	sameAsParent := baseURL != nil && netutil.SameOrigin(baseURL, resolved)
+	for k, v := range parentGrant.Headers {
+		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
+		if isBlockedStreamHeader(ck) {
+			continue
+		}
+		if !sameAsParent && !isSafeCrossOriginAudioHeader(ck) {
+			continue
+		}
+		childHdrs[k] = v
+	}
+	return audioStreamGrant{
+		URL:           resolved.String(),
+		Method:        http.MethodGet,
+		Headers:       childHdrs,
+		MimeType:      legado.InferAudioMimeType(resolved.Path),
+		IsTrusted:     childTrusted,
+		TrustedOrigin: childOrigin,
+		ExpiresAt:     parentGrant.ExpiresAt,
+	}
+}
+
+func isSafeCrossOriginAudioHeader(ck string) bool {
+	switch ck {
+	case "User-Agent", "Accept", "Accept-Language":
+		return true
+	default:
+		return false
+	}
 }
 
 type audioStreamHTTP struct {
@@ -230,11 +331,13 @@ func newAudioStreamHTTP(allowLoopback bool, trustedHosts []string) *audioStreamH
 				}
 				return tlsConn, nil
 			},
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: 10 * time.Second,
-			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     60 * time.Second,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 15 * time.Second,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   8,
+			MaxConnsPerHost:       16,
+			IdleConnTimeout:       60 * time.Second,
 		}
 		return &http.Client{
 			Transport: tr,
@@ -367,11 +470,35 @@ func (s *Server) runDiscoverAudioImport(
 	return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, appliedFields, coverOK, rejected), nil
 }
 
+func (s *Server) requireAudioWorkAccess(ctx context.Context, workID string) error {
+	u := currentUser(ctx)
+	if u.IsAdmin {
+		return nil
+	}
+	if s.Store == nil || u.ID == "" || workID == "" {
+		return apperr.Forbidden("access denied to audiobook")
+	}
+	bookHash := serial.AudioBookHash(workID)
+	var exists int
+	err := s.Store.R.QueryRowContext(rc(ctx), `
+SELECT 1 FROM books
+WHERE user_id = ? AND book_hash = ? AND deleted_at IS NULL
+LIMIT 1`, u.ID, bookHash).Scan(&exists)
+	if err != nil {
+		return apperr.Forbidden("access denied to audiobook")
+	}
+	return nil
+}
+
 func (s *Server) GetWorkAudioManifest(ctx context.Context, r api.GetWorkAudioManifestRequestObject) (api.GetWorkAudioManifestResponseObject, error) {
 	if s.Serial == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "audio library not initialized")
 	}
-	m, err := s.Serial.GetAudiobookManifest(rc(ctx), strings.TrimSpace(r.WorkId))
+	workID := strings.TrimSpace(r.WorkId)
+	if err := s.requireAudioWorkAccess(ctx, workID); err != nil {
+		return nil, err
+	}
+	m, err := s.Serial.GetAudiobookManifest(rc(ctx), workID)
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +524,10 @@ func manifestToResponse(m serial.AudioWorkManifest) map[string]any {
 }
 
 func (s *Server) SwitchWorkAudioSource(ctx context.Context, r api.SwitchWorkAudioSourceRequestObject) (api.SwitchWorkAudioSourceResponseObject, error) {
-	rctx := rc(ctx)
+	u := currentUser(ctx)
+	if !u.IsAdmin {
+		return nil, apperr.Forbidden("admin privileges required to switch a shared audiobook source")
+	}
 	if s.Serial == nil || s.Legado == nil || s.Worker == nil {
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "audio switcher not initialized")
 	}
@@ -410,6 +540,23 @@ func (s *Server) SwitchWorkAudioSource(ctx context.Context, r api.SwitchWorkAudi
 	if sourceID == "" || bookURL == "" {
 		return nil, apperr.BadRequest("sourceId and bookUrl are required")
 	}
+	key := "audio-switch\x00" + workID
+	val, _, err := runDeduped(rc(ctx), key, 2*discoverSingleCallTimeout, nil, func(leaderCtx context.Context) (any, error) {
+		release, aerr := s.acquireLongTask(leaderCtx, u.ID, longTaskWeightSerial)
+		if aerr != nil {
+			return nil, aerr
+		}
+		defer release()
+		return s.switchWorkAudioSourceInner(leaderCtx, workID, sourceID, bookURL)
+	})
+	if err != nil {
+		return nil, err
+	}
+	res, _ := val.(api.SwitchWorkAudioSourceResponseObject)
+	return res, nil
+}
+
+func (s *Server) switchWorkAudioSourceInner(rctx context.Context, workID, sourceID, bookURL string) (api.SwitchWorkAudioSourceResponseObject, error) {
 	if _, err := s.Serial.GetAudiobookManifest(rctx, workID); err != nil {
 		return nil, err
 	}
@@ -465,6 +612,9 @@ func (s *Server) ResolveAudioChapter(ctx context.Context, r api.ResolveAudioChap
 		return nil, apperr.New(http.StatusServiceUnavailable, "legado_unavailable", "audio resolver not initialized")
 	}
 	workID := strings.TrimSpace(r.WorkId)
+	if err := s.requireAudioWorkAccess(ctx, workID); err != nil {
+		return nil, err
+	}
 	forceRefresh := r.Body != nil && r.Body.ForceRefresh != nil && *r.Body.ForceRefresh
 
 	row, err := s.Serial.GetAudiobookChapter(rctx, workID, r.ChapterIndex)
@@ -576,6 +726,9 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 		ifRangeHdr = gc.Request.Header.Get("If-Range")
 	}
 
+	likelyHLS := strings.HasSuffix(strings.ToLower(start.Path), ".m3u8") ||
+		strings.Contains(strings.ToLower(grant.MimeType), "mpegurl")
+
 	reqHdr := http.Header{}
 	for k, v := range grant.Headers {
 		ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
@@ -584,11 +737,14 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 		}
 		reqHdr.Set(ck, v)
 	}
-	if rangeHdr != "" {
-		reqHdr.Set("Range", rangeHdr)
-	}
-	if ifRangeHdr != "" {
-		reqHdr.Set("If-Range", ifRangeHdr)
+	// Never forward Range/If-Range on HLS playlist fetches (S7-08).
+	if !likelyHLS {
+		if rangeHdr != "" {
+			reqHdr.Set("Range", rangeHdr)
+		}
+		if ifRangeHdr != "" {
+			reqHdr.Set("If-Range", ifRangeHdr)
+		}
 	}
 	hadCreds := netutil.HasSensitiveHeaders(reqHdr)
 
@@ -661,7 +817,8 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 	upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
 	isHLS := strings.Contains(upstreamCT, "mpegurl") || strings.HasSuffix(strings.ToLower(curURL.Path), ".m3u8")
 
-	if isHLS && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	// Only rewrite complete 200 OK playlists; refuse to rewrite 206 Partial Content as 200 OK (S7-08).
+	if isHLS && resp.StatusCode == http.StatusOK {
 		if isHead {
 			_ = resp.Body.Close()
 			return discoverWriter(func(w http.ResponseWriter) error {
@@ -733,51 +890,48 @@ var m3u8URIAttrRe = regexp.MustCompile(`URI="([^"]+)"`)
 
 func (s *Server) rewriteM3U8Playlist(baseURL *url.URL, parentGrant audioStreamGrant, raw string) (string, error) {
 	lines := strings.Split(raw, "\n")
+	var (
+		baseID   string
+		baseExp  int64
+		segCount int
+	)
+	ensureBase := func() error {
+		if baseID != "" {
+			return nil
+		}
+		baseGrant := parentGrant
+		if baseURL != nil {
+			baseGrant.URL = baseURL.String()
+		}
+		id, expMs, err := s.audioGrants.mintDerivedBase(baseGrant)
+		if err != nil {
+			return err
+		}
+		baseID = id
+		baseExp = expMs
+		return nil
+	}
 	mintChild := func(rawRef string) (string, bool, error) {
 		ref := strings.TrimSpace(rawRef)
 		if ref == "" {
 			return "", false, nil
 		}
 		resolved, err := baseURL.Parse(ref)
-		if err != nil || resolved.Host == "" {
+		if err != nil || resolved.Host == "" || resolved.User != nil {
 			return "", false, nil
 		}
 		sch := strings.ToLower(resolved.Scheme)
 		if sch != "http" && sch != "https" {
 			return "", false, nil
 		}
-		childTrusted := false
-		childOrigin := ""
-		if parentGrant.IsTrusted && parentGrant.TrustedOrigin != "" {
-			if originU, oerr := url.Parse(parentGrant.TrustedOrigin); oerr == nil && netutil.SameOrigin(originU, resolved) {
-				childTrusted = true
-				childOrigin = parentGrant.TrustedOrigin
-			}
+		segCount++
+		if segCount > audioMaxPlaylistSegments {
+			return "", false, apperr.Upstream("HLS playlist exceeds maximum segment count", nil)
 		}
-		childHdrs := map[string]string{}
-		sameAsParent := netutil.SameOrigin(baseURL, resolved)
-		for k, v := range parentGrant.Headers {
-			ck := http.CanonicalHeaderKey(strings.TrimSpace(k))
-			if isBlockedStreamHeader(ck) {
-				continue
-			}
-			if !sameAsParent && (ck == "Authorization" || ck == "Cookie" || ck == "X-Upstream-Authorization") {
-				continue
-			}
-			childHdrs[k] = v
+		if err := ensureBase(); err != nil {
+			return "", false, err
 		}
-		tok, merr := s.audioGrants.mint(audioStreamGrant{
-			URL:           resolved.String(),
-			Method:        http.MethodGet,
-			Headers:       childHdrs,
-			MimeType:      legado.InferAudioMimeType(resolved.Path),
-			IsTrusted:     childTrusted,
-			TrustedOrigin: childOrigin,
-			ExpiresAt:     parentGrant.ExpiresAt,
-		})
-		if merr != nil {
-			return "", false, merr
-		}
+		tok := s.audioGrants.signDerived(baseID, baseExp, resolved.String())
 		return "/api/v1/audio/stream/" + tok, true, nil
 	}
 

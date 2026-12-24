@@ -27,6 +27,7 @@ const (
 	CodeRegistrationOff  = 2005
 	percentPages         = 100 // page count for books Readest has not paginated yet: whole percents
 	maxProgressLength    = 4096
+	maxDeviceLength      = 256
 	readestDevice        = "Readest"
 	readestDeviceID      = "readest"
 	readestPositionScope = "/body"
@@ -76,6 +77,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 		return model.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
 	}
 	if in.Progress == "" || in.Device == "" || len(in.Progress) > maxProgressLength ||
+		len(in.Device) > maxDeviceLength || len(deref(in.DeviceId)) > maxDeviceLength ||
 		math.IsNaN(in.Percentage) || math.IsInf(in.Percentage, 0) || in.Percentage < 0 || in.Percentage > 1 {
 		return model.KosyncPutResult{}, Fail(http.StatusForbidden, CodeInvalidRequest, "Invalid request")
 	}
@@ -100,6 +102,7 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 		isSame := hasPrev && sameDevice(prev, in)
 		if hasPrev && !isSame && in.Percentage < prev.Percentage {
 			// Different device pushing a smaller percentage: do not rewind progress across devices.
+			resultStamp = prev.Timestamp
 			return nil
 		}
 
@@ -158,6 +161,11 @@ func (s *Service) Put(ctx context.Context, userID string, in model.KosyncProgres
 						(cfg.Xpointer == nil || *cfg.Xpointer != prev.Progress) ||
 						rPair[0] > math.Max(1, math.Round(prev.Percentage*rPair[1]))
 					if readestMovedAhead {
+						if hasPrev && (rAt == nil || prev.Timestamp >= *rAt) {
+							resultStamp = prev.Timestamp
+						} else if rAt != nil {
+							resultStamp = *rAt
+						}
 						return nil
 					}
 				}
@@ -381,6 +389,9 @@ func firstLibraryAuthor(authorsJSON string) string {
 // Get returns the newest position: KOSync's own or Readest's XPointer, whichever is newer.
 // If the document resolves or links to a deleted book, orphaned kosync_progress is cleaned up and {} is returned.
 func (s *Service) Get(ctx context.Context, userID, document string) (model.KosyncProgress, error) {
+	if !validDocument(document) {
+		return model.KosyncProgress{}, Fail(http.StatusForbidden, CodeInvalidDocument, "Field 'document' not provided.")
+	}
 	var best model.KosyncProgress
 	var bestAt int64 = -1
 	q := s.st.Q
