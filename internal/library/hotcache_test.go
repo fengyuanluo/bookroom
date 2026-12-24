@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -159,7 +160,9 @@ func TestHotCacheStoreAndResolveSingleflightNoPanic(t *testing.T) {
 		cached bool
 		err    error
 	}, 1)
+	joining := make(chan struct{})
 	go func() {
+		close(joining)
 		sp, _, _, cached, rerr := hc.Resolve(ctx, hNil, p, int64(len(payload)), false)
 		resCh <- struct {
 			sp     string
@@ -167,6 +170,10 @@ func TestHotCacheStoreAndResolveSingleflightNoPanic(t *testing.T) {
 			err    error
 		}{sp: sp, cached: cached, err: rerr}
 	}()
+	<-joining
+	// Give the follower goroutine time to enter hc.sf.DoChan(hNil, ...) before
+	// releasing the leader so it reliably joins the nil-returning flight.
+	time.Sleep(100 * time.Millisecond)
 	close(release)
 	got := <-resCh
 	require.NoError(t, got.err)

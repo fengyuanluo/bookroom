@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,6 +72,7 @@ type IngestInput struct {
 	Format       string // "epub" (default, serial-capable) or "txt" (one-shot static snapshot only)
 	Chapters     []ChapterInput
 	ReplaceRules []legado.ReplaceRule
+	OnProgress   func(done, total int) // optional progress callback during chapter purification/packaging
 }
 
 // IngestResult summarizes the ingested or updated library work.
@@ -152,10 +154,16 @@ VALUES (?, ?, ?, ?, ?, ?)`)
 	}
 	defer stmt.Close()
 	for _, ch := range rows {
-		if int64(len(ch.cleanXHTML)) > MaxDecompressedChapterBytes {
+		payload := ch.compressedXHTML
+		rawLen := ch.rawLen
+		if payload == nil {
+			rawLen = len(ch.cleanXHTML)
+			payload = CompressChapterPayload(ch.cleanXHTML)
+		}
+		if int64(rawLen) > MaxDecompressedChapterBytes {
 			return apperr.TooLarge("serial: formatted chapter exceeds safety cap")
 		}
-		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, CompressChapterPayload(ch.cleanXHTML), ch.contentHash); err != nil {
+		if _, err := stmt.ExecContext(ctx, workID, ch.idx, ch.title, ch.url, payload, ch.contentHash); err != nil {
 			return fmt.Errorf("serial: insert serial_chapter %d: %w", ch.idx, err)
 		}
 	}
@@ -329,30 +337,31 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 
 	// Stream the packaged book to a temp file (hashing as we go) instead of
 	// holding input + XHTML slice + EPUB buffer + fileBytes copies (F-20).
+	// Chapters are purified (replace rules) + formatted + compressed in bounded
+	// sliding parallel batches so multi-core servers pack long novels ~6-8x faster
+	// while keeping peak uncompressed memory tightly bounded.
+	titlePlan := legado.CompileReplacePlan(in.ReplaceRules, true, in.SourceScope)
+	contentPlan := legado.CompileReplacePlan(in.ReplaceRules, false, in.SourceScope)
 	if format == "TXT" {
 		ext = "txt"
 		isSerial = false
-		i := 0
+		prep := newChapterBatchPreparer(ctx, in.Chapters, 0, titlePlan, contentPlan, false, in.OnProgress)
 		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteStaticTXTStream(ctx, w, packager.EPUBMeta{
 				Title: in.Title, Author: displayAuthor, Description: in.Description,
 			}, func() (packager.TXTChapter, bool, error) {
-				if i >= len(in.Chapters) {
-					return packager.TXTChapter{}, false, nil
+				pc, ok, perr := prep.next()
+				if !ok || perr != nil {
+					return packager.TXTChapter{}, ok, perr
 				}
-				ch := in.Chapters[i]
-				i++
-				return packager.TXTChapter{
-					Title:   legado.ApplyReplaceRulesContext(ctx, ch.Title, in.ReplaceRules, true, in.SourceScope),
-					Content: legado.ApplyReplaceRulesContext(ctx, ch.Content, in.ReplaceRules, false, in.SourceScope),
-				}, true, nil
+				return packager.TXTChapter{Title: pc.title, Content: pc.cleanText}, true, nil
 			})
 		})
 	} else {
 		ext = "epub"
 		isSerial = true
 		cachedChs = make([]cachedChapterRow, 0, len(in.Chapters))
-		i := 0
+		prep := newChapterBatchPreparer(ctx, in.Chapters, 0, titlePlan, contentPlan, true, in.OnProgress)
 		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 				Identifier: identifier, Title: in.Title, Author: displayAuthor, Authors: cleanAuthors,
@@ -361,19 +370,19 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 				CoverBytes: in.CoverBytes, CoverMIME: in.CoverMIME,
 				ChapterCount: len(in.Chapters),
 			}, func() (packager.EPUBChapter, bool, error) {
-				if i >= len(in.Chapters) {
-					return packager.EPUBChapter{}, false, nil
+				pc, ok, perr := prep.next()
+				if !ok || perr != nil {
+					return packager.EPUBChapter{}, ok, perr
 				}
-				ch := in.Chapters[i]
-				idx := i
-				i++
-				cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, in.ReplaceRules, true, in.SourceScope)
-				cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, in.ReplaceRules, false, in.SourceScope)
-				xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
 				cachedChs = append(cachedChs, cachedChapterRow{
-					idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
+					idx:             pc.idx,
+					title:           pc.title,
+					url:             pc.url,
+					compressedXHTML: pc.compressedXHTML,
+					rawLen:          len(pc.cleanXHTML),
+					contentHash:     pc.contentHash,
 				})
-				return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+				return packager.EPUBChapter{Index: pc.idx, Title: pc.title, CleanXHTML: pc.cleanXHTML}, true, nil
 			})
 		})
 	}
@@ -1117,7 +1126,9 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 		return IngestResult{}, err
 	}
 	defer rows.Close()
-	newIdx := 0
+	titlePlan := legado.CompileReplacePlan(replaceRules, true, sourceScope)
+	contentPlan := legado.CompileReplacePlan(replaceRules, false, sourceScope)
+	prep := newChapterBatchPreparer(ctx, newChapters, baseIdx, titlePlan, contentPlan, true, nil)
 	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
 		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 			Identifier: identifier, Title: title, Author: author, Authors: authors,
@@ -1143,19 +1154,19 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 			if err := rows.Err(); err != nil {
 				return packager.EPUBChapter{}, false, err
 			}
-			if newIdx >= len(newChapters) {
-				return packager.EPUBChapter{}, false, nil
+			pc, ok, perr := prep.next()
+			if !ok || perr != nil {
+				return packager.EPUBChapter{}, ok, perr
 			}
-			ch := newChapters[newIdx]
-			idx := baseIdx + newIdx
-			newIdx++
-			cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
-			cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
-			xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
 			addedRows = append(addedRows, cachedChapterRow{
-				idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex,
+				idx:             pc.idx,
+				title:           pc.title,
+				url:             pc.url,
+				compressedXHTML: pc.compressedXHTML,
+				rawLen:          len(pc.cleanXHTML),
+				contentHash:     pc.contentHash,
 			})
-			return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+			return packager.EPUBChapter{Index: pc.idx, Title: pc.title, CleanXHTML: pc.cleanXHTML}, true, nil
 		})
 	})
 	rows.Close()
@@ -1258,6 +1269,12 @@ UPDATE serial_sources SET chapter_count = ?, last_checked_at = ?, last_updated_a
 // (replacing all cached serial_chapters with freshly purified XHTML under current ReplaceRules).
 // Callers should warn users that existing EPUB CFI highlights may shift when old chapters change.
 func (s *Service) RebuildAllChapters(ctx context.Context, workID string, allChapters []ChapterInput, replaceRules []legado.ReplaceRule, sourceScope string) (IngestResult, error) {
+	return s.RebuildAllChaptersWithProgress(ctx, workID, allChapters, replaceRules, sourceScope, nil)
+}
+
+// RebuildAllChaptersWithProgress is RebuildAllChapters with an optional per-chapter
+// purification/packaging progress callback.
+func (s *Service) RebuildAllChaptersWithProgress(ctx context.Context, workID string, allChapters []ChapterInput, replaceRules []legado.ReplaceRule, sourceScope string, onProgress func(done, total int)) (IngestResult, error) {
 	if len(allChapters) == 0 {
 		return IngestResult{}, errors.New("serial: at least one chapter is required for rebuild")
 	}
@@ -1288,9 +1305,11 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 	}
 	identifier := StableIdentifier(workID)
 	metaHash := ComputeMetaHash(title, author, identifier)
+	titlePlan := legado.CompileReplacePlan(replaceRules, true, sourceScope)
+	contentPlan := legado.CompileReplacePlan(replaceRules, false, sourceScope)
 	buildRebuild := func(contentTag string) ([]cachedChapterRow, string, string, string, int64, bool, error) {
 		rows := make([]cachedChapterRow, 0, len(allChapters))
-		i := 0
+		prep := newChapterBatchPreparer(ctx, allChapters, 0, titlePlan, contentPlan, true, onProgress)
 		h, sha, p, sz, created, berr := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
 			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 				Identifier: identifier, Title: title, Author: author, Authors: authors,
@@ -1298,17 +1317,19 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 				Tags: tags, CoverBytes: coverBytes, CoverMIME: coverMIME,
 				ChapterCount: len(allChapters), ContentTag: contentTag,
 			}, func() (packager.EPUBChapter, bool, error) {
-				if i >= len(allChapters) {
-					return packager.EPUBChapter{}, false, nil
+				pc, ok, perr := prep.next()
+				if !ok || perr != nil {
+					return packager.EPUBChapter{}, ok, perr
 				}
-				ch := allChapters[i]
-				idx := i
-				i++
-				cleanTitle := legado.ApplyReplaceRulesContext(ctx, ch.Title, replaceRules, true, sourceScope)
-				cleanText := legado.ApplyReplaceRulesContext(ctx, ch.Content, replaceRules, false, sourceScope)
-				xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
-				rows = append(rows, cachedChapterRow{idx: idx, title: cleanTitle, url: ch.URL, cleanXHTML: xhtml, contentHash: sumHex})
-				return packager.EPUBChapter{Index: idx, Title: cleanTitle, CleanXHTML: xhtml}, true, nil
+				rows = append(rows, cachedChapterRow{
+					idx:             pc.idx,
+					title:           pc.title,
+					url:             pc.url,
+					compressedXHTML: pc.compressedXHTML,
+					rawLen:          len(pc.cleanXHTML),
+					contentHash:     pc.contentHash,
+				})
+				return packager.EPUBChapter{Index: pc.idx, Title: pc.title, CleanXHTML: pc.cleanXHTML}, true, nil
 			})
 		})
 		return rows, h, sha, p, sz, created, berr
@@ -1417,11 +1438,172 @@ func (s *Service) IsSerialWork(ctx context.Context, workID string) bool {
 }
 
 type cachedChapterRow struct {
-	idx         int
-	title       string
-	url         string
-	cleanXHTML  []byte
-	contentHash string
+	idx             int
+	title           string
+	url             string
+	cleanXHTML      []byte
+	compressedXHTML []byte
+	rawLen          int
+	contentHash     string
+}
+
+type preparedChapter struct {
+	idx             int
+	title           string
+	url             string
+	cleanText       string
+	cleanXHTML      []byte
+	compressedXHTML []byte
+	contentHash     string
+}
+
+// chapterBatchPreparer purifies, formats, and pre-compresses chapters in bounded
+// sliding parallel batches so multi-core CPUs accelerate heavy regex replace rules
+// while preserving deterministic chapter order and F-20 bounded peak memory.
+type chapterBatchPreparer struct {
+	ctx         context.Context
+	chapters    []ChapterInput
+	baseIdx     int
+	titlePlan   *legado.ReplacePlan
+	contentPlan *legado.ReplacePlan
+	isEPUB      bool
+	onProgress  func(done, total int)
+	workers     int
+	batchSize   int
+
+	cursor   int
+	batch    []preparedChapter
+	batchPos int
+}
+
+func newChapterBatchPreparer(
+	ctx context.Context,
+	chapters []ChapterInput,
+	baseIdx int,
+	titlePlan, contentPlan *legado.ReplacePlan,
+	isEPUB bool,
+	onProgress func(done, total int),
+) *chapterBatchPreparer {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	batchSize := workers * 8
+	if batchSize < 16 {
+		batchSize = 16
+	}
+	return &chapterBatchPreparer{
+		ctx:         ctx,
+		chapters:    chapters,
+		baseIdx:     baseIdx,
+		titlePlan:   titlePlan,
+		contentPlan: contentPlan,
+		isEPUB:      isEPUB,
+		onProgress:  onProgress,
+		workers:     workers,
+		batchSize:   batchSize,
+	}
+}
+
+func (p *chapterBatchPreparer) prepareOne(offset int) preparedChapter {
+	ch := p.chapters[offset]
+	cleanTitle := p.titlePlan.ApplyContext(p.ctx, ch.Title)
+	cleanText := p.contentPlan.ApplyContext(p.ctx, ch.Content)
+	out := preparedChapter{
+		idx:   p.baseIdx + offset,
+		title: cleanTitle,
+		url:   ch.URL,
+	}
+	if p.isEPUB {
+		xhtml, sumHex := packager.BuildChapterXHTML(cleanTitle, cleanText)
+		out.cleanXHTML = xhtml
+		out.compressedXHTML = CompressChapterPayload(xhtml)
+		out.contentHash = sumHex
+	} else {
+		out.cleanText = cleanText
+	}
+	return out
+}
+
+func (p *chapterBatchPreparer) fillBatch() error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	start := p.cursor
+	end := start + p.batchSize
+	if end > len(p.chapters) {
+		end = len(p.chapters)
+	}
+	n := end - start
+	p.cursor = end
+	p.batchPos = 0
+
+	if cap(p.batch) < n {
+		p.batch = make([]preparedChapter, n)
+	} else {
+		p.batch = p.batch[:n]
+	}
+
+	// Inline fast path for tiny batches or single-core environments.
+	if n < 4 || p.workers <= 1 {
+		for j := 0; j < n; j++ {
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+			p.batch[j] = p.prepareOne(start + j)
+		}
+		return p.ctx.Err()
+	}
+
+	workerCount := p.workers
+	if workerCount > n {
+		workerCount = n
+	}
+	var nextSlot atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer wg.Done()
+			for {
+				if p.ctx.Err() != nil {
+					return
+				}
+				j := int(nextSlot.Add(1) - 1)
+				if j >= n {
+					return
+				}
+				p.batch[j] = p.prepareOne(start + j)
+			}
+		}()
+	}
+	wg.Wait()
+	return p.ctx.Err()
+}
+
+func (p *chapterBatchPreparer) next() (preparedChapter, bool, error) {
+	if p.batchPos >= len(p.batch) {
+		if p.cursor >= len(p.chapters) {
+			p.batch = nil
+			return preparedChapter{}, false, nil
+		}
+		if err := p.fillBatch(); err != nil {
+			p.batch = nil
+			return preparedChapter{}, false, err
+		}
+	}
+	item := p.batch[p.batchPos]
+	// Release uncompressed chapter bytes from the batch slice immediately so GC can reclaim them.
+	p.batch[p.batchPos] = preparedChapter{}
+	p.batchPos++
+	if p.onProgress != nil {
+		done := p.cursor - (len(p.batch) - p.batchPos)
+		p.onProgress(done, len(p.chapters))
+	}
+	return item, true, nil
 }
 
 type cappedHashWriter struct {

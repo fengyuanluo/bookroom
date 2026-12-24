@@ -41,61 +41,72 @@ var replaceCompileCache = lru.NewWithLimits[string, compiledReplace](
 	func(pattern string, _ compiledReplace) int64 { return int64(len(pattern))*4 + 256 },
 )
 
-func compileReplacePattern(pattern string) compiledReplace {
-	return compileReplacePatternMode(pattern, false)
-}
-
-func compileReplacePatternMode(pattern string, forceRegexp2 bool) compiledReplace {
-	key := pattern
-	if forceRegexp2 {
-		key = "\x00re2\x00" + pattern
+func compileReplacePatternMode(pattern string, forceRegexp2 bool, timeout time.Duration) compiledReplace {
+	if timeout <= 0 || timeout > 500*time.Millisecond {
+		timeout = 50 * time.Millisecond
 	}
-	return replaceCompileCache.GetOrCompute(key, func() compiledReplace {
-		if !forceRegexp2 {
+	if !forceRegexp2 {
+		// Try linear-time RE2 first (cached by pattern alone; timeout is governed by ctx).
+		// Only fall back to regexp2 if RE2 cannot compile the pattern.
+		cached := replaceCompileCache.GetOrCompute(pattern, func() compiledReplace {
 			if re, err := regexp.Compile("(?m)" + pattern); err == nil {
 				return compiledReplace{std: re}
 			}
+			re2, err := regexp2.Compile(pattern, regexp2.Multiline)
+			if err != nil {
+				return compiledReplace{err: err}
+			}
+			re2.MatchTimeout = 50 * time.Millisecond
+			return compiledReplace{re2: re2}
+		})
+		if cached.std != nil || cached.err != nil || timeout == 50*time.Millisecond {
+			return cached
 		}
+	}
+	// Distinct cache key for explicit regexp2 mode or non-default rule MatchTimeout.
+	// MatchTimeout is immutable after compile so cached *regexp2.Regexp instances
+	// can be safely shared across concurrent chapter worker goroutines.
+	key := fmt.Sprintf("\x00re2:%d\x00%s", timeout.Milliseconds(), pattern)
+	return replaceCompileCache.GetOrCompute(key, func() compiledReplace {
 		re2, err := regexp2.Compile(pattern, regexp2.Multiline)
 		if err != nil {
 			return compiledReplace{err: err}
 		}
-		re2.MatchTimeout = 50 * time.Millisecond
+		re2.MatchTimeout = timeout
 		return compiledReplace{re2: re2}
 	})
 }
 
-var errReplaceBudget = errors.New("replace rules budget exceeded")
-
-// ApplyReplaceRules purifies chapter text or title using enabled Legado
-// ReplaceRules, with a hard cumulative budget. Prefer
-// ApplyReplaceRulesContext so HTTP cancellation stops the work.
-func ApplyReplaceRules(text string, rules []ReplaceRule, isTitle bool, sourceScope string) string {
-	return ApplyReplaceRulesContext(context.Background(), text, rules, isTitle, sourceScope)
+type compiledReplaceStep struct {
+	isRegex     bool
+	pattern     string
+	replacement string
+	std         *regexp.Regexp
+	re2         *regexp2.Regexp
 }
 
-// ApplyReplaceRulesContext is ApplyReplaceRules with ctx cancellation and
-// a cumulative deadline across the whole rule set (previously each rule
-// got its own per-match timeout and the set could burn minutes in the
-// main process, uncancellable). On budget exhaustion the text processed
-// so far is returned; a rule that would expand output beyond the cap is
-// skipped rather than allocating unboundedly.
-func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceRule, isTitle bool, sourceScope string) string {
-	if ctx == nil {
-		ctx = context.Background()
+// ReplacePlan is an immutable, pre-filtered and pre-compiled sequence of Legado
+// ReplaceRules ready to be applied concurrently across chapters of a book with
+// zero per-chapter URL parsing, unescaping, or cache locking.
+type ReplacePlan struct {
+	steps []compiledReplaceStep
+}
+
+// Empty reports whether the plan contains no applicable rules.
+func (p *ReplacePlan) Empty() bool {
+	return p == nil || len(p.steps) == 0
+}
+
+// CompileReplacePlan filters and compiles rules once for a given (isTitle, sourceScope).
+// The returned plan is safe for concurrent ApplyContext calls from multiple goroutines.
+func CompileReplacePlan(rules []ReplaceRule, isTitle bool, sourceScope string) *ReplacePlan {
+	if len(rules) == 0 {
+		return &ReplacePlan{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, replaceRulesTotalBudget)
-	defer cancel()
-	if len(text) > maxReplaceInputBytes {
-		text = text[:maxReplaceInputBytes]
-	}
-	out := text
+	steps := make([]compiledReplaceStep, 0, min(len(rules), maxReplaceRules))
 	applied := 0
 	for _, r := range rules {
 		if applied >= maxReplaceRules {
-			break
-		}
-		if ctx.Err() != nil {
 			break
 		}
 		if !r.IsEnabled || r.Pattern == "" {
@@ -119,44 +130,103 @@ func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceR
 			continue
 		}
 		applied++
-		outCap := replaceOutputCap(len(out))
 		if !r.IsRegex {
-			if replaced, ok := boundedLiteralReplace(out, r.Pattern, r.Replacement, outCap); ok {
-				out = replaced
-			}
+			steps = append(steps, compiledReplaceStep{
+				isRegex:     false,
+				pattern:     r.Pattern,
+				replacement: r.Replacement,
+			})
 			continue
-		}
-		compiled := compileReplacePattern(r.Pattern)
-		if compiled.err != nil {
-			continue
-		}
-		repl := unescapeRegexReplacement(r.Replacement)
-		// RE2 fast path only when replacement has no backrefs ($1/${name}/$&);
-		// otherwise regexp2 expands $1 etc.
-		if compiled.std != nil && !strings.Contains(repl, "$") {
-			if replaced, ok := boundedStdReplace(ctx, compiled.std, out, repl, outCap); ok {
-				out = replaced
-			}
-			continue
-		}
-		re2 := compiled.re2
-		if re2 == nil {
-			// Pattern is RE2-valid but replacement needs backrefs:
-			// compile the regexp2 form (cached under a distinct key).
-			re2 = compileReplacePatternMode(r.Pattern, true).re2
-			if re2 == nil {
-				continue
-			}
 		}
 		timeout := 50 * time.Millisecond
 		if r.TimeoutMs > 0 && r.TimeoutMs <= 500 {
 			timeout = time.Duration(r.TimeoutMs) * time.Millisecond
 		}
-		if replaced, ok := boundedRegexp2Replace(ctx, re2, out, repl, timeout, outCap); ok {
-			out = replaced
+		repl := unescapeRegexReplacement(r.Replacement)
+		needsBackrefs := strings.Contains(repl, "$")
+		compiled := compileReplacePatternMode(r.Pattern, needsBackrefs, timeout)
+		if compiled.err != nil {
+			continue
+		}
+		if compiled.std != nil && !needsBackrefs {
+			steps = append(steps, compiledReplaceStep{
+				isRegex:     true,
+				replacement: repl,
+				std:         compiled.std,
+			})
+			continue
+		}
+		if compiled.re2 == nil {
+			continue
+		}
+		steps = append(steps, compiledReplaceStep{
+			isRegex:     true,
+			replacement: repl,
+			re2:         compiled.re2,
+		})
+	}
+	return &ReplacePlan{steps: steps}
+}
+
+// ApplyContext applies the pre-compiled ReplacePlan to text under ctx cancellation
+// and the per-chapter replaceRulesTotalBudget cap. Safe for concurrent calls.
+func (p *ReplacePlan) ApplyContext(ctx context.Context, text string) string {
+	if p == nil || len(p.steps) == 0 || text == "" {
+		return text
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, replaceRulesTotalBudget)
+	defer cancel()
+	if len(text) > maxReplaceInputBytes {
+		text = text[:maxReplaceInputBytes]
+	}
+	out := text
+	for i := range p.steps {
+		if ctx.Err() != nil {
+			break
+		}
+		step := &p.steps[i]
+		outCap := replaceOutputCap(len(out))
+		if !step.isRegex {
+			if replaced, ok := boundedLiteralReplace(out, step.pattern, step.replacement, outCap); ok {
+				out = replaced
+			}
+			continue
+		}
+		if step.std != nil {
+			if replaced, ok := boundedStdReplace(ctx, step.std, out, step.replacement, outCap); ok {
+				out = replaced
+			}
+			continue
+		}
+		if step.re2 != nil {
+			if replaced, ok := boundedRegexp2Replace(ctx, step.re2, out, step.replacement, outCap); ok {
+				out = replaced
+			}
 		}
 	}
 	return out
+}
+
+var errReplaceBudget = errors.New("replace rules budget exceeded")
+
+// ApplyReplaceRules purifies chapter text or title using enabled Legado
+// ReplaceRules, with a hard cumulative budget. Prefer
+// ApplyReplaceRulesContext so HTTP cancellation stops the work.
+func ApplyReplaceRules(text string, rules []ReplaceRule, isTitle bool, sourceScope string) string {
+	return ApplyReplaceRulesContext(context.Background(), text, rules, isTitle, sourceScope)
+}
+
+// ApplyReplaceRulesContext is ApplyReplaceRules with ctx cancellation and
+// a cumulative deadline across the whole rule set (previously each rule
+// got its own per-match timeout and the set could burn minutes in the
+// main process, uncancellable). On budget exhaustion the text processed
+// so far is returned; a rule that would expand output beyond the cap is
+// skipped rather than allocating unboundedly.
+func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceRule, isTitle bool, sourceScope string) string {
+	return CompileReplacePlan(rules, isTitle, sourceScope).ApplyContext(ctx, text)
 }
 
 func isScriptReplacement(repl string) bool {
@@ -264,30 +334,16 @@ func boundedStdReplace(ctx context.Context, re *regexp.Regexp, text, replacement
 // ReplaceFunc so cumulative deadline and output size are checked during
 // the replacement, not just per match. The evaluator panics with a
 // sentinel to abort before an oversized expansion is materialized;
-// MatchTimeout still bounds each individual match attempt. Cached
-// patterns carry the default 50ms MatchTimeout; a rule asking for a
-// different timeout gets a fresh compile so the shared cached Regexp is
-// never mutated concurrently.
-func boundedRegexp2Replace(ctx context.Context, re2 *regexp2.Regexp, text, replacement string, timeout time.Duration, outCap int) (out string, ok bool) {
+// re2.MatchTimeout (immutable after compile, <=500ms) bounds each
+// individual match attempt without recompiling the regex when the
+// remaining chapter deadline shrinks below 50ms.
+func boundedRegexp2Replace(ctx context.Context, re2 *regexp2.Regexp, text, replacement string, outCap int) (out string, ok bool) {
 	if ctx.Err() != nil {
 		return text, false
 	}
 	deadline, hasDeadline := ctx.Deadline()
-	if hasDeadline {
-		if remaining := time.Until(deadline); remaining < timeout {
-			timeout = remaining
-		}
-	}
-	if timeout <= 0 {
+	if hasDeadline && !time.Now().Before(deadline) {
 		return text, false
-	}
-	if timeout != 50*time.Millisecond {
-		fresh, err := regexp2.Compile(re2.String(), regexp2.Multiline)
-		if err != nil {
-			return text, false
-		}
-		fresh.MatchTimeout = timeout
-		re2 = fresh
 	}
 
 	estimated := len(text)
