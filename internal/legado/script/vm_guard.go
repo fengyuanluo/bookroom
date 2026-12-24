@@ -342,6 +342,20 @@ func BeginVMExecution(vm *goja.Runtime, ctx context.Context) func() {
 	}
 }
 
+func vmContext(vm *goja.Runtime) context.Context {
+	st := getVMGuardState(vm)
+	if st == nil {
+		return context.Background()
+	}
+	st.mu.Lock()
+	ctx := st.ctx
+	st.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func checkVMGuard(vm *goja.Runtime) {
 	st := getVMGuardState(vm)
 	if st == nil {

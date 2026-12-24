@@ -27,6 +27,10 @@ const smallBodyReservation = 1 << 20
 // no Content-Length (chunked transfer): modest, then resized as bytes arrive.
 const initialUnknownBodyReservation = 64 << 10
 
+// maxSmallBypassesPerWaiter bounds how many small reservations may jump ahead
+// of the head waiter so continuous small traffic can never starve large waiters (S6-11).
+const maxSmallBypassesPerWaiter = 4
+
 type byteBudget struct {
 	mu      sync.Mutex
 	limit   int64
@@ -35,8 +39,9 @@ type byteBudget struct {
 }
 
 type byteWaiter struct {
-	n     int64
-	ready chan struct{}
+	n        int64
+	bypasses int
+	ready    chan struct{}
 }
 
 var sharedBodyBudget = newByteBudget(globalBodyBudgetBytes)
@@ -53,7 +58,14 @@ func (b *byteBudget) acquire(ctx context.Context, n int64) (func(), error) {
 		n = b.limit
 	}
 	b.mu.Lock()
-	if b.used+n <= b.limit && (len(b.waiters) == 0 || n <= smallBodyReservation) {
+	canBypass := len(b.waiters) > 0 &&
+		n <= smallBodyReservation &&
+		n < b.limit/2 &&
+		b.waiters[0].bypasses < maxSmallBypassesPerWaiter
+	if b.used+n <= b.limit && (len(b.waiters) == 0 || canBypass) {
+		if canBypass {
+			b.waiters[0].bypasses++
+		}
 		b.used += n
 		b.mu.Unlock()
 		return b.releaser(n), nil
@@ -70,6 +82,7 @@ func (b *byteBudget) acquire(ctx context.Context, n int64) (func(), error) {
 		for i, other := range b.waiters {
 			if other == w {
 				b.waiters = append(b.waiters[:i], b.waiters[i+1:]...)
+				b.grantWaitersLocked()
 				b.mu.Unlock()
 				return nil, ctx.Err()
 			}

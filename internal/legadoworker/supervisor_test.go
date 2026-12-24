@@ -684,7 +684,8 @@ func TestWorkerLarge21MiBRuleSubAndDefaultEnabled(t *testing.T) {
 	refRes, err := repo.RefreshRuleSubConditional(ctx, sub.ID, sup.FetchRuleSubConditional)
 	require.NoError(t, err)
 	require.Equal(t, entryCount-1, refRes.Imported)
-	require.Equal(t, 1, refRes.Updated)
+	require.Equal(t, 0, refRes.Updated, "manual source must not be overwritten by RuleSub (S6-13)")
+	require.Equal(t, 1, refRes.Conflicts)
 	require.Equal(t, 0, refRes.Failed)
 
 	// Re-refreshing hits ETag 304 without parsing or touching SQLite sources.

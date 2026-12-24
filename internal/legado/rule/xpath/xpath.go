@@ -1,6 +1,7 @@
 package xpath
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -66,17 +67,30 @@ func NewFromNode(node *html.Node) *Adapter {
 }
 
 func (a *Adapter) Nodes(rule string) ([]*html.Node, error) {
-	return selectNodes(a.doc, rule)
+	return a.NodesCtx(context.Background(), rule)
+}
+
+func (a *Adapter) NodesCtx(ctx context.Context, rule string) ([]*html.Node, error) {
+	return selectNodesCtx(ctx, a.doc, rule)
 }
 
 func (a *Adapter) Strings(rule string) ([]string, error) {
+	return a.StringsCtx(context.Background(), rule)
+}
+
+func (a *Adapter) StringsCtx(ctx context.Context, rule string) ([]string, error) {
 	chain, err := parser.Split(strings.TrimSpace(rule), "&&", "||", "%%")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRuleParse, err)
 	}
 	var results [][]string
 	for _, step := range chain.Steps {
-		values, err := a.stringStep(step.Raw)
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
+		values, err := a.stringStepCtx(ctx, step.Raw)
 		if err != nil {
 			return nil, err
 		}
@@ -105,7 +119,7 @@ func (a *Adapter) String(rule string) (string, error) {
 	return strings.Join(values, "\n"), nil
 }
 
-func (a *Adapter) stringStep(rule string) ([]string, error) {
+func (a *Adapter) stringStepCtx(ctx context.Context, rule string) ([]string, error) {
 	rule = trimXPathPrefix(rule)
 	if rule == "" {
 		return nil, fmt.Errorf("%w: empty xpath", ErrRuleParse)
@@ -122,10 +136,17 @@ func (a *Adapter) stringStep(rule string) ([]string, error) {
 	case *antxpath.NodeIterator:
 		var out []string
 		total := 0
+		steps := 0
 		for typed.MoveNext() {
 			if len(out) >= maxXPathResults || total > maxXPathTextByte {
 				break
 			}
+			if ctx != nil && steps&255 == 0 {
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+			}
+			steps++
 			nav, ok := typed.Current().(*htmlquery.NodeNavigator)
 			if !ok || nav == nil {
 				continue
@@ -177,6 +198,10 @@ func extractNodeString(node *html.Node) string {
 }
 
 func selectNodes(root *html.Node, rule string) ([]*html.Node, error) {
+	return selectNodesCtx(context.Background(), root, rule)
+}
+
+func selectNodesCtx(ctx context.Context, root *html.Node, rule string) ([]*html.Node, error) {
 	rule = trimXPathPrefix(rule)
 	if rule == "" {
 		return nil, fmt.Errorf("%w: empty xpath", ErrRuleParse)
@@ -190,6 +215,14 @@ func selectNodes(root *html.Node, rule string) ([]*html.Node, error) {
 	}
 	var out []*html.Node
 	for _, step := range chain.Steps {
+		if len(out) >= maxXPathResults {
+			break
+		}
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
 		eval, err := compileXPath(trimXPathPrefix(step.Raw))
 		if err != nil {
 			return nil, err
@@ -203,7 +236,17 @@ func selectNodes(root *html.Node, rule string) ([]*html.Node, error) {
 			return nil, fmt.Errorf("%w: xpath %q did not evaluate to a node-set", ErrRuleParse, step.Raw)
 		}
 		var nodes []*html.Node
+		steps := 0
 		for iter.MoveNext() {
+			if len(out)+len(nodes) >= maxXPathResults {
+				break
+			}
+			if ctx != nil && steps&255 == 0 {
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, cerr
+				}
+			}
+			steps++
 			if nav, ok := iter.Current().(*htmlquery.NodeNavigator); ok && nav != nil && nav.Current() != nil {
 				nodes = append(nodes, nav.Current())
 			}

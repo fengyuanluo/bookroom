@@ -425,6 +425,10 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 	// For trusted same-origin requests, allow non-2xx so we can decode structured RFC 9457 application/problem+json errors.
 	wantProblemDecode := sameOrigin && f.src != nil && f.src.IsTrusted && !req.AllowNonSuccess
 	if wantProblemDecode {
+		// Do not bypass browser-feature URL detection when AllowNonSuccess is elevated for problem+json decoding (S7-01).
+		if feat, ok := domain.DetectBrowserFeatureInText(req.URL); ok {
+			return nil, mapFetchError(domain.NewUnsupportedBrowserError(feat))
+		}
 		req.AllowNonSuccess = true
 	}
 
@@ -440,20 +444,50 @@ func (f *sourceFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*do
 			}
 		}
 	}
-	if wantProblemDecode && resp.StatusCode >= 400 {
-		ct := strings.ToLower(resp.Headers.Get("Content-Type"))
-		if strings.Contains(ct, "problem+json") || strings.Contains(ct, "application/json") {
-			var prob UpstreamProblem
-			if json.Unmarshal(resp.Body, &prob) == nil && prob.Code != "" {
-				if prob.Status == 0 {
-					prob.Status = resp.StatusCode
+	if wantProblemDecode {
+		retryAfter := parseRetryAfterHeader(resp.Headers.Get("Retry-After"))
+		if resp.StatusCode >= 400 {
+			ct := strings.ToLower(resp.Headers.Get("Content-Type"))
+			if strings.Contains(ct, "problem+json") || strings.Contains(ct, "application/json") {
+				var prob UpstreamProblem
+				if json.Unmarshal(resp.Body, &prob) == nil && prob.Code != "" {
+					if prob.Status == 0 {
+						prob.Status = resp.StatusCode
+					}
+					if prob.RetryAfter == 0 && retryAfter > 0 {
+						prob.RetryAfter = retryAfter
+					}
+					return nil, &prob
 				}
-				return nil, &prob
 			}
 		}
-		return nil, &domain.UpstreamStatusError{StatusCode: resp.StatusCode}
+		if kind, detail, ok := domain.DetectChallengeResponse(resp.StatusCode, resp.Body); ok {
+			return nil, domain.NewChallengeError(kind, detail)
+		}
+		if !(req.AllowNotModified && resp.StatusCode == http.StatusNotModified) && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+			return nil, &domain.UpstreamStatusError{StatusCode: resp.StatusCode, RetryAfter: retryAfter}
+		}
 	}
 	return resp, nil
+}
+
+func parseRetryAfterHeader(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs > 0 {
+			return secs
+		}
+		return 0
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if secs := int(time.Until(t).Seconds()); secs > 0 {
+			return secs
+		}
+	}
+	return 0
 }
 
 func mapFetchError(err error) error {
@@ -464,6 +498,9 @@ func mapFetchError(err error) error {
 		return fmt.Errorf("%w: %v", ErrUnsupportedBrowser, err)
 	}
 	if errors.Is(err, ssrfnet.ErrBlocked) || errors.Is(err, netutil.ErrBlocked) || errors.Is(err, domain.ErrFetchBlocked) {
+		if errors.Is(err, netutil.ErrBlocked) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", netutil.ErrBlocked, err)
 	}
 	return err
@@ -843,6 +880,11 @@ func (e *Engine) FetchRuleSubWithMeta(ctx context.Context, sub RuleSub) (RuleSub
 	limit := int64(maxRuleSubBodyBytes)
 	if hasJS {
 		// Prevent worker OOM from combining 64 MiB download + goja UTF-16 string copy.
+		limit = maxRuleSubJSBodyBytes
+	}
+	if sub.MaxBodyBytes > 0 && sub.MaxBodyBytes < limit {
+		limit = sub.MaxBodyBytes
+	} else if sub.MaxBodyBytes <= 0 && subName == "import-preview" && maxRuleSubJSBodyBytes < limit {
 		limit = maxRuleSubJSBodyBytes
 	}
 	var extraHeaders map[string]string
@@ -1308,9 +1350,13 @@ func (e *Engine) BookInfo(ctx context.Context, src *BookSource, bookURL string) 
 				return BookInfo{}, mapScriptError(fe)
 			}
 		}
+		const maxDownloadURLs = 16
 		for _, u := range urls {
-			if strings.TrimSpace(u) != "" {
-				info.DownloadURLs = append(info.DownloadURLs, strings.TrimSpace(u))
+			if len(info.DownloadURLs) >= maxDownloadURLs {
+				break
+			}
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				info.DownloadURLs = append(info.DownloadURLs, trimmed)
 			}
 		}
 	}
@@ -1533,7 +1579,19 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 	if strings.TrimSpace(src.MainJS) != "" {
 		chArg := map[string]any{"url": chapterURL}
 		bookArg := sr.buildMainJSBookArg(ctx, book, "")
-		return sr.callMainJS(script.WithStage(ctx, "content"), "getContent", chArg, bookArg, nextChapterURL)
+		text, err := sr.callMainJS(script.WithStage(ctx, "content"), "getContent", chArg, bookArg, nextChapterURL)
+		if err != nil {
+			return "", err
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			return "", &UpstreamProblem{
+				Status: http.StatusBadGateway,
+				Code:   ErrEmptyChapterContent.Error(),
+				Detail: "book source returned empty chapter content",
+			}
+		}
+		return trimmed, nil
 	}
 
 	r := src.RuleContent
@@ -1552,15 +1610,18 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 
 	visited := map[string]bool{}
 	enqueued := map[string]bool{}
-	var queue []string
+	var pending []string
 	if startURL := strings.TrimSpace(chapterURL); startURL != "" {
-		queue = append(queue, startURL)
+		pending = append(pending, startURL)
 		enqueued[startURL] = true
 	}
 	var parts []string
 
-	for head, page := 0, 0; head < len(queue) && page < maxContentPages; head++ {
-		curURL := queue[head]
+	// Ordered DFS (prepend discovered sub-pages in returned order) preserves reading order
+	// when a sub-page itself spawns nested sub-pages (P1 -> P2 -> P2A -> P3, S6-08).
+	for page := 0; len(pending) > 0 && page < maxContentPages; {
+		curURL := pending[0]
+		pending = pending[1:]
 		if curURL == "" || visited[curURL] {
 			continue
 		}
@@ -1575,9 +1636,9 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 			SourceKey:      script.NormalizeSourceKey(src.BookSourceURL),
 			ConcurrentRate: sr.dsrc.ConcurrentRate,
 			UseCookieJar:   sr.dsrc.EnabledCookieJar,
-			// Chapter pages are idempotent GETs: two fetcher-level retries absorb transient
-			// EOF/429/5xx blips. A url option `retry` still overrides this value.
-			Retry: 2,
+			// Chapter retries are coordinated at the caller layer (handlers_discover) to avoid
+			// 3x3=9x retry amplification (S7-01); an explicit URL option `retry` still overrides.
+			Retry: 0,
 		}, sr.ps.Eval)
 		if err != nil {
 			return "", mapScriptError(err)
@@ -1630,6 +1691,7 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 					return "", mapScriptError(fe)
 				}
 			}
+			var discovered []string
 			for _, nu := range nextURLs {
 				if nu == "" || visited[nu] || enqueued[nu] {
 					continue
@@ -1640,23 +1702,34 @@ func (e *Engine) chapterWithRuntime(ctx context.Context, sr *sourceRuntime, chap
 				if nextChapterBoundary == "" && (samePageURL(nu, tocBoundary) || samePageURL(nu, bookBoundary)) {
 					continue
 				}
-				if len(queue) >= maxContentPages*2 {
+				if len(pending)+len(discovered) >= maxContentPages*2 {
 					break
 				}
 				enqueued[nu] = true
-				queue = append(queue, nu)
+				discovered = append(discovered, nu)
+			}
+			if len(discovered) > 0 {
+				pending = append(discovered, pending...)
 			}
 		}
 	}
 
 	text := strings.Join(parts, "\n\n")
 	if rr := strings.TrimSpace(r.ReplaceRegex); rr != "" {
-		text = applyInlineReplaceRegex(text, rr)
+		text = applyInlineReplaceRegexContext(paginationCtx, text, rr)
 	}
 	if dbook.Variable != "" && dbook.BookURL != "" {
 		_ = sr.vars.PutVariable(ctx, src.BookSourceURL, "bookVar:"+dbook.BookURL, dbook.Variable)
 	}
-	return strings.TrimSpace(text), nil
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", &UpstreamProblem{
+			Status: http.StatusBadGateway,
+			Code:   ErrEmptyChapterContent.Error(),
+			Detail: "book source returned empty chapter content",
+		}
+	}
+	return trimmed, nil
 }
 
 const (
@@ -2621,24 +2694,40 @@ func cleanChapterText(raw string) string {
 }
 
 func applyInlineReplaceRegex(text, ruleSpec string) string {
+	return applyInlineReplaceRegexContext(context.Background(), text, ruleSpec)
+}
+
+func applyInlineReplaceRegexContext(ctx context.Context, text, ruleSpec string) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for _, seg := range strings.Split(ruleSpec, "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		seg = strings.TrimSpace(seg)
 		if seg == "" {
 			continue
 		}
-		parts := strings.Split(seg, "##")
-		if len(parts) < 2 {
+		var pat, repl string
+		if strings.HasPrefix(seg, "##") {
+			rest := seg[2:]
+			parts := strings.SplitN(rest, "##", 3)
+			pat = parts[0]
+			if len(parts) >= 2 {
+				repl = parts[1]
+			}
+		} else if strings.Contains(seg, "##") {
+			parts := strings.SplitN(seg, "##", 3)
+			pat = parts[0]
+			repl = parts[1]
+		} else {
 			continue
 		}
-		pat := parts[1]
-		repl := ""
-		if len(parts) >= 3 {
-			repl = parts[2]
-		}
-		if pat == "" {
+		if pat == "" || isScriptReplacement(repl) {
 			continue
 		}
-		text = ApplyReplaceRules(text, []ReplaceRule{{
+		text = ApplyReplaceRulesContext(ctx, text, []ReplaceRule{{
 			Pattern:      pat,
 			Replacement:  repl,
 			IsEnabled:    true,

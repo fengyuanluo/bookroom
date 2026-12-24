@@ -474,13 +474,7 @@ func stringList(input any, normalizeCustomURL bool) []string {
 			if parsed, ok := urlrule.ParseSingleCustom(trimmed); ok {
 				return []string{parsed.String()}
 			}
-			lines := strings.Split(value, "\n")
-			for i, line := range lines {
-				if parsed, ok := urlrule.ParseSingleCustom(line); ok {
-					lines[i] = parsed.String()
-				}
-			}
-			return lines
+			return urlrule.SplitCustomURLList(value)
 		}
 		return strings.Split(value, "\n")
 	case []any:

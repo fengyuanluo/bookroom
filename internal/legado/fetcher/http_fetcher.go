@@ -122,6 +122,9 @@ func (f *HTTPFetcher) Fetch(ctx context.Context, req domain.FetchRequest) (*doma
 			return nil, errResponseTooLarge
 		}
 		if req.EncodeBodyAsHex {
+			if limit > 0 && int64(len(body))*2 > limit {
+				return nil, errResponseTooLarge
+			}
 			body = []byte(hex.EncodeToString(body))
 		}
 		return &domain.FetchResponse{
@@ -296,7 +299,7 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 			return nil, err
 		}
 		respBody = decoded
-	case ce == "gzip" || hasGzipMagic(rawBody):
+	case ce == "gzip" || ce == "x-gzip":
 		// Gzip can expand up to bodyLimit; reserve that bound before decoding
 		// so concurrent decompression stays within the global budget.
 		if err := res.Resize(ctx, bodyLimit); err != nil {
@@ -326,6 +329,9 @@ func (f *HTTPFetcher) fetchOnce(ctx context.Context, route *routeEntry, req doma
 			respBody = decoded
 		}
 	} else {
+		if int64(len(respBody))*2 > bodyLimit {
+			return nil, errResponseTooLarge
+		}
 		respBody = []byte(hex.EncodeToString(respBody))
 	}
 	if err := res.Resize(ctx, int64(len(respBody))); err != nil {
@@ -511,7 +517,7 @@ func decodeBrotliBounded(data []byte, maxBytes int64) ([]byte, error) {
 func decodeGzipBounded(data []byte, maxBytes int64) ([]byte, error) {
 	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return data, nil
+		return nil, fmt.Errorf("invalid gzip stream: %w", err)
 	}
 	out, err := io.ReadAll(io.LimitReader(gr, maxBytes+1))
 	_ = gr.Close()

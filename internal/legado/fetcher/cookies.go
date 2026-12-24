@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -34,9 +35,16 @@ type SessionCookieStore struct {
 	items map[string]*list.Element
 }
 
+type sessionCookieEntry struct {
+	value    string
+	path     string
+	secure   bool
+	hostOnly bool
+}
+
 type sessionDomainEntry struct {
 	domain  string
-	cookies map[string]string
+	cookies map[string]sessionCookieEntry
 }
 
 func NewSessionCookieStore() *SessionCookieStore {
@@ -48,14 +56,18 @@ func NewSessionCookieStore() *SessionCookieStore {
 }
 
 func (s *SessionCookieStore) Save(domainName string, cookies []*http.Cookie) {
+	s.saveScoped(domainName, false, cookies)
+}
+
+func (s *SessionCookieStore) saveScoped(domainName string, hostOnly bool, cookies []*http.Cookie) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var m map[string]string
+	var m map[string]sessionCookieEntry
 	if elem, ok := s.items[domainName]; ok {
 		s.order.MoveToFront(elem)
 		m = elem.Value.(*sessionDomainEntry).cookies
 	} else {
-		m = make(map[string]string)
+		m = make(map[string]sessionCookieEntry)
 		s.items[domainName] = s.order.PushFront(&sessionDomainEntry{domain: domainName, cookies: m})
 		for len(s.items) > s.max {
 			oldest := s.order.Back()
@@ -73,7 +85,12 @@ func (s *SessionCookieStore) Save(domainName string, cookies []*http.Cookie) {
 		if _, exists := m[cookie.Name]; !exists && len(m) >= sessionCookieMaxPerHost {
 			continue
 		}
-		m[cookie.Name] = cookie.Value
+		m[cookie.Name] = sessionCookieEntry{
+			value:    cookie.Value,
+			path:     cookie.Path,
+			secure:   cookie.Secure,
+			hostOnly: hostOnly,
+		}
 	}
 }
 
@@ -96,7 +113,7 @@ func (s *SessionCookieStore) Replace(domainName string, cookies []*http.Cookie) 
 		}
 		return
 	}
-	m := make(map[string]string, len(cookies))
+	m := make(map[string]sessionCookieEntry, len(cookies))
 	for _, cookie := range cookies {
 		if len(cookie.Name) > sessionCookieMaxName || len(cookie.Value) > sessionCookieMaxValue {
 			continue
@@ -104,7 +121,11 @@ func (s *SessionCookieStore) Replace(domainName string, cookies []*http.Cookie) 
 		if _, exists := m[cookie.Name]; !exists && len(m) >= sessionCookieMaxPerHost {
 			continue
 		}
-		m[cookie.Name] = cookie.Value
+		m[cookie.Name] = sessionCookieEntry{
+			value:  cookie.Value,
+			path:   cookie.Path,
+			secure: cookie.Secure,
+		}
 	}
 	if elem, ok := s.items[domainName]; ok {
 		s.order.MoveToFront(elem)
@@ -147,7 +168,7 @@ func (s *SessionCookieStore) List(domainName string) map[string]string {
 	src := elem.Value.(*sessionDomainEntry).cookies
 	out := make(map[string]string, len(src))
 	for k, v := range src {
-		out[k] = v
+		out[k] = v.value
 	}
 	return out
 }
@@ -162,6 +183,24 @@ func (s *SessionCookieStore) domains() map[string]map[string]string {
 			continue
 		}
 		snap := make(map[string]string, len(src))
+		for k, v := range src {
+			snap[k] = v.value
+		}
+		out[domainName] = snap
+	}
+	return out
+}
+
+func (s *SessionCookieStore) entriesSnapshot() map[string]map[string]sessionCookieEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]map[string]sessionCookieEntry, len(s.items))
+	for domainName, elem := range s.items {
+		src := elem.Value.(*sessionDomainEntry).cookies
+		if len(src) == 0 {
+			continue
+		}
+		snap := make(map[string]sessionCookieEntry, len(src))
 		for k, v := range src {
 			snap[k] = v
 		}
@@ -251,9 +290,15 @@ func (m *CookieManager) Load(ctx context.Context, rawURL, requestCookie string) 
 	if m == nil {
 		return requestCookie, nil
 	}
-	host, err := requestHost(rawURL)
+	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return requestCookie, nil
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	isSecure := strings.EqualFold(parsed.Scheme, "https")
+	reqPath := parsed.Path
+	if reqPath == "" {
+		reqPath = "/"
 	}
 	merged := cookieToMap(requestCookie)
 	if m.repo != nil && host != "" {
@@ -269,7 +314,17 @@ func (m *CookieManager) Load(ctx context.Context, rawURL, requestCookie string) 
 				expired = append(expired, cookie)
 				continue
 			}
-			if !domainMatch(host, strings.TrimPrefix(cookie.Domain, ".")) {
+			cookieDom := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(cookie.Domain), "."), ".")
+			if cookieDom != host && isPublicSuffixDomain(cookieDom) {
+				continue
+			}
+			if !domainMatch(host, cookieDom) {
+				continue
+			}
+			if cookie.Secure && !isSecure {
+				continue
+			}
+			if cookie.Path != "" && !cookiePathMatch(reqPath, cookie.Path) {
 				continue
 			}
 			merged[cookie.Name] = cookie.Value
@@ -280,13 +335,32 @@ func (m *CookieManager) Load(ctx context.Context, rawURL, requestCookie string) 
 			}
 		}
 	}
-	if host != "" {
-		for owner, cookies := range m.session.domains() {
-			if !domainMatch(host, strings.TrimPrefix(owner, ".")) {
+	if host != "" && m.session != nil {
+		for owner, cookies := range m.session.entriesSnapshot() {
+			ownerDom := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(owner), "."), ".")
+			if ownerDom == "" {
 				continue
 			}
-			for key, value := range cookies {
-				merged[key] = value
+			for key, entry := range cookies {
+				if entry.hostOnly {
+					if host != ownerDom {
+						continue
+					}
+				} else {
+					if ownerDom != host && isPublicSuffixDomain(ownerDom) {
+						continue
+					}
+					if !domainMatch(host, ownerDom) {
+						continue
+					}
+				}
+				if entry.secure && !isSecure {
+					continue
+				}
+				if entry.path != "" && !cookiePathMatch(reqPath, entry.path) {
+					continue
+				}
+				merged[key] = entry.value
 			}
 		}
 	}
@@ -301,28 +375,45 @@ func (m *CookieManager) Save(ctx context.Context, rawURL string, headers http.He
 	if err != nil {
 		return nil
 	}
-	host := strings.ToLower(parsed.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
 	if host == "" {
 		return nil
 	}
 	cookies := (&http.Response{Header: headers}).Cookies()
-	sessionCookies := map[string][]*http.Cookie{}
+	type sessionBucketKey struct {
+		owner    string
+		hostOnly bool
+	}
+	sessionCookies := map[sessionBucketKey][]*http.Cookie{}
 	now := time.Now()
 	for _, cookie := range cookies {
-		cookieHost := strings.TrimPrefix(strings.ToLower(cookie.Domain), ".")
-		if cookieHost != "" && !domainMatch(host, cookieHost) {
-			continue
+		cookieHost := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cookie.Domain)), "."), ".")
+		hostOnly := cookieHost == ""
+		if !hostOnly {
+			if net.ParseIP(host) != nil && cookieHost != host {
+				continue
+			}
+			// RFC 6265 §5.3 step 5: reject cookies whose Domain attribute is a public suffix (e.g. "com", "co.uk").
+			if isPublicSuffixDomain(cookieHost) {
+				continue
+			}
+			if !domainMatch(host, cookieHost) {
+				continue
+			}
 		}
-		owner := host // F-46 host-only unless explicit Domain attr
-		if cookieHost != "" {
+		owner := host // F-46 host-only unless explicit valid Domain attr
+		if !hostOnly {
 			owner = cookieHost
 		}
+		cookiePath := cookie.Path
+		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") {
+			cookiePath = defaultCookiePath(parsed.Path)
+		}
 		if cookie.Expires.IsZero() && cookie.MaxAge == 0 {
-			sessionOwner := host
-			if cookieHost != "" {
-				sessionOwner = cookieHost
-			}
-			sessionCookies[sessionOwner] = append(sessionCookies[sessionOwner], cookie)
+			cloned := *cookie
+			cloned.Path = cookiePath
+			key := sessionBucketKey{owner: owner, hostOnly: hostOnly}
+			sessionCookies[key] = append(sessionCookies[key], &cloned)
 			continue
 		}
 		expiresAt := cookie.Expires
@@ -330,12 +421,16 @@ func (m *CookieManager) Save(ctx context.Context, rawURL string, headers http.He
 			expiresAt = now.Add(time.Duration(cookie.MaxAge) * time.Second)
 		}
 		if cookie.MaxAge < 0 || !expiresAt.After(now) {
-			m.session.Delete(owner, cookie.Name)
+			if m.session != nil {
+				m.session.Delete(owner, cookie.Name)
+			}
 			if m.repo != nil {
 				if err := m.repo.Delete(ctx, owner, cookie.Name); err != nil {
 					return err
 				}
-				m.cache.invalidate(owner)
+				if m.cache != nil {
+					m.cache.invalidate(owner)
+				}
 			}
 			continue
 		}
@@ -344,17 +439,22 @@ func (m *CookieManager) Save(ctx context.Context, rawURL string, headers http.He
 				Domain:    owner,
 				Name:      cookie.Name,
 				Value:     cookie.Value,
-				Path:      cookie.Path,
+				Path:      cookiePath,
+				Secure:    cookie.Secure,
 				ExpiresAt: &expiresAt,
 			}
 			if err := m.repo.Save(ctx, persisted); err != nil {
 				return err
 			}
-			m.cacheMuUpdate(owner, persisted, false)
+			if m.cache != nil {
+				m.cacheMuUpdate(owner, persisted, false)
+			}
 		}
 	}
-	for owner, list := range sessionCookies {
-		m.session.Save(owner, list)
+	if m.session != nil {
+		for key, list := range sessionCookies {
+			m.session.saveScoped(key.owner, key.hostOnly, list)
+		}
 	}
 	return nil
 }
@@ -434,25 +534,71 @@ func (m *CookieManager) loadPersisted(ctx context.Context, host, baseDomain stri
 }
 
 func (m *CookieManager) deleteExpiredBatch(ctx context.Context, dom string, expired []domain.Cookie) error {
-	dom = strings.TrimPrefix(dom, ".")
-	before := time.Now().Add(time.Minute)
-	for _, cookie := range expired {
-		if cookie.ExpiresAt != nil && cookie.ExpiresAt.Before(before) {
-			before = *cookie.ExpiresAt
-		}
-	}
-	if _, err := m.repo.DeleteExpired(ctx, dom, before); err != nil {
-		return err
-	}
 	now := time.Now()
-	for _, cookie := range expired {
-		if cookie.ExpiresAt != nil && cookie.ExpiresAt.After(now) {
-			continue
-		}
-		m.session.Delete(strings.TrimPrefix(cookie.Domain, "."), cookie.Name)
+	domains := map[string]struct{}{}
+	if clean := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(dom), "."), "."); clean != "" {
+		domains[clean] = struct{}{}
 	}
-	m.cache.invalidate(dom)
+	for _, cookie := range expired {
+		if clean := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(cookie.Domain), "."), "."); clean != "" {
+			domains[clean] = struct{}{}
+		}
+	}
+	for d := range domains {
+		if _, err := m.repo.DeleteExpired(ctx, d, now); err != nil {
+			return err
+		}
+		if m.cache != nil {
+			m.cache.invalidate(d)
+		}
+	}
+	if m.session != nil {
+		for _, cookie := range expired {
+			if cookie.ExpiresAt != nil && cookie.ExpiresAt.After(now) {
+				continue
+			}
+			m.session.Delete(strings.TrimPrefix(cookie.Domain, "."), cookie.Name)
+		}
+	}
 	return nil
+}
+
+func isPublicSuffixDomain(dom string) bool {
+	dom = strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(dom)), "."), ".")
+	if dom == "" {
+		return true
+	}
+	if net.ParseIP(dom) != nil {
+		return false
+	}
+	etld, err := publicsuffix.EffectiveTLDPlusOne(dom)
+	return err != nil || etld == ""
+}
+
+func defaultCookiePath(reqPath string) string {
+	if reqPath == "" || !strings.HasPrefix(reqPath, "/") {
+		return "/"
+	}
+	if idx := strings.LastIndexByte(reqPath, '/'); idx > 0 {
+		return reqPath[:idx]
+	}
+	return "/"
+}
+
+func cookiePathMatch(reqPath, cookiePath string) bool {
+	if cookiePath == "" || cookiePath == "/" {
+		return true
+	}
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	if reqPath == cookiePath {
+		return true
+	}
+	if strings.HasPrefix(reqPath, cookiePath) {
+		return strings.HasSuffix(cookiePath, "/") || reqPath[len(cookiePath)] == '/'
+	}
+	return false
 }
 
 func domainMatch(host, dom string) bool {

@@ -222,27 +222,53 @@ func installJavaImporterCompat(vm *goja.Runtime) error {
 		"NO_WRAP":    2,
 		"CRLF":       4,
 		"URL_SAFE":   8,
-		"encodeToString": func(value any, flags ...int) string {
-			return androidBase64Encoding(firstInt(flags)).EncodeToString(bytesFromJSVMCtx(context.Background(), vm, value))
+		"encodeToString": func(call goja.FunctionCall) goja.Value {
+			raw := bytesFromJSVMCtx(vmContext(vm), vm, call.Argument(0))
+			flags := int(optionalInt64(call, 1))
+			enc := androidBase64Encoding(flags)
+			outLen := enc.EncodedLen(len(raw))
+			if outLen > maxJSAllocBytes {
+				throwRangeError(vm, "Base64.encodeToString allocation limit exceeded")
+			}
+			if outLen > 0 {
+				chargeVMAlloc(vm, int64(outLen))
+			}
+			return vm.ToValue(enc.EncodeToString(raw))
 		},
-		"decode": func(value any, flags ...int) []byte {
-			enc := androidBase64Encoding(firstInt(flags))
-			raw := bytesFromJSVMCtx(context.Background(), vm, value)
+		"decode": func(call goja.FunctionCall) goja.Value {
+			flags := int(optionalInt64(call, 1))
+			enc := androidBase64Encoding(flags)
+			raw := bytesFromJSVMCtx(vmContext(vm), vm, call.Argument(0))
 			decoded, err := enc.DecodeString(strings.TrimSpace(string(raw)))
 			if err != nil {
-				return decodeBase64Bytes(strings.TrimSpace(string(raw)))
+				decoded = decodeBase64Bytes(strings.TrimSpace(string(raw)))
 			}
-			return decoded
+			if len(decoded) > maxJSAllocBytes {
+				throwRangeError(vm, "Base64.decode allocation limit exceeded")
+			}
+			if len(decoded) > 0 {
+				chargeVMAlloc(vm, int64(len(decoded)))
+			}
+			return vm.ToValue(decoded)
 		},
 		"getDecoder": func() map[string]any {
-			return map[string]any{"decode": func(value any) []byte { return decodeBase64Bytes(fmt.Sprint(value)) }}
+			return map[string]any{"decode": func(value any) []byte {
+				decoded := decodeBase64Bytes(fmt.Sprint(value))
+				if len(decoded) > maxJSAllocBytes {
+					throwRangeError(vm, "Base64.decode allocation limit exceeded")
+				}
+				if len(decoded) > 0 {
+					chargeVMAlloc(vm, int64(len(decoded)))
+				}
+				return decoded
+			}}
 		},
 	}
 	_ = vm.Set("Base64", base64Compat)
 	_ = androidUtilPkg.Set("Base64", base64Compat)
 	_ = vm.Set("Arrays", map[string]any{
-		"copyOfRange": func(value any, start, end int) []byte {
-			data := bytesFromJSVMCtx(context.Background(), vm, value)
+		"copyOfRange": func(value goja.Value, start, end int) []byte {
+			data := bytesFromJSVMCtx(vmContext(vm), vm, value)
 			start = max(0, start)
 			end = min(len(data), end)
 			if start > end {
@@ -251,18 +277,18 @@ func installJavaImporterCompat(vm *goja.Runtime) error {
 			return append([]byte(nil), data[start:end]...)
 		},
 	})
-	secretKeySpec := func(value, alg any) map[string]any {
-		return map[string]any{"key": bytesFromJSVMCtx(context.Background(), vm, value), "algorithm": fmt.Sprint(alg)}
+	secretKeySpec := func(value goja.Value, alg any) map[string]any {
+		return map[string]any{"key": bytesFromJSVMCtx(vmContext(vm), vm, value), "algorithm": fmt.Sprint(alg)}
 	}
 	_ = vm.Set("SecretKeySpec", secretKeySpec)
 	_ = javaxCryptoSpecPkg.Set("SecretKeySpec", secretKeySpec)
-	desKeySpec := func(value any) map[string]any {
-		return map[string]any{"key": bytesFromJSVMCtx(context.Background(), vm, value), "algorithm": "DES"}
+	desKeySpec := func(value goja.Value) map[string]any {
+		return map[string]any{"key": bytesFromJSVMCtx(vmContext(vm), vm, value), "algorithm": "DES"}
 	}
 	_ = vm.Set("DESKeySpec", desKeySpec)
 	_ = javaxCryptoSpecPkg.Set("DESKeySpec", desKeySpec)
-	ivSpec := func(value any) map[string]any {
-		return map[string]any{"iv": bytesFromJSVMCtx(context.Background(), vm, value)}
+	ivSpec := func(value goja.Value) map[string]any {
+		return map[string]any{"iv": bytesFromJSVMCtx(vmContext(vm), vm, value)}
 	}
 	_ = vm.Set("IvParameterSpec", ivSpec)
 	_ = javaxCryptoSpecPkg.Set("IvParameterSpec", ivSpec)
@@ -298,8 +324,8 @@ func installJavaImporterCompat(vm *goja.Runtime) error {
 	}
 	_ = hutoolCryptoSymmetricPkg.Set("AES", newHutoolCipher("AES"))
 	_ = hutoolCryptoSymmetricPkg.Set("DES", newHutoolCipher("DES"))
-	_ = vm.Set("ByteArrayInputStream", func(v any) map[string]any {
-		return map[string]any{"data": bytesFromJSVMCtx(context.Background(), vm, v), "close": func() {}}
+	_ = vm.Set("ByteArrayInputStream", func(v goja.Value) map[string]any {
+		return map[string]any{"data": bytesFromJSVMCtx(vmContext(vm), vm, v), "close": func() {}}
 	})
 	_ = vm.Set("ByteArrayOutputStream", func() map[string]any {
 		s := &javaByteArrayOutputStream{vm: vm}
@@ -316,8 +342,16 @@ func installJavaImporterCompat(vm *goja.Runtime) error {
 var rhinoLetConditionPattern = regexp.MustCompile(`\blet\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([^)]*?)\s*\)\s*([^)\r\n]+)`)
 
 func rewriteJavaCompatScript(script string) string {
+	out, err := rewriteJavaCompatScriptErr(script)
+	if err != nil {
+		return `throw new RangeError("script AST nesting depth limit exceeded");`
+	}
+	return out
+}
+
+func rewriteJavaCompatScriptErr(script string) (string, error) {
 	out := rewriteRhinoCompat(script)
-	return rewriteRegExpAndConcat(out)
+	return rewriteRegExpAndConcatErr(out)
 }
 
 func rewriteRhinoCompat(script string) string {

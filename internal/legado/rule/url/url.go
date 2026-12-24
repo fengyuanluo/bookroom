@@ -284,12 +284,119 @@ func (u CustomURL) String() string {
 	return u.URL + "," + string(raw)
 }
 
+// SplitCustomURLList splits a newline-delimited list of URLs while keeping
+// multi-line Legado custom URL JSON options (`url,{\n ... \n}`) intact (S6-08).
+func SplitCustomURLList(raw string) []string {
+	if !strings.Contains(raw, "{") {
+		return strings.Split(raw, "\n")
+	}
+	var out []string
+	var cur strings.Builder
+	depth := 0
+	inSingle := false
+	inDouble := false
+	escaped := false
+	sawMultiLineCustom := false
+
+	flush := func() {
+		item := strings.TrimSuffix(cur.String(), "\r")
+		cur.Reset()
+		if parsed, ok := ParseSingleCustom(item); ok {
+			out = append(out, parsed.String())
+			return
+		}
+		out = append(out, item)
+	}
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if depth > 0 {
+			cur.WriteByte(ch)
+			if ch == '\n' {
+				sawMultiLineCustom = true
+			}
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' && (inSingle || inDouble) {
+				escaped = true
+				continue
+			}
+			if ch == '\'' && !inDouble {
+				inSingle = !inSingle
+				continue
+			}
+			if ch == '"' && !inSingle {
+				inDouble = !inDouble
+				continue
+			}
+			if !inSingle && !inDouble {
+				if ch == '{' {
+					depth++
+				} else if ch == '}' {
+					depth--
+				}
+			}
+			continue
+		}
+		if ch == ',' {
+			cur.WriteByte(ch)
+			// Only enter multi-line JSON tracking when ',' is immediately followed by '{' (optional spaces/tabs).
+			j := i + 1
+			for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+				j++
+			}
+			if j < len(raw) && raw[j] == '{' {
+				cur.WriteString(raw[i+1 : j+1])
+				i = j
+				depth = 1
+				inSingle = false
+				inDouble = false
+				escaped = false
+			}
+			continue
+		}
+		if ch == '\n' {
+			flush()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if depth != 0 {
+		// Unbalanced '{': fall back to plain line splitting with per-line normalization.
+		lines := strings.Split(raw, "\n")
+		for i, line := range lines {
+			if parsed, ok := ParseSingleCustom(line); ok {
+				lines[i] = parsed.String()
+			}
+		}
+		return lines
+	}
+	if cur.Len() > 0 || !sawMultiLineCustom {
+		flush()
+	}
+	if sawMultiLineCustom {
+		filtered := out[:0]
+		for _, item := range out {
+			if strings.TrimSpace(item) != "" {
+				filtered = append(filtered, item)
+			}
+		}
+		return filtered
+	}
+	return out
+}
+
 func Absolute(baseURL, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || strings.IndexByte(raw, ',') < 0 {
 		return absolutePlain(baseURL, raw)
 	}
-	parsed := ParseCustom(raw)
+	parsed, ok := ParseSingleCustom(raw)
+	if !ok {
+		return absolutePlain(baseURL, raw)
+	}
 	parsed.URL = absolutePlain(baseURL, parsed.URL)
 	return parsed.String()
 }

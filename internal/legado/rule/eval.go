@@ -2,6 +2,7 @@ package rule
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -9,6 +10,8 @@ import (
 	"bookroom/internal/legado/domain"
 	"bookroom/internal/legado/rule/regex"
 )
+
+var ErrMaxEvalDepth = errors.New("rule evaluation depth limit exceeded")
 
 func (a *Analyzer) getStringList(ctx context.Context, rule string, input any, normalizeURLs bool) ([]string, error) {
 	if strings.TrimSpace(rule) == "" {
@@ -155,13 +158,13 @@ func (a *Analyzer) evalStep(ctx context.Context, step sourceRule, input any, wan
 			return nil, e
 		}
 		if wantElements {
-			nodes, e := adapter.Nodes(step.rule)
+			nodes, e := adapter.NodesCtx(ctx, step.rule)
 			if e != nil {
 				return nil, e
 			}
 			result = nodesToAny(nodes)
 		} else {
-			result, err = adapter.Strings(step.rule)
+			result, err = adapter.StringsCtx(ctx, step.rule)
 		}
 	case ModeRegex:
 		result, err = evalRegexStep(ctx, input, step.rule, a.ctx.MaxRegexIn, wantElements)
@@ -323,6 +326,11 @@ func (a *Analyzer) expandRawString(ctx context.Context, text string, input any) 
 }
 
 func (a *Analyzer) renderTemplate(ctx context.Context, rule string, input any) (string, error) {
+	if a.evalDepth >= maxEvalDepth {
+		return "", ErrMaxEvalDepth
+	}
+	a.evalDepth++
+	defer func() { a.evalDepth-- }()
 	return expandBalancedTemplates(rule, func(key string) string {
 		return a.lookupVariable(input, key)
 	}, func(expr string) (string, error) {
@@ -331,6 +339,11 @@ func (a *Analyzer) renderTemplate(ctx context.Context, rule string, input any) (
 }
 
 func (a *Analyzer) renderJSONPathTemplate(ctx context.Context, rule string, input any) (string, error) {
+	if a.evalDepth >= maxEvalDepth {
+		return "", ErrMaxEvalDepth
+	}
+	a.evalDepth++
+	defer func() { a.evalDepth-- }()
 	var err error
 	out := jsonTplPattern.ReplaceAllStringFunc(rule, func(token string) string {
 		if err != nil {
@@ -351,6 +364,11 @@ func (a *Analyzer) renderJSONPathTemplate(ctx context.Context, rule string, inpu
 }
 
 func (a *Analyzer) evalTemplateExpr(ctx context.Context, expr string, input any) (string, error) {
+	if a.evalDepth >= maxEvalDepth {
+		return "", ErrMaxEvalDepth
+	}
+	a.evalDepth++
+	defer func() { a.evalDepth-- }()
 	switch expr {
 	case "source.bookSourceUrl", "source.key":
 		if a.ctx.SourceURL != "" {
@@ -399,6 +417,11 @@ func (a *Analyzer) makeUpStep(ctx context.Context, step sourceRule, input any) (
 	if !step.hasEval {
 		return step, nil
 	}
+	if a.evalDepth >= maxEvalDepth {
+		return step, ErrMaxEvalDepth
+	}
+	a.evalDepth++
+	defer func() { a.evalDepth-- }()
 	step.expanded = true
 	expanded, err := expandBalancedTemplates(step.raw, func(key string) string {
 		return a.lookupVariable(input, key)

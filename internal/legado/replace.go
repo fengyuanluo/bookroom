@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -100,6 +101,11 @@ func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceR
 		if !r.IsEnabled || r.Pattern == "" {
 			continue
 		}
+		if isScriptReplacement(r.Replacement) {
+			// Replace rules run in the main process outside the JS worker sandbox;
+			// skip @js:/<js> replacement rules rather than injecting raw JS source into chapters (S6-02/E1-01).
+			continue
+		}
 		if len(r.Pattern) > maxReplacePatternBytes || len(r.Replacement) > maxReplaceReplBytes {
 			continue
 		}
@@ -124,10 +130,11 @@ func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceR
 		if compiled.err != nil {
 			continue
 		}
-		// RE2 fast path only when replacement has no backrefs (existing
-		// semantics); otherwise regexp2 expands $1 etc.
-		if compiled.std != nil && !strings.ContainsAny(r.Replacement, `$\\`) {
-			if replaced, ok := boundedStdReplace(ctx, compiled.std, out, r.Replacement, outCap); ok {
+		repl := unescapeRegexReplacement(r.Replacement)
+		// RE2 fast path only when replacement has no backrefs ($1/${name}/$&);
+		// otherwise regexp2 expands $1 etc.
+		if compiled.std != nil && !strings.Contains(repl, "$") {
+			if replaced, ok := boundedStdReplace(ctx, compiled.std, out, repl, outCap); ok {
 				out = replaced
 			}
 			continue
@@ -145,11 +152,53 @@ func ApplyReplaceRulesContext(ctx context.Context, text string, rules []ReplaceR
 		if r.TimeoutMs > 0 && r.TimeoutMs <= 500 {
 			timeout = time.Duration(r.TimeoutMs) * time.Millisecond
 		}
-		if replaced, ok := boundedRegexp2Replace(ctx, re2, out, r.Replacement, timeout, outCap); ok {
+		if replaced, ok := boundedRegexp2Replace(ctx, re2, out, repl, timeout, outCap); ok {
 			out = replaced
 		}
 	}
 	return out
+}
+
+func isScriptReplacement(repl string) bool {
+	trimmed := strings.TrimSpace(repl)
+	if len(trimmed) < 4 {
+		return false
+	}
+	lower := strings.ToLower(trimmed[:4])
+	return lower == "@js:" || lower == "<js>"
+}
+
+// unescapeRegexReplacement interprets standard escape sequences (\n, \r, \t, \\)
+// in regex replacement strings while preserving unknown escapes and $ backreferences.
+func unescapeRegexReplacement(repl string) string {
+	if !strings.Contains(repl, `\`) {
+		return repl
+	}
+	var b strings.Builder
+	b.Grow(len(repl))
+	for i := 0; i < len(repl); i++ {
+		if repl[i] != '\\' || i+1 >= len(repl) {
+			b.WriteByte(repl[i])
+			continue
+		}
+		switch repl[i+1] {
+		case 'n':
+			b.WriteByte('\n')
+			i++
+		case 'r':
+			b.WriteByte('\r')
+			i++
+		case 't':
+			b.WriteByte('\t')
+			i++
+		case '\\':
+			b.WriteByte('\\')
+			i++
+		default:
+			b.WriteByte(repl[i])
+		}
+	}
+	return b.String()
 }
 
 func replaceOutputCap(inputLen int) int {
@@ -220,6 +269,9 @@ func boundedStdReplace(ctx context.Context, re *regexp.Regexp, text, replacement
 // different timeout gets a fresh compile so the shared cached Regexp is
 // never mutated concurrently.
 func boundedRegexp2Replace(ctx context.Context, re2 *regexp2.Regexp, text, replacement string, timeout time.Duration, outCap int) (out string, ok bool) {
+	if ctx.Err() != nil {
+		return text, false
+	}
 	deadline, hasDeadline := ctx.Deadline()
 	if hasDeadline {
 		if remaining := time.Until(deadline); remaining < timeout {
@@ -239,7 +291,6 @@ func boundedRegexp2Replace(ctx context.Context, re2 *regexp2.Regexp, text, repla
 	}
 
 	estimated := len(text)
-	matches := 0
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if recovered == errReplaceBudget {
@@ -250,8 +301,7 @@ func boundedRegexp2Replace(ctx context.Context, re2 *regexp2.Regexp, text, repla
 		}
 	}()
 	replaced, err := re2.ReplaceFunc(text, func(match regexp2.Match) string {
-		matches++
-		if matches&63 == 0 && ctx.Err() != nil {
+		if ctx.Err() != nil || (hasDeadline && time.Now().After(deadline)) {
 			panic(errReplaceBudget)
 		}
 		expanded := expandRegexp2Replacement(match, replacement)
@@ -338,20 +388,107 @@ func parseSmallInt(s string) (int, error) {
 }
 
 func ruleMatchesScope(r ReplaceRule, sourceScope string) bool {
-	if ex := strings.TrimSpace(r.ExcludeScope); ex != "" && sourceScope != "" {
-		for _, tok := range strings.Split(ex, ",") {
-			if t := strings.TrimSpace(tok); t != "" && strings.Contains(sourceScope, t) {
+	sourceScope = strings.TrimSpace(sourceScope)
+	sc := strings.TrimSpace(r.Scope)
+	ex := strings.TrimSpace(r.ExcludeScope)
+	if sc == "" && ex == "" {
+		return true
+	}
+	candidates, hosts := parseScopeCandidates(sourceScope)
+	if ex != "" && sourceScope != "" {
+		for _, tok := range splitScopeTokens(ex) {
+			if scopeTokenMatches(tok, candidates, hosts) {
 				return false
 			}
 		}
 	}
-	sc := strings.TrimSpace(r.Scope)
-	if sc == "" || sourceScope == "" {
+	if sc == "" {
 		return true
 	}
-	for _, tok := range strings.Split(sc, ",") {
-		if t := strings.TrimSpace(tok); t != "" && strings.Contains(sourceScope, t) {
+	if sourceScope == "" {
+		return false
+	}
+	for _, tok := range splitScopeTokens(sc) {
+		if scopeTokenMatches(tok, candidates, hosts) {
 			return true
+		}
+	}
+	return false
+}
+
+func splitScopeTokens(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '，' || r == '；'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func parseScopeCandidates(sourceScope string) (candidates []string, hosts []string) {
+	if sourceScope == "" {
+		return nil, nil
+	}
+	addCand := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			candidates = append(candidates, s)
+		}
+	}
+	addHost := func(h string) {
+		h = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	addCand(sourceScope)
+	for _, part := range splitScopeTokens(sourceScope) {
+		addCand(part)
+		if u, err := url.Parse(part); err == nil && u.Host != "" && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) {
+			addHost(u.Hostname())
+			addCand(strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host))
+		} else if !strings.ContainsAny(part, " /\\") && strings.Contains(part, ".") {
+			addHost(part)
+		}
+	}
+	return candidates, hosts
+}
+
+func scopeTokenMatches(tok string, candidates, hosts []string) bool {
+	tokLower := strings.ToLower(strings.TrimSpace(tok))
+	if tokLower == "" {
+		return false
+	}
+	for _, c := range candidates {
+		if c == tokLower {
+			return true
+		}
+	}
+	if u, err := url.Parse(tokLower); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+		origin := u.Scheme + "://" + u.Host
+		tokHost := strings.TrimSuffix(u.Hostname(), ".")
+		for _, c := range candidates {
+			if c == origin || strings.HasPrefix(c, tokLower+"/") || strings.HasPrefix(c, tokLower+"?") {
+				return true
+			}
+		}
+		for _, h := range hosts {
+			if h == tokHost {
+				return true
+			}
+		}
+		return false
+	}
+	if !strings.ContainsAny(tokLower, " /\\") && strings.Contains(tokLower, ".") {
+		dom := strings.TrimPrefix(strings.TrimSuffix(tokLower, "."), ".")
+		for _, h := range hosts {
+			if h == dom || strings.HasSuffix(h, "."+dom) {
+				return true
+			}
 		}
 	}
 	return false

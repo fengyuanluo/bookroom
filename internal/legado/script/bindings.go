@@ -1,8 +1,10 @@
 package script
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"strconv"
@@ -68,7 +70,7 @@ GZIPInputStream = function(value){ return __ReaderGZIPInputStream(value); };
 }
 
 func (r *Runtime) installSafeGlobals(vm *goja.Runtime, runCtx evalContext) error {
-	if err := hardenSandboxVM(vm, r.rewriteCache.Rewrite); err != nil {
+	if err := hardenSandboxVM(vm, r.rewriteCache.RewriteErr); err != nil {
 		return err
 	}
 	for _, name := range []string{"require", "process", "global", "globalThis", "window", "document", "XMLHttpRequest", "fetch"} {
@@ -290,18 +292,30 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 				return vm.ToValue("")
 			}
 			resp, err := r.fetchScriptCall(runCtx, vm, "GET", call, true)
+			if err != nil && errors.Is(err, ErrMemoryBudget) {
+				throwJS(vm, err)
+			}
 			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"head": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "HEAD", call, true)
+			if err != nil && errors.Is(err, ErrMemoryBudget) {
+				throwJS(vm, err)
+			}
 			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"post": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "POST", call, true)
+			if err != nil && errors.Is(err, ErrMemoryBudget) {
+				throwJS(vm, err)
+			}
 			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"connect": func(call goja.FunctionCall) goja.Value {
 			resp, err := r.fetchScriptCall(runCtx, vm, "GET", call, false)
+			if err != nil && errors.Is(err, ErrMemoryBudget) {
+				throwJS(vm, err)
+			}
 			return r.newScriptHTTPResponse(vm, resp, err)
 		},
 		"ajax": func(call goja.FunctionCall) goja.Value {
@@ -318,6 +332,9 @@ func (r *Runtime) javaBindings(vm *goja.Runtime, runCtx evalContext) map[string]
 			timeoutMS := optionalInt64(call, 1)
 			resp, err := r.fetchScriptURL(runCtx, vm, fmt.Sprint(target), nil, timeoutMS)
 			if err != nil {
+				if errors.Is(err, ErrMemoryBudget) || errors.Is(err, ErrScriptTimeout) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					throwJS(vm, err)
+				}
 				return vm.ToValue(err.Error())
 			}
 			return vm.ToValue(string(resp.Body))

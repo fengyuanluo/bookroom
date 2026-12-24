@@ -465,6 +465,32 @@ var safeAllocGuardProgram = goja.MustCompile("safe_alloc_guards.js", `
     try { Object.defineProperty(OrigFunction.prototype, "constructor", { value: WrappedFunction, writable: false, configurable: false }); } catch(e) {}
     Object.defineProperty(globalObj, "Function", { value: WrappedFunction, writable: false, configurable: false });
   }
+  (function(){
+    function disableDynamicFuncCtor(ctorName, probe) {
+      var Orig = null;
+      try { Orig = probe(); } catch (e) {}
+      if (typeof Orig !== "function" || Orig === OrigFunction || Orig === WrappedFunction) return;
+      var proto = Orig.prototype;
+      var Disabled = function(){
+        throw new TypeError(ctorName + " constructor is disabled in sandbox");
+      };
+      if (proto) {
+        Disabled.prototype = proto;
+        try { Object.defineProperty(proto, "constructor", { value: Disabled, writable: false, configurable: false }); } catch (e) {}
+        try {
+          var instProto = proto.prototype;
+          if (instProto) Object.freeze(instProto);
+        } catch (e) {}
+        try { Object.freeze(proto); } catch (e) {}
+      }
+      try { Object.freeze(Disabled); } catch (e) {}
+    }
+    disableDynamicFuncCtor("GeneratorFunction", function(){ return (function*(){}).constructor; });
+    disableDynamicFuncCtor("AsyncFunction", function(){ return (async function(){}).constructor; });
+    if (typeof origEval === "function") {
+      disableDynamicFuncCtor("AsyncGeneratorFunction", function(){ return origEval("(async function*(){}).constructor"); });
+    }
+  })();
 })`, false)
 
 var lockBuiltinsProgram = goja.MustCompile("lock_sandbox_builtins.js", `
@@ -478,6 +504,16 @@ var lockBuiltinsProgram = goja.MustCompile("lock_sandbox_builtins.js", `
   [Object.prototype, Array.prototype, RegExp.prototype, Number.prototype, Boolean.prototype, Function.prototype, ArrayBuffer.prototype, JSON].forEach(function(p){
     if (p) { try { Object.freeze(p); } catch (e) {} }
   });
+  [
+    function(){ return Object.getPrototypeOf(function*(){}); },
+    function(){ return Object.getPrototypeOf((function*(){})()); },
+    function(){ return Object.getPrototypeOf(async function(){}); }
+  ].forEach(function(probe){
+    try {
+      var p = probe();
+      if (p && p !== Object.prototype && p !== Function.prototype) Object.freeze(p);
+    } catch (e) {}
+  });
   if (typeof Int8Array === "function") {
     try {
       var taProto = Object.getPrototypeOf(Int8Array.prototype);
@@ -488,17 +524,17 @@ var lockBuiltinsProgram = goja.MustCompile("lock_sandbox_builtins.js", `
 
 // HardenSandboxVM configures stack limits, native allocation caps, and ReDoS-safe RegExp guards on vm.
 func HardenSandboxVM(vm *goja.Runtime) error {
-	return hardenSandboxVM(vm, rewriteDefault)
+	return hardenSandboxVM(vm, rewriteDefaultErr)
 }
 
-func hardenSandboxVM(vm *goja.Runtime, rewrite func(string) string) error {
+func hardenSandboxVM(vm *goja.Runtime, rewrite func(string) (string, error)) error {
 	if vm == nil {
 		return nil
 	}
 	getOrCreateVMGuardState(vm)
 	vm.SetMaxCallStackSize(maxJSCallStackSize)
 	if rewrite == nil {
-		rewrite = rewriteDefault
+		rewrite = rewriteDefaultErr
 	}
 	if err := installSafeAllocGuards(vm, rewrite); err != nil {
 		return err
@@ -510,7 +546,7 @@ func hardenSandboxVM(vm *goja.Runtime, rewrite func(string) string) error {
 	return err
 }
 
-func installSafeAllocGuards(vm *goja.Runtime, rewrite func(string) string) error {
+func installSafeAllocGuards(vm *goja.Runtime, rewrite func(string) (string, error)) error {
 	state := getOrCreateVMGuardState(vm)
 	val, err := vm.RunProgram(safeAllocGuardProgram)
 	if err != nil {
@@ -538,12 +574,20 @@ func installSafeAllocGuards(vm *goja.Runtime, rewrite func(string) string) error
 		}
 		if asFuncBody {
 			const prefix, suffix = "function __brsFn(){\n", "\n}"
-			rewritten := rewrite(prefix + code + suffix)
+			rewritten, rerr := rewrite(prefix + code + suffix)
+			if rerr != nil {
+				throwRangeError(vm, rerr.Error())
+			}
 			if strings.HasPrefix(rewritten, prefix) && strings.HasSuffix(rewritten, suffix) {
 				return rewritten[len(prefix) : len(rewritten)-len(suffix)]
 			}
+			return rewritten
 		}
-		return rewrite(code)
+		rewritten, rerr := rewrite(code)
+		if rerr != nil {
+			throwRangeError(vm, rerr.Error())
+		}
+		return rewritten
 	})
 	_, err = fn(
 		goja.Undefined(),

@@ -389,6 +389,14 @@ func marshalResponseFrame(resp rpcResponse, pid int) []byte {
 		return append(data, '\n')
 	}
 	if len(result) == 0 {
+		if len(data)+1 > maxRPCFrameBytes {
+			data, _ = json.Marshal(rpcResponse{
+				ID:        resp.ID,
+				Error:     fmt.Sprintf("worker response size %d exceeds %d byte frame limit", len(data), maxRPCFrameBytes),
+				ErrorCode: "response_too_large",
+				WorkerPID: pid,
+			})
+		}
 		return append(data, '\n')
 	}
 	if len(data)+len(result)+16 > maxRPCFrameBytes {

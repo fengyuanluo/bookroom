@@ -37,8 +37,16 @@ func (r *Runtime) archiveBytes(runCtx evalContext, vm *goja.Runtime, raw string)
 		return data, err
 	}
 	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) > maxHexArchiveChars {
-		return nil, fmt.Errorf("%w: hex input exceeds %d characters", ErrScriptFailed, maxHexArchiveChars)
+	if len(trimmed) > maxHexArchiveChars || len(trimmed)/2 > maxJSAllocBytes {
+		return nil, fmt.Errorf("%w: hex input exceeds %d decoded bytes", ErrScriptFailed, maxJSAllocBytes)
+	}
+	decodedLen := int64(len(trimmed) / 2)
+	if decodedLen > 0 {
+		if vm != nil && getVMGuardState(vm) != nil {
+			chargeVMAlloc(vm, decodedLen)
+		} else if err := runCtx.acquireBytes(decodedLen); err != nil {
+			return nil, err
+		}
 	}
 	return hex.DecodeString(trimmed)
 }
@@ -153,8 +161,11 @@ func (r *Runtime) fileBindings(runCtx evalContext, vm *goja.Runtime) map[string]
 				if strings.TrimSpace(fileType) == "" {
 					return vm.ToValue("")
 				}
-				if len(content) > maxHexArchiveChars {
-					throwJS(vm, fmt.Errorf("%w: hex input exceeds %d characters", ErrScriptFailed, maxHexArchiveChars))
+				if len(content) > maxHexArchiveChars || len(content)/2 > maxJSAllocBytes {
+					throwJS(vm, fmt.Errorf("%w: hex input exceeds %d decoded bytes", ErrScriptFailed, maxJSAllocBytes))
+				}
+				if decodedLen := int64(len(content) / 2); decodedLen > 0 {
+					chargeVMAlloc(vm, decodedLen)
 				}
 				data, err := hex.DecodeString(content)
 				must(err)

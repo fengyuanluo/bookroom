@@ -342,6 +342,7 @@ type rewriteEntry struct {
 type rewriteCall struct {
 	done  chan struct{}
 	value string
+	err   error
 }
 
 func NewRewriteCache(capacity int) *RewriteCache {
@@ -363,14 +364,19 @@ func scriptCacheKey(site, source string) string {
 }
 
 func (c *RewriteCache) Rewrite(source string) string {
+	out, err := c.RewriteErr(source)
+	if err != nil {
+		return `throw new RangeError("script AST nesting depth limit exceeded");`
+	}
+	return out
+}
+
+func (c *RewriteCache) RewriteErr(source string) (string, error) {
 	if len(source) > maxScriptSourceBytes {
-		// Callers that compile must hard-reject (compileScript does); the
-		// rewrite-only path (eval/Function) rejects before calling here.
-		// Never cache or AST-rewrite an oversized script.
-		return source
+		return "", fmt.Errorf("%w: script source %d bytes exceeds %d byte limit", ErrScriptFailed, len(source), maxScriptSourceBytes)
 	}
 	if c == nil {
-		return rewriteJavaCompatScript(source)
+		return rewriteJavaCompatScriptErr(source)
 	}
 	key := scriptCacheKey("rewrite", source)
 	c.mu.Lock()
@@ -378,28 +384,33 @@ func (c *RewriteCache) Rewrite(source string) string {
 		c.order.MoveToBack(elem)
 		res := elem.Value.(*rewriteEntry).rewritten
 		c.mu.Unlock()
-		return res
+		return res, nil
 	}
 	if pending, ok := c.inflight[key]; ok {
 		c.mu.Unlock()
 		<-pending.done
-		return pending.value
+		return pending.value, pending.err
 	}
 	pending := &rewriteCall{done: make(chan struct{})}
 	c.inflight[key] = pending
 	c.mu.Unlock()
 
-	rewritten := rewriteJavaCompatScript(source)
+	rewritten, err := rewriteJavaCompatScriptErr(source)
 
 	c.mu.Lock()
 	pending.value = rewritten
+	pending.err = err
 	delete(c.inflight, key)
 	close(pending.done)
+	if err != nil {
+		c.mu.Unlock()
+		return "", err
+	}
 	if elem, ok := c.entries[key]; ok {
 		c.order.MoveToBack(elem)
 		res := elem.Value.(*rewriteEntry).rewritten
 		c.mu.Unlock()
-		return res
+		return res, nil
 	}
 	size := int64(len(rewritten)) + 64
 	if len(source) <= rewriteCacheMaxEntry && size <= c.maxBytes/4 {
@@ -417,7 +428,7 @@ func (c *RewriteCache) Rewrite(source string) string {
 		}
 	}
 	c.mu.Unlock()
-	return rewritten
+	return rewritten, nil
 }
 
 // Bytes returns the weighted bytes currently retained (tests/diagnostics).
@@ -434,6 +445,10 @@ var defaultRewriteCache = NewRewriteCache(defaultRewriteCacheSize)
 
 func rewriteDefault(source string) string {
 	return defaultRewriteCache.Rewrite(source)
+}
+
+func rewriteDefaultErr(source string) (string, error) {
+	return defaultRewriteCache.RewriteErr(source)
 }
 
 // ProgramCache is the Engine-scoped compiled goja.Program cache: byte-
@@ -519,13 +534,21 @@ func (c *ProgramCache) compileScript(site, source string) (*goja.Program, error)
 	c.inflight[key] = pending
 	c.mu.Unlock()
 
-	rewritten := source
+	var (
+		rewritten string
+		err       error
+	)
 	if c.rewrite != nil {
-		rewritten = c.rewrite.Rewrite(source)
+		rewritten, err = c.rewrite.RewriteErr(source)
 	} else {
-		rewritten = rewriteDefault(source)
+		rewritten, err = rewriteDefaultErr(source)
 	}
-	program, err := goja.Compile(site, rewritten, false)
+	var program *goja.Program
+	if err == nil {
+		program, err = goja.Compile(site, rewritten, false)
+	} else {
+		err = fmt.Errorf("%w: %v", ErrScriptFailed, err)
+	}
 
 	c.mu.Lock()
 	pending.program, pending.err = program, err
