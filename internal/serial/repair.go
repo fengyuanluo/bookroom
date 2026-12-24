@@ -3,6 +3,8 @@ package serial
 import (
 	"context"
 	"time"
+
+	"bookroom/internal/apperr"
 )
 
 // CompressChaptersReport summarizes serial_chapters compression before and after repair.
@@ -24,12 +26,18 @@ func (s *Service) CompressStockChapters(ctx context.Context, dryRun, vacuum bool
 	if s == nil || s.st == nil {
 		return rep, nil
 	}
+	if !s.repairRunning.CompareAndSwap(false, true) {
+		return rep, apperr.Conflict("serial: chapter compression repair already in progress")
+	}
+	defer s.repairRunning.Store(false)
 
-	_ = s.st.R.QueryRowContext(ctx, `
+	if err := s.st.R.QueryRowContext(ctx, `
 SELECT COUNT(*),
-       COALESCE(SUM(CASE WHEN CAST(SUBSTR(clean_xhtml, 1, 5) AS BLOB) != X'4252475A3A' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN LENGTH(clean_xhtml) > 0 AND CAST(SUBSTR(clean_xhtml, 1, 5) AS BLOB) != X'4252475A3A' THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(LENGTH(clean_xhtml)), 0)
-FROM serial_chapters`).Scan(&rep.TotalChapters, &rep.PlaintextBefore, &rep.RawBytesBefore)
+FROM serial_chapters`).Scan(&rep.TotalChapters, &rep.PlaintextBefore, &rep.RawBytesBefore); err != nil {
+		return rep, err
+	}
 	rep.StoredBytesAfter = rep.RawBytesBefore
 	rep.PlaintextAfter = rep.PlaintextBefore
 
@@ -53,6 +61,7 @@ FROM serial_chapters`).Scan(&rep.TotalChapters, &rep.PlaintextBefore, &rep.RawBy
 SELECT work_id, chapter_idx, clean_xhtml
 FROM serial_chapters
 WHERE (work_id > ? OR (work_id = ? AND chapter_idx > ?))
+  AND LENGTH(clean_xhtml) > 0
   AND CAST(SUBSTR(clean_xhtml, 1, 5) AS BLOB) != X'4252475A3A'
 ORDER BY work_id ASC, chapter_idx ASC
 LIMIT ?`, cursorWorkID, cursorWorkID, cursorChapterIdx, serialChaptersBatchSize)
@@ -137,7 +146,9 @@ LIMIT ?`, cursorWorkID, cursorWorkID, cursorChapterIdx, serialChaptersBatchSize)
 	rep.PlaintextAfter = max(0, rep.PlaintextBefore-rep.CompressedChapters)
 
 	if vacuum && !dryRun && rep.CompressedChapters > 0 {
-		if _, err := s.st.W.ExecContext(ctx, `VACUUM`); err != nil {
+		vacCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		if _, err := s.st.W.ExecContext(vacCtx, `VACUUM`); err != nil {
 			return rep, err
 		}
 		rep.VacuumRan = true

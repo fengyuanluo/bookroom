@@ -34,15 +34,15 @@ func WriteStaticTXTStream(ctx context.Context, w io.Writer, meta EPUBMeta, next 
 		_, err := bw.WriteString(s)
 		return err
 	}
-	if err := write(strings.TrimSpace(meta.Title) + "\n"); err != nil {
+	if err := write(strings.TrimSpace(cleanXMLText(meta.Title)) + "\n"); err != nil {
 		return err
 	}
-	if meta.Author != "" {
-		if err := write("作者：" + strings.TrimSpace(meta.Author) + "\n"); err != nil {
+	if author := strings.TrimSpace(cleanXMLText(meta.Author)); author != "" {
+		if err := write("作者：" + author + "\n"); err != nil {
 			return err
 		}
 	}
-	if desc := strings.TrimSpace(meta.Description); desc != "" {
+	if desc := strings.TrimSpace(cleanXMLText(meta.Description)); desc != "" {
 		if err := write("\n简介：\n" + desc + "\n"); err != nil {
 			return err
 		}
@@ -61,7 +61,7 @@ func WriteStaticTXTStream(ctx context.Context, w io.Writer, meta EPUBMeta, next 
 		if !ok {
 			break
 		}
-		if err := write(strings.TrimSpace(ch.Title) + "\n\n"); err != nil {
+		if err := write(strings.TrimSpace(cleanXMLText(ch.Title)) + "\n\n"); err != nil {
 			return err
 		}
 		for _, p := range normalizeParagraphs(ch.Content) {

@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bodgit/sevenzip"
 	"github.com/nwaples/rardecode/v2"
@@ -106,12 +107,21 @@ func ExtractSingleBookContext(ctx context.Context, archivePath, archiveExt, dest
 
 	switch ext {
 	case "zip":
-		zr, err := zip.OpenReader(archivePath)
+		zf, err := os.Open(archivePath)
 		if err != nil {
 			return ExtractResult{}, apperr.Unsupported("corrupted or invalid ZIP archive")
 		}
-		defer zr.Close()
-		res, _, err := extractZIPWithSink(ctx, &zr.Reader, opts, fileSink)
+		defer zf.Close()
+		fi, err := zf.Stat()
+		if err != nil {
+			return ExtractResult{}, apperr.Unsupported("corrupted or invalid ZIP archive")
+		}
+		rawCounter := &countingReaderAt{r: zf}
+		zr, err := zip.NewReader(rawCounter, fi.Size())
+		if err != nil {
+			return ExtractResult{}, apperr.Unsupported("corrupted or invalid ZIP archive")
+		}
+		res, _, err := extractZIPWithSink(ctx, zr, fi.Size(), rawCounter, opts, fileSink)
 		return res, err
 	case "rar":
 		openRAR := func() (*rardecode.Reader, func() error, error) {
@@ -170,11 +180,12 @@ func ExtractSingleBookBytesContext(ctx context.Context, data []byte, archiveExt 
 	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(archiveExt)), ".")
 	switch ext {
 	case "zip":
-		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		rawCounter := &countingReaderAt{r: bytes.NewReader(data)}
+		zr, err := zip.NewReader(rawCounter, int64(len(data)))
 		if err != nil {
 			return ExtractResult{}, nil, apperr.Unsupported("corrupted or invalid ZIP archive")
 		}
-		return extractZIPWithSink(ctx, zr, opts, memSink)
+		return extractZIPWithSink(ctx, zr, int64(len(data)), rawCounter, opts, memSink)
 	case "rar":
 		openRAR := func() (*rardecode.Reader, func() error, error) {
 			rr, err := rardecode.NewReader(bytes.NewReader(data), rardecode.MaxDictionarySize(MaxRARDictionaryBytes))
@@ -197,7 +208,60 @@ func ExtractSingleBookBytesContext(ctx context.Context, data []byte, archiveExt 
 
 type archiveWriteFunc func(r io.Reader, best archiveCandidate, maxRead int64) (int64, []byte, error)
 
-func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
+type countingReaderAt struct {
+	r    io.ReaderAt
+	read atomic.Int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	if n > 0 {
+		c.read.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countingReaderAt) Reset() { c.read.Store(0) }
+
+func (c *countingReaderAt) BytesRead() int64 { return c.read.Load() }
+
+// zipRatioReader enforces opts.MaxRatio against actual compressed bytes read from the raw
+// archive stream (preventing forged ZIP header CompressedSize64 values from bypassing ratio checks).
+type zipRatioReader struct {
+	r          io.Reader
+	rawCounter *countingReaderAt
+	maxRatio   int64
+	uncomp     int64
+}
+
+func (z *zipRatioReader) checkRatio() error {
+	if z.maxRatio <= 0 || z.uncomp <= zipRatioFloorBytes {
+		return nil
+	}
+	comp := z.rawCounter.BytesRead()
+	if comp <= 0 || z.uncomp/comp > z.maxRatio {
+		return errArchiveBomb("archive entry actual compression ratio exceeds safety limit")
+	}
+	return nil
+}
+
+func (z *zipRatioReader) Read(p []byte) (int, error) {
+	n, err := z.r.Read(p)
+	if n > 0 {
+		z.uncomp += int64(n)
+		if rerr := z.checkRatio(); rerr != nil {
+			return 0, rerr
+		}
+	}
+	if err == io.EOF {
+		if rerr := z.checkRatio(); rerr != nil {
+			return 0, rerr
+		}
+	}
+	return n, err
+}
+
+func extractZIPWithSink(ctx context.Context, zr *zip.Reader, archiveSize int64, rawCounter *countingReaderAt, opts ExtractOptions, writeFn archiveWriteFunc) (ExtractResult, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return ExtractResult{}, nil, err
 	}
@@ -207,6 +271,7 @@ func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions
 	var (
 		totalUncompressed uint64
 		candidates        []archiveCandidate
+		seenNames         = make(map[string]struct{}, len(zr.File))
 	)
 	for idx, f := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -215,6 +280,11 @@ func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions
 		if err := validateArchivePath(f.Name); err != nil {
 			return ExtractResult{}, nil, err
 		}
+		normName := strings.ReplaceAll(f.Name, "\\", "/")
+		if _, dup := seenNames[normName]; dup {
+			return ExtractResult{}, nil, errArchiveBomb("archive contains duplicate entry names")
+		}
+		seenNames[normName] = struct{}{}
 		if f.Mode()&os.ModeSymlink != 0 {
 			return ExtractResult{}, nil, errArchiveBomb("archive contains symlink entry")
 		}
@@ -224,19 +294,29 @@ func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions
 		if f.Flags&0x1 != 0 {
 			return ExtractResult{}, nil, errArchiveEncrypted("ZIP archive contains encrypted entries")
 		}
+		if archiveSize > 0 && f.CompressedSize64 > uint64(archiveSize) {
+			return ExtractResult{}, nil, errArchiveBomb("archive entry compressed size exceeds archive size")
+		}
 		if f.UncompressedSize64 > uint64(opts.MaxBytes) {
 			return ExtractResult{}, nil, errArchiveBomb("archive entry exceeds max allowed size")
 		}
-		totalUncompressed += f.UncompressedSize64
-		if totalUncompressed > uint64(opts.MaxBytes)*4 {
+		if f.UncompressedSize64 > uint64(opts.MaxBytes)*4-totalUncompressed {
 			return ExtractResult{}, nil, errArchiveBomb("archive total declared size exceeds safety limit")
 		}
-		if f.UncompressedSize64 > uint64(zipRatioFloorBytes) && (f.CompressedSize64 == 0 || int64(f.UncompressedSize64/f.CompressedSize64) > opts.MaxRatio) {
+		totalUncompressed += f.UncompressedSize64
+		effComp := f.CompressedSize64
+		if archiveSize > 0 && effComp > uint64(archiveSize) {
+			effComp = uint64(archiveSize)
+		}
+		if f.UncompressedSize64 > uint64(zipRatioFloorBytes) && (effComp == 0 || int64(f.UncompressedSize64/effComp) > opts.MaxRatio) {
 			return ExtractResult{}, nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
 		}
 		if c, ok := scoreBookCandidate(idx, f.Name, int64(f.UncompressedSize64)); ok {
 			candidates = append(candidates, c)
 		}
+	}
+	if archiveSize > 0 && opts.MaxRatio > 0 && totalUncompressed > uint64(zipRatioFloorBytes) && int64(totalUncompressed/uint64(archiveSize)) > opts.MaxRatio {
+		return ExtractResult{}, nil, errArchiveBomb("archive total compression ratio exceeds safety limit")
 	}
 
 	best, ok := pickBestCandidate(candidates)
@@ -245,14 +325,25 @@ func extractZIPWithSink(ctx context.Context, zr *zip.Reader, opts ExtractOptions
 	}
 
 	f := zr.File[best.index]
+	if rawCounter != nil {
+		rawCounter.Reset()
+	}
 	rc, err := f.Open()
 	if err != nil {
 		return ExtractResult{}, nil, errArchiveEncrypted("failed to open ZIP entry")
 	}
 	defer rc.Close()
 
-	maxRead := boundedEntryMaxRead(opts.MaxBytes, int64(f.CompressedSize64), opts.MaxRatio)
-	size, payload, err := writeFn(rc, best, maxRead)
+	effPacked := int64(f.CompressedSize64)
+	if archiveSize > 0 && (effPacked <= 0 || effPacked > archiveSize) {
+		effPacked = archiveSize
+	}
+	maxRead := boundedEntryMaxRead(opts.MaxBytes, effPacked, opts.MaxRatio)
+	var src io.Reader = rc
+	if rawCounter != nil {
+		src = &zipRatioReader{r: rc, rawCounter: rawCounter, maxRatio: opts.MaxRatio}
+	}
+	size, payload, err := writeFn(src, best, maxRead)
 	if err != nil {
 		return ExtractResult{}, nil, err
 	}
@@ -273,6 +364,7 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 	var (
 		totalUncompressed uint64
 		candidates        []archiveCandidate
+		seenNames         = make(map[string]struct{}, len(zr.File))
 	)
 	for idx, f := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -281,6 +373,11 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 		if err := validateArchivePath(f.Name); err != nil {
 			return ExtractResult{}, nil, err
 		}
+		normName := strings.ReplaceAll(f.Name, "\\", "/")
+		if _, dup := seenNames[normName]; dup {
+			return ExtractResult{}, nil, errArchiveBomb("7z archive contains duplicate entry names")
+		}
+		seenNames[normName] = struct{}{}
 		fi := f.FileInfo()
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive contains symlink entry")
@@ -292,10 +389,10 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 		if sz > uint64(opts.MaxBytes) {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive entry exceeds max allowed size")
 		}
-		totalUncompressed += sz
-		if totalUncompressed > uint64(opts.MaxBytes)*4 {
+		if sz > uint64(opts.MaxBytes)*4-totalUncompressed {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive total declared size exceeds safety limit")
 		}
+		totalUncompressed += sz
 		if archiveSize > 0 && opts.MaxRatio > 0 && sz > uint64(zipRatioFloorBytes) && int64(sz/uint64(archiveSize)) > opts.MaxRatio {
 			return ExtractResult{}, nil, errArchiveBomb("7z archive entry compression ratio exceeds safety limit")
 		}
@@ -312,7 +409,23 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 		return ExtractResult{}, nil, errArchiveNoBook("7z archive contains no supported ebook file")
 	}
 
+	maxRead := boundedEntryMaxRead(opts.MaxBytes, archiveSize, opts.MaxRatio)
+	// sevenzip.File.Open() internally skips all preceding entries in a solid folder via
+	// io.CopyN(io.Discard, ...) without checking ctx; bound the skipped bytes BEFORE Open().
+	var precedingBytes uint64
+	for i := 0; i < best.index; i++ {
+		if zr.File[i].FileInfo().IsDir() {
+			continue
+		}
+		if zr.File[i].UncompressedSize > uint64(maxRead)-precedingBytes {
+			return ExtractResult{}, nil, errArchiveBomb("7z solid archive skipped bytes exceed safety limit")
+		}
+		precedingBytes += zr.File[i].UncompressedSize
+	}
 	f := zr.File[best.index]
+	if f.UncompressedSize > uint64(maxRead)-precedingBytes && precedingBytes > uint64(zipRatioFloorBytes) {
+		return ExtractResult{}, nil, errArchiveBomb("7z solid archive total decompression exceeds safety limit")
+	}
 	rc, err := f.Open()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -322,7 +435,6 @@ func extractSevenZipWithSink(ctx context.Context, zr *sevenzip.Reader, archiveSi
 	}
 	defer rc.Close()
 
-	maxRead := boundedEntryMaxRead(opts.MaxBytes, archiveSize, opts.MaxRatio)
 	budget := maxRead
 	bounded := &budgetContextReader{ctx: ctx, r: rc, remaining: &budget}
 	size, payload, err := writeFn(bounded, best, maxRead)
@@ -386,6 +498,9 @@ func extractRARWithSink(ctx context.Context, openRAR func() (*rardecode.Reader, 
 				return ExtractResult{}, nil, ctx.Err()
 			}
 			return ExtractResult{}, nil, mapRARError(err)
+		}
+		if !hdr.IsDir && (hdr.UnPackedSize < 0 || hdr.PackedSize < 0) {
+			return ExtractResult{}, nil, errArchiveBomb("RAR archive entry has negative declared size")
 		}
 		if idx == 1 && hdr.Solid && firstEntryUnread > 0 {
 			budget -= firstEntryUnread
@@ -487,13 +602,16 @@ func scanRARCandidatesReader(ctx context.Context, rr *rardecode.Reader, opts Ext
 			}
 		}
 		if !hdr.IsDir {
+			if hdr.UnPackedSize < 0 || hdr.PackedSize < 0 {
+				return nil, errArchiveBomb("RAR archive entry has negative declared size")
+			}
 			if hdr.UnPackedSize > opts.MaxBytes {
 				return nil, errArchiveBomb("archive entry exceeds max allowed size")
 			}
-			totalUncompressed += hdr.UnPackedSize
-			if totalUncompressed > opts.MaxBytes*4 {
+			if hdr.UnPackedSize > opts.MaxBytes*4-totalUncompressed {
 				return nil, errArchiveBomb("archive total declared size exceeds safety limit")
 			}
+			totalUncompressed += hdr.UnPackedSize
 			if hdr.UnPackedSize > zipRatioFloorBytes && (hdr.PackedSize == 0 || hdr.UnPackedSize/hdr.PackedSize > opts.MaxRatio) {
 				return nil, errArchiveBomb("archive entry compression ratio exceeds safety limit")
 			}
@@ -609,6 +727,11 @@ func ValidateArchiveEntryPath(raw string) error {
 func validateArchivePath(raw string) error {
 	if raw == "" || strings.ContainsRune(raw, 0) {
 		return errArchiveBomb("invalid empty or NUL archive entry name")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return errArchiveBomb("archive contains control character in entry name")
+		}
 	}
 	norm := strings.ReplaceAll(raw, "\\", "/")
 	if strings.HasPrefix(norm, "/") || (len(norm) >= 2 && norm[1] == ':') {

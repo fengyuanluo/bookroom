@@ -229,6 +229,24 @@ ON CONFLICT (user_id, work_id) DO UPDATE SET
 	return nil
 }
 
+func validateAudioChapters(chapters []legado.Chapter) error {
+	if len(chapters) == 0 {
+		return errors.New("serial: at least one audio chapter is required")
+	}
+	if len(chapters) > MaxChapters {
+		return apperr.TooLarge("serial: chapter count exceeds limit")
+	}
+	for _, ch := range chapters {
+		if len(ch.Title) > maxChapterTitleBytes || len(ch.URL) > maxChapterURLBytes {
+			return apperr.TooLarge("serial: audio chapter title or URL exceeds limit")
+		}
+		if strings.TrimSpace(ch.URL) == "" {
+			return apperr.BadRequest("serial: audio chapter URL must not be empty")
+		}
+	}
+	return nil
+}
+
 // IngestAudiobook shelves a Legado audio book (bookSourceType=1) without downloading audio
 // files, creating an EPUB, or inserting a library_books row.
 func (s *Service) IngestAudiobook(ctx context.Context, in AudioIngestInput) (AudioIngestResult, error) {
@@ -238,15 +256,17 @@ func (s *Service) IngestAudiobook(ctx context.Context, in AudioIngestInput) (Aud
 	if strings.TrimSpace(in.SourceID) == "" || strings.TrimSpace(in.BookURL) == "" {
 		return AudioIngestResult{}, errors.New("serial: sourceId and bookUrl are required")
 	}
-	if len(in.Chapters) == 0 {
-		return AudioIngestResult{}, errors.New("serial: at least one audio chapter is required")
-	}
-	if len(in.Chapters) > MaxChapters {
-		return AudioIngestResult{}, apperr.TooLarge("serial: chapter count exceeds limit")
+	if err := validateAudioChapters(in.Chapters); err != nil {
+		return AudioIngestResult{}, err
 	}
 	if len(in.CoverBytes) > packager.MaxCoverBytes {
 		return AudioIngestResult{}, apperr.TooLarge("serial: cover exceeds limit")
 	}
+
+	// Serialize concurrent ingests of the same (source_id, book_url) BEFORE checking existence
+	// so concurrent callers never create duplicate audiobook works.
+	unlockSource := s.workLocks.lock("audio:" + in.SourceID + "\x00" + in.BookURL)
+	defer unlockSource()
 
 	cleanAuthors := library.NormalizeAuthors(in.AuthorList, in.Author, in.Title, "")
 	displayAuthor := strings.Join(cleanAuthors, ", ")
@@ -346,6 +366,8 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 	}()
 
 	var projWork db.Work
+	var propagateReuse bool
+	var adoptedCoverReuse bool
 	if reused {
 		qTx := db.New(tx)
 		wRow, werr := qTx.GetWork(ctx, workID)
@@ -370,6 +392,8 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 			createdCover = false
 		}
 		if changed || wnChanged {
+			propagateReuse = true
+			adoptedCoverReuse = adoptedCover
 			wRow.UpdatedAt = now
 			if err := qTx.UpdateWorkMetadata(ctx, db.UpdateWorkMetadataParams{
 				PrimaryHash: wRow.PrimaryHash, PinnedHash: wRow.PinnedHash,
@@ -433,6 +457,10 @@ INSERT INTO works (
 		}
 	}
 
+	var prevChCount int
+	if reused {
+		_ = tx.QueryRowContext(ctx, `SELECT chapter_count FROM serial_sources WHERE work_id = ?`, workID).Scan(&prevChCount)
+	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO serial_sources (work_id, source_id, book_url, toc_url, chapter_count, last_checked_at, last_updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -448,6 +476,32 @@ ON CONFLICT(work_id) DO UPDATE SET
 	}
 	if err := insertAudioChaptersTx(ctx, tx, workID, in.Chapters); err != nil {
 		return AudioIngestResult{}, err
+	}
+	if reused && (propagateReuse || prevChCount != len(in.Chapters)) {
+		var wAuthors []string
+		_ = json.Unmarshal([]byte(projWork.Authors), &wAuthors)
+		var covHash, covAt any
+		if adoptedCoverReuse && projWork.CoverHash != "" {
+			covHash = projWork.CoverHash
+			covAt = now
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE books SET
+  title = ?,
+  author = ?,
+  tags = ?,
+  metadata = ?,
+  metadata_updated_at = ?,
+  cover_hash = COALESCE(?, cover_hash),
+  cover_updated_at = COALESCE(?, cover_updated_at),
+  updated_at = ?,
+  synced_at = MAX(?, books.synced_at + 1)
+WHERE book_hash = ? AND deleted_at IS NULL`,
+			projWork.Title, strings.Join(wAuthors, ", "), projWork.Tags,
+			audioReadestWorkMeta(&projWork, in.SourceID, len(in.Chapters)), now,
+			covHash, covAt, now, now, bookHash); err != nil {
+			return AudioIngestResult{}, fmt.Errorf("serial: propagate reused audiobook: %w", err)
+		}
 	}
 	if err := upsertAudiobookUserRowsTx(ctx, tx, in.UserID, in.Shelf, &projWork, bookHash, metaHash, in.SourceID, len(in.Chapters), now); err != nil {
 		return AudioIngestResult{}, err
@@ -562,11 +616,14 @@ WHERE w.id = ?`, chapterIndex, workID).Scan(
 
 // UpdateAudiobookTOC replaces an audiobook work's chapter table without fetching audio or building an EPUB.
 func (s *Service) UpdateAudiobookTOC(ctx context.Context, workID string, chapters []legado.Chapter, sourceID, bookURL, tocURL string) (AudioTOCUpdateResult, error) {
+	if strings.TrimSpace(sourceID) == "" || strings.TrimSpace(bookURL) == "" {
+		return AudioTOCUpdateResult{}, apperr.BadRequest("serial: sourceId and bookUrl are required")
+	}
 	if len(chapters) == 0 {
 		return AudioTOCUpdateResult{}, apperr.New(502, "toc_empty", "audio source returned empty chapter list")
 	}
-	if len(chapters) > MaxChapters {
-		return AudioTOCUpdateResult{}, apperr.TooLarge("serial: chapter count exceeds limit")
+	if err := validateAudioChapters(chapters); err != nil {
+		return AudioTOCUpdateResult{}, err
 	}
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
@@ -616,7 +673,11 @@ WHERE w.id = ?`, workID).Scan(&workType, &title, &authorsJSON, &oldCount, &prevU
 			}
 			idx++
 		}
+		rerr := rows.Err()
 		_ = rows.Close()
+		if rerr != nil {
+			return AudioTOCUpdateResult{}, rerr
+		}
 		if idx != len(chapters) {
 			changed = true
 		}
@@ -666,11 +727,14 @@ WHERE book_hash = ?`, now, now, bookHash); err != nil {
 
 // SwitchAudiobookSource atomically rebinds an audiobook work to another audio source + TOC.
 func (s *Service) SwitchAudiobookSource(ctx context.Context, workID, sourceID, bookURL, tocURL string, chapters []legado.Chapter) error {
+	if strings.TrimSpace(sourceID) == "" || strings.TrimSpace(bookURL) == "" {
+		return apperr.BadRequest("serial: sourceId and bookUrl are required")
+	}
 	if len(chapters) == 0 {
 		return apperr.New(502, "toc_empty", "target audio source returned empty chapter list")
 	}
-	if len(chapters) > MaxChapters {
-		return apperr.TooLarge("serial: chapter count exceeds limit")
+	if err := validateAudioChapters(chapters); err != nil {
+		return err
 	}
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
