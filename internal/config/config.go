@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -115,6 +116,9 @@ func (c *Config) finish() error {
 		}
 	}
 	if err := c.normalizeCORSOrigins(); err != nil {
+		return err
+	}
+	if err := c.normalizeTrustedProxies(); err != nil {
 		return err
 	}
 	c.AccessTTL = clampDuration(c.AccessTTL, time.Hour, time.Minute, 7*24*time.Hour)
@@ -295,16 +299,46 @@ func (c *Config) normalizeCORSOrigins() error {
 	return nil
 }
 
+func (c *Config) normalizeTrustedProxies() error {
+	if len(c.TrustedProxies) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.TrustedProxies))
+	for _, raw := range c.TrustedProxies {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			p, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return fmt.Errorf("config: BOOKROOM_TRUSTED_PROXIES invalid CIDR %q: %w", raw, err)
+			}
+			out = append(out, p.String())
+			continue
+		}
+		addr, err := netip.ParseAddr(entry)
+		if err != nil {
+			return fmt.Errorf("config: BOOKROOM_TRUSTED_PROXIES invalid IP %q: %w", raw, err)
+		}
+		out = append(out, addr.Unmap().String())
+	}
+	c.TrustedProxies = out
+	return nil
+}
+
 // DBPath is the SQLite database file.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "bookroom.db") }
 
+const generatedSecretMinLen = 64
+
 func loadOrCreateSecret(path string) (string, error) {
 	for attempt := 0; attempt < 4; attempt++ {
-		if secret, err := readSecretFile(path); err == nil && len(secret) >= 32 {
+		if secret, err := readSecretFile(path); err == nil && len(secret) >= generatedSecretMinLen {
 			return secret, nil
 		} else if err == nil {
-			// Empty/short file: crashed first boot or lost create race (B2-22).
-			// Remove and regenerate instead of crash-looping on finish().
+			// Empty/short/truncated file: crashed first boot or lost create race (B2-22, S3-09).
+			// Remove and regenerate instead of persisting a low-entropy secret or crash-looping.
 			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				return "", rmErr
 			}
@@ -358,14 +392,17 @@ func loadOrCreateSecret(path string) (string, error) {
 			return "", fmt.Errorf("config: write %s: %w", path, oerr)
 		}
 		if _, werr := f.WriteString(secret + "\n"); werr != nil {
-			f.Close()
+			_ = f.Close()
+			_ = os.Remove(path)
 			return "", fmt.Errorf("config: write %s: %w", path, werr)
 		}
 		if serr := f.Sync(); serr != nil {
-			f.Close()
+			_ = f.Close()
+			_ = os.Remove(path)
 			return "", fmt.Errorf("config: write %s: %w", path, serr)
 		}
 		if cerr := f.Close(); cerr != nil {
+			_ = os.Remove(path)
 			return "", fmt.Errorf("config: write %s: %w", path, cerr)
 		}
 		return secret, nil
@@ -391,11 +428,18 @@ func readSecretFile(path string) (string, error) {
 			return "", fmt.Errorf("config: tighten permissions on %s: %w", path, err)
 		}
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	f, err := openSecretReadOnly(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !fst.Mode().IsRegular() {
+		return "", fmt.Errorf("config: secret file %s is not a regular file", path)
+	}
 	b, err := io.ReadAll(io.LimitReader(f, 4096))
 	if err != nil {
 		return "", err

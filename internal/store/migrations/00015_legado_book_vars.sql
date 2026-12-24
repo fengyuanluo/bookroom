@@ -1,4 +1,6 @@
 -- +goose Up
+-- NOTE: updated_at stores UTC Unix seconds (matching other legado_* tables).
+-- source_id logically references legado_sources(source_id) (kept without FK for legacy compatibility).
 CREATE TABLE IF NOT EXISTS legado_book_vars (
     source_id   TEXT NOT NULL,
     book_url    TEXT NOT NULL,

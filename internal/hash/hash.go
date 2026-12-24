@@ -41,6 +41,9 @@ func PartialMD5(r io.ReaderAt, size int64) (string, error) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
 		}
+		if n < int(want) {
+			return "", io.ErrUnexpectedEOF
+		}
 		h.Write(buf[:n])
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -56,6 +59,9 @@ func PartialMD5File(path string) (string, int64, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return "", 0, err
+	}
+	if !st.Mode().IsRegular() {
+		return "", 0, errors.New("hash: not a regular file")
 	}
 	sum, err := PartialMD5(f, st.Size())
 	return sum, st.Size(), err

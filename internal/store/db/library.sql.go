@@ -162,7 +162,13 @@ func (q *Queries) DeleteWorksByIDs(ctx context.Context, ids []string) (int64, er
 
 const enqueueScrapeJob = `-- name: EnqueueScrapeJob :exec
 INSERT INTO scrape_jobs (work_id, status, attempts, next_run_at, last_error, updated_at)
-VALUES (?, 'pending', 0, ?, '', ?)
+SELECT ?1, 'pending', 0, ?2, '', ?3
+WHERE NOT EXISTS (
+  SELECT 1 FROM scrape_jobs AS existing
+  WHERE existing.work_id = ?1
+    AND existing.status = 'running'
+    AND existing.updated_at > ?4
+)
 ON CONFLICT (work_id) DO UPDATE SET
   status = 'pending',
   attempts = CASE WHEN scrape_jobs.status IN ('pending', 'failed') THEN scrape_jobs.attempts ELSE 0 END,
@@ -172,13 +178,19 @@ ON CONFLICT (work_id) DO UPDATE SET
 `
 
 type EnqueueScrapeJobParams struct {
-	WorkID    string
-	NextRunAt int64
-	UpdatedAt int64
+	WorkID      string
+	NextRunAt   int64
+	UpdatedAt   int64
+	StaleBefore int64
 }
 
 func (q *Queries) EnqueueScrapeJob(ctx context.Context, arg EnqueueScrapeJobParams) error {
-	_, err := q.db.ExecContext(ctx, enqueueScrapeJob, arg.WorkID, arg.NextRunAt, arg.UpdatedAt)
+	_, err := q.db.ExecContext(ctx, enqueueScrapeJob,
+		arg.WorkID,
+		arg.NextRunAt,
+		arg.UpdatedAt,
+		arg.StaleBefore,
+	)
 	return err
 }
 
@@ -1069,16 +1081,19 @@ func (q *Queries) SetLibraryBookFullSha256(ctx context.Context, arg SetLibraryBo
 }
 
 const updateScrapeJob = `-- name: UpdateScrapeJob :exec
-UPDATE scrape_jobs SET status = ?, attempts = ?, next_run_at = ?, last_error = ?, updated_at = ? WHERE work_id = ?
+UPDATE scrape_jobs
+SET status = ?1, attempts = ?2, next_run_at = ?3, last_error = ?4, updated_at = ?5
+WHERE work_id = ?6 AND (status != 'running' OR updated_at <= ?7)
 `
 
 type UpdateScrapeJobParams struct {
-	Status    string
-	Attempts  int64
-	NextRunAt int64
-	LastError string
-	UpdatedAt int64
-	WorkID    string
+	Status      string
+	Attempts    int64
+	NextRunAt   int64
+	LastError   string
+	UpdatedAt   int64
+	WorkID      string
+	StaleBefore int64
 }
 
 func (q *Queries) UpdateScrapeJob(ctx context.Context, arg UpdateScrapeJobParams) error {
@@ -1089,6 +1104,7 @@ func (q *Queries) UpdateScrapeJob(ctx context.Context, arg UpdateScrapeJobParams
 		arg.LastError,
 		arg.UpdatedAt,
 		arg.WorkID,
+		arg.StaleBefore,
 	)
 	return err
 }
