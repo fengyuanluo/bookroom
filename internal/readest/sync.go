@@ -30,7 +30,7 @@ const (
 	defaultPullLimit  = 1000
 	maxPullLimit      = 5000
 	maxPullTieExtra   = 5000
-	maxPullTieHardCap = 20000
+	maxPullTieHardCap = 100000
 )
 
 func clampPullLimit(limit int) int {
@@ -113,12 +113,34 @@ func completePullTie[T any](rows, extra []T, limit int, tsOf func(T) int64, keyO
 	// Withholding the over-cap trailing group is only safe when the returned
 	// page still has >= limit rows: clients treat len < limit as the last
 	// page and would otherwise stop before ever fetching the withheld group.
-	// If the withhold would leave a short page, fetch the whole tie group
-	// (correctness over the materialization cap on this pathological page).
+	// If the withhold would leave a short page, fetch the whole tie group and
+	// preserve the earlier prefix rows[:cut] (real SQL fetchAll closures return
+	// only trailing-timestamp rows, so returning fetchAll() alone would drop rows[:cut]).
 	if cut >= limit {
 		return rows[:cut], nil
 	}
-	return fetchAll()
+	all, err := fetchAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(all) > maxPullTieHardCap {
+		return nil, Fail(http.StatusInternalServerError, "sync tie group exceeded maximum materialization cap")
+	}
+	if cut == 0 {
+		return all, nil
+	}
+	merged := make([]T, 0, cut+len(all))
+	prefixSeen := make(map[string]bool, cut)
+	for _, r := range rows[:cut] {
+		merged = append(merged, r)
+		prefixSeen[keyOf(r)] = true
+	}
+	for _, r := range all {
+		if !prefixSeen[keyOf(r)] {
+			merged = append(merged, r)
+		}
+	}
+	return merged, nil
 }
 
 // Pull returns rows changed since the cursor. Collections are fetched concurrently
@@ -128,10 +150,12 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 		Books: []model.ReadestBookRow{}, Configs: []model.ReadestConfigRow{}, Notes: []model.ReadestNoteRow{},
 		StatBooks: []model.ReadestStatBook{}, StatPages: []model.ReadestStatPage{},
 	}
-	since, afterHash, err := parseSinceCursor(p.Since)
+	cur, err := parseSinceCursor(p.Since, p.Type)
 	if err != nil {
 		return res, err
 	}
+	since := cur.since
+	afterHash := cur.afterHash
 	var book, meta any
 	if p.Book != "" {
 		book = p.Book
@@ -174,8 +198,9 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 			if len(rows) == limit && afterHash == "" {
 				// Complete the page to its trailing synced_at (capped) so a strict
 				// `> cursor` skips nothing within the tie bound.
+				trailingAt := rows[len(rows)-1].SyncedAt
 				extra, err := q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
-					UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta,
+					UserID: userID, SyncedAt: trailingAt, Book: book, Meta: meta,
 					Lim: int64(limit + maxPullTieExtra + 1),
 				})
 				if err != nil {
@@ -185,8 +210,15 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.Book) int64 { return r.SyncedAt },
 					func(r db.Book) string { return r.BookHash },
 					func() ([]db.Book, error) {
-						return q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
-							UserID: userID, SyncedAt: rows[len(rows)-1].SyncedAt, Book: book, Meta: meta, Lim: maxPullTieHardCap})
+						all, err := q.BooksAtSyncedAt(ctx, db.BooksAtSyncedAtParams{
+							UserID: userID, SyncedAt: trailingAt, Book: book, Meta: meta, Lim: maxPullTieHardCap + 1})
+						if err != nil {
+							return nil, err
+						}
+						if len(all) > maxPullTieHardCap {
+							return nil, Fail(http.StatusInternalServerError, "books tie group exceeds server limit")
+						}
+						return all, nil
 					})
 				if err != nil {
 					return err
@@ -234,8 +266,15 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.BookConfig) int64 { return effectiveAt(r.UpdatedAt, r.DeletedAt) },
 					func(r db.BookConfig) string { return r.BookHash },
 					func() ([]db.BookConfig, error) {
-						return q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
-							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap})
+						all, err := q.ConfigsAtEffective(ctx, db.ConfigsAtEffectiveParams{
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap + 1})
+						if err != nil {
+							return nil, err
+						}
+						if len(all) > maxPullTieHardCap {
+							return nil, Fail(http.StatusInternalServerError, "configs tie group exceeds server limit")
+						}
+						return all, nil
 					})
 				if err != nil {
 					return err
@@ -254,7 +293,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 			var err error
 			if afterHash != "" {
 				rows, err = q.PullNotesPageAfter(ctx, db.PullNotesPageAfterParams{
-					UserID: userID, Since: since, AfterHash: afterHash, Book: book, Meta: meta, Lim: int64(limit),
+					UserID: userID, Since: since, AfterHash: afterHash, AfterID: cur.afterID, Book: book, Meta: meta, Lim: int64(limit),
 				})
 			} else {
 				rows, err = q.PullNotesPage(ctx, db.PullNotesPageParams{
@@ -276,8 +315,15 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					func(r db.BookNote) int64 { return effectiveAt(r.UpdatedAt, r.DeletedAt) },
 					func(r db.BookNote) string { return r.BookHash + "|" + r.ID },
 					func() ([]db.BookNote, error) {
-						return q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
-							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap})
+						all, err := q.NotesAtEffective(ctx, db.NotesAtEffectiveParams{
+							UserID: userID, EffectiveAt: eff, Book: book, Meta: meta, Lim: maxPullTieHardCap + 1})
+						if err != nil {
+							return nil, err
+						}
+						if len(all) > maxPullTieHardCap {
+							return nil, Fail(http.StatusInternalServerError, "notes tie group exceeds server limit")
+						}
+						return all, nil
 					})
 				if err != nil {
 					return err
@@ -293,7 +339,7 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 	}
 	if p.Type == "" || p.Type == "stats" {
 		run(3, func() error {
-			return s.pullStats(ctx, userID, since, afterHash, book, limit, &res)
+			return s.pullStats(ctx, userID, cur, book, limit, &res)
 		})
 	}
 	wg.Wait()
@@ -309,7 +355,9 @@ func effectiveAt(updated, deleted *int64) int64 {
 	return max(ms(updated), ms(deleted))
 }
 
-func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterHash string, book any, limit int, res *model.ReadestPullResponse) error {
+func (s *Sync) pullStats(ctx context.Context, userID string, cur sinceCursor, book any, limit int, res *model.ReadestPullResponse) error {
+	since := cur.since
+	afterHash := cur.afterHash
 	q := s.st.Q
 	var statBooks []db.StatBook
 	var err error
@@ -322,8 +370,9 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterH
 		return err
 	}
 	if len(statBooks) == limit && afterHash == "" {
+		trailingAt := statBooks[len(statBooks)-1].UpdatedAt
 		extra, err := q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
-			UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: int64(limit + maxPullTieExtra + 1),
+			UserID: userID, UpdatedAt: trailingAt, Lim: int64(limit + maxPullTieExtra + 1),
 		})
 		if err != nil {
 			return err
@@ -332,8 +381,15 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterH
 			func(b db.StatBook) int64 { return b.UpdatedAt },
 			func(b db.StatBook) string { return b.BookHash },
 			func() ([]db.StatBook, error) {
-				return q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
-					UserID: userID, UpdatedAt: statBooks[len(statBooks)-1].UpdatedAt, Lim: maxPullTieHardCap})
+				all, err := q.StatBooksAtUpdatedAt(ctx, db.StatBooksAtUpdatedAtParams{
+					UserID: userID, UpdatedAt: trailingAt, Lim: maxPullTieHardCap + 1})
+				if err != nil {
+					return nil, err
+				}
+				if len(all) > maxPullTieHardCap {
+					return nil, Fail(http.StatusInternalServerError, "stat_books tie group exceeds server limit")
+				}
+				return all, nil
 			})
 		if err != nil {
 			return err
@@ -341,7 +397,11 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterH
 	}
 	var pages []db.StatPage
 	if afterHash != "" {
-		pages, err = q.PullStatPagesPageAfter(ctx, db.PullStatPagesPageAfterParams{UserID: userID, Since: since, AfterHash: afterHash, Book: book, Lim: int64(limit)})
+		pages, err = q.PullStatPagesPageAfter(ctx, db.PullStatPagesPageAfterParams{
+			UserID: userID, Since: since, AfterHash: afterHash,
+			AfterPage: cur.afterPage, AfterStartTime: cur.afterStartTime,
+			Book: book, Lim: int64(limit),
+		})
 	} else {
 		pages, err = q.PullStatPagesPage(ctx, db.PullStatPagesPageParams{UserID: userID, Since: since, Book: book, Lim: int64(limit)})
 	}
@@ -349,8 +409,9 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterH
 		return err
 	}
 	if len(pages) == limit && afterHash == "" {
+		trailingAt := pages[len(pages)-1].UpdatedAt
 		extra, err := q.StatPagesAt(ctx, db.StatPagesAtParams{
-			UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: int64(limit + maxPullTieExtra + 1),
+			UserID: userID, UpdatedAt: trailingAt, Book: book, Lim: int64(limit + maxPullTieExtra + 1),
 		})
 		if err != nil {
 			return err
@@ -359,8 +420,15 @@ func (s *Sync) pullStats(ctx context.Context, userID string, since int64, afterH
 			func(r db.StatPage) int64 { return r.UpdatedAt },
 			func(r db.StatPage) string { return fmt.Sprintf("%s|%d|%d", r.BookHash, r.Page, r.StartTime) },
 			func() ([]db.StatPage, error) {
-				return q.StatPagesAt(ctx, db.StatPagesAtParams{
-					UserID: userID, UpdatedAt: pages[len(pages)-1].UpdatedAt, Book: book, Lim: maxPullTieHardCap})
+				all, err := q.StatPagesAt(ctx, db.StatPagesAtParams{
+					UserID: userID, UpdatedAt: trailingAt, Book: book, Lim: maxPullTieHardCap + 1})
+				if err != nil {
+					return nil, err
+				}
+				if len(all) > maxPullTieHardCap {
+					return nil, Fail(http.StatusInternalServerError, "stat_pages tie group exceeds server limit")
+				}
+				return all, nil
 			})
 		if err != nil {
 			return err
@@ -468,20 +536,45 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 			return res, Fail(http.StatusRequestEntityTooLarge, fmt.Sprintf("%s length %d exceeds max %d", l.name, l.n, l.max))
 		}
 	}
+	// Pre-normalize incoming tts_packs payloads outside the SQLite write transaction
+	// so large JSON decode/dedup work never holds the sole write lock.
+	var preparedConfigs []model.ReadestConfigIn
+	if req.Configs != nil {
+		preparedConfigs = make([]model.ReadestConfigIn, len(*req.Configs))
+		copy(preparedConfigs, *req.Configs)
+		for i := range preparedConfigs {
+			if raw := rawJSON(preparedConfigs[i].TtsPacks); raw != nil && *raw != "" {
+				norm := encodeTTSPacks(parseTTSPacks(raw))
+				preparedConfigs[i].TtsPacks = json.RawMessage(norm)
+			}
+		}
+	}
 	now := time.Now().UnixMilli()
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
+		// Monotonic per-user synced_at prevents cross-book same-ms pushes from being skipped
+		// by a client whose cursor already advanced to that millisecond.
+		syncAt := now
+		if req.Books != nil || req.Configs != nil {
+			maxSynced, merr := q.MaxUserBookSyncedAt(ctx, user.ID)
+			if merr != nil {
+				return merr
+			}
+			if maxSynced >= syncAt {
+				syncAt = maxSynced + 1
+			}
+		}
 		touchedWorks := map[string]bool{}
 		var outBookHashes []string
 		// Phase 1: Merge and persist incoming books and configs, recording touched work IDs.
 		if req.Books != nil {
 			var err error
-			outBookHashes, err = pushBooks(ctx, q, user, *req.Books, now, touchedWorks)
+			outBookHashes, err = pushBooks(ctx, q, user, *req.Books, now, syncAt, touchedWorks)
 			if err != nil {
 				return err
 			}
 		}
 		if req.Configs != nil {
-			if err := pushConfigs(ctx, q, user.ID, *req.Configs, now, touchedWorks, &res); err != nil {
+			if err := pushConfigs(ctx, q, user.ID, preparedConfigs, now, syncAt, touchedWorks, &res); err != nil {
 				return err
 			}
 		}
@@ -491,7 +584,7 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 			for wid := range touchedWorks {
 				workIDs = append(workIDs, wid)
 			}
-			if err := library.SyncWorkStatesTx(ctx, q, user.ID, workIDs, now); err != nil {
+			if err := library.SyncWorkStatesTx(ctx, q, user.ID, workIDs, syncAt); err != nil {
 				return err
 			}
 		}
@@ -651,35 +744,82 @@ func (s *Sync) Push(ctx context.Context, user auth.User, req model.ReadestPushRe
 	return res, err
 }
 
-func parseSinceCursor(raw string) (int64, string, error) {
+type sinceCursor struct {
+	since          int64
+	afterHash      string
+	afterID        string
+	afterPage      int64
+	afterStartTime int64
+}
+
+func parseSinceCursor(raw, syncType string) (sinceCursor, error) {
+	cur := sinceCursor{afterPage: -1, afterStartTime: -1}
 	if raw == "" {
-		return 0, "", Fail(http.StatusBadRequest, `"since" query parameter is required`)
+		return cur, Fail(http.StatusBadRequest, `"since" query parameter is required`)
 	}
-	tsRaw, afterHash, hasPipe := strings.Cut(raw, "|")
-	if hasPipe && strings.TrimSpace(afterHash) == "" {
-		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" cursor`)
+	tsRaw, rest, hasPipe := strings.Cut(raw, "|")
+	if hasPipe && strings.TrimSpace(rest) == "" {
+		return cur, Fail(http.StatusBadRequest, `Invalid "since" cursor`)
 	}
 	intPart, fracPart, hasDot := strings.Cut(tsRaw, ".")
 	if intPart == "" || (hasDot && fracPart == "") {
-		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+		return cur, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 	}
 	for i := 0; i < len(intPart); i++ {
 		if intPart[i] < '0' || intPart[i] > '9' {
-			return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+			return cur, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 		}
 	}
 	if hasDot {
 		for i := 0; i < len(fracPart); i++ {
 			if fracPart[i] != '0' {
-				return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+				return cur, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 			}
 		}
 	}
 	since, err := strconv.ParseInt(intPart, 10, 64)
 	if err != nil || since < 0 {
-		return 0, "", Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
+		return cur, Fail(http.StatusBadRequest, `Invalid "since" timestamp`)
 	}
-	return since, afterHash, nil
+	cur.since = since
+	if !hasPipe {
+		return cur, nil
+	}
+	hashPart, tail, hasTail := strings.Cut(rest, "|")
+	if strings.TrimSpace(hashPart) == "" {
+		return cur, Fail(http.StatusBadRequest, `Invalid "since" cursor`)
+	}
+	cur.afterHash = hashPart
+	if !hasTail {
+		return cur, nil
+	}
+	if tail == "" {
+		return cur, Fail(http.StatusBadRequest, `Invalid "since" cursor`)
+	}
+	if syncType == "stats" {
+		pageStr, startStr, hasStart := strings.Cut(tail, "|")
+		if !hasStart {
+			return cur, Fail(http.StatusBadRequest, `Invalid "since" stats cursor`)
+		}
+		pg, err1 := strconv.ParseInt(pageStr, 10, 64)
+		st, err2 := strconv.ParseInt(startStr, 10, 64)
+		if err1 != nil || err2 != nil || pg < 0 || st < 0 {
+			return cur, Fail(http.StatusBadRequest, `Invalid "since" stats cursor`)
+		}
+		cur.afterPage = pg
+		cur.afterStartTime = st
+		return cur, nil
+	}
+	cur.afterID = tail
+	if pageStr, startStr, hasStart := strings.Cut(tail, "|"); hasStart {
+		if pg, err1 := strconv.ParseInt(pageStr, 10, 64); err1 == nil && pg >= 0 {
+			if st, err2 := strconv.ParseInt(startStr, 10, 64); err2 == nil && st >= 0 {
+				cur.afterPage = pg
+				cur.afterStartTime = st
+			}
+		}
+	}
+	return cur, nil
 }
 
 func validStatFloat(v, maxVal float64) bool {
@@ -705,7 +845,7 @@ func uniqueStrings(in []string) []string {
 	return out
 }
 
-func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.ReadestBookIn, now int64, touchedWorks map[string]bool) ([]string, error) {
+func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.ReadestBookIn, now, syncAt int64, touchedWorks map[string]bool) ([]string, error) {
 	outHashes := make([]string, 0, len(in))
 	var pending []*db.Book
 	for start := 0; start < len(in); start += batch {
@@ -797,7 +937,9 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.Re
 			}
 			stored := sanitizeBookClocks(server[client.BookHash], now, maxConfigFutureSkewMs, true)
 			var write *db.Book
-			if stored == nil || (stored.DeletedAt != nil && client.DeletedAt == nil) {
+			resurrecting := stored != nil && stored.DeletedAt != nil && client.DeletedAt == nil &&
+				rowClientIsNewer(client.UpdatedAt, client.DeletedAt, stored.UpdatedAt, stored.DeletedAt)
+			if stored == nil || resurrecting {
 				if stored == nil {
 					client.UpdatedAt = new(now) // an insert is stamped now (Readest does the same)
 				}
@@ -833,7 +975,7 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.Re
 			if lw != nil && write.UploadedAt == nil {
 				write.UploadedAt = new(lw.LibraryBook.CreatedAt)
 			}
-			write.SyncedAt = now
+			write.SyncedAt = syncAt
 			pending = append(pending, write)
 			server[write.BookHash] = write
 			// An admin's metadata edit made in Readest becomes the work's metadata (locked) and propagates
@@ -890,7 +1032,7 @@ func pushBooks(ctx context.Context, q *db.Queries, user auth.User, in []model.Re
 	return outHashes, nil
 }
 
-func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.ReadestConfigIn, now int64, touchedWorks map[string]bool, res *model.ReadestPushResponse) error {
+func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.ReadestConfigIn, now, syncAt int64, touchedWorks map[string]bool, res *model.ReadestPushResponse) error {
 	type writtenConfig struct {
 		cfg            db.BookConfig
 		hadPriorConfig bool
@@ -924,7 +1066,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 				continue
 			}
 			client, om := configFromWire(&chunk[i], userID, now)
-			stored := server[client.BookHash]
+			stored := sanitizeConfigClocks(server[client.BookHash], now, maxConfigFutureSkewMs, true)
 			hadPrior := stored != nil && stored.DeletedAt == nil
 			var write *db.BookConfig
 			if stored == nil {
@@ -1030,7 +1172,7 @@ func pushConfigs(ctx context.Context, q *db.Queries, userID string, in []model.R
 		}
 		if err := q.BatchSetBookProgressIfOlder(ctx, db.BatchSetBookProgressIfOlderParams{
 			Items:    string(payload),
-			SyncedAt: now,
+			SyncedAt: syncAt,
 			UserID:   userID,
 		}); err != nil {
 			return err
@@ -1073,14 +1215,14 @@ func pushNotes(ctx context.Context, q *db.Queries, userID string, in []model.Rea
 		// The same note may live under another copy of the book (meta_hash bridges them).
 		otherCopies := map[string]*db.BookNote{}
 		for _, n := range dedupeNotes(withMeta, func(n *db.BookNote) string { return n.ID + "|" + str(n.MetaHash) }) {
-			otherCopies[n.ID+"|"+str(n.MetaHash)] = &n
+			otherCopies[n.ID+"|"+str(n.MetaHash)] = sanitizeNoteClocks(&n, now, maxConfigFutureSkewMs, true)
 		}
 		for i := range chunk {
 			if chunk[i].BookHash == "" || chunk[i].Id == "" {
 				continue
 			}
 			client, om := noteFromWire(&chunk[i], userID, now)
-			stored := server[client.BookHash+"|"+client.ID]
+			stored := sanitizeNoteClocks(server[client.BookHash+"|"+client.ID], now, maxConfigFutureSkewMs, true)
 			var write *db.BookNote
 			if stored == nil {
 				if cp := otherCopies[client.ID+"|"+str(client.MetaHash)]; cp != nil && !outranksCopy(&client, cp) {

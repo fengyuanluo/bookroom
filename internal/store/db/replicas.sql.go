@@ -146,7 +146,7 @@ const pullReplicas = `-- name: PullReplicas :many
 SELECT user_id, kind, replica_id, fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version, created_at, modified_at FROM replicas
 WHERE user_id = ?1 AND kind = ?2
   AND (?3 IS NULL OR updated_at_ts > ?3)
-ORDER BY updated_at_ts
+ORDER BY updated_at_ts ASC, replica_id ASC
 LIMIT 1000
 `
 
@@ -191,20 +191,89 @@ func (q *Queries) PullReplicas(ctx context.Context, arg PullReplicasParams) ([]R
 	return items, nil
 }
 
+const pullReplicasAfter = `-- name: PullReplicasAfter :many
+SELECT user_id, kind, replica_id, fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version, created_at, modified_at FROM replicas
+WHERE user_id = ?1 AND kind = ?2
+  AND (
+    updated_at_ts > ?3
+    OR (updated_at_ts = ?3 AND replica_id > ?4)
+  )
+ORDER BY updated_at_ts ASC, replica_id ASC
+LIMIT 1000
+`
+
+type PullReplicasAfterParams struct {
+	UserID  string
+	Kind    string
+	SinceTs string
+	AfterID string
+}
+
+func (q *Queries) PullReplicasAfter(ctx context.Context, arg PullReplicasAfterParams) ([]Replica, error) {
+	rows, err := q.db.QueryContext(ctx, pullReplicasAfter,
+		arg.UserID,
+		arg.Kind,
+		arg.SinceTs,
+		arg.AfterID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Replica{}
+	for rows.Next() {
+		var i Replica
+		if err := rows.Scan(
+			&i.UserID,
+			&i.Kind,
+			&i.ReplicaID,
+			&i.FieldsJsonb,
+			&i.ManifestJsonb,
+			&i.DeletedAtTs,
+			&i.Reincarnation,
+			&i.UpdatedAtTs,
+			&i.SchemaVersion,
+			&i.CreatedAt,
+			&i.ModifiedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const replicasAtUpdatedAt = `-- name: ReplicasAtUpdatedAt :many
 SELECT user_id, kind, replica_id, fields_jsonb, manifest_jsonb, deleted_at_ts, reincarnation, updated_at_ts, schema_version, created_at, modified_at FROM replicas
 WHERE user_id = ?1 AND kind = ?2
   AND updated_at_ts = ?3
+  AND replica_id > ?4
+ORDER BY replica_id ASC
+LIMIT ?5
 `
 
 type ReplicasAtUpdatedAtParams struct {
 	UserID      string
 	Kind        string
 	UpdatedAtTs string
+	AfterID     string
+	Lim         int64
 }
 
 func (q *Queries) ReplicasAtUpdatedAt(ctx context.Context, arg ReplicasAtUpdatedAtParams) ([]Replica, error) {
-	rows, err := q.db.QueryContext(ctx, replicasAtUpdatedAt, arg.UserID, arg.Kind, arg.UpdatedAtTs)
+	rows, err := q.db.QueryContext(ctx, replicasAtUpdatedAt,
+		arg.UserID,
+		arg.Kind,
+		arg.UpdatedAtTs,
+		arg.AfterID,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -33,7 +33,12 @@ LIMIT sqlc.arg(lim);
 SELECT * FROM (
 SELECT * FROM (
   SELECT p.* FROM stat_pages p
-  WHERE p.user_id = sqlc.arg(user_id) AND p.updated_at = sqlc.arg(since) AND p.book_hash > sqlc.arg(after_hash)
+  WHERE p.user_id = sqlc.arg(user_id) AND p.updated_at = sqlc.arg(since)
+    AND (
+      p.book_hash > sqlc.arg(after_hash)
+      OR (p.book_hash = sqlc.arg(after_hash) AND p.page > CAST(sqlc.arg(after_page) AS INTEGER))
+      OR (p.book_hash = sqlc.arg(after_hash) AND p.page = CAST(sqlc.arg(after_page) AS INTEGER) AND p.start_time > CAST(sqlc.arg(after_start_time) AS INTEGER))
+    )
     AND (sqlc.narg(book) IS NULL OR p.book_hash = sqlc.narg(book))
   ORDER BY p.book_hash ASC, p.page ASC, p.start_time ASC
   LIMIT sqlc.arg(lim)

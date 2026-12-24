@@ -3,7 +3,10 @@ package opds
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"math"
@@ -96,6 +99,7 @@ type pageKey struct {
 }
 
 type cursorEntry struct {
+	key       pageKey
 	cursor    string
 	expiresAt time.Time
 }
@@ -109,7 +113,8 @@ const (
 type Catalog struct {
 	Lib     *library.Service
 	mu      sync.Mutex
-	cursors map[pageKey]cursorEntry
+	cursors map[pageKey]*list.Element
+	lru     *list.List
 }
 
 func (c *Catalog) cursorKey(userID, feedID string, q BookQuery, page int) pageKey {
@@ -120,11 +125,29 @@ func (c *Catalog) cursorKey(userID, feedID string, q BookQuery, page int) pageKe
 	return pageKey{userID: userID, feedID: feedID, sort: q.Sort, status: q.Status, tag: q.Tag, q: q.Q, shelf: shelf, page: page}
 }
 
-func (c *Catalog) pruneExpiredCursorsLocked(now time.Time) {
-	for k, e := range c.cursors {
-		if now.After(e.expiresAt) {
-			delete(c.cursors, k)
+func (c *Catalog) removeCursorElemLocked(el *list.Element) {
+	if el == nil {
+		return
+	}
+	ent := el.Value.(*cursorEntry)
+	delete(c.cursors, ent.key)
+	c.lru.Remove(el)
+}
+
+func (c *Catalog) pruneExpiredTailLocked(now time.Time) {
+	if c.lru == nil {
+		return
+	}
+	// Evict any expired entries from the tail first (most likely stale) and keep work bounded.
+	for steps := 0; steps < 64; steps++ {
+		back := c.lru.Back()
+		if back == nil {
+			return
 		}
+		if !now.After(back.Value.(*cursorEntry).expiresAt) {
+			return
+		}
+		c.removeCursorElemLocked(back)
 	}
 }
 
@@ -135,12 +158,17 @@ func (c *Catalog) lookupCursor(k pageKey) string {
 	if c.cursors == nil {
 		return ""
 	}
-	c.pruneExpiredCursorsLocked(now)
-	e, ok := c.cursors[k]
+	el, ok := c.cursors[k]
 	if !ok {
 		return ""
 	}
-	return e.cursor
+	ent := el.Value.(*cursorEntry)
+	if now.After(ent.expiresAt) {
+		c.removeCursorElemLocked(el)
+		return ""
+	}
+	c.lru.MoveToFront(el)
+	return ent.cursor
 }
 
 func (c *Catalog) saveCursor(k pageKey, cur string) {
@@ -148,17 +176,28 @@ func (c *Catalog) saveCursor(k pageKey, cur string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur == "" {
-		delete(c.cursors, k)
+		if el, ok := c.cursors[k]; ok {
+			c.removeCursorElemLocked(el)
+		}
 		return
 	}
 	if c.cursors == nil {
-		c.cursors = make(map[pageKey]cursorEntry)
+		c.cursors = make(map[pageKey]*list.Element)
+		c.lru = list.New()
 	}
-	c.pruneExpiredCursorsLocked(now)
-	if len(c.cursors) >= opdsCursorMaxItems {
-		clear(c.cursors)
+	if el, ok := c.cursors[k]; ok {
+		ent := el.Value.(*cursorEntry)
+		ent.cursor = cur
+		ent.expiresAt = now.Add(opdsCursorTTL)
+		c.lru.MoveToFront(el)
+		return
 	}
-	c.cursors[k] = cursorEntry{cursor: cur, expiresAt: now.Add(opdsCursorTTL)}
+	c.pruneExpiredTailLocked(now)
+	for len(c.cursors) >= opdsCursorMaxItems {
+		c.removeCursorElemLocked(c.lru.Back())
+	}
+	el := c.lru.PushFront(&cursorEntry{key: k, cursor: cur, expiresAt: now.Add(opdsCursorTTL)})
+	c.cursors[k] = el
 }
 
 func escapeURNID(id string) string {
@@ -249,6 +288,9 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	}
 	switch {
 	case q.Cursor != "":
+		if err := validateOPDSCursor(q.Cursor); err != nil {
+			return nil, err
+		}
 		lq.Cursor = q.Cursor
 	case q.Page > 1:
 		if cached := c.lookupCursor(c.cursorKey(userID, id, q, q.Page)); cached != "" {
@@ -288,9 +330,10 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	}
 	f := newFeed(base, id, title)
 	f.TotalResults, f.ItemsPerPage, f.StartIndex = new(page.Total), pageSize, (q.Page-1)*pageSize+1
-	pageURL := func(n int) string { return withPage(base+self, n) }
+	cleanSelf, supportsCursor := normalizeSelfPath(self)
+	pageURL := func(n int) string { return withPage(base+cleanSelf, n) }
 	selfHref := pageURL(q.Page)
-	if q.Cursor != "" {
+	if supportsCursor && q.Cursor != "" {
 		selfHref = withCursor(selfHref, q.Cursor)
 	}
 	last := max(1, (page.Total+pageSize-1)/pageSize)
@@ -303,7 +346,7 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 	if q.Page > 1 {
 		prevPage := min(q.Page-1, last)
 		prevHref := pageURL(prevPage)
-		if prevPage > 1 {
+		if supportsCursor && prevPage > 1 {
 			if prevCur := c.lookupCursor(c.cursorKey(userID, id, q, prevPage)); prevCur != "" {
 				prevHref = withCursor(prevHref, prevCur)
 			}
@@ -311,7 +354,11 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 		f.Links = append(f.Links, link{Rel: "previous", Href: prevHref, Type: Acquisition})
 	}
 	if nextCursor != "" {
-		f.Links = append(f.Links, link{Rel: "next", Href: withCursor(pageURL(q.Page+1), nextCursor), Type: Acquisition})
+		nextHref := pageURL(q.Page + 1)
+		if supportsCursor {
+			nextHref = withCursor(nextHref, nextCursor)
+		}
+		f.Links = append(f.Links, link{Rel: "next", Href: nextHref, Type: Acquisition})
 	}
 	var maxUpdated time.Time
 	for i := range page.Items {
@@ -329,6 +376,38 @@ func (c *Catalog) booksFeed(ctx context.Context, base, userID, title, id, self, 
 // cursorFor reuses the library's opaque cursor format for an offset fallback.
 func cursorFor(offset int) string {
 	return library.EncodeCursor(offset)
+}
+
+func validateOPDSCursor(cur string) error {
+	b, err := base64.RawURLEncoding.DecodeString(cur)
+	if err != nil {
+		return apperr.BadRequest("invalid cursor")
+	}
+	var parsed struct {
+		Offset int `json:"o"`
+	}
+	if err := json.Unmarshal(b, &parsed); err != nil {
+		return apperr.BadRequest("invalid cursor")
+	}
+	if parsed.Offset < 0 || parsed.Offset > maxOPDSOffsetFallback {
+		return apperr.BadRequest("cursor offset exceeds limit")
+	}
+	return nil
+}
+
+// normalizeSelfPath strips any existing page/cursor query params from self so pagination
+// links never emit duplicate or stale cursor parameters, and reports whether the target
+// route accepts the cursor query parameter (/opds/books does; /opds/search & /opds/shelves do not).
+func normalizeSelfPath(self string) (string, bool) {
+	u, err := url.Parse(self)
+	if err != nil {
+		return self, strings.HasPrefix(self, "/opds/books")
+	}
+	q := u.Query()
+	q.Del("cursor")
+	q.Del("page")
+	u.RawQuery = q.Encode()
+	return u.String(), u.Path == "/opds/books"
 }
 
 func withPage(u string, page int) string {
