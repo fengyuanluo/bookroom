@@ -2291,11 +2291,21 @@ feedChapters:
 	} else if coverOK && metaRes.useHintCover {
 		metaRes.fieldSources[string(model.MetadataFieldCover)] = "hint"
 	}
-	notify("packaging", totalCh, totalCh, "正在打包并写入书库…")
+	notify("packaging", 0, totalCh, "正在打包并写入书库…")
+	lastPackProgress := time.Now()
+	onPackProgress := func(done, total int) {
+		if total <= 0 {
+			return
+		}
+		if done == total || time.Since(lastPackProgress) >= 400*time.Millisecond {
+			lastPackProgress = time.Now()
+			notify("packaging", done, total, fmt.Sprintf("正在打包并写入书库 (%d/%d)…", done, total))
+		}
+	}
 	rules, _ := s.Legado.ListReplaceRules(ctx, true)
 	var res serial.IngestResult
 	if repairExisting != nil {
-		rebuildRes, rerr := s.Serial.RebuildAllChapters(ctx, repairExisting.WorkID, chapters, rules, src.BookSourceURL)
+		rebuildRes, rerr := s.Serial.RebuildAllChaptersWithProgress(ctx, repairExisting.WorkID, chapters, rules, src.BookSourceURL, onPackProgress)
 		if rerr != nil {
 			err = rerr
 		} else {
@@ -2328,6 +2338,7 @@ feedChapters:
 			Format:       format,
 			Chapters:     chapters,
 			ReplaceRules: rules,
+			OnProgress:   onPackProgress,
 		})
 	}
 	if err != nil {

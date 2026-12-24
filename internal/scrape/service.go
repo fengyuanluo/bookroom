@@ -1956,21 +1956,41 @@ func scrapeJobStatusForAPI(status string) model.ScrapeJobStatus {
 	return model.ScrapeJobStatus(status)
 }
 
+const scrapeStaleSweepInterval = 30 * time.Second
+
 // claimDueJob atomically claims one due job (pending and due, or a stale
 // running lease left by a crashed worker) so pool workers never process the
 // same job twice (F-12).
 func (s *Service) claimDueJob(ctx context.Context) (db.ScrapeJob, bool) {
+	return s.claimDueJobWithStale(ctx, true)
+}
+
+func (s *Service) claimDueJobWithStale(ctx context.Context, checkStale bool) (db.ScrapeJob, bool) {
 	if s.st == nil {
 		return db.ScrapeJob{}, false
 	}
 	now := time.Now()
+	nowMs := now.UnixMilli()
 	staleBefore := now.Add(-scrapeJobLease).UnixMilli()
-	rows, err := s.st.R.QueryContext(ctx, `
+	if job, ok := s.claimCandidates(ctx, `
 		SELECT work_id, status, attempts, next_run_at, last_error, updated_at
 		FROM scrape_jobs
-		WHERE (status = 'pending' AND next_run_at <= ?)
-		   OR (status = 'running' AND updated_at <= ?)
-		ORDER BY next_run_at LIMIT 16`, now.UnixMilli(), staleBefore)
+		WHERE status = 'pending' AND next_run_at <= ?
+		ORDER BY next_run_at LIMIT 16`, []any{nowMs}, nowMs, staleBefore); ok {
+		return job, true
+	}
+	if !checkStale {
+		return db.ScrapeJob{}, false
+	}
+	return s.claimCandidates(ctx, `
+		SELECT work_id, status, attempts, next_run_at, last_error, updated_at
+		FROM scrape_jobs
+		WHERE status = 'running' AND updated_at <= ?
+		ORDER BY next_run_at LIMIT 16`, []any{staleBefore}, nowMs, staleBefore)
+}
+
+func (s *Service) claimCandidates(ctx context.Context, query string, args []any, nowMs, staleBefore int64) (db.ScrapeJob, bool) {
+	rows, err := s.st.R.QueryContext(ctx, query, args...)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.Error("scrape: claim query", "err", err)
@@ -1990,13 +2010,13 @@ func (s *Service) claimDueJob(ctx context.Context) (db.ScrapeJob, bool) {
 			UPDATE scrape_jobs SET status = 'running', updated_at = ?
 			WHERE work_id = ? AND ((status = 'pending' AND next_run_at <= ?)
 			   OR (status = 'running' AND updated_at <= ?))`,
-			now.UnixMilli(), job.WorkID, now.UnixMilli(), staleBefore)
+			nowMs, job.WorkID, nowMs, staleBefore)
 		if err != nil {
 			continue
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
 			job.Status = scrapeJobRunning
-			job.UpdatedAt = now.UnixMilli()
+			job.UpdatedAt = nowMs
 			return job, true
 		}
 	}
@@ -2020,10 +2040,16 @@ func (s *Service) Run(ctx context.Context) {
 	}
 	done := make(chan struct{}, autoFillWorkers)
 	active := 0
+	var lastStaleSweep time.Time
 	var wg sync.WaitGroup
 	for {
 		for active < autoFillWorkers {
-			job, ok := s.claimDueJob(ctx)
+			now := time.Now()
+			checkStale := lastStaleSweep.IsZero() || now.Sub(lastStaleSweep) >= scrapeStaleSweepInterval
+			job, ok := s.claimDueJobWithStale(ctx, checkStale)
+			if checkStale && !ok {
+				lastStaleSweep = now
+			}
 			if !ok {
 				break
 			}
