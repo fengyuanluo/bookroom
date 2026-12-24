@@ -708,6 +708,13 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 	if !ok {
 		return nil, apperr.Forbidden("invalid or expired audio stream token")
 	}
+	// Extend socket deadlines only after the stream grant token is verified so
+	// invalid/unauthenticated requests cannot hold 30-minute sockets (R2-S1-01).
+	if gc := ginCtx(ctx); gc != nil && gc.Writer != nil {
+		rcw := http.NewResponseController(gc.Writer)
+		_ = rcw.SetReadDeadline(time.Now().Add(30 * time.Minute))
+		_ = rcw.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+	}
 	start, err := url.Parse(strings.TrimSpace(grant.URL))
 	if err != nil || start.Host == "" || start.User != nil {
 		return nil, apperr.BadRequest("invalid audio target URL")
@@ -758,6 +765,7 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 
 	curURL := start
 	curHdr := reqHdr
+	crossOriginRedirected := false
 	var resp *http.Response
 	for hop := 0; ; hop++ {
 		hopGuard, hopClient := s.audioHTTP.guardAndClient(grant, curURL)
@@ -798,6 +806,7 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 			return nil, apperr.New(http.StatusForbidden, "ssrf_blocked", "refusing credentialed https to http redirect")
 		}
 		if !netutil.SameOrigin(curURL, next) {
+			crossOriginRedirected = true
 			nextHdr := http.Header{}
 			if ua := curHdr.Get("User-Agent"); ua != "" {
 				nextHdr.Set("User-Agent", ua)
@@ -839,7 +848,15 @@ func (s *Server) serveAudioStream(ctx context.Context, token string, isHead bool
 		if len(bodyBytes) > audioMaxPlaylistBytes {
 			return nil, apperr.Upstream("HLS playlist exceeds 2 MiB limit", nil)
 		}
-		rewritten, rwErr := s.rewriteM3U8Playlist(curURL, grant, string(bodyBytes))
+		playlistGrant := grant
+		if crossOriginRedirected {
+			var sanitized map[string]string
+			if ua := curHdr.Get("User-Agent"); ua != "" {
+				sanitized = map[string]string{"User-Agent": ua}
+			}
+			playlistGrant.Headers = sanitized
+		}
+		rewritten, rwErr := s.rewriteM3U8Playlist(curURL, playlistGrant, string(bodyBytes))
 		if rwErr != nil {
 			return nil, rwErr
 		}

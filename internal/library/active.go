@@ -391,6 +391,8 @@ func (s *activeContentScanner) step(c byte) {
 	switch s.state {
 	case scanMarkup:
 		switch {
+		case c == '<':
+			// Stay in scanMarkup (HTML5 tag-open reconsumption) so <<script> cannot bypass.
 		case c == '!':
 			s.state = scanDecl
 			s.declPrefix = s.declPrefix[:0]

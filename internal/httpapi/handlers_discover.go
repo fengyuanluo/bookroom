@@ -1,12 +1,14 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"maps"
@@ -17,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -2075,27 +2078,33 @@ func (s *Server) runDiscoverImport(ctx context.Context, userID string, src *lega
 	if wantFmt == "" {
 		wantFmt = "EPUB"
 	}
+	var repairExisting *serial.ExistingSerialMatch
 	if wantFmt == "EPUB" && s.Serial != nil {
 		if existing, derr := s.Serial.FindSerialBySourceBook(ctx, src.SourceID, bookURL); derr == nil && existing != nil &&
-			existing.ChapterCount >= len(slots) && strings.EqualFold(existing.Format, wantFmt) &&
-			s.serialChaptersHealthy(ctx, existing.WorkID, len(slots)) {
-			notify("packaging", len(slots), len(slots), "作品已在书库中，直接关联…")
-			res, perr := s.Serial.EnsureSerialUserProjection(ctx, existing, userID, shelf)
-			if perr != nil {
-				return nil, perr
+			strings.EqualFold(existing.Format, wantFmt) {
+			healthy := s.serialChaptersHealthy(ctx, existing.WorkID, len(slots))
+			if existing.ChapterCount >= len(slots) && healthy {
+				notify("packaging", len(slots), len(slots), "作品已在书库中，直接关联…")
+				res, perr := s.Serial.EnsureSerialUserProjection(ctx, existing, userID, shelf)
+				if perr != nil {
+					return nil, perr
+				}
+				_ = s.Serial.DeleteDraftChapters(ctx, src.SourceID, bookURL)
+				out := map[string]any{
+					"workId":       res.WorkID,
+					"hash":         res.Hash,
+					"oldHash":      res.OldHash,
+					"metaHash":     res.MetaHash,
+					"format":       res.Format,
+					"chapterCount": res.ChapterCount,
+					"addedCount":   res.AddedCount,
+					"isSerial":     res.IsSerial,
+				}
+				return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, metaRes.appliedFields, false, metaRes.rejected), nil
 			}
-			_ = s.Serial.DeleteDraftChapters(ctx, src.SourceID, bookURL)
-			out := map[string]any{
-				"workId":       res.WorkID,
-				"hash":         res.Hash,
-				"oldHash":      res.OldHash,
-				"metaHash":     res.MetaHash,
-				"format":       res.Format,
-				"chapterCount": res.ChapterCount,
-				"addedCount":   res.AddedCount,
-				"isSerial":     res.IsSerial,
+			if !healthy {
+				repairExisting = existing
 			}
-			return s.attachBookAndMetaApplied(ctx, userID, out, metaRes.appliedSource, metaRes.appliedFields, false, metaRes.rejected), nil
 		}
 	}
 
@@ -2284,31 +2293,43 @@ feedChapters:
 	}
 	notify("packaging", totalCh, totalCh, "正在打包并写入书库…")
 	rules, _ := s.Legado.ListReplaceRules(ctx, true)
-	res, err := s.Serial.IngestBook(ctx, serial.IngestInput{
-		UserID:       userID,
-		Shelf:        shelf,
-		SourceID:     src.SourceID,
-		SourceScope:  src.BookSourceURL,
-		BookURL:      bookURL,
-		TocURL:       tocURL,
-		Title:        metaRes.effectiveTitle,
-		Author:       strings.Join(metaRes.meta.Authors, ", "),
-		AuthorList:   metaRes.meta.Authors,
-		Description:  metaRes.meta.Description,
-		Language:     metaRes.meta.Language,
-		Publisher:    metaRes.meta.Publisher,
-		Published:    metaRes.meta.Published,
-		ISBN:         metaRes.meta.ISBN,
-		Webnovel:     metaRes.meta.Webnovel,
-		SeedSource:   metaRes.seedSource,
-		FieldSources: metaRes.fieldSources,
-		Tags:         metaRes.meta.Tags,
-		CoverBytes:   covBytes,
-		CoverMIME:    covMIME,
-		Format:       format,
-		Chapters:     chapters,
-		ReplaceRules: rules,
-	})
+	var res serial.IngestResult
+	if repairExisting != nil {
+		rebuildRes, rerr := s.Serial.RebuildAllChapters(ctx, repairExisting.WorkID, chapters, rules, src.BookSourceURL)
+		if rerr != nil {
+			err = rerr
+		} else {
+			res, err = s.Serial.EnsureSerialUserProjection(ctx, repairExisting, userID, shelf)
+			res.OldHash = rebuildRes.OldHash
+			res.AddedCount = rebuildRes.AddedCount
+		}
+	} else {
+		res, err = s.Serial.IngestBook(ctx, serial.IngestInput{
+			UserID:       userID,
+			Shelf:        shelf,
+			SourceID:     src.SourceID,
+			SourceScope:  src.BookSourceURL,
+			BookURL:      bookURL,
+			TocURL:       tocURL,
+			Title:        metaRes.effectiveTitle,
+			Author:       strings.Join(metaRes.meta.Authors, ", "),
+			AuthorList:   metaRes.meta.Authors,
+			Description:  metaRes.meta.Description,
+			Language:     metaRes.meta.Language,
+			Publisher:    metaRes.meta.Publisher,
+			Published:    metaRes.meta.Published,
+			ISBN:         metaRes.meta.ISBN,
+			Webnovel:     metaRes.meta.Webnovel,
+			SeedSource:   metaRes.seedSource,
+			FieldSources: metaRes.fieldSources,
+			Tags:         metaRes.meta.Tags,
+			CoverBytes:   covBytes,
+			CoverMIME:    covMIME,
+			Format:       format,
+			Chapters:     chapters,
+			ReplaceRules: rules,
+		})
+	}
 	if err != nil {
 		flushDrafts(true)
 		return nil, err
@@ -3174,19 +3195,66 @@ func normalizeDraftTitle(title string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(title)), " "))
 }
 
+var (
+	chapterTitleTagRe = regexp.MustCompile(`(?is)<h1\b[^>]*class="chapter-title"[^>]*>.*?</h1>`)
+	htmlTagRe         = regexp.MustCompile(`<[^>]*>`)
+)
+
+func chapterXHTMLHasBodyText(plain []byte) bool {
+	if len(bytes.TrimSpace(plain)) == 0 {
+		return false
+	}
+	lower := bytes.ToLower(plain)
+	body := plain
+	if start := bytes.Index(lower, []byte("<body")); start >= 0 {
+		rest := plain[start:]
+		gt := bytes.IndexByte(rest, '>')
+		if gt < 0 {
+			return false
+		}
+		rest = rest[gt+1:]
+		if end := bytes.Index(bytes.ToLower(rest), []byte("</body>")); end >= 0 {
+			rest = rest[:end]
+		}
+		body = rest
+	}
+	body = chapterTitleTagRe.ReplaceAll(body, nil)
+	text := html.UnescapeString(htmlTagRe.ReplaceAllString(string(body), ""))
+	text = strings.Trim(text, " \t\r\n\f\u00a0\u3000")
+	return text != ""
+}
+
 func (s *Server) serialChaptersHealthy(ctx context.Context, workID string, wantCount int) bool {
 	if s.Store == nil || workID == "" {
-		return true
+		return false
 	}
-	var nonEmpty, empty int
-	if err := s.Store.R.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(CASE WHEN LENGTH(TRIM(content)) > 0 THEN 1 ELSE 0 END), 0),
-       COALESCE(SUM(CASE WHEN LENGTH(TRIM(content)) = 0 THEN 1 ELSE 0 END), 0)
+	rows, err := s.Store.R.QueryContext(ctx, `
+SELECT clean_xhtml
 FROM serial_chapters
-WHERE work_id = ?`, workID).Scan(&nonEmpty, &empty); err != nil {
-		return true
+WHERE work_id = ?`, workID)
+	if err != nil {
+		return false
 	}
-	return empty == 0 && nonEmpty >= wantCount
+	defer rows.Close()
+	healthy := 0
+	for rows.Next() {
+		var blob []byte
+		if err := rows.Scan(&blob); err != nil {
+			return false
+		}
+		if len(blob) == 0 {
+			return false
+		}
+		plain, derr := serial.DecompressChapterPayload(blob)
+		if derr != nil || !chapterXHTMLHasBodyText(plain) {
+			return false
+		}
+		healthy++
+	}
+	if err := rows.Err(); err != nil {
+		return false
+	}
+	return healthy >= wantCount
 }
 
 func (s *Server) ListLegadoRuleSubs(ctx context.Context, _ api.ListLegadoRuleSubsRequestObject) (api.ListLegadoRuleSubsResponseObject, error) {

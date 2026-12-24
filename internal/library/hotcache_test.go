@@ -106,3 +106,138 @@ func TestHotCacheResolveGZSidecarAndLRU(t *testing.T) {
 	require.False(t, cachedDis)
 	require.Equal(t, p1, spDis)
 }
+
+func TestHotCacheStoreAndResolveSingleflightNoPanic(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	srcDir := filepath.Join(t.TempDir(), "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0o750))
+
+	payload := strings.Repeat("Singleflight concurrency test payload.\n", 2000)
+	h := testHash("sf-race")
+	p := filepath.Join(srcDir, "sf.txt")
+	require.NoError(t, os.WriteFile(p, []byte(payload), 0o640))
+
+	hc, err := NewHotCache(cacheDir, int64(len(payload))*4)
+	require.NoError(t, err)
+
+	// Hammer StoreFromLocalFile and Resolve concurrently on the same hash;
+	// previously Resolve panicked with "interface {} is nil, not library.resolved".
+	for round := 0; round < 20; round++ {
+		hc.Delete(h)
+		var wg sync.WaitGroup
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			hc.StoreFromLocalFile(h, p, int64(len(payload)), true)
+		}()
+		for range 4 {
+			go func() {
+				defer wg.Done()
+				sp, _, _, _, rerr := hc.Resolve(ctx, h, p, int64(len(payload)), true)
+				require.NoError(t, rerr)
+				require.NotEmpty(t, sp)
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Verify defensive fallback when a singleflight entry returns nil (non-hotCacheResolved).
+	hNil := testHash("sf-nil")
+	release := make(chan struct{})
+	started := make(chan struct{})
+	go func() {
+		_, _, _ = hc.sf.Do(hNil, func() (any, error) {
+			close(started)
+			<-release
+			return nil, nil
+		})
+	}()
+	<-started
+	resCh := make(chan struct {
+		sp     string
+		cached bool
+		err    error
+	}, 1)
+	go func() {
+		sp, _, _, cached, rerr := hc.Resolve(ctx, hNil, p, int64(len(payload)), false)
+		resCh <- struct {
+			sp     string
+			cached bool
+			err    error
+		}{sp: sp, cached: cached, err: rerr}
+	}()
+	close(release)
+	got := <-resCh
+	require.NoError(t, got.err)
+	require.False(t, got.cached)
+	require.Equal(t, p, got.sp)
+}
+
+func TestHotCacheUnpinDoesNotDeleteLiveRepopulatedFile(t *testing.T) {
+	ctx := context.Background()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	srcDir := filepath.Join(t.TempDir(), "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0o750))
+
+	payload := strings.Repeat("Repopulated hotcache file.\n", 100)
+	h := testHash("pin-repop")
+	p := filepath.Join(srcDir, "p.txt")
+	require.NoError(t, os.WriteFile(p, []byte(payload), 0o640))
+
+	hc, err := NewHotCache(cacheDir, int64(len(payload))*10)
+	require.NoError(t, err)
+
+	_, _, _, cached, err := hc.Resolve(ctx, h, p, int64(len(payload)), true)
+	require.NoError(t, err)
+	require.True(t, cached)
+
+	// Pin ent1 (simulating in-flight ResolveOpen / ensureGzipSidecar).
+	hc.mu.Lock()
+	el1 := hc.entries[h]
+	require.NotNil(t, el1)
+	ent1 := el1.Value.(*hotCacheEntry)
+	pb1, pg1 := hc.pinLocked(ent1)
+	hc.mu.Unlock()
+
+	// Evict/Delete ent1 while pinned -> ent1.evicted=true, files stay on disk for now.
+	hc.Delete(h)
+	require.True(t, ent1.evicted)
+	binPath, gzPath := hc.entryPaths(h)
+	_, err = os.Stat(binPath)
+	require.NoError(t, err)
+
+	// Repopulate h at the exact same deterministic binPath/gzPath (ent2).
+	_, _, _, cached2, err := hc.Resolve(ctx, h, p, int64(len(payload)), true)
+	require.NoError(t, err)
+	require.True(t, cached2)
+
+	// Unpinning the old evicted ent1 MUST NOT delete live ent2's files!
+	hc.unpin(ent1, pb1, pg1)
+	_, err = os.Stat(binPath)
+	require.NoError(t, err, "unpin of evicted entry deleted live repopulated .bin")
+	_, err = os.Stat(gzPath)
+	require.NoError(t, err, "unpin of evicted entry deleted live repopulated .gz")
+	require.Greater(t, hc.TotalBytes(), int64(0))
+
+	// ResolveOpen must still serve from the live cached entry.
+	opened, err := hc.ResolveOpen(ctx, h, p, int64(len(payload)), true, true)
+	require.NoError(t, err)
+	require.True(t, opened.Cached)
+	require.NoError(t, opened.File.Close())
+
+	// Normal case: pin -> delete (no repopulation) -> unpin DOES clean up disk files.
+	hc.mu.Lock()
+	el2 := hc.entries[h]
+	ent2 := el2.Value.(*hotCacheEntry)
+	pb2, pg2 := hc.pinLocked(ent2)
+	hc.mu.Unlock()
+	hc.Delete(h)
+	_, err = os.Stat(binPath)
+	require.NoError(t, err, "pinned entry file should remain until unpin")
+	hc.unpin(ent2, pb2, pg2)
+	_, err = os.Stat(binPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(gzPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}

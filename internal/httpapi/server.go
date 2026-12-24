@@ -108,6 +108,7 @@ type Server struct {
 	bodyBudget        *bodyBudget
 	bodyBudgetMu      sync.Mutex
 	preAuthSem        chan struct{}
+	audioStreamSem    chan struct{}
 	openapiETag       string
 }
 
@@ -174,14 +175,15 @@ func New(d Deps) (*Server, error) {
 	s := &Server{
 		Deps: d, spec: spec, openapiJSON: openapiJSON, trustedProxies: proxies,
 		security: map[string]openapi3.SecurityRequirements{}, authLimiter: newAuthRateLimiter(),
-		dlLimiter:     sharedDownloadLimiter,
-		hitCache:      newDiscoverHitCache(),
-		audioCache:    newAudioResolveCache(),
-		audioGrants:   newAudioGrantStore(audioSecret),
-		audioHTTP:     newAudioStreamHTTP(d.ImportFetcher.allowLoopback, audioTrusted),
-		importWaiters: map[string]*importCallWaiter{},
-		bodyBudget:    newBodyBudget(bodyBudgetLimit(d.Cfg)),
-		preAuthSem:    make(chan struct{}, preAuthMaxConcurrent),
+		dlLimiter:      sharedDownloadLimiter,
+		hitCache:       newDiscoverHitCache(),
+		audioCache:     newAudioResolveCache(),
+		audioGrants:    newAudioGrantStore(audioSecret),
+		audioHTTP:      newAudioStreamHTTP(d.ImportFetcher.allowLoopback, audioTrusted),
+		importWaiters:  map[string]*importCallWaiter{},
+		bodyBudget:     newBodyBudget(bodyBudgetLimit(d.Cfg)),
+		preAuthSem:     make(chan struct{}, preAuthMaxConcurrent),
+		audioStreamSem: make(chan struct{}, audioStreamMaxConcurrent),
 	}
 	sum := sha256.Sum256(openapiJSON)
 	s.openapiETag = `"` + hex.EncodeToString(sum[:16]) + `"`
@@ -887,19 +889,23 @@ func (s *Server) maxUpload() int64 {
 }
 
 // isPreAuthRoute reports the public/credential endpoints that get the smallest body tier and a
-// bounded concurrency slot, so unauthenticated traffic cannot amplify memory (F-02, S7-06).
+// bounded concurrency slot, so unauthenticated traffic cannot amplify memory (F-02).
 func isPreAuthRoute(method, cp string) bool {
 	switch cp {
 	case "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout",
 		"/auth/v1/token", "/kosync/users/create":
 		return method == http.MethodPost
-	case "/api/v1/audio/stream/:token":
-		return method == http.MethodGet || method == http.MethodHead
-	}
-	if strings.HasPrefix(cp, "/api/v1/audio/stream/") {
-		return method == http.MethodGet || method == http.MethodHead
 	}
 	return false
+}
+
+// isAudioStreamRoute reports long-lived audio/HLS stream routes bounded by their own
+// dedicated audioStreamSem so active streams never starve auth endpoints (R2-S1-01).
+func isAudioStreamRoute(method, cp string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	return cp == "/api/v1/audio/stream/:token" || strings.HasPrefix(cp, "/api/v1/audio/stream/")
 }
 
 func isAuthTierRoute(method, cp string) bool {
@@ -942,7 +948,10 @@ func isImportTierRoute(method, cp string) bool {
 	return false
 }
 
-const preAuthMaxConcurrent = 64
+const (
+	preAuthMaxConcurrent     = 64
+	audioStreamMaxConcurrent = 64
+)
 
 // bodyBudget is the global in-flight request-body byte budget (F-02). Known Content-Lengths are
 // reserved before a byte is read; unknown lengths are charged as they stream in. Admission is
@@ -1040,7 +1049,6 @@ func (s *Server) limitBody(c *gin.Context) {
 		cp == "/api/v1/works/:workId/check-update" || cp == "/api/v1/works/:workId/rescrape" ||
 		cp == "/api/v1/legado/rule-subs/:subId/refresh" ||
 		cp == "/api/v1/legado/sources/check" ||
-		cp == "/api/v1/audio/stream/:token" ||
 		isBookDownload(method, cp)
 	if isLongOp && (method == http.MethodGet || method == http.MethodHead || method == http.MethodPost || method == http.MethodPut) {
 		rc := http.NewResponseController(c.Writer)
@@ -1051,6 +1059,17 @@ func (s *Server) limitBody(c *gin.Context) {
 		select {
 		case s.preAuthSem <- struct{}{}:
 			defer func() { <-s.preAuthSem }()
+		default:
+			c.Header("Connection", "close")
+			s.renderError(c, bodyBudgetError())
+			c.Abort()
+			return
+		}
+	}
+	if isAudioStreamRoute(method, cp) && s.audioStreamSem != nil {
+		select {
+		case s.audioStreamSem <- struct{}{}:
+			defer func() { <-s.audioStreamSem }()
 		default:
 			c.Header("Connection", "close")
 			s.renderError(c, bodyBudgetError())

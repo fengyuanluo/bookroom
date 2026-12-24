@@ -340,9 +340,11 @@ func TestAuditSrvA_S1_06_S1_07_S1_10_S1_12_S1_13_E1_04_S7_06_E1_07(t *testing.T)
 	assert.Equal(t, 499, wCancel.Code)
 	assert.NotContains(t, cancelLogs.String(), "level=ERROR")
 
-	// S7-06: /api/v1/audio/stream/:token is guarded by isPreAuthRoute.
-	assert.True(t, isPreAuthRoute(http.MethodGet, "/api/v1/audio/stream/:token"))
-	assert.True(t, isPreAuthRoute(http.MethodHead, "/api/v1/audio/stream/:token"))
+	// R2-S1-01: /api/v1/audio/stream/:token uses its own audioStreamSem, NOT preAuthSem.
+	assert.False(t, isPreAuthRoute(http.MethodGet, "/api/v1/audio/stream/:token"))
+	assert.False(t, isPreAuthRoute(http.MethodHead, "/api/v1/audio/stream/:token"))
+	assert.True(t, isAudioStreamRoute(http.MethodGet, "/api/v1/audio/stream/:token"))
+	assert.True(t, isAudioStreamRoute(http.MethodHead, "/api/v1/audio/stream/:token"))
 
 	// E1-07: GET /api/v1/metadata/providers strips authEnvVars and configured for non-admin.
 	adminU, err := authSvc.CreateUser(ctx, "adminuser", "password123", "", true)
