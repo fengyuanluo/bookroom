@@ -42,6 +42,7 @@ type Options struct {
 	AllowedPorts          []uint16 // explicit port allowlist; empty defaults to {80,443} in netutil
 	AllowAnyPort          bool     // explicit opt-in to any port
 	ProxyURL              string
+	GuardProxyHop         bool // enforce dial-time netutil.Guard on proxy hop itself (for untrusted source proxies, S6-05)
 	TLSClientConfig       *tls.Config
 	ConfigureTransport    func(*http.Transport)
 	LookupIP              func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -154,9 +155,23 @@ func (g *Guard) NewTransport() (*http.Transport, error) {
 				}
 				return pu, nil
 			}
+			if g.opts.GuardProxyHop {
+				safeDialer := g.netGuard.Dialer()
+				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					conn, dialErr := safeDialer.DialContext(ctx, network, addr)
+					if dialErr != nil {
+						return nil, wrapBlocked(dialErr)
+					}
+					return conn, nil
+				}
+			}
 			return applyHook()
 		case "socks5", "socks5h":
-			dialer, err := proxy.FromURL(pu, &net.Dialer{Timeout: g.opts.DialTimeout})
+			var baseDialer proxy.Dialer = &net.Dialer{Timeout: g.opts.DialTimeout}
+			if g.opts.GuardProxyHop {
+				baseDialer = g.netGuard.Dialer()
+			}
+			dialer, err := proxy.FromURL(pu, baseDialer)
 			if err != nil {
 				return nil, fmt.Errorf("ssrfnet: socks5 proxy: %w", err)
 			}
@@ -385,6 +400,12 @@ func (g *Guard) validateProxyTargetAddr(ctx context.Context, addr string) (strin
 		return "", err
 	}
 	return net.JoinHostPort(ips[0].String(), port), nil
+}
+
+// ValidateHost resolves host and checks every returned IP against the SSRF policy.
+func (g *Guard) ValidateHost(ctx context.Context, host string) error {
+	_, err := g.lookupAndValidateHost(ctx, host)
+	return err
 }
 
 func (g *Guard) lookupAndValidateHost(ctx context.Context, host string) ([]netip.Addr, error) {

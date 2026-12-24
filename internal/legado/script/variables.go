@@ -284,7 +284,7 @@ func NewScopedMemoryCookieStore(shared *fetcher.SessionCookieStore, allowedURLs 
 	}
 }
 
-func (s *MemoryCookieStore) isAllowedDomain(dom string) bool {
+func (s *MemoryCookieStore) isAllowedReadDomain(dom string) bool {
 	if dom == "" {
 		return false
 	}
@@ -308,6 +308,34 @@ func (s *MemoryCookieStore) isAllowedDomain(dom string) bool {
 		}
 		if strings.HasSuffix(allowed, "."+dom) && dom == domReg {
 			return true
+		}
+	}
+	return false
+}
+
+// isAllowedWriteDomain enforces strict host ownership on cookie mutations:
+// a source scoped to sub.example.com may write to sub.example.com (and its own
+// child subdomains) but must NEVER write to or delete the parent domain
+// example.com, which would poison sibling subdomains (S6-04).
+func (s *MemoryCookieStore) isAllowedWriteDomain(dom string) bool {
+	if dom == "" {
+		return false
+	}
+	if s.allowed == nil {
+		return true // unscoped host-side store
+	}
+	if _, ok := s.allowed[dom]; ok {
+		return true
+	}
+	domReg, err := publicsuffix.EffectiveTLDPlusOne(dom)
+	if err != nil || domReg == "" {
+		return false
+	}
+	for allowed := range s.allowed {
+		if strings.HasSuffix(dom, "."+allowed) {
+			if allowedReg, aerr := publicsuffix.EffectiveTLDPlusOne(allowed); aerr == nil && allowedReg != "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -357,7 +385,7 @@ func (s *MemoryCookieStore) SetCookie(rawURL, cookie string) {
 		return
 	}
 	dom := cookieDomain(rawURL)
-	if !s.isAllowedDomain(dom) {
+	if !s.isAllowedWriteDomain(dom) {
 		return
 	}
 	if s.shared != nil {
@@ -380,7 +408,7 @@ func (s *MemoryCookieStore) ReplaceCookie(rawURL, cookie string) {
 		return
 	}
 	dom := cookieDomain(rawURL)
-	if !s.isAllowedDomain(dom) {
+	if !s.isAllowedWriteDomain(dom) {
 		return
 	}
 	if s.shared != nil {
@@ -400,7 +428,7 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 		return s.GetKey(rawURL, keys[0])
 	}
 	dom := cookieDomain(rawURL)
-	if !s.isAllowedDomain(dom) {
+	if !s.isAllowedReadDomain(dom) {
 		return ""
 	}
 	merged := map[string]string{}
@@ -425,7 +453,7 @@ func (s *MemoryCookieStore) GetCookie(rawURL string, keys ...string) string {
 
 func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
 	dom := cookieDomain(rawURL)
-	if !s.isAllowedDomain(dom) {
+	if !s.isAllowedReadDomain(dom) {
 		return ""
 	}
 	for _, ancestor := range cookieAncestors(dom) {
@@ -447,7 +475,7 @@ func (s *MemoryCookieStore) GetKey(rawURL, key string) string {
 
 func (s *MemoryCookieStore) RemoveCookie(rawURL string) {
 	dom := cookieDomain(rawURL)
-	if !s.isAllowedDomain(dom) {
+	if !s.isAllowedWriteDomain(dom) {
 		return
 	}
 	if s.shared != nil {

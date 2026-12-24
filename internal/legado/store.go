@@ -30,6 +30,8 @@ type ruleSubLock struct {
 }
 
 // Repo persists Legado book sources, RuleSub subscriptions, and ReplaceRules in BookRoom's SQLite.
+// Timestamp unit note (S3-18): all updated_at, update_ts, and next_retry_at columns in legado_*
+// tables store Unix timestamps in seconds (time.Now().Unix()).
 type Repo struct {
 	st           *store.Store
 	trustedHosts []string
@@ -172,8 +174,9 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   raw_json=excluded.raw_json,
   last_update_time=excluded.last_update_time,
   updated_at=excluded.updated_at
-WHERE legado_sources.sub_id IN ('', excluded.sub_id)
-  OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)`,
+WHERE legado_sources.sub_id = excluded.sub_id
+  OR (legado_sources.sub_id = '' AND legado_sources.origin_sub_id != '')
+  OR (legado_sources.sub_id != '' AND NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id))`,
 			src.SourceID, src.BookSourceURL, src.BookSourceName, src.BookSourceGroup, src.BookSourceType,
 			src.CustomOrder, enabledInt, exploreInt, trustedInt, src.SubID, src.SubID, hasLoginInt, hasLoginURLInt, src.Weight,
 			string(rawJSON), src.RespondTime, src.LastUpdateTime, now)
@@ -1347,8 +1350,9 @@ ON CONFLICT(book_source_url) DO UPDATE SET
   updated_at=excluded.updated_at
 WHERE
   (
-    legado_sources.sub_id IN ('', excluded.sub_id)
-    OR NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id)
+    legado_sources.sub_id = excluded.sub_id
+    OR (legado_sources.sub_id = '' AND legado_sources.origin_sub_id != '')
+    OR (legado_sources.sub_id != '' AND NOT EXISTS (SELECT 1 FROM legado_rule_subs rs WHERE rs.id = legado_sources.sub_id))
   )
   AND (
     legado_sources.book_source_name IS NOT excluded.book_source_name
@@ -1500,16 +1504,29 @@ WHERE id = ?`, now, finalETag, bodySHA, now, sub.ID); err != nil {
 		}
 		out.Errors = append(out.Errors, itemErrs...)
 		prepared := make([]ReplaceRule, 0, len(rules))
+		seenRuleKey := make(map[string]int, len(rules))
 		for _, rl := range rules {
 			if strings.TrimSpace(rl.Pattern) == "" {
 				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: "replace rule pattern is required"})
 				continue
 			}
-			if rl.ID == "" {
-				rl.ID = "rr_" + uuid.NewString()[:8]
+			if len(rl.Pattern) > maxReplacePatternBytes {
+				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: fmt.Sprintf("replace rule pattern exceeds %d bytes", maxReplacePatternBytes)})
+				continue
+			}
+			if len(rl.Replacement) > maxReplaceReplBytes {
+				out.Errors = append(out.Errors, BatchImportError{Index: rl.OrigIndex, Name: rl.Name, Error: fmt.Sprintf("replace rule replacement exceeds %d bytes", maxReplaceReplBytes)})
+				continue
 			}
 			if rl.Name == "" {
 				rl.Name = rl.Pattern
+			}
+			if rl.ID == "" {
+				k := rl.Name + "\x00" + rl.Pattern
+				occ := seenRuleKey[k]
+				seenRuleKey[k] = occ + 1
+				sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d", sub.ID, rl.Name, rl.Pattern, occ)))
+				rl.ID = "rr_" + hex.EncodeToString(sum[:8])
 			}
 			if rl.TimeoutMs <= 0 {
 				rl.TimeoutMs = 50
@@ -1799,7 +1816,11 @@ func querySubChunkOwners(ctx context.Context, tx *sql.Tx, chunk []preparedSubSou
 	}
 	rows, err := tx.QueryContext(ctx, `
 SELECT ls.book_source_url,
-       CASE WHEN ls.sub_id = '' OR rs.id IS NULL THEN '' ELSE ls.sub_id END AS effective_sub_id
+       CASE
+         WHEN ls.sub_id = '' AND ls.origin_sub_id = '' THEN '__manual__'
+         WHEN ls.sub_id = '' OR rs.id IS NULL THEN ''
+         ELSE ls.sub_id
+       END AS effective_sub_id
 FROM legado_sources ls
 LEFT JOIN legado_rule_subs rs ON rs.id = ls.sub_id
 WHERE ls.book_source_url IN (`+placeholders+`)`, args...)
@@ -2138,6 +2159,12 @@ func (r *Repo) UpsertReplaceRule(ctx context.Context, rl ReplaceRule) (ReplaceRu
 func (r *Repo) upsertReplaceRuleWith(ctx context.Context, exec sqlExecer, rl ReplaceRule) (ReplaceRule, error) {
 	if strings.TrimSpace(rl.Pattern) == "" {
 		return ReplaceRule{}, errors.New("replace rule pattern is required")
+	}
+	if len(rl.Pattern) > maxReplacePatternBytes {
+		return ReplaceRule{}, fmt.Errorf("replace rule pattern exceeds %d bytes", maxReplacePatternBytes)
+	}
+	if len(rl.Replacement) > maxReplaceReplBytes {
+		return ReplaceRule{}, fmt.Errorf("replace rule replacement exceeds %d bytes", maxReplaceReplBytes)
 	}
 	if rl.ID == "" {
 		rl.ID = "rr_" + uuid.NewString()[:8]

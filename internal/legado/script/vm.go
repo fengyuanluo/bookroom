@@ -498,6 +498,13 @@ func (r *Runtime) evalRawWithBindings(ctx context.Context, script string, bindin
 	if feat, ok := domain.DetectBrowserFeatureInText(script); ok {
 		return nil, domain.NewUnsupportedBrowserError(feat)
 	}
+	gsem := currentGlobalVMSem()
+	select {
+	case gsem <- struct{}{}:
+		defer func() { <-gsem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	select {
 	case r.vmSem <- struct{}{}:
 		defer func() { <-r.vmSem }()
@@ -719,10 +726,18 @@ func (r *Runtime) newEvalContext(ctx context.Context, src *domain.BookSource, bi
 func (c evalContext) wrapRunError(err error) error {
 	var interrupted *goja.InterruptedError
 	if errors.As(err, &interrupted) {
-		if inner, ok := interrupted.Value().(error); ok && errors.Is(inner, ErrScriptFailed) {
-			return c.wrap(ErrScriptFailed, inner)
+		if inner, ok := interrupted.Value().(error); ok {
+			if errors.Is(inner, ErrMemoryBudget) {
+				return c.wrapWithBudget(inner)
+			}
+			if errors.Is(inner, ErrScriptFailed) {
+				return c.wrap(ErrScriptFailed, inner)
+			}
 		}
 		return c.wrap(ErrScriptTimeout, err)
+	}
+	if errors.Is(err, ErrMemoryBudget) || strings.Contains(err.Error(), ErrMemoryBudget.Error()) {
+		return c.wrapWithBudget(err)
 	}
 	if strings.Contains(err.Error(), ErrScriptTimeout.Error()) {
 		return c.wrap(ErrScriptTimeout, err)
@@ -731,6 +746,18 @@ func (c evalContext) wrapRunError(err error) error {
 		return ae
 	}
 	return c.wrap(ErrScriptFailed, err)
+}
+
+func (c evalContext) wrapWithBudget(err any) error {
+	message := formatBoundedScriptErr(err)
+	stage := c.stage
+	if stage == "" {
+		stage = "unknown"
+	}
+	if c.sourceID != "" {
+		return fmt.Errorf("%w: %w: stage=%s source=%s: %s", ErrScriptFailed, ErrMemoryBudget, stage, c.sourceID, message)
+	}
+	return fmt.Errorf("%w: %w: stage=%s: %s", ErrScriptFailed, ErrMemoryBudget, stage, message)
 }
 
 func (c evalContext) wrap(kind error, err any) error {

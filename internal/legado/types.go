@@ -21,6 +21,9 @@ const (
 // ErrUnsupportedBrowser is returned (HTTP 422) when a source demands WebView / headless browser execution.
 var ErrUnsupportedBrowser = errors.New("unsupported_browser_capability")
 
+// ErrEmptyChapterContent is returned when a chapter page succeeds at HTTP level but resolves to empty text.
+var ErrEmptyChapterContent = errors.New("chapter_empty")
+
 // UpstreamProblem carries a structured RFC 9457 error propagated from a trusted BookRoom-Search source.
 type UpstreamProblem struct {
 	Status      int    `json:"status"`
@@ -28,6 +31,7 @@ type UpstreamProblem struct {
 	Detail      string `json:"detail"`
 	Remediation string `json:"remediation,omitempty"`
 	Channel     string `json:"channel,omitempty"`
+	RetryAfter  int    `json:"retryAfter,omitempty"`
 }
 
 func (e *UpstreamProblem) Error() string {
@@ -365,6 +369,7 @@ type RuleSub struct {
 	LastError      string `json:"lastError,omitempty"`
 	FailCount      int    `json:"failCount,omitempty"`
 	NextRetryAt    int64  `json:"nextRetryAt,omitempty"`
+	MaxBodyBytes   int64  `json:"maxBodyBytes,omitempty"`
 }
 
 // IsDueAutoUpdate reports whether s should be auto-refreshed at unix timestamp now,
