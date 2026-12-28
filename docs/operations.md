@@ -43,6 +43,7 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `STORAGE_SECRET` | 自动生成 | ≥32 字符，必须与 `JWT_SECRET` 不同；为空时生成并保存到 `DATA_DIR/storage.key`，专门签发 `/api/storage` 下载/上传能力令牌 |
 | `ACCESS_TTL` | `1h` | 访问令牌有效期 |
 | `REFRESH_TTL` | `720h` | 刷新令牌有效期 |
+| `REFRESH_GRACE_WINDOW` | `60s` | 刷新令牌轮换后的幂等重放宽限窗口（钳制 `0..15m`，设为 `0s` 关闭）；窗口内重复提交刚轮换的旧令牌（如移动端丢包或进程挂起）会幂等返回同一对新令牌，一旦新令牌被使用、登出或吊销则宽限立即失效 |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | 空 | 首次启动时的管理员 |
 | `CORS_ORIGINS` | （空=同源） | 逗号分隔的允许来源 |
 | `MAX_UPLOAD_BYTES` | `2147483648` | 单个上传上限 |

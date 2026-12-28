@@ -159,9 +159,11 @@ func open(ctx context.Context) (*app, error) {
 		st.Close()
 		return nil, err
 	}
+	authSvc := auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil)
+	authSvc.SetRefreshGrace(cfg.RefreshGrace)
 	a := &app{
 		cfg: cfg, log: log, memLimitBytes: memLimitBytes, store: st, lib: lib, storage: storage,
-		auth: auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil),
+		auth: authSvc,
 	}
 	sc, err := scrape.BuildFromRegistry(st, lib, cfg.ScrapeInterval, log, cfg)
 	if err != nil {

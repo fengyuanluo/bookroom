@@ -41,6 +41,28 @@ func TestConfigValidation(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"bookroom-search:8080", "127.0.0.1:8091"}, cfg.TrustedSourceHosts)
 	})
+
+	t.Run("parses and clamps REFRESH_GRACE_WINDOW", func(t *testing.T) {
+		t.Setenv("BOOKROOM_DATA_DIR", t.TempDir())
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, 60*time.Second, cfg.RefreshGrace)
+
+		t.Setenv("BOOKROOM_REFRESH_GRACE_WINDOW", "0s")
+		cfg, err = Load()
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), cfg.RefreshGrace)
+
+		t.Setenv("BOOKROOM_REFRESH_GRACE_WINDOW", "-5s")
+		cfg, err = Load()
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), cfg.RefreshGrace)
+
+		t.Setenv("BOOKROOM_REFRESH_GRACE_WINDOW", "30m")
+		cfg, err = Load()
+		require.NoError(t, err)
+		assert.Equal(t, 15*time.Minute, cfg.RefreshGrace)
+	})
 }
 
 func TestConcurrencyConfigDefaultsAndClamps(t *testing.T) {

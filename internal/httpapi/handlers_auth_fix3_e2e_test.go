@@ -71,6 +71,57 @@ func TestFix3PasswordChangeAndRefreshReuse(t *testing.T) {
 	e.expect(e.call("GET", "/api/v1/me", rotated.AccessToken, nil), 401, nil)
 }
 
+func TestRefreshGraceWindowAndSyncBooksTotalE2E(t *testing.T) {
+	e := newEnv(t)
+	e.deps.Auth.SetRefreshGrace(30 * time.Second)
+	_, alice := e.user("alice")
+
+	var tp struct{ AccessToken, RefreshToken string }
+	e.expect(e.call("POST", "/api/v1/auth/login", "", map[string]string{"username": "alice", "password": "alicepass1"}), 200, &tp)
+
+	var rot1 struct{ AccessToken, RefreshToken string }
+	e.expect(e.call("POST", "/api/v1/auth/refresh", "", map[string]string{"refreshToken": tp.RefreshToken}), 200, &rot1)
+
+	// Retrying the same refresh token within the grace window succeeds idempotently.
+	var replay struct{ AccessToken, RefreshToken string }
+	e.expect(e.call("POST", "/api/v1/auth/refresh", "", map[string]string{"refreshToken": tp.RefreshToken}), 200, &replay)
+	assert.Equal(t, rot1.AccessToken, replay.AccessToken)
+	assert.Equal(t, rot1.RefreshToken, replay.RefreshToken)
+	e.expect(e.call("GET", "/api/v1/me", replay.AccessToken, nil), 200, nil)
+
+	// Rotating the successor closes the predecessor's grace window.
+	var rot2 struct{ AccessToken, RefreshToken string }
+	e.expect(e.call("POST", "/api/v1/auth/refresh", "", map[string]string{"refreshToken": replay.RefreshToken}), 200, &rot2)
+	e.expect(e.call("POST", "/api/v1/auth/refresh", "", map[string]string{"refreshToken": tp.RefreshToken}), 401, nil)
+	e.expect(e.call("GET", "/api/v1/me", rot2.AccessToken, nil), 401, nil)
+
+	// GET /api/sync reports books_total on paginated pulls and 0 on empty library.
+	var emptyPull struct {
+		Books      []any `json:"books"`
+		BooksTotal *int  `json:"books_total"`
+	}
+	e.expect(e.call("GET", "/api/sync?since=0&type=books&limit=2", alice, nil), 200, &emptyPull)
+	require.NotNil(t, emptyPull.BooksTotal)
+	assert.Equal(t, 0, *emptyPull.BooksTotal)
+
+	now := float64(time.Now().UnixMilli())
+	e.expect(e.call("POST", "/api/sync", alice, map[string]any{
+		"books": []map[string]any{
+			{"hash": "11111111111111111111111111111111", "title": "Book 1", "author": "A", "format": "EPUB", "createdAt": now, "updatedAt": now},
+			{"hash": "22222222222222222222222222222222", "title": "Book 2", "author": "A", "format": "EPUB", "createdAt": now, "updatedAt": now},
+			{"hash": "33333333333333333333333333333333", "title": "Book 3", "author": "A", "format": "EPUB", "createdAt": now, "updatedAt": now},
+		},
+	}), 200, nil)
+
+	var pagedPull struct {
+		Books      []any `json:"books"`
+		BooksTotal *int  `json:"books_total"`
+	}
+	e.expect(e.call("GET", "/api/sync?since=0&type=books&limit=2", alice, nil), 200, &pagedPull)
+	require.NotNil(t, pagedPull.BooksTotal)
+	assert.Equal(t, 3, *pagedPull.BooksTotal)
+}
+
 // F-26/F-48: device creation needs step-up outside the recent-login window and is rate-limited
 // on wrong passwords; change-password failures are rate-limited too.
 func TestFix3DeviceStepUpAndCredentialRateLimit(t *testing.T) {

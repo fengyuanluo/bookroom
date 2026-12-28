@@ -85,10 +85,14 @@ type Service struct {
 	userEpoch atomic.Uint64
 
 	// refreshTombstones remembers consumed refresh-token hashes so presenting one again is treated
-	// as token theft and revokes the whole session family (F-48). In-memory only until the store
-	// schema grows a family/tombstone table (cross-group request in the fix report).
+	// as token theft and revokes the whole session family (F-48). When refreshGrace > 0, a just-
+	// rotated token may be replayed idempotently within the grace window until its successor is
+	// used, logged out, revoked, or expired. In-memory only until the store schema grows a
+	// family/tombstone table.
+	refreshGrace      time.Duration
 	refreshMu         sync.Mutex
 	refreshTombstones map[string]refreshTombstone
+	graceBySuccessor  map[string]string // successor refresh hash -> predecessor tombstone hash
 	refreshFamilies   map[string]*refreshFamily
 	tokenFamily       map[string]string // refresh hash -> family ID
 	// refreshing claims a refresh-token hash while its rotation transaction is in flight, so two
@@ -125,10 +129,18 @@ type cachedUser struct {
 	expires time.Time
 }
 
+type refreshGraceEntry struct {
+	successorHash string
+	accessJTI     string
+	tokens        Tokens
+	until         time.Time
+}
+
 type refreshTombstone struct {
 	userID   string
 	familyID string
 	expires  time.Time
+	grace    *refreshGraceEntry
 }
 
 // refreshFamily is one login chain: every rotation inherits it, so reuse of a consumed token
@@ -163,6 +175,7 @@ func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, on
 		st: st, secret: []byte(secret), accessTTL: accessTTL, refreshTTL: refreshTTL, onCreate: onCreate,
 		basicCache: map[[32]byte]basicEntry{}, userCache: map[string]cachedUser{},
 		refreshTombstones: map[string]refreshTombstone{},
+		graceBySuccessor:  map[string]string{},
 		refreshFamilies:   map[string]*refreshFamily{},
 		tokenFamily:       map[string]string{},
 		refreshing:        map[string]bool{},
@@ -181,6 +194,19 @@ func New(st *store.Store, secret string, accessTTL, refreshTTL time.Duration, on
 		}
 	}
 	return s
+}
+
+// SetRefreshGrace configures a short idempotent replay window for recently rotated refresh
+// tokens. Within this window, retrying the just-consumed token returns the already-minted
+// successor pair instead of revoking the family, provided the successor has not been rotated,
+// logged out, revoked, or expired. A zero duration disables the grace window (strict single-use).
+func (s *Service) SetRefreshGrace(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.refreshMu.Lock()
+	s.refreshGrace = d
+	s.refreshMu.Unlock()
 }
 
 // Close stops scheduling asynchronous device-touch writes and waits for any in-flight ones to finish.
@@ -327,6 +353,7 @@ func (s *Service) DeleteUser(ctx context.Context, actorID, id string) error {
 	}
 	s.clearBasicCache()
 	s.dropCachedUser(id)
+	s.clearGraceForUser(id)
 	return nil
 }
 
@@ -485,7 +512,21 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 		return Tokens{}, err
 	}
 	defer releaseClaim()
-	if familyID, reused := s.refreshReuse(hash); reused {
+	if familyID, userID, grace, reused := s.lookupRefreshTombstone(hash); reused {
+		if grace != nil {
+			tok, ok, rotatedReuse, gerr := s.verifyGraceReplay(ctx, hash, userID, grace)
+			if gerr != nil {
+				return Tokens{}, gerr
+			}
+			if ok {
+				return tok, nil
+			}
+			if rotatedReuse {
+				_ = s.revokeRefreshFamily(context.WithoutCancel(ctx), familyID)
+				return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
+			}
+			return Tokens{}, apperr.Unauthorized("refresh token is invalid or already used")
+		}
 		_ = s.revokeRefreshFamily(context.WithoutCancel(ctx), familyID)
 		return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
 	}
@@ -521,8 +562,15 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	})
 	if err != nil {
 		// A concurrent rotation may have consumed the token first and recorded its tombstone
-		// while this transaction waited; that is reuse too.
-		if famID, reused := s.refreshReuse(hash); reused {
+		// while this transaction waited; honor grace if active, otherwise treat as reuse.
+		if famID, userID, grace, reused := s.lookupRefreshTombstone(hash); reused {
+			if grace != nil {
+				if tok, ok, rotatedReuse, gerr := s.verifyGraceReplay(ctx, hash, userID, grace); gerr == nil && ok {
+					return tok, nil
+				} else if gerr == nil && !rotatedReuse {
+					return Tokens{}, apperr.Unauthorized("refresh token is invalid or already used")
+				}
+			}
 			_ = s.revokeRefreshFamily(context.WithoutCancel(ctx), famID)
 			return Tokens{}, apperr.Unauthorized("refresh token reuse detected; session revoked")
 		}
@@ -531,7 +579,7 @@ func (s *Service) Refresh(ctx context.Context, refresh string) (Tokens, error) {
 	if expired {
 		return Tokens{}, apperr.Unauthorized("refresh token expired")
 	}
-	s.recordRefreshTombstone(hash, consumedUser, familyID, consumedExpiry)
+	s.recordRefreshRotation(hash, hashToken(out.Refresh), consumedUser, familyID, consumedExpiry, out)
 	return out, nil
 }
 
@@ -641,28 +689,212 @@ func (s *Service) revokeRefreshFamily(ctx context.Context, familyID string) erro
 	}
 	for h := range fam.hashes {
 		delete(s.tokenFamily, h)
+		s.clearGraceBySuccessorLocked(h)
 	}
+	s.clearGraceForFamilyLocked(familyID)
 	s.refreshMu.Unlock()
 	return nil
 }
 
-func (s *Service) refreshReuse(hash string) (string, bool) {
+func (s *Service) clearTombstoneGraceLocked(t *refreshTombstone) {
+	if t.grace == nil {
+		return
+	}
+	if s.graceBySuccessor != nil {
+		delete(s.graceBySuccessor, t.grace.successorHash)
+	}
+	t.grace = nil
+}
+
+func (s *Service) clearGraceBySuccessorLocked(successorHash string) {
+	if successorHash == "" || s.graceBySuccessor == nil {
+		return
+	}
+	predHash, ok := s.graceBySuccessor[successorHash]
+	if !ok {
+		return
+	}
+	delete(s.graceBySuccessor, successorHash)
+	if t, exists := s.refreshTombstones[predHash]; exists && t.grace != nil && t.grace.successorHash == successorHash {
+		t.grace = nil
+		s.refreshTombstones[predHash] = t
+	}
+}
+
+func (s *Service) clearGraceForHash(hash string) {
+	s.refreshMu.Lock()
+	if t, ok := s.refreshTombstones[hash]; ok && t.grace != nil {
+		s.clearTombstoneGraceLocked(&t)
+		s.refreshTombstones[hash] = t
+	}
+	s.refreshMu.Unlock()
+}
+
+func (s *Service) clearGraceForFamilyLocked(familyID string) {
+	if familyID == "" {
+		return
+	}
+	for k, t := range s.refreshTombstones {
+		if t.familyID == familyID && t.grace != nil {
+			s.clearTombstoneGraceLocked(&t)
+			s.refreshTombstones[k] = t
+		}
+	}
+}
+
+func (s *Service) clearGraceForUser(userID string) {
+	if userID == "" {
+		return
+	}
+	s.refreshMu.Lock()
+	for k, t := range s.refreshTombstones {
+		if t.userID == userID && t.grace != nil {
+			s.clearTombstoneGraceLocked(&t)
+			s.refreshTombstones[k] = t
+		}
+	}
+	s.refreshMu.Unlock()
+}
+
+func (s *Service) clearGraceForUserJTIs(userID string, jtis map[string]bool) {
+	if len(jtis) == 0 {
+		return
+	}
+	s.refreshMu.Lock()
+	for k, t := range s.refreshTombstones {
+		if t.grace == nil {
+			continue
+		}
+		if (userID == "" || t.userID == userID) && jtis[t.grace.accessJTI] {
+			s.clearTombstoneGraceLocked(&t)
+			s.refreshTombstones[k] = t
+		}
+	}
+	s.refreshMu.Unlock()
+}
+
+func (s *Service) clearGraceForUserExceptJTI(userID, keepJTI string) {
+	if userID == "" {
+		return
+	}
+	s.refreshMu.Lock()
+	for k, t := range s.refreshTombstones {
+		if t.userID == userID && t.grace != nil && t.grace.accessJTI != keepJTI {
+			s.clearTombstoneGraceLocked(&t)
+			s.refreshTombstones[k] = t
+		}
+	}
+	s.refreshMu.Unlock()
+}
+
+func (s *Service) hasLiveTombstone(hash string) bool {
+	now := time.Now()
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	t, ok := s.refreshTombstones[hash]
+	return ok && t.expires.After(now)
+}
+
+func (s *Service) lookupRefreshTombstone(hash string) (familyID, userID string, grace *refreshGraceEntry, reused bool) {
 	now := time.Now()
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	t, ok := s.refreshTombstones[hash]
 	if !ok {
-		return "", false
+		return "", "", nil, false
 	}
 	if !t.expires.After(now) {
+		s.clearTombstoneGraceLocked(&t)
 		delete(s.refreshTombstones, hash)
-		return "", false
+		return "", "", nil, false
 	}
-	return t.familyID, true
+	if t.grace != nil {
+		if t.grace.until.After(now) && t.grace.tokens.ExpiresAt.After(now) && !s.refreshing[t.grace.successorHash] {
+			cp := *t.grace
+			return t.familyID, t.userID, &cp, true
+		}
+		// Grace expired or successor is already being rotated: close grace and treat as reuse.
+		s.clearTombstoneGraceLocked(&t)
+		s.refreshTombstones[hash] = t
+	}
+	return t.familyID, t.userID, nil, true
+}
+
+// verifyGraceReplay checks SQLite and revocation state before returning cached successor tokens.
+// It returns ok=true only if the successor refresh token is still live, its access JTI is not
+// revoked, and the user still exists at the same token_version.
+func (s *Service) verifyGraceReplay(ctx context.Context, predHash, userID string, grace *refreshGraceEntry) (tok Tokens, ok bool, rotatedReuse bool, err error) {
+	now := time.Now()
+	if !grace.tokens.ExpiresAt.After(now) {
+		s.clearGraceForHash(predHash)
+		return Tokens{}, false, false, nil
+	}
+	row, qerr := s.st.Q.GetRefreshTokenExpiry(ctx, grace.successorHash)
+	if qerr != nil {
+		if store.IsNotFound(qerr) {
+			s.clearGraceForHash(predHash)
+			return Tokens{}, false, s.hasLiveTombstone(grace.successorHash), nil
+		}
+		return Tokens{}, false, false, qerr
+	}
+	if row.UserID != userID || row.ExpiresAt <= now.UnixMilli() {
+		s.clearGraceForHash(predHash)
+		return Tokens{}, false, false, nil
+	}
+	if (grace.accessJTI != "" && s.isJTIRevoked(ctx, grace.accessJTI)) ||
+		(row.AccessJti != "" && s.isJTIRevoked(ctx, row.AccessJti)) {
+		s.clearGraceForHash(predHash)
+		return Tokens{}, false, false, nil
+	}
+	u, uerr := s.User(ctx, userID)
+	if uerr != nil {
+		if ae, isAE := apperr.As(uerr); isAE && ae.Status == http.StatusNotFound {
+			s.clearGraceForHash(predHash)
+			return Tokens{}, false, false, nil
+		}
+		return Tokens{}, false, false, uerr
+	}
+	if u.TokenVersion != grace.tokens.User.TokenVersion {
+		s.clearGraceForHash(predHash)
+		return Tokens{}, false, false, nil
+	}
+	out := grace.tokens
+	out.User = u
+	rem := int(time.Until(out.ExpiresAt).Seconds())
+	if rem < 1 {
+		rem = 1
+	}
+	out.ExpiresIn = rem
+	return out, true, false, nil
+}
+
+func (s *Service) pruneTombstonesLocked(now time.Time) {
+	if len(s.refreshTombstones) < maxRefreshTombstones {
+		return
+	}
+	for k, t := range s.refreshTombstones {
+		if !t.expires.After(now) {
+			s.clearTombstoneGraceLocked(&t)
+			delete(s.refreshTombstones, k)
+		}
+	}
+	// Still full of live tombstones: drop arbitrary entries to stay bounded. Losing a
+	// tombstone only loses reuse detection for that token, never grants access.
+	for k, t := range s.refreshTombstones {
+		if len(s.refreshTombstones) < maxRefreshTombstones {
+			break
+		}
+		s.clearTombstoneGraceLocked(&t)
+		delete(s.refreshTombstones, k)
+	}
 }
 
 func (s *Service) recordRefreshTombstone(hash, userID, familyID string, expires time.Time) {
-	if hash == "" || userID == "" || !expires.After(time.Now()) {
+	s.recordRefreshRotation(hash, "", userID, familyID, expires, Tokens{})
+}
+
+func (s *Service) recordRefreshRotation(consumedHash, successorHash, userID, familyID string, consumedExpiry time.Time, issued Tokens) {
+	if consumedHash == "" || userID == "" || !consumedExpiry.After(time.Now()) {
 		return
 	}
 	now := time.Now()
@@ -671,22 +903,39 @@ func (s *Service) recordRefreshTombstone(hash, userID, familyID string, expires 
 	if s.refreshTombstones == nil {
 		s.refreshTombstones = map[string]refreshTombstone{}
 	}
-	if len(s.refreshTombstones) >= maxRefreshTombstones {
-		for k, t := range s.refreshTombstones {
-			if !t.expires.After(now) {
-				delete(s.refreshTombstones, k)
-			}
+	if s.graceBySuccessor == nil {
+		s.graceBySuccessor = map[string]string{}
+	}
+	// Consuming consumedHash proves the client received it: immediately close the grace window
+	// of whichever predecessor token minted consumedHash.
+	s.clearGraceBySuccessorLocked(consumedHash)
+	var grace *refreshGraceEntry
+	if s.refreshGrace > 0 && successorHash != "" && issued.ExpiresAt.After(now) {
+		until := now.Add(s.refreshGrace)
+		if issued.ExpiresAt.Before(until) {
+			until = issued.ExpiresAt
 		}
-		// Still full of live tombstones: drop arbitrary entries to stay bounded. Losing a
-		// tombstone only loses reuse detection for that token, never grants access.
-		for k := range s.refreshTombstones {
-			if len(s.refreshTombstones) < maxRefreshTombstones {
-				break
-			}
-			delete(s.refreshTombstones, k)
+		jti, _, _ := s.parseAccessJTI(issued.Access)
+		grace = &refreshGraceEntry{
+			successorHash: successorHash,
+			accessJTI:     jti,
+			tokens:        issued,
+			until:         until,
 		}
 	}
-	s.refreshTombstones[hash] = refreshTombstone{userID: userID, familyID: familyID, expires: expires}
+	s.pruneTombstonesLocked(now)
+	if prev, exists := s.refreshTombstones[consumedHash]; exists {
+		s.clearTombstoneGraceLocked(&prev)
+	}
+	s.refreshTombstones[consumedHash] = refreshTombstone{
+		userID:   userID,
+		familyID: familyID,
+		expires:  consumedExpiry,
+		grace:    grace,
+	}
+	if grace != nil {
+		s.graceBySuccessor[successorHash] = consumedHash
+	}
 }
 
 // Logout revokes one refresh token and its paired access token JTI.
@@ -756,15 +1005,25 @@ func (s *Service) LogoutSession(ctx context.Context, refresh, accessToken string
 	if err != nil {
 		return err
 	}
+	revokedJTIs := map[string]bool{}
 	for _, item := range toRevoke {
 		s.cacheRevokedJTI(item.jti, item.exp)
+		revokedJTIs[item.jti] = true
 	}
 	if pairedJTI != "" {
 		s.cacheRevokedJTI(pairedJTI, pairedExp)
+		revokedJTIs[pairedJTI] = true
 	}
-	if refresh != "" && logoutUser != "" {
-		s.recordRefreshTombstone(hashToken(refresh), logoutUser, s.familyOf(hashToken(refresh)), logoutExpiry)
+	if refresh != "" {
+		h := hashToken(refresh)
+		s.refreshMu.Lock()
+		s.clearGraceBySuccessorLocked(h)
+		s.refreshMu.Unlock()
+		if logoutUser != "" {
+			s.recordRefreshTombstone(h, logoutUser, s.familyOf(h), logoutExpiry)
+		}
 	}
+	s.clearGraceForUserJTIs(logoutUser, revokedJTIs)
 	s.maybePruneExpiredJTIs(ctx)
 	return nil
 }
@@ -949,6 +1208,7 @@ func (s *Service) RevokeAll(ctx context.Context, userID string) error {
 	if err == nil {
 		s.clearBasicCache()
 		s.dropCachedUser(userID)
+		s.clearGraceForUser(userID)
 	}
 	return err
 }
@@ -963,15 +1223,23 @@ func (s *Service) RevokeLocalSession(ctx context.Context, userID, accessToken st
 		}
 	}
 	if s.st == nil || s.st.W == nil {
+		if ok && jti != "" {
+			s.clearGraceForUserJTIs(userID, map[string]bool{jti: true})
+		} else {
+			s.clearGraceForUser(userID)
+		}
 		return nil
 	}
 	if ok && jti != "" {
 		_, err := s.st.W.ExecContext(ctx,
 			`DELETE FROM refresh_tokens WHERE user_id = ? AND access_jti = ?`, userID, jti)
+		s.clearGraceForUserJTIs(userID, map[string]bool{jti: true})
 		return err
 	}
 	if s.st.WQ != nil {
-		return s.st.WQ.DeleteUserRefreshTokens(ctx, userID)
+		err := s.st.WQ.DeleteUserRefreshTokens(ctx, userID)
+		s.clearGraceForUser(userID)
+		return err
 	}
 	return nil
 }
@@ -1034,6 +1302,7 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID, accessToken s
 	for _, item := range toRevoke {
 		s.cacheRevokedJTI(item.jti, item.exp)
 	}
+	s.clearGraceForUserExceptJTI(userID, keepJTI)
 	return nil
 }
 
@@ -1278,6 +1547,7 @@ func (s *Service) SetPassword(ctx context.Context, userID, password string) erro
 	if err == nil {
 		s.clearBasicCache()
 		s.dropCachedUser(userID)
+		s.clearGraceForUser(userID)
 	}
 	return err
 }

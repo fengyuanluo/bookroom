@@ -4306,6 +4306,9 @@ components:
         books:
           type: array
           items: {$ref: '#/components/schemas/ReadestBookRow'}
+        books_total:
+          type: integer
+          description: Total book rows matching the pull cursor on the initial (unqualified) page, used by clients to display determinate bookshelf sync progress.
         configs:
           type: array
           items: {$ref: '#/components/schemas/ReadestConfigRow'}

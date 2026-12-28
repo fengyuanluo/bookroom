@@ -35,6 +35,29 @@ func (q *Queries) DeleteExpiredRevokedJTIs(ctx context.Context, expiresAt int64)
 	return err
 }
 
+const getRefreshTokenExpiry = `-- name: GetRefreshTokenExpiry :one
+SELECT user_id, expires_at, access_jti, access_expires_at FROM refresh_tokens WHERE token_hash = ?
+`
+
+type GetRefreshTokenExpiryRow struct {
+	UserID          string
+	ExpiresAt       int64
+	AccessJti       string
+	AccessExpiresAt int64
+}
+
+func (q *Queries) GetRefreshTokenExpiry(ctx context.Context, tokenHash string) (GetRefreshTokenExpiryRow, error) {
+	row := q.db.QueryRowContext(ctx, getRefreshTokenExpiry, tokenHash)
+	var i GetRefreshTokenExpiryRow
+	err := row.Scan(
+		&i.UserID,
+		&i.ExpiresAt,
+		&i.AccessJti,
+		&i.AccessExpiresAt,
+	)
+	return i, err
+}
+
 const getRevokedJTI = `-- name: GetRevokedJTI :one
 SELECT expires_at FROM revoked_jtis WHERE jti = ?
 `

@@ -29,6 +29,7 @@ type Config struct {
 	StorageSecret string        `env:"STORAGE_SECRET"` // generated into DATA_DIR/storage.key when empty
 	AccessTTL     time.Duration `env:"ACCESS_TTL" envDefault:"1h"`
 	RefreshTTL    time.Duration `env:"REFRESH_TTL" envDefault:"720h"`
+	RefreshGrace  time.Duration `env:"REFRESH_GRACE_WINDOW" envDefault:"60s"`
 
 	AdminUser     string `env:"ADMIN_USER"`     // bootstrap admin created on first start when no user exists
 	AdminPassword string `env:"ADMIN_PASSWORD"` // password of the bootstrap admin
@@ -125,6 +126,11 @@ func (c *Config) finish() error {
 	c.RefreshTTL = clampDuration(c.RefreshTTL, 720*time.Hour, time.Hour, 365*24*time.Hour)
 	if c.RefreshTTL < c.AccessTTL {
 		c.RefreshTTL = c.AccessTTL
+	}
+	if c.RefreshGrace < 0 {
+		c.RefreshGrace = 0
+	} else if c.RefreshGrace > 15*time.Minute {
+		c.RefreshGrace = 15 * time.Minute
 	}
 	c.BodyLimitAuthBytes = clampInt64(c.BodyLimitAuthBytes, 16384, 1024, 1<<20)
 	c.BodyLimitJSONBytes = clampInt64(c.BodyLimitJSONBytes, 1048576, 16384, 16<<20)

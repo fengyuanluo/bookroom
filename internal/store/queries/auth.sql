@@ -11,6 +11,9 @@ VALUES (?, ?, ?, ?, ?, ?);
 -- name: TakeRefreshTokenForLogout :one
 DELETE FROM refresh_tokens WHERE token_hash = ? RETURNING user_id, expires_at, access_jti, access_expires_at;
 
+-- name: GetRefreshTokenExpiry :one
+SELECT user_id, expires_at, access_jti, access_expires_at FROM refresh_tokens WHERE token_hash = ?;
+
 -- name: InsertRevokedJTI :exec
 INSERT INTO revoked_jtis (jti, expires_at) VALUES (?, ?)
 ON CONFLICT(jti) DO UPDATE SET expires_at = CASE
