@@ -216,11 +216,12 @@ type ReadestStatPage struct {
 
 // ReadestPullResponse carries all records pulled by Readest sync.
 type ReadestPullResponse struct {
-	Books     []ReadestBookRow
-	Configs   []ReadestConfigRow
-	Notes     []ReadestNoteRow
-	StatBooks []ReadestStatBook
-	StatPages []ReadestStatPage
+	Books      []ReadestBookRow
+	BooksTotal *int
+	Configs    []ReadestConfigRow
+	Notes      []ReadestNoteRow
+	StatBooks  []ReadestStatBook
+	StatPages  []ReadestStatPage
 }
 
 // ReadestPushRequest carries batches pushed by Readest sync.

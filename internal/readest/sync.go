@@ -224,6 +224,35 @@ func (s *Sync) Pull(ctx context.Context, userID string, p PullParams) (model.Rea
 					return err
 				}
 			}
+			if afterHash == "" {
+				if len(rows) < limit {
+					res.BooksTotal = new(len(rows))
+				} else {
+					var cnt int64
+					var cerr error
+					if book == nil && meta == nil {
+						cnt, cerr = q.CountBooksSinceAll(ctx, db.CountBooksSinceAllParams{
+							UserID: userID, Since: since,
+						})
+					} else {
+						var bookPtr, metaPtr *string
+						if p.Book != "" {
+							bookPtr = &p.Book
+						}
+						if p.MetaHash != "" {
+							metaPtr = &p.MetaHash
+						}
+						cnt, cerr = q.CountBooksSinceFiltered(ctx, db.CountBooksSinceFilteredParams{
+							UserID: userID, Since: since, Book: bookPtr, Meta: metaPtr,
+						})
+					}
+					if cerr != nil {
+						return cerr
+					}
+					total := max(int(cnt), len(rows))
+					res.BooksTotal = &total
+				}
+			}
 			res.Books = make([]model.ReadestBookRow, 0, len(rows))
 			for i := range rows {
 				res.Books = append(res.Books, bookRow(&rows[i]))

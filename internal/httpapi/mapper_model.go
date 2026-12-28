@@ -548,11 +548,12 @@ func modelReadestStatPageToAPI(p model.ReadestStatPage) api.ReadestStatPage {
 
 func modelReadestPullResponseToAPI(r model.ReadestPullResponse) api.ReadestPullResponse {
 	return api.ReadestPullResponse{
-		Books:     mapSlice(r.Books, modelReadestBookRowToAPI),
-		Configs:   mapSlice(r.Configs, modelReadestConfigRowToAPI),
-		Notes:     mapSlice(r.Notes, modelReadestNoteRowToAPI),
-		StatBooks: mapSlice(r.StatBooks, modelReadestStatBookToAPI),
-		StatPages: mapSlice(r.StatPages, modelReadestStatPageToAPI),
+		Books:      mapSlice(r.Books, modelReadestBookRowToAPI),
+		BooksTotal: r.BooksTotal,
+		Configs:    mapSlice(r.Configs, modelReadestConfigRowToAPI),
+		Notes:      mapSlice(r.Notes, modelReadestNoteRowToAPI),
+		StatBooks:  mapSlice(r.StatBooks, modelReadestStatBookToAPI),
+		StatPages:  mapSlice(r.StatPages, modelReadestStatPageToAPI),
 	}
 }
 

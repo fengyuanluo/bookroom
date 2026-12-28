@@ -78,6 +78,8 @@ func TestPullPaginationMillisecondTiesBooksAndStatPages(t *testing.T) {
 		}
 		if page1 {
 			assert.Equal(t, 55, len(res.Books), "page 1 must expand past limit=50 to include all 15 trailing ties")
+			require.NotNil(t, res.BooksTotal, "page 1 must report books_total for determinate sync progress")
+			assert.Equal(t, totalRows, *res.BooksTotal)
 			page1 = false
 		}
 		var maxSynced int64

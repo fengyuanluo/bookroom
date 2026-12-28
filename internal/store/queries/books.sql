@@ -46,6 +46,15 @@ WHERE user_id = sqlc.arg(user_id) AND synced_at > sqlc.arg(since)
 ORDER BY synced_at ASC, book_hash ASC
 LIMIT sqlc.arg(lim);
 
+-- name: CountBooksSinceAll :one
+SELECT COUNT(*) FROM books
+WHERE user_id = sqlc.arg(user_id) AND synced_at > sqlc.arg(since);
+
+-- name: CountBooksSinceFiltered :one
+SELECT COUNT(*) FROM books
+WHERE user_id = sqlc.arg(user_id) AND synced_at > sqlc.arg(since)
+  AND (book_hash = sqlc.narg(book) OR meta_hash = sqlc.narg(meta));
+
 -- name: PullBooksPageAfter :many
 SELECT * FROM (
 SELECT * FROM (

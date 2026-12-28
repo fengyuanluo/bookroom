@@ -399,6 +399,48 @@ func (q *Queries) ConfigsAtEffective(ctx context.Context, arg ConfigsAtEffective
 	return items, nil
 }
 
+const countBooksSinceAll = `-- name: CountBooksSinceAll :one
+SELECT COUNT(*) FROM books
+WHERE user_id = ?1 AND synced_at > ?2
+`
+
+type CountBooksSinceAllParams struct {
+	UserID string
+	Since  int64
+}
+
+func (q *Queries) CountBooksSinceAll(ctx context.Context, arg CountBooksSinceAllParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countBooksSinceAll, arg.UserID, arg.Since)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countBooksSinceFiltered = `-- name: CountBooksSinceFiltered :one
+SELECT COUNT(*) FROM books
+WHERE user_id = ?1 AND synced_at > ?2
+  AND (book_hash = ?3 OR meta_hash = ?4)
+`
+
+type CountBooksSinceFilteredParams struct {
+	UserID string
+	Since  int64
+	Book   *string
+	Meta   *string
+}
+
+func (q *Queries) CountBooksSinceFiltered(ctx context.Context, arg CountBooksSinceFilteredParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countBooksSinceFiltered,
+		arg.UserID,
+		arg.Since,
+		arg.Book,
+		arg.Meta,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const distinctUserShelves = `-- name: DistinctUserShelves :many
 SELECT DISTINCT group_name FROM books
 WHERE user_id = ?1 AND deleted_at IS NULL AND group_name IS NOT NULL AND group_name != ''
