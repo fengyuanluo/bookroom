@@ -106,6 +106,7 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 		ts.Close()
 		stop()
 		wg.Wait()
+		deps.Storage.Close()
 		deps.Auth.Close()
 	})
 	e := &env{t: t, srv: ts, dataDir: dir, deps: deps, scrape: sc}

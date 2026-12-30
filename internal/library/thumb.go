@@ -38,6 +38,9 @@ const (
 	maxThumbCacheBytes     = 32 << 20
 	maxThumbCacheEntries   = 1024
 	maxHashCacheEntries    = 4096
+	maxNegThumbEntries     = 4096
+	negThumbTTL            = 10 * time.Minute
+	thumbSingleflightLimit = 60 * time.Second
 	maxThumbDecodeSlots    = 4
 )
 
@@ -101,6 +104,9 @@ type thumbCache struct {
 	sizes     map[string]*list.Element
 	sizeOrder *list.List
 
+	neg      map[string]*list.Element
+	negOrder *list.List
+
 	sf singleflight.Group
 }
 
@@ -112,6 +118,23 @@ type hashCacheEntry struct {
 type sizeCacheEntry struct {
 	key  string
 	size int64
+}
+
+type negCacheEntry struct {
+	key       string
+	err       error
+	expiresAt time.Time
+}
+
+func negCoverKey(blobKey, coverHash string) string {
+	return blobKey + "\x00" + coverHash
+}
+
+func isUnprocessableCoverErr(err error) bool {
+	if ae, ok := apperr.As(err); ok {
+		return ae.Status == http.StatusUnprocessableEntity
+	}
+	return false
 }
 
 func (c *thumbCache) ensureInitLocked() {
@@ -126,6 +149,10 @@ func (c *thumbCache) ensureInitLocked() {
 	if c.sizes == nil {
 		c.sizes = make(map[string]*list.Element)
 		c.sizeOrder = list.New()
+	}
+	if c.neg == nil {
+		c.neg = make(map[string]*list.Element)
+		c.negOrder = list.New()
 	}
 }
 
@@ -236,6 +263,67 @@ func (c *thumbCache) putSize(key string, size int64) {
 	}
 }
 
+func (c *thumbCache) getNeg(key string) (error, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.neg == nil {
+		return nil, false
+	}
+	el, ok := c.neg[key]
+	if !ok {
+		return nil, false
+	}
+	ent := el.Value.(negCacheEntry)
+	if time.Now().After(ent.expiresAt) {
+		c.negOrder.Remove(el)
+		delete(c.neg, key)
+		return nil, false
+	}
+	c.negOrder.MoveToFront(el)
+	return ent.err, true
+}
+
+func (c *thumbCache) putNeg(key string, err error) {
+	if key == "" || err == nil {
+		return
+	}
+	ent := negCacheEntry{key: key, err: err, expiresAt: time.Now().Add(negThumbTTL)}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureInitLocked()
+	if el, ok := c.neg[key]; ok {
+		el.Value = ent
+		c.negOrder.MoveToFront(el)
+	} else {
+		el := c.negOrder.PushFront(ent)
+		c.neg[key] = el
+	}
+	for c.negOrder.Len() > maxNegThumbEntries && c.negOrder.Len() > 0 {
+		back := c.negOrder.Back()
+		c.negOrder.Remove(back)
+		old := back.Value.(negCacheEntry)
+		delete(c.neg, old.key)
+	}
+}
+
+func (c *thumbCache) deleteNegByBlobKey(blobKey string) {
+	if blobKey == "" {
+		return
+	}
+	prefix := blobKey + "\x00"
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.neg == nil {
+		return
+	}
+	for k, el := range c.neg {
+		if strings.HasPrefix(k, prefix) {
+			c.negOrder.Remove(el)
+			delete(c.neg, k)
+		}
+	}
+}
+
 func (c *thumbCache) deleteMeta(blobKey, coverHash string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -247,6 +335,15 @@ func (c *thumbCache) deleteMeta(blobKey, coverHash string) {
 		if el, ok := c.sizes[blobKey]; ok {
 			c.sizeOrder.Remove(el)
 			delete(c.sizes, blobKey)
+		}
+		if c.neg != nil {
+			prefix := blobKey + "\x00"
+			for k, el := range c.neg {
+				if strings.HasPrefix(k, prefix) {
+					c.negOrder.Remove(el)
+					delete(c.neg, k)
+				}
+			}
 		}
 	}
 	if coverHash != "" && c.entries != nil {
@@ -277,6 +374,8 @@ func (s *Service) evictCoverCache(coverKey, coverHash string) {
 }
 
 // CoverSize resolves and caches the byte size of a cover object via BlobStore.Stat.
+// Uses a detached bounded context inside singleflight so one caller disconnecting never
+// poisons coalesced concurrent callers.
 func (s *Service) CoverSize(ctx context.Context, blobKey string) (int64, error) {
 	if blobKey == "" {
 		return 0, apperr.NotFound("book has no cover")
@@ -284,11 +383,16 @@ func (s *Service) CoverSize(ctx context.Context, blobKey string) (int64, error) 
 	if sz, ok := s.thumbs.getSize(blobKey); ok {
 		return sz, nil
 	}
-	v, err, _ := s.thumbs.sf.Do("size:"+blobKey, func() (any, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	ch := s.thumbs.sf.DoChan("size:"+blobKey, func() (any, error) {
 		if sz, ok := s.thumbs.getSize(blobKey); ok {
 			return sz, nil
 		}
-		info, err := s.blobs.Stat(ctx, blobKey)
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thumbSingleflightLimit)
+		defer cancel()
+		info, err := s.blobs.Stat(workCtx, blobKey)
 		if err != nil {
 			if errors.Is(err, blobstore.ErrNotExist) || errors.Is(err, os.ErrNotExist) {
 				return int64(0), apperr.NotFound("book has no cover")
@@ -298,10 +402,15 @@ func (s *Service) CoverSize(ctx context.Context, blobKey string) (int64, error) 
 		s.thumbs.putSize(blobKey, info.Size)
 		return info.Size, nil
 	})
-	if err != nil {
-		return 0, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return 0, res.Err
+		}
+		return res.Val.(int64), nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
 	}
-	return v.(int64), nil
 }
 
 type coverHashData struct {
@@ -309,32 +418,57 @@ type coverHashData struct {
 	raw  []byte // non-nil when this call (or its singleflight leader) already read the file
 }
 
-func (s *Service) resolveCoverHashData(ctx context.Context, storedHash, blobKey string) (coverHashData, error) {
+func (s *Service) resolveCoverHashData(ctx context.Context, workID, coverFile, storedHash, blobKey string) (coverHashData, error) {
 	if storedHash != "" {
 		return coverHashData{hash: storedHash}, nil
 	}
 	if h, ok := s.thumbs.getHash(blobKey); ok {
 		return coverHashData{hash: h}, nil
 	}
-	v, err, _ := s.thumbs.sf.Do("hash:"+blobKey, func() (any, error) {
+	if negErr, ok := s.thumbs.getNeg(negCoverKey(blobKey, "")); ok {
+		return coverHashData{}, negErr
+	}
+	if err := ctx.Err(); err != nil {
+		return coverHashData{}, err
+	}
+	ch := s.thumbs.sf.DoChan("hash:"+blobKey, func() (any, error) {
 		if h, ok := s.thumbs.getHash(blobKey); ok {
 			return coverHashData{hash: h}, nil
 		}
-		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		if negErr, ok := s.thumbs.getNeg(negCoverKey(blobKey, "")); ok {
+			return nil, negErr
+		}
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thumbSingleflightLimit)
 		defer cancel()
 		raw, err := s.readBoundedCoverBlob(workCtx, blobKey)
 		if err != nil {
+			if isUnprocessableCoverErr(err) {
+				s.thumbs.putNeg(negCoverKey(blobKey, ""), err)
+			}
 			return nil, err
 		}
 		h := shortCoverDigest(raw)
 		s.thumbs.putHash(blobKey, h)
 		s.thumbs.putSize(blobKey, int64(len(raw)))
+		// Best-effort backfill of legacy empty cover_hash so process restarts hit local disk thumbs directly.
+		if s.st != nil && workID != "" && coverFile != "" {
+			bfCtx, bfCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, _ = s.st.W.ExecContext(bfCtx,
+				`UPDATE works SET cover_hash = ? WHERE id = ? AND cover_file = ? AND cover_hash = ''`,
+				h, workID, coverFile)
+			bfCancel()
+		}
 		return coverHashData{hash: h, raw: raw}, nil
 	})
-	if err != nil {
-		return coverHashData{}, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return coverHashData{}, res.Err
+		}
+		return res.Val.(coverHashData), nil
+	case <-ctx.Done():
+		return coverHashData{}, ctx.Err()
 	}
-	return v.(coverHashData), nil
 }
 
 func shortCoverDigest(data []byte) string {
@@ -585,12 +719,12 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 		}
 	}
 
-	origFile, storedHash, err := s.loadWorkCoverMeta(ctx, hash)
+	origFile, workID, coverFile, storedHash, err := s.loadWorkCoverMetaWithWorkID(ctx, hash)
 	if err != nil {
 		return CoverResult{}, err
 	}
 
-	coverData, err := s.resolveCoverHashData(ctx, storedHash, origFile.BlobKey)
+	coverData, err := s.resolveCoverHashData(ctx, workID, coverFile, storedHash, origFile.BlobKey)
 	if err != nil {
 		return CoverResult{}, err
 	}
@@ -604,6 +738,10 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 	}
 
 	isRemote := s.IsRemoteStorage()
+	negKey := negCoverKey(origFile.BlobKey, coverHash)
+	if negErr, ok := s.thumbs.getNeg(negKey); ok {
+		return CoverResult{}, negErr
+	}
 	thumbKey := coverHash + ":w" + strconv.Itoa(bucket)
 	if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 		return thumbResult(origFile, coverHash, bucket, ent), nil
@@ -617,6 +755,9 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 	}
 
 	ch := s.thumbs.sf.DoChan(thumbKey, func() (any, error) {
+		if negErr, ok := s.thumbs.getNeg(negKey); ok {
+			return nil, negErr
+		}
 		if ent, ok := s.thumbs.getThumb(thumbKey); ok {
 			return ent, nil
 		}
@@ -624,10 +765,13 @@ func (s *Service) CoverRepresentation(ctx context.Context, hash string, requeste
 			s.thumbs.putThumb(ent)
 			return ent, nil
 		}
-		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), thumbSingleflightLimit)
 		defer cancel()
 		ent, err := s.renderCoverThumbnail(workCtx, thumbKey, origFile.BlobKey, coverData.raw, bucket, origFile, isRemote)
 		if err != nil {
+			if isUnprocessableCoverErr(err) {
+				s.thumbs.putNeg(negKey, err)
+			}
 			return nil, err
 		}
 		s.writeDiskThumb(coverHash, bucket, ent, origFile, isRemote)

@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -34,7 +36,10 @@ const (
 	minPresignTTL     = time.Minute
 	maxPresignTTL     = 24 * time.Hour
 
-	abortMultipartTimeout = 15 * time.Second
+	defaultStallTimeout    = 60 * time.Second
+	abortMultipartTimeout  = 15 * time.Second
+	deleteObjectsBatchSize = 1000
+	deleteFallbackWorkers  = 8
 )
 
 // S3Config configures an S3Store backed by official aws-sdk-go-v2/service/s3.
@@ -71,6 +76,7 @@ type S3Store struct {
 	presignTTL         time.Duration
 	singlePutThreshold int64
 	partSize           int64
+	stallTimeout       time.Duration
 }
 
 // NewS3 validates cfg and constructs an S3Store with separate API and presign clients.
@@ -131,7 +137,8 @@ func NewS3(cfg S3Config) (*S3Store, error) {
 					KeepAlive: 30 * time.Second,
 				}).DialContext,
 				TLSHandshakeTimeout:   15 * time.Second,
-				ResponseHeaderTimeout: 60 * time.Second,
+				ResponseHeaderTimeout: 30 * time.Second,
+				ExpectContinueTimeout: 2 * time.Second,
 				MaxIdleConns:          128,
 				MaxIdleConnsPerHost:   32,
 				IdleConnTimeout:       90 * time.Second,
@@ -171,11 +178,19 @@ func NewS3(cfg S3Config) (*S3Store, error) {
 		presignTTL:         presignTTL,
 		singlePutThreshold: threshold,
 		partSize:           partSize,
+		stallTimeout:       defaultStallTimeout,
 	}, nil
 }
 
 func (s *S3Store) Backend() Backend                { return BackendS3 }
 func (s *S3Store) LocalPath(string) (string, bool) { return "", false }
+
+func (s *S3Store) getStallTimeout() time.Duration {
+	if s.stallTimeout > 0 {
+		return s.stallTimeout
+	}
+	return defaultStallTimeout
+}
 
 func (s *S3Store) fullKey(cleanKey string) string {
 	if s.prefix == "" {
@@ -199,7 +214,7 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64, 
 			return err
 		}
 		if exists {
-			return nil
+			return fmt.Errorf("s3 put %q: %w", key, ErrAlreadyExists)
 		}
 	}
 	if size == 0 {
@@ -209,16 +224,16 @@ func (s *S3Store) Put(ctx context.Context, key string, r io.Reader, size int64, 
 		if rs, ok := r.(io.ReadSeeker); ok {
 			return s.putSingle(ctx, fk, rs, size, opts.ContentType)
 		}
-		// Non-seekable stream: read up to one part buffer; if EOF within the first part,
-		// use single PutObject, otherwise stream via S3 Multipart Upload.
-		return s.putStreaming(ctx, fk, r, opts.ContentType)
+		// Non-seekable stream: read lazily up to one partSize; if EOF within the first part,
+		// upload via single PutObject without pre-allocating a full 16 MiB buffer.
+		return s.putStreaming(ctx, fk, r, size, opts.ContentType)
 	}
 	if size > s.singlePutThreshold {
 		if ra, ok := r.(io.ReaderAt); ok {
 			return s.putMultipartReaderAt(ctx, fk, ra, size, opts.ContentType)
 		}
 	}
-	return s.putStreaming(ctx, fk, r, opts.ContentType)
+	return s.putStreaming(ctx, fk, r, size, opts.ContentType)
 }
 
 func (s *S3Store) PutFromFile(ctx context.Context, key, localPath string, opts PutOptions) (bool, error) {
@@ -276,19 +291,56 @@ func (s *S3Store) exists(ctx context.Context, fk string) (bool, error) {
 }
 
 func (s *S3Store) putSingle(ctx context.Context, fk string, body io.ReadSeeker, size int64, contentType string) error {
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	defer cancelReq(nil)
+
+	guarded := newStallReadSeeker(body, s.getStallTimeout(), func() {
+		cancelReq(ErrStallTimeout)
+	})
+	defer guarded.Stop()
+
 	in := &awss3.PutObjectInput{
 		Bucket:        aws.String(s.bucket),
 		Key:           aws.String(fk),
-		Body:          body,
+		Body:          guarded,
 		ContentLength: aws.Int64(size),
 	}
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
 	}
-	if _, err := s.apiClient.PutObject(ctx, in); err != nil {
+	if _, err := s.apiClient.PutObject(reqCtx, in); err != nil {
+		if errors.Is(context.Cause(reqCtx), ErrStallTimeout) {
+			return fmt.Errorf("s3 put %q: %w", fk, ErrStallTimeout)
+		}
 		return fmt.Errorf("s3 put %q: %w", fk, err)
 	}
 	return nil
+}
+
+func (s *S3Store) uploadPartGuarded(ctx context.Context, fk, uploadID string, partNum int32, body io.ReadSeeker, size int64) (*string, error) {
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	defer cancelReq(nil)
+
+	guarded := newStallReadSeeker(body, s.getStallTimeout(), func() {
+		cancelReq(ErrStallTimeout)
+	})
+	defer guarded.Stop()
+
+	out, err := s.apiClient.UploadPart(reqCtx, &awss3.UploadPartInput{
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(fk),
+		UploadId:      aws.String(uploadID),
+		PartNumber:    aws.Int32(partNum),
+		Body:          guarded,
+		ContentLength: aws.Int64(size),
+	})
+	if err != nil {
+		if errors.Is(context.Cause(reqCtx), ErrStallTimeout) {
+			return nil, fmt.Errorf("s3 upload part %d of %q: %w", partNum, fk, ErrStallTimeout)
+		}
+		return nil, fmt.Errorf("s3 upload part %d of %q: %w", partNum, fk, err)
+	}
+	return out.ETag, nil
 }
 
 // putMultipartReaderAt streams a large random-access source (e.g. *os.File) via S3 Multipart
@@ -319,20 +371,13 @@ func (s *S3Store) putMultipartReaderAt(ctx context.Context, fk string, ra io.Rea
 		}
 		n := min(partSize, size-off)
 		sr := io.NewSectionReader(ra, off, n)
-		out, err := s.apiClient.UploadPart(ctx, &awss3.UploadPartInput{
-			Bucket:        aws.String(s.bucket),
-			Key:           aws.String(fk),
-			UploadId:      aws.String(uploadID),
-			PartNumber:    aws.Int32(partNum),
-			Body:          sr,
-			ContentLength: aws.Int64(n),
-		})
+		etag, err := s.uploadPartGuarded(ctx, fk, uploadID, partNum, sr, n)
 		if err != nil {
-			return fmt.Errorf("s3 upload part %d of %q: %w", partNum, fk, err)
+			return err
 		}
 		parts = append(parts, types.CompletedPart{
 			PartNumber: aws.Int32(partNum),
-			ETag:       out.ETag,
+			ETag:       etag,
 		})
 		partNum++
 	}
@@ -343,17 +388,17 @@ func (s *S3Store) putMultipartReaderAt(ctx context.Context, fk string, ra io.Rea
 	return nil
 }
 
-// putStreaming uploads an arbitrary io.Reader using at most one partSize buffer in RAM.
-// Streams <= partSize finish in a single PutObject; larger streams use S3 Multipart Upload
-// and abort cleanly with a detached context on any error or cancellation.
-func (s *S3Store) putStreaming(ctx context.Context, fk string, r io.Reader, contentType string) error {
-	buf := make([]byte, s.partSize)
-	n, eof, err := readChunk(ctx, r, buf)
+// putStreaming uploads an arbitrary non-seekable io.Reader using lazy buffering up to partSize.
+// Streams <= partSize avoid allocating a full 16 MiB buffer and finish in a single PutObject;
+// larger streams use S3 Multipart Upload with one reusable partSize buffer and abort cleanly
+// with a detached context on any error or cancellation.
+func (s *S3Store) putStreaming(ctx context.Context, fk string, r io.Reader, sizeHint int64, contentType string) error {
+	first, eof, err := readChunkLazy(ctx, r, s.partSize, sizeHint)
 	if err != nil {
 		return err
 	}
 	if eof {
-		return s.putSingle(ctx, fk, bytes.NewReader(buf[:n]), int64(n), contentType)
+		return s.putSingle(ctx, fk, bytes.NewReader(first), int64(len(first)), contentType)
 	}
 
 	uploadID, err := s.createMultipart(ctx, fk, contentType)
@@ -369,6 +414,8 @@ func (s *S3Store) putStreaming(ctx context.Context, fk string, r io.Reader, cont
 
 	var parts []types.CompletedPart
 	partNum := int32(1)
+	buf := first
+	n := len(first)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -376,25 +423,23 @@ func (s *S3Store) putStreaming(ctx context.Context, fk string, r io.Reader, cont
 		if int(partNum) > maxMultipartParts {
 			return fmt.Errorf("s3 multipart %q: exceeded maximum %d parts", fk, maxMultipartParts)
 		}
-		out, err := s.apiClient.UploadPart(ctx, &awss3.UploadPartInput{
-			Bucket:        aws.String(s.bucket),
-			Key:           aws.String(fk),
-			UploadId:      aws.String(uploadID),
-			PartNumber:    aws.Int32(partNum),
-			Body:          bytes.NewReader(buf[:n]),
-			ContentLength: aws.Int64(int64(n)),
-		})
+		etag, err := s.uploadPartGuarded(ctx, fk, uploadID, partNum, bytes.NewReader(buf[:n]), int64(n))
 		if err != nil {
-			return fmt.Errorf("s3 upload part %d of %q: %w", partNum, fk, err)
+			return err
 		}
 		parts = append(parts, types.CompletedPart{
 			PartNumber: aws.Int32(partNum),
-			ETag:       out.ETag,
+			ETag:       etag,
 		})
 		if eof {
 			break
 		}
 		partNum++
+		if int64(cap(buf)) < s.partSize {
+			buf = make([]byte, s.partSize)
+		} else {
+			buf = buf[:s.partSize]
+		}
 		n, eof, err = readChunk(ctx, r, buf)
 		if err != nil {
 			return err
@@ -408,6 +453,49 @@ func (s *S3Store) putStreaming(ctx context.Context, fk string, r io.Reader, cont
 	}
 	completed = true
 	return nil
+}
+
+// readChunkLazy reads up to limit bytes without pre-allocating limit upfront, so small
+// non-seekable streams only allocate close to their actual byte length.
+func readChunkLazy(ctx context.Context, r io.Reader, limit, sizeHint int64) ([]byte, bool, error) {
+	initCap := int64(32 << 10)
+	if sizeHint > 0 && sizeHint < initCap {
+		initCap = sizeHint + 1
+	}
+	if initCap > limit {
+		initCap = limit
+	}
+	if initCap < 512 {
+		initCap = 512
+	}
+	buf := make([]byte, 0, int(initCap))
+	for int64(len(buf)) < limit {
+		if err := ctx.Err(); err != nil {
+			return buf, false, err
+		}
+		if len(buf) == cap(buf) {
+			nextCap := int64(cap(buf)) * 2
+			if nextCap > limit {
+				nextCap = limit
+			}
+			grown := make([]byte, len(buf), int(nextCap))
+			copy(grown, buf)
+			buf = grown
+		}
+		room := cap(buf)
+		if int64(room) > limit {
+			room = int(limit)
+		}
+		nr, rerr := r.Read(buf[len(buf):room])
+		buf = buf[:len(buf)+nr]
+		if rerr == io.EOF {
+			return buf, true, nil
+		}
+		if rerr != nil {
+			return buf, false, rerr
+		}
+	}
+	return buf, false, nil
 }
 
 func readChunk(ctx context.Context, r io.Reader, buf []byte) (n int, eof bool, err error) {
@@ -478,11 +566,24 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 		return nil, ObjectInfo{}, err
 	}
 	fk := s.fullKey(clean)
-	out, err := s.apiClient.GetObject(ctx, &awss3.GetObjectInput{
+
+	reqCtx, cancelReq := context.WithCancelCause(ctx)
+	timeout := s.getStallTimeout()
+	headerTimer := time.AfterFunc(timeout, func() {
+		cancelReq(ErrStallTimeout)
+	})
+
+	out, err := s.apiClient.GetObject(reqCtx, &awss3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(fk),
 	})
+	headerTimer.Stop()
 	if err != nil {
+		cause := context.Cause(reqCtx)
+		cancelReq(nil)
+		if errors.Is(cause, ErrStallTimeout) {
+			return nil, ObjectInfo{}, fmt.Errorf("s3 get %q: %w", key, ErrStallTimeout)
+		}
 		if isS3NotFound(err) {
 			return nil, ObjectInfo{}, fmt.Errorf("s3 get %q: %w", key, ErrNotExist)
 		}
@@ -496,7 +597,7 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 	if out.LastModified != nil {
 		info.ModTime = *out.LastModified
 	}
-	return out.Body, info, nil
+	return newStallReadCloser(out.Body, timeout, cancelReq), info, nil
 }
 
 func (s *S3Store) Stat(ctx context.Context, key string) (ObjectInfo, error) {
@@ -548,6 +649,9 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// DeletePrefix deletes all objects under prefix using paginated ListObjectsV2 + batch DeleteObjects
+// (falling back to bounded 8-way concurrent DeleteObject only when the gateway returns NotImplemented).
+// Continues past individual key failures and returns all aggregated errors via errors.Join.
 func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 	clean, err := CleanPrefix(prefix)
 	if err != nil {
@@ -555,9 +659,13 @@ func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 	}
 	listPrefix := s.fullKey(clean) + "/"
 	var token *string
+	var allErrs []error
+	useSingleFallback := false
+
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			allErrs = append(allErrs, err)
+			break
 		}
 		out, err := s.apiClient.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
 			Bucket:            aws.String(s.bucket),
@@ -566,28 +674,107 @@ func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 		})
 		if err != nil {
 			if isS3NotFound(err) {
-				return nil
+				break
 			}
-			return fmt.Errorf("s3 list %q: %w", prefix, err)
+			allErrs = append(allErrs, fmt.Errorf("s3 list %q: %w", prefix, err))
+			break
 		}
+
+		keys := make([]string, 0, len(out.Contents))
 		for _, obj := range out.Contents {
-			k := aws.ToString(obj.Key)
-			if k == "" {
-				continue
-			}
-			if _, derr := s.apiClient.DeleteObject(ctx, &awss3.DeleteObjectInput{
-				Bucket: aws.String(s.bucket),
-				Key:    aws.String(k),
-			}); derr != nil && !isS3NotFound(derr) {
-				return fmt.Errorf("s3 delete %q: %w", k, derr)
+			if k := aws.ToString(obj.Key); k != "" {
+				keys = append(keys, k)
 			}
 		}
+
+		for start := 0; start < len(keys); start += deleteObjectsBatchSize {
+			batch := keys[start:min(start+deleteObjectsBatchSize, len(keys))]
+			if !useSingleFallback {
+				batchErrs, notImpl := s.deleteBatch(ctx, batch)
+				if notImpl {
+					useSingleFallback = true
+				} else {
+					allErrs = append(allErrs, batchErrs...)
+					continue
+				}
+			}
+			allErrs = append(allErrs, s.deleteConcurrentFallback(ctx, batch)...)
+		}
+
 		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
 			break
 		}
 		token = out.NextContinuationToken
 	}
-	return nil
+	return errors.Join(allErrs...)
+}
+
+func (s *S3Store) deleteBatch(ctx context.Context, keys []string) (errs []error, notImplemented bool) {
+	objs := make([]types.ObjectIdentifier, len(keys))
+	for i, k := range keys {
+		objs[i] = types.ObjectIdentifier{Key: aws.String(k)}
+	}
+	out, err := s.apiClient.DeleteObjects(ctx, &awss3.DeleteObjectsInput{
+		Bucket: aws.String(s.bucket),
+		Delete: &types.Delete{
+			Objects: objs,
+			Quiet:   aws.Bool(true),
+		},
+	})
+	if err != nil {
+		if isS3NotImplemented(err) {
+			return nil, true
+		}
+		return []error{fmt.Errorf("s3 delete batch (%d keys): %w", len(keys), err)}, false
+	}
+	for _, de := range out.Errors {
+		code := aws.ToString(de.Code)
+		if code == "NoSuchKey" || code == "NotFound" {
+			continue
+		}
+		errs = append(errs, fmt.Errorf("s3 delete %q: %s: %s", aws.ToString(de.Key), code, aws.ToString(de.Message)))
+	}
+	return errs, false
+}
+
+func (s *S3Store) deleteConcurrentFallback(ctx context.Context, keys []string) []error {
+	workers := min(deleteFallbackWorkers, len(keys))
+	if workers <= 0 {
+		return nil
+	}
+	ch := make(chan string, len(keys))
+	for _, k := range keys {
+		ch <- k
+	}
+	close(ch)
+
+	var mu sync.Mutex
+	var errs []error
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range ch {
+				if err := ctx.Err(); err != nil {
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+					return
+				}
+				if _, derr := s.apiClient.DeleteObject(ctx, &awss3.DeleteObjectInput{
+					Bucket: aws.String(s.bucket),
+					Key:    aws.String(k),
+				}); derr != nil && !isS3NotFound(derr) {
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("s3 delete %q: %w", k, derr))
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return errs
 }
 
 func (s *S3Store) PresignGet(ctx context.Context, key string, opts PresignGetOptions) (string, bool, error) {
@@ -621,6 +808,103 @@ func (s *S3Store) PresignGet(ctx context.Context, key string, opts PresignGetOpt
 		return "", false, fmt.Errorf("s3 presign get %q: %w", key, err)
 	}
 	return req.URL, true, nil
+}
+
+// ── Per-transfer idle-stall watchdogs ──
+
+type stallReadSeeker struct {
+	rs      io.ReadSeeker
+	timeout time.Duration
+	onStall func()
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+}
+
+func newStallReadSeeker(rs io.ReadSeeker, timeout time.Duration, onStall func()) *stallReadSeeker {
+	s := &stallReadSeeker{
+		rs:      rs,
+		timeout: timeout,
+		onStall: onStall,
+	}
+	s.timer = time.AfterFunc(timeout, onStall)
+	return s
+}
+
+func (s *stallReadSeeker) touch() {
+	s.mu.Lock()
+	if !s.stopped && s.timer != nil {
+		s.timer.Reset(s.timeout)
+	}
+	s.mu.Unlock()
+}
+
+func (s *stallReadSeeker) Read(p []byte) (int, error) {
+	n, err := s.rs.Read(p)
+	if n > 0 {
+		s.touch()
+	}
+	return n, err
+}
+
+func (s *stallReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	s.touch()
+	return s.rs.Seek(offset, whence)
+}
+
+func (s *stallReadSeeker) Stop() {
+	s.mu.Lock()
+	s.stopped = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.mu.Unlock()
+}
+
+type stallReadCloser struct {
+	rc      io.ReadCloser
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+	stalled atomic.Bool
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func newStallReadCloser(rc io.ReadCloser, timeout time.Duration, cancel context.CancelCauseFunc) *stallReadCloser {
+	return &stallReadCloser{
+		rc:      rc,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+}
+
+func (s *stallReadCloser) Read(p []byte) (int, error) {
+	t := time.AfterFunc(s.timeout, func() {
+		s.stalled.Store(true)
+		s.cancel(ErrStallTimeout)
+		_ = s.rc.Close()
+	})
+	n, err := s.rc.Read(p)
+	t.Stop()
+	if err != nil && s.stalled.Load() {
+		return n, ErrStallTimeout
+	}
+	return n, err
+}
+
+func (s *stallReadCloser) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	err := s.rc.Close()
+	s.cancel(nil)
+	return err
 }
 
 func validateEndpointURL(name, raw string) error {
@@ -676,6 +960,21 @@ func isS3NotFound(err error) bool {
 	}
 	var respErr *smithyhttp.ResponseError
 	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound {
+		return true
+	}
+	return false
+}
+
+func isS3NotImplemented(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NotImplemented" {
+		return true
+	}
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotImplemented {
 		return true
 	}
 	return false

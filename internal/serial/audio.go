@@ -369,6 +369,7 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 	var projWork db.Work
 	var propagateReuse bool
 	var adoptedCoverReuse bool
+	var postCommitDeleteCoverKey string
 	if reused {
 		qTx := db.New(tx)
 		wRow, werr := qTx.GetWork(ctx, workID)
@@ -389,8 +390,9 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 		}
 		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
 		if createdCover && !adoptedCover {
-			s.deleteBlobBestEffort(blobstore.CoverKey(coverFile))
-			createdCover = false
+			// Defer unused cover deletion until strictly after tx.Commit() so we never hold
+			// the SQLite write lock across S3 network I/O; rollback still removes via cleanupCover().
+			postCommitDeleteCoverKey = blobstore.CoverKey(coverFile)
 		}
 		if changed || wnChanged {
 			propagateReuse = true
@@ -511,6 +513,9 @@ WHERE book_hash = ? AND deleted_at IS NULL`,
 		return AudioIngestResult{}, err
 	}
 	committed = true
+	if postCommitDeleteCoverKey != "" {
+		s.deleteBlobBestEffort(postCommitDeleteCoverKey)
+	}
 
 	var outAuthors []string
 	_ = json.Unmarshal([]byte(projWork.Authors), &outAuthors)

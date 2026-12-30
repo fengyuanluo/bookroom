@@ -65,7 +65,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, _ int64, 
 			if fi.IsDir() {
 				return fmt.Errorf("blobstore: destination %q is a directory", key)
 			}
-			return nil
+			return fmt.Errorf("local put %q: %w", key, ErrAlreadyExists)
 		} else if !errors.Is(statErr, os.ErrNotExist) {
 			return statErr
 		}
@@ -73,8 +73,14 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, _ int64, 
 	if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
 		return err
 	}
-	_, err = writeAtomicFile(ctx, dest, r, opts.NoClobber)
-	return err
+	created, err := writeAtomicFile(ctx, dest, r, opts.NoClobber)
+	if err != nil {
+		return err
+	}
+	if opts.NoClobber && !created {
+		return fmt.Errorf("local put %q: %w", key, ErrAlreadyExists)
+	}
+	return nil
 }
 
 func (s *LocalStore) PutFromFile(ctx context.Context, key, localPath string, opts PutOptions) (bool, error) {

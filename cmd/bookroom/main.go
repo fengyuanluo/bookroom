@@ -269,6 +269,7 @@ func (a *app) serve(ctx context.Context) error {
 		if !waitGroupTimeout(&wg, 5*time.Second) {
 			a.log.Warn("background goroutines did not stop within 5s; continuing shutdown")
 		}
+		a.storage.Close()
 		a.auth.Close()
 	}()
 	// Request contexts derive from serveCtx (not the signal ctx) so shutdown
@@ -322,6 +323,7 @@ func (a *app) housekeeping(ctx context.Context) {
 				os.Remove(filepath.Join(a.lib.TmpDir(), e.Name()))
 			}
 		}
+		a.storage.SweepPendingPurges(ctx)
 		select {
 		case <-ctx.Done():
 			return

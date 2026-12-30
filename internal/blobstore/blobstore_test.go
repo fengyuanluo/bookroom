@@ -94,8 +94,8 @@ func TestLocalStoreCRUDAndNoClobber(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(10), info.Size)
 
-	// NoClobber keeps existing data untouched.
-	require.NoError(t, st.Put(ctx, key, strings.NewReader("overwrite"), 9, blobstore.PutOptions{NoClobber: true}))
+	// NoClobber keeps existing data untouched and reports ErrAlreadyExists.
+	require.ErrorIs(t, st.Put(ctx, key, strings.NewReader("overwrite"), 9, blobstore.PutOptions{NoClobber: true}), blobstore.ErrAlreadyExists)
 	rc, _, err := st.Open(ctx, key)
 	require.NoError(t, err)
 	got, err := io.ReadAll(rc)

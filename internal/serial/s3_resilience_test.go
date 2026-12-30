@@ -1,0 +1,348 @@
+package serial
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"bookroom/internal/blobstore"
+	"bookroom/internal/legado"
+	"bookroom/internal/library"
+	"bookroom/internal/store"
+	"bookroom/internal/testutil"
+)
+
+type resilienceRT func(*http.Request) (*http.Response, error)
+
+func (f resilienceRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func makeSolidPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for i := range 16 {
+		img.SetRGBA(i%4, i/4, c)
+	}
+	var b bytes.Buffer
+	require.NoError(t, png.Encode(&b, img))
+	return b.Bytes()
+}
+
+// txProbeStore checks for every blob op whether the single SQLite writer connection is held.
+type txProbeStore struct {
+	blobstore.Store
+	st     *store.Store
+	on     atomic.Bool
+	mu     sync.Mutex
+	inTx   []string
+	total  int
+	prePut func(key string)
+}
+
+func (p *txProbeStore) probe(op, key string) {
+	if !p.on.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	c, err := p.st.W.Conn(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.total++
+	if err != nil {
+		p.inTx = append(p.inTx, op+" "+key)
+		return
+	}
+	_ = c.Close()
+}
+
+func (p *txProbeStore) Put(ctx context.Context, k string, r io.Reader, n int64, o blobstore.PutOptions) error {
+	p.probe("Put", k)
+	if p.prePut != nil {
+		p.prePut(k)
+	}
+	return p.Store.Put(ctx, k, r, n, o)
+}
+
+func (p *txProbeStore) PutFromFile(ctx context.Context, k, l string, o blobstore.PutOptions) (bool, error) {
+	p.probe("PutFromFile", k)
+	return p.Store.PutFromFile(ctx, k, l, o)
+}
+
+func (p *txProbeStore) Open(ctx context.Context, k string) (io.ReadCloser, blobstore.ObjectInfo, error) {
+	p.probe("Open(GET)", k)
+	return p.Store.Open(ctx, k)
+}
+
+func (p *txProbeStore) Stat(ctx context.Context, k string) (blobstore.ObjectInfo, error) {
+	p.probe("Stat(HEAD)", k)
+	return p.Store.Stat(ctx, k)
+}
+
+func (p *txProbeStore) Delete(ctx context.Context, k string) error {
+	p.probe("Delete", k)
+	return p.Store.Delete(ctx, k)
+}
+
+func (p *txProbeStore) assertClean(t *testing.T, name string) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	require.Empty(t, p.inTx, "zero S3 ops permitted inside SQLite write tx [%s]", name)
+	p.inTx, p.total = nil, 0
+}
+
+func newResilienceSerial(t *testing.T, rt http.RoundTripper) (*Service, *store.Store, *testutil.FakeS3, *txProbeStore, string) {
+	t.Helper()
+	fake := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+	cfg := blobstore.S3Config{Endpoint: fake.APIServer.URL, Region: "us-east-1", Bucket: "bkt", PathStyle: true}
+	if rt != nil {
+		cfg.HTTPClient = &http.Client{Transport: rt}
+	}
+	s3, err := blobstore.NewS3(cfg.WithCredentials(fake.AccessKey, fake.SecretKey))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	st, err := store.Open(context.Background(), filepath.Join(dir, "b.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	_, err = st.W.Exec(`INSERT INTO users (id, username, email, password_hash, is_admin, created_at, updated_at) VALUES ('u1','u1','u@e','h',1,1,1)`)
+	require.NoError(t, err)
+	p := &txProbeStore{Store: s3, st: st}
+	svc := New(st, dir)
+	svc.ConfigureBlobStore(p)
+	return svc, st, fake, p, dir
+}
+
+func sampleEPUBInput(cov []byte) IngestInput {
+	return IngestInput{
+		UserID: "u1", SourceID: "s", BookURL: "https://e/b", Title: "书", AuthorList: []string{"a"}, Format: "EPUB",
+		CoverBytes: cov, CoverMIME: "image/png",
+		Chapters: []ChapterInput{
+			{Title: "一", URL: "https://e/1", Content: "正文一"},
+			{Title: "二", URL: "https://e/2", Content: "正文二"},
+		},
+	}
+}
+
+func TestSerialS3TxProbeZeroNetworkInTx(t *testing.T) {
+	svc, st, _, p, _ := newResilienceSerial(t, nil)
+	ctx := context.Background()
+	p.on.Store(true)
+
+	r1, err := svc.IngestBook(ctx, sampleEPUBInput(testutil.PNG(t)))
+	require.NoError(t, err)
+	p.assertClean(t, "IngestBook EPUB new")
+
+	_, err = svc.AppendChapters(ctx, r1.WorkID, []ChapterInput{{Title: "三", URL: "https://e/3", Content: "三"}}, nil, "")
+	require.NoError(t, err)
+	p.assertClean(t, "AppendChapters")
+
+	chs := []ChapterInput{{Title: "x", URL: "https://e/1", Content: "xx"}}
+	_, err = svc.RebuildAllChapters(ctx, r1.WorkID, chs, nil, "")
+	require.NoError(t, err)
+	p.assertClean(t, "Rebuild")
+
+	_, err = st.W.Exec(`UPDATE library_books SET full_sha256=''`)
+	require.NoError(t, err)
+	_, err = svc.RebuildAllChapters(ctx, r1.WorkID, chs, nil, "")
+	require.NoError(t, err)
+	p.assertClean(t, "Rebuild unchanged legacy row full_sha256=''")
+
+	txt := sampleEPUBInput(testutil.PNG(t))
+	txt.Format, txt.Title = "TXT", "txt"
+	_, err = svc.IngestBook(ctx, txt)
+	require.NoError(t, err)
+	p.assertClean(t, "IngestBook TXT new")
+	_, err = svc.IngestBook(ctx, txt)
+	require.NoError(t, err)
+	p.assertClean(t, "IngestBook TXT re-import with cover")
+
+	a := AudioIngestInput{
+		UserID: "u1", SourceID: "s", BookURL: "https://e/a", Title: "听书", AuthorList: []string{"a"},
+		CoverBytes: makeSolidPNG(t, color.RGBA{1, 2, 3, 255}), CoverMIME: "image/png",
+		Chapters: []legado.Chapter{{Index: 0, Title: "1", URL: "https://e/a/1"}},
+	}
+	_, err = svc.IngestAudiobook(ctx, a)
+	require.NoError(t, err)
+	p.assertClean(t, "Audiobook new")
+
+	a.CoverBytes = makeSolidPNG(t, color.RGBA{200, 2, 3, 255})
+	_, err = svc.IngestAudiobook(ctx, a)
+	require.NoError(t, err)
+	p.assertClean(t, "Audiobook re-ingest upstream cover changed")
+}
+
+func TestSerialS3NoWriterStallOnSlowS3Delete(t *testing.T) {
+	inDel := make(chan struct{}, 8)
+	slow := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete {
+			inDel <- struct{}{}
+			time.Sleep(1500 * time.Millisecond)
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	svc, st, _, _, _ := newResilienceSerial(t, slow)
+	ctx := context.Background()
+	txt := sampleEPUBInput(testutil.PNG(t))
+	txt.Format = "TXT"
+	_, err := svc.IngestBook(ctx, txt)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() { _, e := svc.IngestBook(ctx, txt); done <- e }()
+	<-inDel
+
+	t0 := time.Now()
+	_, err = st.W.Exec(`UPDATE users SET updated_at=2`)
+	w := time.Since(t0)
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	require.Less(t, w, 500*time.Millisecond, "unrelated SQLite write must not be blocked by post-commit S3 DELETE (waited %v)", w)
+}
+
+func epubHasCover(t *testing.T, b []byte) bool {
+	t.Helper()
+	zr, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
+	require.NoError(t, err)
+	for _, f := range zr.File {
+		if f.Name == "OEBPS/cover.xhtml" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSerialS3AppendTransientCoverFailure(t *testing.T) {
+	var fail atomic.Bool
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		if fail.Load() && r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/covers/") {
+			return nil, errors.New("connection reset by peer")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	svc, _, fake, _, _ := newResilienceSerial(t, rt)
+	ctx := context.Background()
+	r1, err := svc.IngestBook(ctx, sampleEPUBInput(testutil.PNG(t)))
+	require.NoError(t, err)
+	b1, ok := fake.GetBytes(blobstore.BookKey(r1.Hash, r1.Hash+".epub"))
+	require.True(t, ok)
+	require.True(t, epubHasCover(t, b1))
+
+	fail.Store(true)
+	_, err = svc.AppendChapters(ctx, r1.WorkID, []ChapterInput{{Title: "三", URL: "https://e/3", Content: "三"}}, nil, "")
+	require.Error(t, err, "transient cover read failure must abort AppendChapters")
+
+	_, err = svc.RebuildAllChapters(ctx, r1.WorkID, []ChapterInput{{Title: "三", URL: "https://e/3", Content: "三"}}, nil, "")
+	require.Error(t, err, "transient cover read failure must abort RebuildAllChapters")
+}
+
+func TestSerialS3DeleteWorkAndLastBookCleanSupersededVersions(t *testing.T) {
+	t.Run("DeleteWork", func(t *testing.T) {
+		svc, st, fake, p, dir := newResilienceSerial(t, nil)
+		ctx := context.Background()
+		lib, err := library.NewWithBlobStore(st, dir, 64<<20, false, p)
+		require.NoError(t, err)
+
+		r, err := svc.IngestBook(ctx, sampleEPUBInput(testutil.PNG(t)))
+		require.NoError(t, err)
+		for _, c := range []string{"3", "4", "5"} {
+			_, err = svc.AppendChapters(ctx, r.WorkID, []ChapterInput{{Title: c, URL: "https://e/" + c, Content: c}}, nil, "")
+			require.NoError(t, err)
+		}
+		require.NoError(t, lib.DeleteWork(ctx, r.WorkID))
+
+		var n int
+		require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
+		require.Zero(t, n)
+		require.Empty(t, fake.Keys(), "DeleteWork must remove active and superseded EPUB versions plus cover")
+	})
+
+	t.Run("DeleteLastActiveBook", func(t *testing.T) {
+		svc, st, fake, p, dir := newResilienceSerial(t, nil)
+		ctx := context.Background()
+		lib, err := library.NewWithBlobStore(st, dir, 64<<20, false, p)
+		require.NoError(t, err)
+
+		r, err := svc.IngestBook(ctx, sampleEPUBInput(testutil.PNG(t)))
+		require.NoError(t, err)
+		latestHash := r.Hash
+		for _, c := range []string{"3", "4", "5"} {
+			upd, err := svc.AppendChapters(ctx, r.WorkID, []ChapterInput{{Title: c, URL: "https://e/" + c, Content: c}}, nil, "")
+			require.NoError(t, err)
+			latestHash = upd.Hash
+		}
+		require.NoError(t, lib.Delete(ctx, latestHash))
+
+		var n int
+		require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
+		require.Zero(t, n)
+		require.Empty(t, fake.Keys(), "Delete(lastHash) must remove superseded EPUB versions plus cover")
+	})
+}
+
+func TestSerialS3PrepareCoverCreatedFlagNoClobberRace(t *testing.T) {
+	for _, backend := range []string{"s3", "local"} {
+		t.Run(backend, func(t *testing.T) {
+			svc, _, fake, p, dir := newResilienceSerial(t, nil)
+			if backend == "local" {
+				l, err := blobstore.NewLocal(dir)
+				require.NoError(t, err)
+				p.Store = l
+			}
+			p.prePut = func(k string) {
+				if backend == "local" {
+					require.NoError(t, p.Store.Put(context.Background(), k, strings.NewReader("x"), 1, blobstore.PutOptions{}))
+				} else {
+					fake.PutRaw(k, []byte("x"), "image/png")
+				}
+			}
+			_, _, created, err := svc.prepareCoverFileCtx(context.Background(), "wk_"+strings.Repeat("a", 32), testutil.PNG(t), "image/png")
+			require.NoError(t, err)
+			require.False(t, created, "created must be false when NoClobber detects pre-existing object")
+		})
+	}
+}
+
+func TestSerialS3AmbiguousPutOrphanCleanup(t *testing.T) {
+	var cancel atomic.Pointer[context.CancelFunc]
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		if fn := cancel.Load(); fn != nil && r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/library/") {
+			req := r.Clone(context.Background())
+			req.Body = r.Body
+			resp, err := http.DefaultTransport.RoundTrip(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+			(*fn)()
+			return nil, context.Canceled
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	svc, st, fake, _, _ := newResilienceSerial(t, rt)
+	r, err := svc.IngestBook(context.Background(), sampleEPUBInput(nil))
+	require.NoError(t, err)
+	before := len(fake.Keys())
+
+	ctx, c := context.WithCancel(context.Background())
+	cancel.Store(&c)
+	_, err = svc.AppendChapters(ctx, r.WorkID, []ChapterInput{{Title: "3", URL: "https://e/3", Content: "3"}}, nil, "")
+	require.Error(t, err)
+
+	var n int
+	require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
+	require.Equal(t, 1, n)
+	require.Len(t, fake.Keys(), before, "ambiguous PUT must not leave an orphan EPUB in S3")
+}

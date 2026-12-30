@@ -340,6 +340,13 @@ func (s *Store) CheckpointWALTruncate(ctx context.Context) error {
 
 // Tx runs fn in one write transaction, committing when fn returns nil.
 func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
+	return s.TxRaw(ctx, func(_ *sql.Tx, q *db.Queries) error {
+		return fn(q)
+	})
+}
+
+// TxRaw runs fn in one write transaction, exposing both the raw *sql.Tx and sqlc *db.Queries.
+func (s *Store) TxRaw(ctx context.Context, fn func(tx *sql.Tx, q *db.Queries) error) error {
 	start := time.Now()
 	defer func() {
 		if dur := time.Since(start); dur > 2*time.Second {
@@ -351,7 +358,7 @@ func (s *Store) Tx(ctx context.Context, fn func(q *db.Queries) error) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := fn(db.New(tx)); err != nil {
+	if err := fn(tx, db.New(tx)); err != nil {
 		return err
 	}
 	return tx.Commit()

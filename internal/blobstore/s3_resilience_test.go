@@ -1,0 +1,302 @@
+package blobstore_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"bookroom/internal/blobstore"
+	"bookroom/internal/testutil"
+)
+
+func newResilienceS3(t *testing.T, prefix string) (*blobstore.S3Store, *testutil.FakeS3) {
+	t.Helper()
+	f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+	s, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:           f.APIServer.URL,
+		PublicEndpoint:     f.PublicServer.URL,
+		Bucket:             "bkt",
+		PathStyle:          true,
+		Prefix:             prefix,
+		MultipartPartSize:  5 << 20,
+		SinglePutThreshold: 5 << 20,
+	}.WithCredentials(f.AccessKey, f.SecretKey))
+	require.NoError(t, err)
+	return s, f
+}
+
+func TestS3PresignNastyNamesAndKeyValidation(t *testing.T) {
+	s, f := newResilienceS3(t, "pre fix/中文")
+	ctx := context.Background()
+	require.NoError(t, s.Put(ctx, "library/ab/abc/x.epub", strings.NewReader("data"), 4, blobstore.PutOptions{}))
+	require.Contains(t, f.Keys(), "pre fix/中文/library/ab/abc/x.epub")
+
+	names := []string{
+		"三体.epub",
+		`a"b.epub`,
+		`a\b.epub`,
+		"a\r\nSet-Cookie: x=1.epub",
+		"100%25+& =?#;.epub",
+		"it's (1)*.epub",
+		"😀\x00.txt",
+		strings.Repeat("长", 300) + ".epub",
+		"\xff\xfe.epub",
+		"",
+		"..",
+		"a;b=c.epub",
+	}
+	for _, n := range names {
+		d := blobstore.FormatAttachmentDisposition(n)
+		u, ok, err := s.PresignGet(ctx, "library/ab/abc/x.epub", blobstore.PresignGetOptions{
+			ContentDisposition: d,
+			ContentType:        "application/epub+zip",
+		})
+		require.NoError(t, err)
+		require.True(t, ok)
+		resp, err := http.Get(u)
+		require.NoError(t, err)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		_, _, perr := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+		require.Equal(t, http.StatusOK, resp.StatusCode, "name=%q", n)
+		require.Equal(t, "data", string(b), "name=%q", n)
+		require.NoError(t, perr, "name=%q", n)
+		require.LessOrEqual(t, len(u), 2000, "name=%q", n)
+	}
+	for _, k := range []string{"../x", "a/../b", "/a", "a//b", "a/./b", `a\b`, "a\x00", ""} {
+		_, _, err := s.PresignGet(ctx, k, blobstore.PresignGetOptions{})
+		require.Error(t, err, "traversal key %q must be rejected", k)
+	}
+	require.Error(t, s.DeletePrefix(ctx, ""))
+	require.Error(t, s.DeletePrefix(ctx, "/"))
+}
+
+type testStream struct {
+	left  int64
+	onEnd error
+	hook  func(left int64)
+}
+
+func (s *testStream) Read(p []byte) (int, error) {
+	if s.hook != nil {
+		s.hook(s.left)
+	}
+	if s.left <= 0 {
+		return 0, s.onEnd
+	}
+	n := int64(len(p))
+	if n > s.left {
+		n = s.left
+	}
+	s.left -= n
+	return int(n), nil
+}
+
+func TestS3MultipartAbortResilience(t *testing.T) {
+	s, f := newResilienceS3(t, "")
+	require.Error(t, s.Put(context.Background(), "a/b", &testStream{left: 12 << 20, onEnd: errors.New("client gone")}, -1, blobstore.PutOptions{}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.Error(t, s.Put(ctx, "a/b", &testStream{left: 30 << 20, onEnd: io.EOF, hook: func(l int64) {
+		if l < 15<<20 {
+			cancel()
+		}
+	}}, -1, blobstore.PutOptions{}))
+
+	f.FailCompletePart = func(string) error { return errors.New("complete fail") }
+	require.Error(t, s.Put(context.Background(), "a/b", &testStream{left: 12 << 20, onEnd: io.EOF}, -1, blobstore.PutOptions{}))
+	f.FailCompletePart = nil
+
+	f.FailUploadPart = func(_ string, n int) error {
+		if n == 2 {
+			return errors.New("part 2 fail")
+		}
+		return nil
+	}
+	p := filepath.Join(t.TempDir(), "big")
+	require.NoError(t, os.WriteFile(p, make([]byte, 12<<20), 0o600))
+	_, err := s.PutFromFile(context.Background(), "a/b", p, blobstore.PutOptions{})
+	require.Error(t, err)
+	require.Zero(t, f.ActiveMultipartCount())
+	require.GreaterOrEqual(t, f.AbortedMultipartCount(), 4)
+	require.Empty(t, f.Keys())
+}
+
+func TestS3SmallNonSeekableStreamLazyAlloc(t *testing.T) {
+	f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+	s, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:  f.APIServer.URL,
+		Bucket:    "bkt",
+		PathStyle: true,
+	}.WithCredentials(f.AccessKey, f.SecretKey))
+	require.NoError(t, err)
+
+	// Warm up client/runtime allocations.
+	require.NoError(t, s.Put(context.Background(), "a/warm", &testStream{left: 64, onEnd: io.EOF}, 64, blobstore.PutOptions{}))
+	f.ResetCounters()
+
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{"known_size_1KiB", 1024},
+		{"unknown_size_1KiB", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.ResetCounters()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			require.NoError(t, s.Put(context.Background(), "a/"+tc.name, &testStream{left: 1024, onEnd: io.EOF}, tc.size, blobstore.PutOptions{}))
+			runtime.ReadMemStats(&after)
+			allocBytes := after.TotalAlloc - before.TotalAlloc
+			require.Less(t, allocBytes, uint64(2<<20), "tiny stream should not allocate 16 MiB part buffer (got %d bytes)", allocBytes)
+			require.Equal(t, 1, f.CountRequests("api", "PutObject"))
+			require.Zero(t, f.CountRequests("api", "CreateMultipartUpload"))
+		})
+	}
+}
+
+func TestS3BlackholePutStallTimeout(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var conns []net.Conn
+	defer func() {
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+
+	s, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:  "http://" + ln.Addr().String(),
+		Bucket:    "bkt",
+		PathStyle: true,
+	}.WithCredentials("ak", "sk"))
+	require.NoError(t, err)
+	s.SetStallTimeoutForTest(150 * time.Millisecond)
+
+	p := filepath.Join(t.TempDir(), "f")
+	require.NoError(t, os.WriteFile(p, make([]byte, 20<<20), 0o600))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	_, err = s.PutFromFile(ctx, "a/b", p, blobstore.PutOptions{})
+	d := time.Since(t0)
+	require.Error(t, err)
+	require.ErrorIs(t, err, blobstore.ErrStallTimeout)
+	require.Less(t, d, 5*time.Second, "stalled upload took %v", d)
+}
+
+func TestS3StalledGetBodyTimeout(t *testing.T) {
+	t.Parallel()
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		_, _ = w.Write([]byte("abc"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	})}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	s, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:  "http://" + ln.Addr().String(),
+		Bucket:    "bkt",
+		PathStyle: true,
+	}.WithCredentials("ak", "sk"))
+	require.NoError(t, err)
+	s.SetStallTimeoutForTest(150 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rc, _, err := s.Open(ctx, "a/b")
+	require.NoError(t, err)
+	t0 := time.Now()
+	_, err = io.ReadAll(rc)
+	_ = rc.Close()
+	d := time.Since(t0)
+	require.Error(t, err)
+	require.ErrorIs(t, err, blobstore.ErrStallTimeout)
+	require.Less(t, d, 5*time.Second, "stalled GET body took %v", d)
+}
+
+func TestS3DeletePrefixBatchAndFallback(t *testing.T) {
+	t.Run("batch_delete_over_1000_and_poison_error", func(t *testing.T) {
+		s, f := newResilienceS3(t, "")
+		ctx := context.Background()
+		for i := range 1200 {
+			f.PutRaw(fmt.Sprintf("objects/u1/f%04d", i), []byte("x"), "")
+		}
+		f.PutRaw("objects/u2/keep", []byte("y"), "")
+		poison := "objects/u1/f0003"
+		f.FailDeleteKey = func(key string) error {
+			if key == poison {
+				return errors.New("simulated delete error")
+			}
+			return nil
+		}
+		f.ResetCounters()
+		err := s.DeletePrefix(ctx, "objects/u1")
+		require.Error(t, err)
+		require.Contains(t, err.Error(), poison)
+		require.Equal(t, 2, f.CountRequests("api", "DeleteObjects"))
+		require.Zero(t, f.CountRequests("api", "DeleteObject"))
+		require.ElementsMatch(t, []string{poison, "objects/u2/keep"}, f.Keys())
+	})
+
+	t.Run("not_implemented_falls_back_to_concurrent_delete", func(t *testing.T) {
+		s, f := newResilienceS3(t, "")
+		ctx := context.Background()
+		f.DisableBatchDelete = true
+		for i := range 50 {
+			f.PutRaw(fmt.Sprintf("objects/u1/f%02d", i), []byte("x"), "")
+		}
+		poison := "objects/u1/f03"
+		f.FailDeleteKey = func(key string) error {
+			if key == poison {
+				return errors.New("simulated single delete error")
+			}
+			return nil
+		}
+		f.ResetCounters()
+		err := s.DeletePrefix(ctx, "objects/u1")
+		require.Error(t, err)
+		require.Equal(t, 1, f.CountRequests("api", "DeleteObjects"))
+		// 49 healthy keys (1 call each) + 1 poison key (retried by AWS SDK up to 3 attempts).
+		require.GreaterOrEqual(t, f.CountRequests("api", "DeleteObject"), 50)
+		require.Equal(t, []string{poison}, f.Keys())
+	})
+}

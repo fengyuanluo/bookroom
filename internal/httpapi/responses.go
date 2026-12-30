@@ -170,10 +170,10 @@ func (f fileResponse) write(w http.ResponseWriter) error {
 		}
 		// Never cache a 307 containing an expiring presigned signature; payload headers are
 		// carried on the presigned S3 response via response-content-{type,disposition}.
+		// Preserve existing Vary tokens (e.g. Vary: Origin set by corsMiddleware).
 		h.Del("Content-Type")
 		h.Del("Content-Length")
 		h.Del("Content-Disposition")
-		h.Del("Vary")
 		h.Set("Cache-Control", "private, no-store")
 		h.Set("Location", signedURL)
 		w.WriteHeader(http.StatusTemporaryRedirect)

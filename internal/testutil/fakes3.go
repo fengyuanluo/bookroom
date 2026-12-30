@@ -69,9 +69,11 @@ type FakeS3 struct {
 	requests      []RecordedS3Request
 
 	// Optional hooks for fault injection / pagination testing.
-	MaxListKeys      int
-	FailUploadPart   func(key string, partNumber int) error
-	FailCompletePart func(key string) error
+	MaxListKeys        int
+	DisableBatchDelete bool
+	FailUploadPart     func(key string, partNumber int) error
+	FailCompletePart   func(key string) error
+	FailDeleteKey      func(key string) error
 }
 
 // NewFakeS3 creates and starts a dual-endpoint FakeS3 registered for automatic cleanup.
@@ -225,6 +227,11 @@ func (f *FakeS3) serve(w http.ResponseWriter, r *http.Request, endpoint string) 
 
 	q := r.URL.Query()
 	if !hasSlash || key == "" {
+		if r.Method == http.MethodPost && q.Has("delete") {
+			f.record(endpoint, "DeleteObjects", r, "", presigned)
+			f.handleDeleteObjects(w, r)
+			return
+		}
 		if r.Method == http.MethodGet && (q.Get("list-type") == "2" || q.Has("prefix") || q.Get("list-type") == "") {
 			f.record(endpoint, "ListObjectsV2", r, "", presigned)
 			f.handleListV2(w, r)
@@ -486,10 +493,64 @@ func (f *FakeS3) handleGetObject(w http.ResponseWriter, r *http.Request, key str
 }
 
 func (f *FakeS3) handleDeleteObject(w http.ResponseWriter, key string) {
+	if f.FailDeleteKey != nil {
+		if err := f.FailDeleteKey(key); err != nil {
+			writeFakeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+			return
+		}
+	}
 	f.mu.Lock()
 	delete(f.objects, key)
 	f.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (f *FakeS3) handleDeleteObjects(w http.ResponseWriter, r *http.Request) {
+	if f.DisableBatchDelete {
+		writeFakeS3Error(w, http.StatusNotImplemented, "NotImplemented", "batch delete disabled")
+		return
+	}
+	type delObj struct {
+		Key string `xml:"Key"`
+	}
+	type delReq struct {
+		Quiet   bool     `xml:"Quiet"`
+		Objects []delObj `xml:"Object"`
+	}
+	var req delReq
+	if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeFakeS3Error(w, http.StatusBadRequest, "MalformedXML", err.Error())
+		return
+	}
+	type deletedItem struct {
+		Key string `xml:"Key"`
+	}
+	type errItem struct {
+		Key     string `xml:"Key"`
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	}
+	type delResp struct {
+		XMLName xml.Name      `xml:"http://s3.amazonaws.com/doc/2006-03-01/ DeleteResult"`
+		Deleted []deletedItem `xml:"Deleted,omitempty"`
+		Errors  []errItem     `xml:"Error,omitempty"`
+	}
+	var resp delResp
+	for _, o := range req.Objects {
+		if f.FailDeleteKey != nil {
+			if err := f.FailDeleteKey(o.Key); err != nil {
+				resp.Errors = append(resp.Errors, errItem{Key: o.Key, Code: "InternalError", Message: err.Error()})
+				continue
+			}
+		}
+		f.mu.Lock()
+		delete(f.objects, o.Key)
+		f.mu.Unlock()
+		if !req.Quiet {
+			resp.Deleted = append(resp.Deleted, deletedItem{Key: o.Key})
+		}
+	}
+	writeXML(w, http.StatusOK, resp)
 }
 
 func (f *FakeS3) handleListV2(w http.ResponseWriter, r *http.Request) {

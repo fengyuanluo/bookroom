@@ -27,6 +27,13 @@ const (
 // It wraps os.ErrNotExist so errors.Is(err, os.ErrNotExist) also matches.
 var ErrNotExist = fmt.Errorf("blobstore: object %w", os.ErrNotExist)
 
+// ErrAlreadyExists is returned by Put when PutOptions.NoClobber is true and the target key already exists.
+// It wraps os.ErrExist so errors.Is(err, os.ErrExist) also matches.
+var ErrAlreadyExists = fmt.Errorf("blobstore: object %w", os.ErrExist)
+
+// ErrStallTimeout is returned when an S3 upload or download makes no progress for the idle stall timeout.
+var ErrStallTimeout = errors.New("blobstore: s3 transfer stalled")
+
 // PutOptions controls object upload behavior.
 type PutOptions struct {
 	ContentType string
@@ -34,7 +41,10 @@ type PutOptions struct {
 	// Local-only placement hints (ignored by S3Store):
 	MoveSource     bool // attempt atomic os.Rename from localPath in PutFromFile
 	HardlinkSource bool // attempt os.Link from localPath when source is not a symlink
-	NoClobber      bool // leave an already-present object untouched
+
+	// NoClobber leaves an already-present object untouched: Put returns ErrAlreadyExists
+	// and PutFromFile returns (false, nil) when the destination object already exists.
+	NoClobber bool
 }
 
 // ObjectInfo holds metadata returned by Open and Stat.

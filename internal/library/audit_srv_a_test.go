@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"bookroom/internal/blobstore"
 	"bookroom/internal/model"
 	"bookroom/internal/store/db"
 )
@@ -246,16 +247,20 @@ func TestAuditSrvA_S2_07_S3_01_S3_02_S3_05_S3_06_S3_15_HotCacheHardening(t *test
 		assert.ErrorIs(t, err, os.ErrNotExist)
 	})
 
-	// S3-04: concurrent copyFile with unique temp files.
+	// S3-04: concurrent local PutFromFile with unique temp files.
 	t.Run("concurrent_copy_file", func(t *testing.T) {
 		dir := t.TempDir()
+		blobs, err := blobstore.NewLocal(dir)
+		require.NoError(t, err)
 		dataA := bytes.Repeat([]byte("A"), 128<<10)
 		dataB := bytes.Repeat([]byte("B"), 128<<10)
 		srcA := filepath.Join(dir, "a.bin")
 		srcB := filepath.Join(dir, "b.bin")
-		dest := filepath.Join(dir, "dest.bin")
 		require.NoError(t, os.WriteFile(srcA, dataA, 0o640))
 		require.NoError(t, os.WriteFile(srcB, dataB, 0o640))
+		const key = "library/ab/abcd/dest.bin"
+		dest, ok := blobs.LocalPath(key)
+		require.True(t, ok)
 		for range 20 {
 			_ = os.Remove(dest)
 			var wg sync.WaitGroup
@@ -265,14 +270,14 @@ func TestAuditSrvA_S2_07_S3_01_S3_02_S3_05_S3_06_S3_15_HotCacheHardening(t *test
 			go func() {
 				defer wg.Done()
 				<-start
-				if err := copyFile(srcA, dest); err != nil {
+				if _, err := blobs.PutFromFile(ctx, key, srcA, blobstore.PutOptions{}); err != nil {
 					errs.Add(1)
 				}
 			}()
 			go func() {
 				defer wg.Done()
 				<-start
-				if err := copyFile(srcB, dest); err != nil {
+				if _, err := blobs.PutFromFile(ctx, key, srcB, blobstore.PutOptions{}); err != nil {
 					errs.Add(1)
 				}
 			}()
