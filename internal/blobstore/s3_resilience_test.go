@@ -453,3 +453,63 @@ func TestS3WatchdogNoFalsePositiveAndNoLeak(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	require.LessOrEqual(t, runtime.NumGoroutine(), base+5)
 }
+
+func TestS3BatchDeleteSilently200(t *testing.T) {
+	t.Run("batch_silent_200_falls_back_to_single_delete", func(t *testing.T) {
+		f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+		rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Proto:      "HTTP/1.1",
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		s, err := blobstore.NewS3(blobstore.S3Config{
+			Endpoint:   f.APIServer.URL,
+			Bucket:     "bkt",
+			PathStyle:  true,
+			HTTPClient: &http.Client{Transport: rt},
+		}.WithCredentials(f.AccessKey, f.SecretKey))
+		require.NoError(t, err)
+		f.PutRaw("objects/u/1", []byte("x"), "")
+		f.PutRaw("objects/u/2", []byte("y"), "")
+		require.NoError(t, s.DeletePrefix(context.Background(), "objects/u"))
+		require.Empty(t, f.Keys(), "silent-200 batch delete must trigger single-delete fallback and remove all keys")
+	})
+
+	t.Run("silent_200_on_both_batch_and_single_returns_error", func(t *testing.T) {
+		f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+		rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+			if (r.Method == http.MethodPost && r.URL.Query().Has("delete")) || r.Method == http.MethodDelete {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Proto:      "HTTP/1.1",
+					ProtoMajor: 1,
+					ProtoMinor: 1,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		s, err := blobstore.NewS3(blobstore.S3Config{
+			Endpoint:   f.APIServer.URL,
+			Bucket:     "bkt",
+			PathStyle:  true,
+			HTTPClient: &http.Client{Transport: rt},
+		}.WithCredentials(f.AccessKey, f.SecretKey))
+		require.NoError(t, err)
+		f.PutRaw("objects/u/1", []byte("x"), "")
+		err = s.DeletePrefix(context.Background(), "objects/u")
+		require.Error(t, err, "DeletePrefix must error if objects still remain after fallback delete")
+		require.Equal(t, []string{"objects/u/1"}, f.Keys())
+	})
+}

@@ -651,63 +651,103 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 
 // DeletePrefix deletes all objects under prefix using paginated ListObjectsV2 + batch DeleteObjects
 // (falling back to bounded 8-way concurrent DeleteObject when the gateway rejects the batch request
-// with any 4xx or 501 status). Continues past individual key failures and returns all aggregated
-// errors via errors.Join.
+// with any 4xx or 501 status, or silently returns 200 without deleting objects). Continues past
+// individual key failures and returns all aggregated errors via errors.Join.
 func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 	clean, err := CleanPrefix(prefix)
 	if err != nil {
 		return err
 	}
 	listPrefix := s.fullKey(clean) + "/"
-	var token *string
 	var allErrs []error
 	useSingleFallback := false
+	sawBatchDelete := false
 
-	for {
-		if err := ctx.Err(); err != nil {
-			allErrs = append(allErrs, err)
-			break
-		}
-		out, err := s.apiClient.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
-			Bucket:            aws.String(s.bucket),
-			Prefix:            aws.String(listPrefix),
-			ContinuationToken: token,
-		})
-		if err != nil {
-			if isS3NotFound(err) {
+	runPass := func(forceSingle bool) {
+		var token *string
+		for {
+			if err := ctx.Err(); err != nil {
+				allErrs = append(allErrs, err)
 				break
 			}
-			allErrs = append(allErrs, fmt.Errorf("s3 list %q: %w", prefix, err))
-			break
-		}
-
-		keys := make([]string, 0, len(out.Contents))
-		for _, obj := range out.Contents {
-			if k := aws.ToString(obj.Key); k != "" {
-				keys = append(keys, k)
+			out, err := s.apiClient.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+				Bucket:            aws.String(s.bucket),
+				Prefix:            aws.String(listPrefix),
+				ContinuationToken: token,
+			})
+			if err != nil {
+				if isS3NotFound(err) {
+					break
+				}
+				allErrs = append(allErrs, fmt.Errorf("s3 list %q: %w", prefix, err))
+				break
 			}
-		}
 
-		for start := 0; start < len(keys); start += deleteObjectsBatchSize {
-			batch := keys[start:min(start+deleteObjectsBatchSize, len(keys))]
-			if !useSingleFallback {
-				batchErrs, fallback := s.deleteBatch(ctx, batch)
-				if fallback {
-					useSingleFallback = true
-				} else {
-					allErrs = append(allErrs, batchErrs...)
-					continue
+			keys := make([]string, 0, len(out.Contents))
+			for _, obj := range out.Contents {
+				if k := aws.ToString(obj.Key); k != "" {
+					keys = append(keys, k)
 				}
 			}
-			allErrs = append(allErrs, s.deleteConcurrentFallback(ctx, batch)...)
-		}
 
-		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
-			break
+			for start := 0; start < len(keys); start += deleteObjectsBatchSize {
+				batch := keys[start:min(start+deleteObjectsBatchSize, len(keys))]
+				if !forceSingle && !useSingleFallback {
+					sawBatchDelete = true
+					batchErrs, fallback := s.deleteBatch(ctx, batch)
+					if fallback {
+						useSingleFallback = true
+					} else {
+						allErrs = append(allErrs, batchErrs...)
+						continue
+					}
+				}
+				allErrs = append(allErrs, s.deleteConcurrentFallback(ctx, batch)...)
+			}
+
+			if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+				break
+			}
+			token = out.NextContinuationToken
 		}
-		token = out.NextContinuationToken
+	}
+
+	runPass(false)
+
+	// Guard against non-standard gateways that ignore ?delete and silently reply 200 OK with an
+	// empty body: verify with a single MaxKeys=1 ListObjectsV2, and if anything remains despite 0
+	// reported errors, run one bounded per-key DeleteObject fallback pass.
+	if len(allErrs) == 0 && sawBatchDelete && !useSingleFallback && ctx.Err() == nil {
+		rem, lerr := s.hasObjectsUnderPrefix(ctx, listPrefix)
+		if lerr != nil {
+			allErrs = append(allErrs, fmt.Errorf("s3 verify delete prefix %q: %w", prefix, lerr))
+		} else if rem {
+			runPass(true)
+			if len(allErrs) == 0 && ctx.Err() == nil {
+				if stillRem, verr := s.hasObjectsUnderPrefix(ctx, listPrefix); verr != nil {
+					allErrs = append(allErrs, fmt.Errorf("s3 verify fallback delete prefix %q: %w", prefix, verr))
+				} else if stillRem {
+					allErrs = append(allErrs, fmt.Errorf("s3 delete prefix %q: objects still remain after fallback delete", prefix))
+				}
+			}
+		}
 	}
 	return errors.Join(allErrs...)
+}
+
+func (s *S3Store) hasObjectsUnderPrefix(ctx context.Context, listPrefix string) (bool, error) {
+	out, err := s.apiClient.ListObjectsV2(ctx, &awss3.ListObjectsV2Input{
+		Bucket:  aws.String(s.bucket),
+		Prefix:  aws.String(listPrefix),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		if isS3NotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return len(out.Contents) > 0, nil
 }
 
 func (s *S3Store) deleteBatch(ctx context.Context, keys []string) (errs []error, fallback bool) {

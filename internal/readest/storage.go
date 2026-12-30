@@ -1223,14 +1223,20 @@ func (s *Storage) pendingPurgePath(userID string) string {
 	return filepath.Join(s.pendingPurgeDir, userID)
 }
 
+const pendingPurgePreparingPrefix = "preparing "
+
 func (s *Storage) writePendingPurgeMarker(userID string) error {
+	return s.writePendingPurgeMarkerWithContent(userID, time.Now().UTC().Format(time.RFC3339)+"\n")
+}
+
+func (s *Storage) writePendingPurgeMarkerWithContent(userID, content string) error {
 	if s.pendingPurgeDir == "" {
 		return nil
 	}
 	if err := os.MkdirAll(s.pendingPurgeDir, 0o750); err != nil {
 		return err
 	}
-	return os.WriteFile(s.pendingPurgePath(userID), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+	return os.WriteFile(s.pendingPurgePath(userID), []byte(content), 0o600)
 }
 
 func (s *Storage) removePendingPurgeMarker(userID string) {
@@ -1238,6 +1244,24 @@ func (s *Storage) removePendingPurgeMarker(userID string) {
 		return
 	}
 	_ = os.Remove(s.pendingPurgePath(userID))
+}
+
+// PreparePurgeUser records a durable "preparing" marker under DATA_DIR/pending-purges/<userID>
+// BEFORE the user row is deleted from SQLite so a crash between DB deletion and async purge
+// startup never leaks S3 objects. Call CancelPurgeUser if DB deletion fails.
+func (s *Storage) PreparePurgeUser(userID string) error {
+	if !isSafePurgeUserID(userID) {
+		return nil
+	}
+	return s.writePendingPurgeMarkerWithContent(userID, pendingPurgePreparingPrefix+time.Now().UTC().Format(time.RFC3339)+"\n")
+}
+
+// CancelPurgeUser removes a prepared purge marker when user deletion in SQLite fails.
+func (s *Storage) CancelPurgeUser(userID string) {
+	if !isSafePurgeUserID(userID) {
+		return
+	}
+	s.removePendingPurgeMarker(userID)
 }
 
 // PurgeUser removes a deleted user's objects from storage synchronously. A durable marker under
@@ -1328,6 +1352,21 @@ func (s *Storage) SweepPendingPurges(ctx context.Context) {
 		uid := e.Name()
 		if !isSafePurgeUserID(uid) {
 			continue
+		}
+		// If the marker was written by PreparePurgeUser before DB user deletion and the
+		// user still exists in SQLite, a crash happened before DeleteUser committed: clear
+		// the stale marker without deleting the live user's objects.
+		if raw, rerr := os.ReadFile(s.pendingPurgePath(uid)); rerr == nil &&
+			strings.HasPrefix(string(raw), pendingPurgePreparingPrefix) && s.st != nil && s.st.R != nil {
+			var dummy int
+			uerr := s.st.R.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ? LIMIT 1`, uid).Scan(&dummy)
+			if uerr == nil {
+				s.removePendingPurgeMarker(uid)
+				continue
+			}
+			if !errors.Is(uerr, sql.ErrNoRows) {
+				continue
+			}
 		}
 		if err := s.blobs.DeletePrefix(ctx, blobstore.UserObjectsPrefix(uid)); err != nil {
 			slog.Warn("readest: pending user purge retry failed", "user", uid, "err", err)

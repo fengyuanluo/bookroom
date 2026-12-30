@@ -1153,6 +1153,34 @@ func (s *Service) sha256Blob(ctx context.Context, key string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// bookBlobLocks is a process-wide leaf hash-sharded lock shared between library post-commit
+// book blob deletions and serial book publishes so a slow S3 DELETE can never race with a
+// concurrent same-hash re-import. Callers must treat it strictly as a leaf lock.
+var bookBlobLocks [256]sync.Mutex
+
+// LockBookHash acquires the leaf mutex shard for bookHash and returns its unlock function.
+func LockBookHash(bookHash string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(bookHash))
+	mu := &bookBlobLocks[h.Sum32()%uint32(len(bookBlobLocks))]
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Service) deleteBookBlobIfUnreferenced(hash, fileName string) {
+	unlockBlob := LockBookHash(hash)
+	defer unlockBlob()
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, qerr := s.st.Q.GetLibraryBook(checkCtx, hash)
+	cancel()
+	if qerr == nil {
+		// A concurrent re-import already inserted a new row for this hash; keep its blob intact.
+		return
+	}
+	s.deleteBlobBestEffort(blobstore.BookKey(hash, fileName))
+	s.hotCache.Delete(hash)
+}
+
 func (s *Service) deleteBlobBestEffort(key string) {
 	if s == nil || s.blobs == nil || key == "" {
 		return
@@ -1561,8 +1589,7 @@ func (s *Service) Delete(ctx context.Context, hash string) error {
 			return err
 		}
 		for _, f := range blobsToRemove {
-			s.deleteBlobBestEffort(blobstore.BookKey(f.hash, f.fileName))
-			s.hotCache.Delete(f.hash)
+			s.deleteBookBlobIfUnreferenced(f.hash, f.fileName)
 		}
 		if coverKeyToRemove != "" {
 			s.deleteBlobBestEffort(coverKeyToRemove)
@@ -1645,8 +1672,7 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 			return err
 		}
 		for i := range filesToRemove {
-			s.deleteBlobBestEffort(blobstore.BookKey(filesToRemove[i].hash, filesToRemove[i].fileName))
-			s.hotCache.Delete(filesToRemove[i].hash)
+			s.deleteBookBlobIfUnreferenced(filesToRemove[i].hash, filesToRemove[i].fileName)
 		}
 		if coverKeyToRemove != "" {
 			s.deleteBlobBestEffort(coverKeyToRemove)

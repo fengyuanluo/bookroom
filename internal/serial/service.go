@@ -235,7 +235,11 @@ func (s *Service) lockBookHash(bookHash string) func() {
 	_, _ = h.Write([]byte(bookHash))
 	mu := &s.bookLocks[h.Sum32()%uint32(len(s.bookLocks))]
 	mu.Lock()
-	return mu.Unlock
+	unlockShared := library.LockBookHash(bookHash)
+	return func() {
+		unlockShared()
+		mu.Unlock()
+	}
 }
 
 // New creates a serial Service writing physical books under filepath.Join(dataDir, "library").

@@ -249,7 +249,11 @@ func (s *Server) CreateUser(ctx context.Context, r api.CreateUserRequestObject) 
 }
 
 func (s *Server) DeleteUser(ctx context.Context, r api.DeleteUserRequestObject) (api.DeleteUserResponseObject, error) {
+	if err := s.Storage.PreparePurgeUser(r.UserId); err != nil {
+		s.Log.Warn("prepare purge user marker", "user", r.UserId, "err", err)
+	}
 	if err := s.Auth.DeleteUser(rc(ctx), currentUser(ctx).ID, r.UserId); err != nil {
+		s.Storage.CancelPurgeUser(r.UserId)
 		return nil, err
 	}
 	if err := s.Storage.PurgeUserAsync(r.UserId, 10*time.Second); err != nil {

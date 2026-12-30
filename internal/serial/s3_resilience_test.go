@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math/rand"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -498,4 +499,197 @@ func TestSerialS3AppendVsDeleteWorkConsistency(t *testing.T) {
 	require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
 	require.Zero(t, n)
 	require.Empty(t, fake.Keys(), "no orphan blobs after concurrent AppendChapters vs DeleteWork")
+}
+
+func assertBookLocksFree(t *testing.T, s *Service, label string) {
+	t.Helper()
+	for i := range s.bookLocks {
+		if !s.bookLocks[i].TryLock() {
+			t.Errorf("[%s]: bookLocks[%d] leaked", label, i)
+			continue
+		}
+		s.bookLocks[i].Unlock()
+	}
+}
+
+func runWithin(t *testing.T, d time.Duration, label string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatalf("[%s]: deadlock, not finished in %v", label, d)
+	}
+}
+
+func TestSerialS3LockStressNoDeadlock(t *testing.T) {
+	var flaky atomic.Bool
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		if flaky.Load() && r.Method == http.MethodPut && rand.Intn(12) == 0 {
+			resp, err := http.DefaultTransport.RoundTrip(r)
+			if err == nil {
+				resp.Body.Close()
+			}
+			return nil, errors.New("reset after commit")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	svc, st, fake, _, _ := newResilienceSerial(t, rt)
+	ctx := context.Background()
+
+	var works []string
+	for i := range 3 {
+		in := sampleEPUBInput(testutil.PNG(t))
+		in.BookURL = fmt.Sprintf("https://e/%d", i)
+		r, err := svc.IngestBook(ctx, in)
+		require.NoError(t, err)
+		works = append(works, r.WorkID)
+	}
+
+	flaky.Store(true)
+	runWithin(t, 120*time.Second, "stress", func() {
+		var wg sync.WaitGroup
+		for g := range 8 {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				rnd := rand.New(rand.NewSource(int64(g + 1)))
+				for i := range 10 {
+					c, cancel := context.WithCancel(ctx)
+					if rnd.Intn(3) == 0 {
+						time.AfterFunc(time.Duration(rnd.Intn(50))*time.Millisecond, cancel)
+					}
+					switch rnd.Intn(5) {
+					case 0, 1, 2:
+						in := sampleEPUBInput(makeSolidPNG(t, color.RGBA{uint8(rnd.Intn(4)), 0, 0, 255}))
+						in.Format, in.Title = "TXT", fmt.Sprintf("txt%d", rnd.Intn(3))
+						_, _ = svc.IngestBook(c, in)
+					case 3:
+						_, _ = svc.AppendChapters(c, works[rnd.Intn(3)], []ChapterInput{{Title: "n", URL: fmt.Sprintf("%d-%d", g, i), Content: "c"}}, nil, "")
+					case 4:
+						_, _ = svc.RebuildAllChapters(c, works[rnd.Intn(3)], []ChapterInput{{Title: "n", URL: "u", Content: fmt.Sprintf("r%d", rnd.Intn(3))}}, nil, "")
+					}
+					cancel()
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+	assertBookLocksFree(t, svc, "stress")
+
+	rows, err := st.R.Query(`SELECT hash, file_name FROM library_books`)
+	require.NoError(t, err)
+	want := map[string]bool{}
+	for rows.Next() {
+		var h, f string
+		require.NoError(t, rows.Scan(&h, &f))
+		want[blobstore.BookKey(h, f)] = true
+	}
+	rows.Close()
+
+	have := map[string]bool{}
+	for _, k := range fake.Keys() {
+		if strings.HasPrefix(k, "library/") {
+			have[k] = true
+			require.True(t, want[k], "unexpected orphan library blob %s", k)
+		}
+	}
+	for k := range want {
+		require.True(t, have[k], "committed row missing blob %s", k)
+	}
+}
+
+func TestSerialS3RetryBranchReleasesLocks(t *testing.T) {
+	for _, hookErr := range []error{nil, errors.New("commit fail")} {
+		svc, st, _, p, _ := newResilienceSerial(t, nil)
+		ctx := context.Background()
+		in := sampleEPUBInput(testutil.PNG(t))
+		in.Format = "TXT"
+		r, err := svc.IngestBook(ctx, in)
+		require.NoError(t, err)
+		other, err := svc.IngestBook(ctx, sampleEPUBInput(nil))
+		require.NoError(t, err)
+
+		moved := false
+		p.prePut = func(k string) {
+			if strings.HasPrefix(k, "covers/") && !moved {
+				moved = true
+				_, err := st.W.Exec(`UPDATE library_books SET work_id=? WHERE hash=?`, other.WorkID, r.Hash)
+				require.NoError(t, err)
+			}
+		}
+		if hookErr != nil {
+			svc.TestHookFailBeforeCommit = func() error { return hookErr }
+		}
+		runWithin(t, 20*time.Second, "retry", func() {
+			res, err := svc.IngestBook(ctx, in)
+			require.True(t, moved)
+			if hookErr == nil {
+				require.NoError(t, err)
+				require.Equal(t, other.WorkID, res.WorkID)
+			} else {
+				require.Error(t, err)
+			}
+		})
+		svc.TestHookFailBeforeCommit = nil
+		assertBookLocksFree(t, svc, "retry")
+		runWithin(t, 20*time.Second, "work lock reuse", func() {
+			svc.workLocks.lock(other.WorkID)()
+			svc.workLocks.lock(r.WorkID)()
+		})
+	}
+}
+
+func TestSerialS3LibraryDeleteVsSerialReimport(t *testing.T) {
+	inDel, goDel := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/library/") {
+			once.Do(func() { close(inDel); <-goDel })
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	svc, st, fake, p, dir := newResilienceSerial(t, rt)
+	ctx := context.Background()
+	lib, err := library.NewWithBlobStore(st, dir, 64<<20, false, p)
+	require.NoError(t, err)
+
+	in := sampleEPUBInput(nil)
+	in.Format = "TXT"
+	r, err := svc.IngestBook(ctx, in)
+	require.NoError(t, err)
+
+	delErr := make(chan error, 1)
+	go func() { delErr <- lib.Delete(ctx, r.Hash) }()
+	<-inDel
+
+	type res struct {
+		r   IngestResult
+		err error
+	}
+	reimportRes := make(chan res, 1)
+	go func() {
+		r2, err := svc.IngestBook(ctx, in)
+		reimportRes <- res{r2, err}
+	}()
+
+	// Shared leaf bookBlobLocks must prevent re-import from committing while library.Delete's
+	// S3 DELETE is still in flight on the wire.
+	select {
+	case <-reimportRes:
+		t.Fatal("serial re-import raced ahead of in-flight library.Delete blob deletion")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(goDel)
+	require.NoError(t, <-delErr)
+	r2 := <-reimportRes
+	require.NoError(t, r2.err)
+
+	var n int
+	require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books WHERE hash = ?`, r2.r.Hash).Scan(&n))
+	require.Equal(t, 1, n)
+	_, ok := fake.GetBytes(blobstore.BookKey(r2.r.Hash, r2.r.Hash+".txt"))
+	require.True(t, ok, "re-imported TXT blob must exist in S3 after concurrent library.Delete")
 }

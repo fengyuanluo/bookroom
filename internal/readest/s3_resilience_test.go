@@ -364,3 +364,34 @@ func TestReadestS3PurgeUserAsyncRespectsBudgetAndClose(t *testing.T) {
 	_, err = os.Stat(filepath.Join(dir, "pending-purges", "u2"))
 	require.NoError(t, err, "marker must remain when background purge is interrupted by Close")
 }
+
+func TestReadestS3PreparePurgeUserCrashWindow(t *testing.T) {
+	s, _, fake, st, _, dir := newResilienceReadestStorage(t, nil)
+	ctx := context.Background()
+	key := blobstore.ObjectKey("u1", "u1/keep.bin")
+	fake.PutRaw(key, []byte("live-data"), "")
+
+	// 1. Crash BEFORE Auth.DeleteUser commits: user still exists in SQLite -> SweepPendingPurges
+	// must remove the stale "preparing" marker WITHOUT deleting the live user's S3 objects.
+	require.NoError(t, s.PreparePurgeUser("u1"))
+	marker := filepath.Join(dir, "pending-purges", "u1")
+	_, err := os.Stat(marker)
+	require.NoError(t, err)
+
+	s.SweepPendingPurges(ctx)
+	_, err = os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist, "stale preparing marker for live user must be cleared")
+	_, exists := fake.GetBytes(key)
+	require.True(t, exists, "live user's S3 object must NOT be deleted when crash occurred before DB user deletion")
+
+	// 2. Crash AFTER Auth.DeleteUser commits (before PurgeUserAsync runs): user is gone from SQLite ->
+	// SweepPendingPurges must purge all objects and remove the marker.
+	require.NoError(t, s.PreparePurgeUser("u1"))
+	_, err = st.W.Exec(`DELETE FROM users WHERE id = 'u1'`)
+	require.NoError(t, err)
+
+	s.SweepPendingPurges(ctx)
+	require.Empty(t, fake.Keys(), "deleted user's objects must be purged from preparing marker")
+	_, err = os.Stat(marker)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
