@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -67,6 +68,8 @@ type Storage struct {
 	uploadMu          sync.Mutex
 	userUploads       map[string]int
 	lastPruneMs       atomic.Int64
+	sweepMu           sync.Mutex
+	closed            bool
 	sweepCtx          context.Context
 	sweepCancel       context.CancelFunc
 	sweepWg           sync.WaitGroup
@@ -139,8 +142,12 @@ func (s *Storage) Close() {
 	if s == nil {
 		return
 	}
-	if s.sweepCancel != nil {
-		s.sweepCancel()
+	s.sweepMu.Lock()
+	s.closed = true
+	cancel := s.sweepCancel
+	s.sweepMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	s.sweepWg.Wait()
 }
@@ -633,8 +640,21 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 			}
 		}
 
+		userStillExists := func() bool {
+			if s.st == nil || s.st.R == nil {
+				return true
+			}
+			uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer uCancel()
+			var dummy int
+			uerr := s.st.R.QueryRowContext(uCtx, `SELECT 1 FROM users WHERE id = ? LIMIT 1`, userID).Scan(&dummy)
+			return !errors.Is(uerr, sql.ErrNoRows)
+		}
+
 		restoreOrCleanupS3 := func() {
-			if hadExisting && backupTmp != "" {
+			// If the user was concurrently deleted/purged, never restore backupTmp and
+			// resurrect a deleted user's object; delete the S3 key instead.
+			if hadExisting && backupTmp != "" && userStillExists() {
 				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer restoreCancel()
 				if _, rerr := s.blobs.PutFromFile(restoreCtx, objKey, backupTmp, blobstore.PutOptions{
@@ -642,17 +662,18 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 				}); rerr != nil {
 					slog.Warn("readest: restore previous s3 object after rollback failed", "key", objKey, "err", rerr)
 				}
-			} else if !hadExisting {
-				s.deleteBlobBestEffort(objKey)
+				return
 			}
+			s.deleteBlobBestEffort(objKey)
 		}
 
 		if _, err := s.blobs.PutFromFile(ctx, objKey, tmp, blobstore.PutOptions{
 			ContentType: "application/octet-stream",
 		}); err != nil {
-			if ctx.Err() != nil {
-				restoreOrCleanupS3()
-			}
+			// Unconditionally restore/clean up on any PutFromFile error because a response
+			// timeout or dropped reply (even while ctx is still alive) may have already
+			// committed the new bytes on the S3 server.
+			restoreOrCleanupS3()
 			return err
 		}
 
@@ -1219,7 +1240,7 @@ func (s *Storage) removePendingPurgeMarker(userID string) {
 	_ = os.Remove(s.pendingPurgePath(userID))
 }
 
-// PurgeUser removes a deleted user's objects from storage. A durable marker under
+// PurgeUser removes a deleted user's objects from storage synchronously. A durable marker under
 // DATA_DIR/pending-purges/<userID> is recorded before deletion and removed only once
 // DeletePrefix succeeds cleanly, so partial/timed-out purges are retried on restart or sweep.
 func (s *Storage) PurgeUser(userID string) error {
@@ -1237,6 +1258,54 @@ func (s *Storage) PurgeUser(userID string) error {
 	}
 	s.removePendingPurgeMarker(userID)
 	return nil
+}
+
+// PurgeUserAsync records the durable DATA_DIR/pending-purges/<userID> marker immediately and
+// runs object deletion in a tracked background goroutine (bounded by Close), waiting up to
+// syncBudget before returning so HTTP user deletion stays well within WriteTimeout while small
+// purges still finish before the 204 response is sent.
+func (s *Storage) PurgeUserAsync(userID string, syncBudget time.Duration) error {
+	if !isSafePurgeUserID(userID) {
+		return nil
+	}
+	if err := s.writePendingPurgeMarker(userID); err != nil {
+		slog.Warn("readest: write pending purge marker failed", "user", userID, "err", err)
+	}
+	s.sweepMu.Lock()
+	if s.closed {
+		s.sweepMu.Unlock()
+		return nil
+	}
+	s.sweepWg.Add(1)
+	baseCtx := s.sweepCtx
+	s.sweepMu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		defer s.sweepWg.Done()
+		ctx, cancel := context.WithTimeout(baseCtx, 5*time.Minute)
+		defer cancel()
+		err := s.blobs.DeletePrefix(ctx, blobstore.UserObjectsPrefix(userID))
+		if err != nil {
+			slog.Warn("readest: purge user objects incomplete; retaining marker for retry", "user", userID, "err", err)
+		} else {
+			s.removePendingPurgeMarker(userID)
+		}
+		done <- err
+	}()
+
+	if syncBudget <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(syncBudget)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		slog.Info("readest: user object purge continuing in background", "user", userID)
+		return nil
+	}
 }
 
 // SweepPendingPurges retries any leftover DATA_DIR/pending-purges/* markers from previous

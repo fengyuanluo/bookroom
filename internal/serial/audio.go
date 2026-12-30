@@ -389,9 +389,10 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 			Webnovel:    in.Webnovel,
 		}
 		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
-		if createdCover && !adoptedCover {
+		if createdCover && !adoptedCover && coverFile != "" && wRow.CoverFile != coverFile {
 			// Defer unused cover deletion until strictly after tx.Commit() so we never hold
 			// the SQLite write lock across S3 network I/O; rollback still removes via cleanupCover().
+			// Never delete when wRow.CoverFile == coverFile (healing a previously missing cover blob).
 			postCommitDeleteCoverKey = blobstore.CoverKey(coverFile)
 		}
 		if changed || wnChanged {

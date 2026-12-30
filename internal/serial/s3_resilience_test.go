@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -345,4 +346,156 @@ func TestSerialS3AmbiguousPutOrphanCleanup(t *testing.T) {
 	require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
 	require.Equal(t, 1, n)
 	require.Len(t, fake.Keys(), before, "ambiguous PUT must not leave an orphan EPUB in S3")
+}
+
+type peerWhoKey struct{}
+
+func TestSerialS3CancelledPeerNeverDeletesUncommittedBlob(t *testing.T) {
+	t.Run("cancelled_B_first_serialized_before_A", func(t *testing.T) {
+		bAtPut, bGo := make(chan struct{}), make(chan struct{})
+		bctx, bcancel := context.WithCancel(context.WithValue(context.Background(), peerWhoKey{}, "B"))
+		rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/library/") && r.Context().Value(peerWhoKey{}) == "B" {
+				close(bAtPut)
+				<-bGo
+				bcancel()
+				return nil, context.Canceled
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		svc, st, fake, _, _ := newResilienceSerial(t, rt)
+		in := sampleEPUBInput(nil)
+		in.Format = "TXT"
+
+		aAtHook := make(chan struct{})
+		svc.TestHookFailBeforeCommit = func() error {
+			close(aAtHook)
+			return nil
+		}
+
+		bErr := make(chan error, 1)
+		go func() { _, e := svc.IngestBook(bctx, in); bErr <- e }()
+		<-bAtPut
+
+		type res struct {
+			r   IngestResult
+			err error
+		}
+		aRes := make(chan res, 1)
+		go func() { r, e := svc.IngestBook(context.Background(), in); aRes <- res{r, e} }()
+
+		// bookLocks must serialize A behind B rather than letting A race into commit while B is mid-PUT.
+		select {
+		case <-aAtHook:
+			t.Fatal("A reached commit while B still held bookLocks mid-PUT")
+		case <-time.After(100 * time.Millisecond):
+		}
+
+		close(bGo)
+		require.Error(t, <-bErr)
+		a := <-aRes
+		require.NoError(t, a.err)
+
+		var n int
+		require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books WHERE hash=?`, a.r.Hash).Scan(&n))
+		require.Equal(t, 1, n)
+		_, ok := fake.GetBytes(blobstore.BookKey(a.r.Hash, a.r.Hash+".txt"))
+		require.True(t, ok, "A's committed blob must exist in S3")
+	})
+
+	t.Run("A_paused_before_commit_cancelled_B_waits_and_never_deletes_A", func(t *testing.T) {
+		svc, st, fake, _, _ := newResilienceSerial(t, nil)
+		in := sampleEPUBInput(nil)
+		in.Format = "TXT"
+
+		aHook, aGo := make(chan struct{}), make(chan struct{})
+		var hookOnce sync.Once
+		svc.TestHookFailBeforeCommit = func() error {
+			hookOnce.Do(func() {
+				close(aHook)
+				<-aGo
+			})
+			return nil
+		}
+
+		type res struct {
+			r   IngestResult
+			err error
+		}
+		aRes := make(chan res, 1)
+		go func() { r, e := svc.IngestBook(context.Background(), in); aRes <- res{r, e} }()
+		<-aHook
+
+		// Launch peer B with a context that cancels while waiting for A's bookLocks release.
+		bctx, bcancel := context.WithCancel(context.Background())
+		bErr := make(chan error, 1)
+		go func() { _, e := svc.IngestBook(bctx, in); bErr <- e }()
+		time.Sleep(50 * time.Millisecond)
+		bcancel()
+		close(aGo)
+
+		a := <-aRes
+		require.NoError(t, a.err)
+		require.Error(t, <-bErr)
+
+		var n int
+		require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books WHERE hash=?`, a.r.Hash).Scan(&n))
+		require.Equal(t, 1, n)
+		_, ok := fake.GetBytes(blobstore.BookKey(a.r.Hash, a.r.Hash+".txt"))
+		require.True(t, ok, "cancelled peer B must never delete A's committed blob")
+	})
+}
+
+func TestSerialS3AudioReingestSameCoverHeals(t *testing.T) {
+	svc, st, fake, p, _ := newResilienceSerial(t, nil)
+	ctx := context.Background()
+	a := AudioIngestInput{
+		UserID: "u1", SourceID: "s", BookURL: "https://e/a", Title: "听书", AuthorList: []string{"a"},
+		CoverBytes: testutil.PNG(t), CoverMIME: "image/png",
+		Chapters: []legado.Chapter{{Index: 0, Title: "1", URL: "https://e/a/1"}},
+	}
+	_, err := svc.IngestAudiobook(ctx, a)
+	require.NoError(t, err)
+
+	var cf string
+	require.NoError(t, st.R.QueryRow(`SELECT cover_file FROM works`).Scan(&cf))
+	k := blobstore.CoverKey(cf)
+	require.NoError(t, p.Store.Delete(ctx, k))
+
+	_, err = svc.IngestAudiobook(ctx, a)
+	require.NoError(t, err)
+	_, ok := fake.GetBytes(k)
+	require.True(t, ok, "audiobook re-ingest must heal missing cover %s and not delete it post-commit", k)
+}
+
+func TestSerialS3AppendVsDeleteWorkConsistency(t *testing.T) {
+	svc, st, fake, p, dir := newResilienceSerial(t, nil)
+	ctx := context.Background()
+	lib, err := library.NewWithBlobStore(st, dir, 64<<20, false, p)
+	require.NoError(t, err)
+
+	for i := range 15 {
+		in := sampleEPUBInput(testutil.PNG(t))
+		in.BookURL = fmt.Sprintf("https://e/%d", i)
+		r, err := svc.IngestBook(ctx, in)
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := range 4 {
+				_, _ = svc.AppendChapters(ctx, r.WorkID, []ChapterInput{{Title: fmt.Sprint(j), URL: fmt.Sprintf("https://e/x/%d", j), Content: "c"}}, nil, "")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			require.NoError(t, lib.DeleteWork(ctx, r.WorkID))
+		}()
+		wg.Wait()
+	}
+
+	var n int
+	require.NoError(t, st.R.QueryRow(`SELECT COUNT(*) FROM library_books`).Scan(&n))
+	require.Zero(t, n)
+	require.Empty(t, fake.Keys(), "no orphan blobs after concurrent AppendChapters vs DeleteWork")
 }

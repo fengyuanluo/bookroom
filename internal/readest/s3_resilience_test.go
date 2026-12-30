@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -220,4 +221,146 @@ func TestReadestS3PurgeOver1000AndIsolation(t *testing.T) {
 	fake.PutRaw(blobstore.ObjectKey("u10", "u10/keep"), []byte("x"), "")
 	require.NoError(t, s.PurgeUser("u1"))
 	require.Equal(t, []string{blobstore.ObjectKey("u10", "u10/keep")}, fake.Keys(), "only u10 must survive")
+}
+
+func TestReadestS3AmbiguousPutCtxAlive(t *testing.T) {
+	var dropPutResp atomic.Bool
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if dropPutResp.Load() && r.Method == http.MethodPut && err == nil {
+			resp.Body.Close()
+			return nil, errors.New("read: connection reset by peer")
+		}
+		return resp, err
+	})
+	s, _, fake, _, _, _ := newResilienceReadestStorage(t, rt)
+	key := "u1/Readest/Fonts/a.ttf"
+	require.NoError(t, s.storeObject(context.Background(), "u1", key, strings.NewReader("OLD-CONTENT"), nil))
+
+	// Overwrite: server commits PUT then drops reply while caller ctx stays alive.
+	dropPutResp.Store(true)
+	err := s.storeObject(context.Background(), "u1", key, strings.NewReader("NEW-LONGER-CONTENT-XXXX"), nil)
+	require.Error(t, err)
+	dropPutResp.Store(false)
+
+	got, ok := fake.GetBytes(blobstore.ObjectKey("u1", key))
+	require.True(t, ok)
+	f, ferr := s.st.Q.GetFile(context.Background(), db.GetFileParams{UserID: "u1", FileKey: key})
+	require.NoError(t, ferr)
+	require.Equal(t, "OLD-CONTENT", string(got), "failed overwrite with live ctx must restore previous S3 object")
+	require.Equal(t, f.FileSize, int64(len(got)))
+
+	// New upload: server commits PUT then drops reply while caller ctx stays alive -> must delete orphan.
+	dropPutResp.Store(true)
+	newKey := "u1/Readest/Fonts/new.ttf"
+	require.Error(t, s.storeObject(context.Background(), "u1", newKey, strings.NewReader("FRESH"), nil))
+	dropPutResp.Store(false)
+	_, ok = fake.GetBytes(blobstore.ObjectKey("u1", newKey))
+	require.False(t, ok, "failed new upload with live ctx must not leave orphan S3 object")
+}
+
+type afterPutHookStore struct {
+	blobstore.Store
+	after func()
+}
+
+func (h *afterPutHookStore) PutFromFile(ctx context.Context, k, l string, o blobstore.PutOptions) (bool, error) {
+	ok, err := h.Store.PutFromFile(ctx, k, l, o)
+	if f := h.after; f != nil {
+		h.after = nil
+		f()
+	}
+	return ok, err
+}
+
+func TestReadestS3PurgeDuringOverwriteNoResurrection(t *testing.T) {
+	s, c, fake, _, _, _ := newResilienceReadestStorage(t, nil)
+	hook := &afterPutHookStore{Store: c}
+	s.blobs = hook
+	key := "u1/Readest/Fonts/a.ttf"
+	require.NoError(t, s.storeObject(context.Background(), "u1", key, strings.NewReader("OLD"), nil))
+
+	hook.after = func() {
+		_, err := s.st.W.Exec(`DELETE FROM users WHERE id='u1'`)
+		require.NoError(t, err)
+		require.NoError(t, s.PurgeUser("u1"))
+	}
+	err := s.storeObject(context.Background(), "u1", key, strings.NewReader("NEW"), nil)
+	require.Error(t, err)
+	require.Empty(t, fake.Keys(), "rollback must not resurrect object of a concurrently deleted/purged user")
+}
+
+func TestReadestS3CloseWithHungSweepAndNoLeak(t *testing.T) {
+	st, _, dir := openReadestStore(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "pending-purges"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pending-purges", "u9"), nil, 0o600))
+
+	hung := make(chan struct{}, 64)
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		hung <- struct{}{}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	b, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:   "http://127.0.0.1:1",
+		Bucket:     "b",
+		PathStyle:  true,
+		HTTPClient: &http.Client{Transport: rt},
+	}.WithCredentials("ak", "sk"))
+	require.NoError(t, err)
+	lib, err := library.NewWithBlobStore(st, dir, 1<<20, false, b)
+	require.NoError(t, err)
+
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	for range 20 {
+		s, err := NewStorage(st, lib, dir, "k")
+		require.NoError(t, err)
+		<-hung
+		t0 := time.Now()
+		s.Close()
+		s.Close()
+		require.Less(t, time.Since(t0), 2*time.Second)
+	}
+	time.Sleep(200 * time.Millisecond)
+	require.LessOrEqual(t, runtime.NumGoroutine(), base+3)
+	_, err = os.Stat(filepath.Join(dir, "pending-purges", "u9"))
+	require.NoError(t, err, "marker must survive cancelled sweep")
+}
+
+func TestReadestS3PurgeUserAsyncRespectsBudgetAndClose(t *testing.T) {
+	st, _, dir := openReadestStore(t)
+	started := make(chan struct{}, 4)
+	rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})
+	b, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:   "http://127.0.0.1:1",
+		Bucket:     "b",
+		PathStyle:  true,
+		HTTPClient: &http.Client{Transport: rt},
+	}.WithCredentials("ak", "sk"))
+	require.NoError(t, err)
+	lib, err := library.NewWithBlobStore(st, dir, 1<<20, false, b)
+	require.NoError(t, err)
+	s, err := NewStorage(st, lib, dir, "k")
+	require.NoError(t, err)
+
+	t0 := time.Now()
+	require.NoError(t, s.PurgeUserAsync("u2", 100*time.Millisecond))
+	require.Less(t, time.Since(t0), time.Second, "PurgeUserAsync must return once syncBudget expires")
+	<-started
+	_, err = os.Stat(filepath.Join(dir, "pending-purges", "u2"))
+	require.NoError(t, err, "marker must be persisted immediately")
+
+	closeStart := time.Now()
+	s.Close()
+	require.Less(t, time.Since(closeStart), 2*time.Second)
+	_, err = os.Stat(filepath.Join(dir, "pending-purges", "u2"))
+	require.NoError(t, err, "marker must remain when background purge is interrupted by Close")
 }

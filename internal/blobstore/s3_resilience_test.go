@@ -1,6 +1,7 @@
 package blobstore_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -299,4 +301,155 @@ func TestS3DeletePrefixBatchAndFallback(t *testing.T) {
 		require.GreaterOrEqual(t, f.CountRequests("api", "DeleteObject"), 50)
 		require.Equal(t, []string{poison}, f.Keys())
 	})
+}
+
+type resilienceRT func(*http.Request) (*http.Response, error)
+
+func (f resilienceRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestS3BatchDeleteUnsupportedVariants(t *testing.T) {
+	variants := []struct {
+		status int
+		code   string
+	}{
+		{http.StatusNotImplemented, "NotImplemented"},
+		{http.StatusMethodNotAllowed, "MethodNotAllowed"},
+		{http.StatusBadRequest, "InvalidRequest"},
+		{http.StatusBadRequest, "MissingContentMD5"},
+		{http.StatusNotFound, "NotFound"},
+	}
+	for _, v := range variants {
+		t.Run(fmt.Sprintf("%d_%s", v.status, v.code), func(t *testing.T) {
+			f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+			rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+					body := "<Error><Code>" + v.code + "</Code><Message>unsupported</Message></Error>"
+					return &http.Response{
+						StatusCode:    v.status,
+						Proto:         "HTTP/1.1",
+						ProtoMajor:    1,
+						ProtoMinor:    1,
+						Header:        http.Header{"Content-Type": {"application/xml"}},
+						Body:          io.NopCloser(strings.NewReader(body)),
+						ContentLength: int64(len(body)),
+						Request:       r,
+					}, nil
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})
+			s, err := blobstore.NewS3(blobstore.S3Config{
+				Endpoint:   f.APIServer.URL,
+				Bucket:     "bkt",
+				PathStyle:  true,
+				HTTPClient: &http.Client{Transport: rt},
+			}.WithCredentials(f.AccessKey, f.SecretKey))
+			require.NoError(t, err)
+			for i := range 30 {
+				f.PutRaw(fmt.Sprintf("objects/u/%d", i), []byte("x"), "")
+			}
+			err = s.DeletePrefix(context.Background(), "objects/u")
+			require.NoError(t, err)
+			require.Empty(t, f.Keys(), "gateway answering %d %s must fall back to per-key DeleteObject", v.status, v.code)
+		})
+	}
+
+	t.Run("403_auth_error_still_surfaces_after_fallback", func(t *testing.T) {
+		f := testutil.NewFakeS3(t, "bkt", "", "", "us-east-1")
+		rt := resilienceRT(func(r *http.Request) (*http.Response, error) {
+			if (r.Method == http.MethodPost && r.URL.Query().Has("delete")) || r.Method == http.MethodDelete {
+				body := "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>"
+				return &http.Response{
+					StatusCode:    http.StatusForbidden,
+					Proto:         "HTTP/1.1",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header:        http.Header{"Content-Type": {"application/xml"}},
+					Body:          io.NopCloser(strings.NewReader(body)),
+					ContentLength: int64(len(body)),
+					Request:       r,
+				}, nil
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		})
+		s, err := blobstore.NewS3(blobstore.S3Config{
+			Endpoint:   f.APIServer.URL,
+			Bucket:     "bkt",
+			PathStyle:  true,
+			HTTPClient: &http.Client{Transport: rt},
+		}.WithCredentials(f.AccessKey, f.SecretKey))
+		require.NoError(t, err)
+		for i := range 5 {
+			f.PutRaw(fmt.Sprintf("objects/u/%d", i), []byte("x"), "")
+		}
+		err = s.DeletePrefix(context.Background(), "objects/u")
+		require.Error(t, err)
+		require.Len(t, f.Keys(), 5)
+	})
+}
+
+func TestS3WatchdogNoFalsePositiveAndNoLeak(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			buf := make([]byte, 1<<20)
+			for {
+				_, err := r.Body.Read(buf)
+				time.Sleep(3 * time.Millisecond)
+				if err != nil {
+					break
+				}
+			}
+			w.Header().Set("ETag", `"x"`)
+			return
+		}
+		w.Header().Set("Content-Length", "2000")
+		for range 20 {
+			_, _ = w.Write(bytes.Repeat([]byte("a"), 100))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	s, err := blobstore.NewS3(blobstore.S3Config{
+		Endpoint:  srv.URL,
+		Bucket:    "bkt",
+		PathStyle: true,
+	}.WithCredentials("ak", "sk"))
+	require.NoError(t, err)
+	s.SetStallTimeoutForTest(500 * time.Millisecond)
+	ctx := context.Background()
+
+	// Slow-but-progressing GET succeeds.
+	rc, _, err := s.Open(ctx, "a/b")
+	require.NoError(t, err)
+	b, err := io.ReadAll(rc)
+	_ = rc.Close()
+	require.NoError(t, err)
+	require.Len(t, b, 2000)
+
+	// Slow consumer pausing longer than stallTimeout between Read() calls is not killed.
+	rc, _, err = s.Open(ctx, "a/b")
+	require.NoError(t, err)
+	one := make([]byte, 10)
+	_, err = rc.Read(one)
+	require.NoError(t, err)
+	time.Sleep(800 * time.Millisecond)
+	_, err = rc.Read(one)
+	require.NoError(t, err, "slow consumer must not be treated as stall")
+	_ = rc.Close()
+
+	// Slow-but-progressing 24 MiB PUT succeeds.
+	require.NoError(t, s.Put(ctx, "a/c", bytes.NewReader(make([]byte, 24<<20)), 24<<20, blobstore.PutOptions{}))
+
+	// Watchdog timers do not leak goroutines across many PUTs.
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	s.SetStallTimeoutForTest(time.Minute)
+	for range 200 {
+		require.NoError(t, s.Put(ctx, "a/c", strings.NewReader("x"), 1, blobstore.PutOptions{}))
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.LessOrEqual(t, runtime.NumGoroutine(), base+5)
 }

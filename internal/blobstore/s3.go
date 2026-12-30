@@ -137,7 +137,7 @@ func NewS3(cfg S3Config) (*S3Store, error) {
 					KeepAlive: 30 * time.Second,
 				}).DialContext,
 				TLSHandshakeTimeout:   15 * time.Second,
-				ResponseHeaderTimeout: 30 * time.Second,
+				ResponseHeaderTimeout: 60 * time.Second,
 				ExpectContinueTimeout: 2 * time.Second,
 				MaxIdleConns:          128,
 				MaxIdleConnsPerHost:   32,
@@ -650,8 +650,9 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 }
 
 // DeletePrefix deletes all objects under prefix using paginated ListObjectsV2 + batch DeleteObjects
-// (falling back to bounded 8-way concurrent DeleteObject only when the gateway returns NotImplemented).
-// Continues past individual key failures and returns all aggregated errors via errors.Join.
+// (falling back to bounded 8-way concurrent DeleteObject when the gateway rejects the batch request
+// with any 4xx or 501 status). Continues past individual key failures and returns all aggregated
+// errors via errors.Join.
 func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 	clean, err := CleanPrefix(prefix)
 	if err != nil {
@@ -690,8 +691,8 @@ func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 		for start := 0; start < len(keys); start += deleteObjectsBatchSize {
 			batch := keys[start:min(start+deleteObjectsBatchSize, len(keys))]
 			if !useSingleFallback {
-				batchErrs, notImpl := s.deleteBatch(ctx, batch)
-				if notImpl {
+				batchErrs, fallback := s.deleteBatch(ctx, batch)
+				if fallback {
 					useSingleFallback = true
 				} else {
 					allErrs = append(allErrs, batchErrs...)
@@ -709,7 +710,7 @@ func (s *S3Store) DeletePrefix(ctx context.Context, prefix string) error {
 	return errors.Join(allErrs...)
 }
 
-func (s *S3Store) deleteBatch(ctx context.Context, keys []string) (errs []error, notImplemented bool) {
+func (s *S3Store) deleteBatch(ctx context.Context, keys []string) (errs []error, fallback bool) {
 	objs := make([]types.ObjectIdentifier, len(keys))
 	for i, k := range keys {
 		objs[i] = types.ObjectIdentifier{Key: aws.String(k)}
@@ -722,7 +723,7 @@ func (s *S3Store) deleteBatch(ctx context.Context, keys []string) (errs []error,
 		},
 	})
 	if err != nil {
-		if isS3NotImplemented(err) {
+		if shouldFallbackFromBatchDelete(err) {
 			return nil, true
 		}
 		return []error{fmt.Errorf("s3 delete batch (%d keys): %w", len(keys), err)}, false
@@ -965,17 +966,26 @@ func isS3NotFound(err error) bool {
 	return false
 }
 
-func isS3NotImplemented(err error) bool {
+// shouldFallbackFromBatchDelete reports whether a batch DeleteObjects failure should fall back
+// to bounded per-key DeleteObject calls (any HTTP 4xx or 501 status; genuine auth errors like
+// 401/403 will still fail on per-key DeleteObject and surface via errors.Join).
+func shouldFallbackFromBatchDelete(err error) bool {
 	if err == nil {
 		return false
 	}
-	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NotImplemented" {
-		return true
-	}
 	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotImplemented {
-		return true
+	if errors.As(err, &respErr) {
+		code := respErr.HTTPStatusCode()
+		if (code >= 400 && code < 500) || code == http.StatusNotImplemented {
+			return true
+		}
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NotImplemented", "MethodNotAllowed", "InvalidRequest", "MissingContentMD5", "MalformedXML":
+			return true
+		}
 	}
 	return false
 }

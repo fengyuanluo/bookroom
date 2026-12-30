@@ -252,7 +252,7 @@ func (s *Server) DeleteUser(ctx context.Context, r api.DeleteUserRequestObject) 
 	if err := s.Auth.DeleteUser(rc(ctx), currentUser(ctx).ID, r.UserId); err != nil {
 		return nil, err
 	}
-	if err := s.Storage.PurgeUser(r.UserId); err != nil {
+	if err := s.Storage.PurgeUserAsync(r.UserId, 10*time.Second); err != nil {
 		s.Log.Warn("purge user objects", "user", r.UserId, "err", err)
 	}
 	return api.DeleteUser204Response{}, nil

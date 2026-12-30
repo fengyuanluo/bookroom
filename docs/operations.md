@@ -86,6 +86,7 @@ DATA_DIR/
 ├── objects/<用户ID>/…            Readest 每用户对象（仅 local 模式，按 sha256 分桶）
 ├── thumbs/ab/<哈希>-w320.jpg     本地 SSD 缩略图缓存（local / s3 共用）
 ├── cache/books/                  本地 SSD 热缓存（local 下载 / s3 内部重解析按需使用）
+├── pending-purges/<用户ID>       待续清用户对象标记（删除用户时落盘，S3/本地清理完成后自动删除；启动与定时巡检自动重试）
 └── tmp/                         上传暂存，超过 24 小时自动清理
 ```
 
@@ -99,6 +100,7 @@ DATA_DIR/
 - **双端点预签名 307 直链（零 BookRoom VPS 出网流量）**：服务端写入、删除与内部读取走 `BOOKROOM_S3_ENDPOINT`（内网）；所有客户端下载（`GET /api/v1/books/{hash}/file`、`GET /opds/books/{hash}/file`、无 `?w=` 的原图封面、`/api/storage/download` 与 `GET /api/storage/objects/{token}`）在鉴权与 `304` 预检通过后，由独立 `PresignClient` 使用 `BOOKROOM_S3_PUBLIC_ENDPOINT` 签发预签名 GET 链接（`307 Temporary Redirect` 附带 `Cache-Control: private, no-store`，并在查询参数中携带 `response-content-type` 与 RFC 5987 `response-content-disposition`）。`HEAD` 请求直接返回 `200 OK` 元数据头而不重定向。
 - **本地 SSD 缩略图缓存**：带 `?w=` 的封面缩略图请求始终优先命中内存与本地 `DATA_DIR/thumbs/` 缓存；`s3` 模式下仅首次未命中时从内网 `BOOKROOM_S3_ENDPOINT` 拉取原图并缩放落盘，避免书架滚动消耗 S3/Worker 请求配额。
 - **流式分片上传**：`<= 32 MiB` 走单次 `PutObject`；`> 32 MiB` 或未知长度流自动走 `16 MiB` S3 Multipart Upload，任意错误或上下文取消时均用独立超时上下文调用 `AbortMultipartUpload` 清理残片。
+- **用户对象持久化清理（`DATA_DIR/pending-purges/`）**：删除账号时会先在本地 `DATA_DIR/pending-purges/<userID>` 写入标记文件，再通过批量 `DeleteObjects`（遇到返回 `4xx`/`501` 的网关自动降级为 8 路并发 `DeleteObject`）清理 `objects/<userID>/`；仅当清理零错误完成时删除该标记。若因网络中断或超时未完成，服务启动及每小时定时巡检都会自动重试直到彻底清空。
 
 ## 备份与恢复
 
