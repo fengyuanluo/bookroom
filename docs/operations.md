@@ -47,6 +47,15 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 | `ADMIN_USER` / `ADMIN_PASSWORD` | 空 | 首次启动时的管理员 |
 | `CORS_ORIGINS` | （空=同源） | 逗号分隔的允许来源 |
 | `MAX_UPLOAD_BYTES` | `2147483648` | 单个上传上限 |
+| `STORAGE_BACKEND` | `local` | 对象存储后端：`local`（本地文件系统）或 `s3`（兼容标准 S3 对象存储 / B2 / R2 / MinIO / B2INONE） |
+| `S3_ENDPOINT` | 空 | `STORAGE_BACKEND=s3` 时必填；服务端内部 API 调用（`PutObject` / `GetObject` / `HeadObject` / `DeleteObject` / Multipart）的 `http(s)://host[:port]` 地址，如 `http://10.126.126.1:3011` |
+| `S3_PUBLIC_ENDPOINT` | 同 `S3_ENDPOINT` | 可选；客户端直连下载（`307` 与 `/api/storage/download` `downloadUrl`）专用的公网 HTTPS `PresignClient` 端点，如 `https://drive.599520.xyz`；为空时默认沿用 `S3_ENDPOINT` |
+| `S3_REGION` | `us-east-1` | S3 签名区域 |
+| `S3_BUCKET` | 空 | `STORAGE_BACKEND=s3` 时必填；存储桶名称 |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 空 | `STORAGE_BACKEND=s3` 时必填；S3 访问密钥（仅从环境变量注入，不写入 SQLite 且不透传至 `legado-worker`） |
+| `S3_PATH_STYLE` | `true` | 是否启用 Path-Style 寻址（自建 S3 网关 / MinIO / B2INONE 推荐 `true`） |
+| `S3_PRESIGN_TTL` | `30m` | 客户端预签名 GET 链接有效期，钳制 `1m..24h` |
+| `S3_PREFIX` | 空 | 可选全局对象键前缀（自动裁剪首尾 `/`），默认空 |
 | `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` |
 | `LOG_FORMAT` | `text` | `text` 或 `json` |
 | `TRUSTED_SOURCE_HOSTS` | 空 | 逗号分隔的受信书源主机或 `host:port` 白名单（如 `bookroom-search:8080`）；仅对 `isTrusted` 书源/订阅精确放行内网或回环目标，其余源继续受 `internal/netutil` SSRF 守卫限制 |
@@ -71,12 +80,27 @@ docker run -d --name bookroom -p 8080:8080 -v /srv/bookroom:/data \
 ```
 DATA_DIR/
 ├── bookroom.db (+ -wal, -shm)   全部元数据与同步数据
-├── jwt.key                      自动生成的签名密钥
-├── library/ab/<哈希>/<哈希>.epub 书文件，入库后不再改动
-├── covers/ab/<哈希>.jpg          封面
-├── objects/<用户ID>/…            Readest 每用户对象（字体、纹理等）
+├── jwt.key / storage.key        自动生成的签名密钥
+├── library/ab/<哈希>/<哈希>.epub 书文件（仅 local 模式），入库后不再改动
+├── covers/ab/<哈希>.jpg          封面（仅 local 模式）
+├── objects/<用户ID>/…            Readest 每用户对象（仅 local 模式，按 sha256 分桶）
+├── thumbs/ab/<哈希>-w320.jpg     本地 SSD 缩略图缓存（local / s3 共用）
+├── cache/books/                  本地 SSD 热缓存（local 下载 / s3 内部重解析按需使用）
+├── pending-purges/<用户ID>       待续清用户对象标记（删除用户时落盘，S3/本地清理完成后自动删除；启动与定时巡检自动重试）
 └── tmp/                         上传暂存，超过 24 小时自动清理
 ```
+
+### S3 对象存储与直链下载（`BOOKROOM_STORAGE_BACKEND=s3`）
+
+- **1:1 对象键映射（零迁移脚本）**：对象键与本地 `DATA_DIR` 相对路径严格一致（可叠加可选 `BOOKROOM_S3_PREFIX`）：
+  - 书籍：`library/<hash[:2]>/<hash>/<fileName>`
+  - 封面：`covers/<coverFile[:2]>/<coverFile>`
+  - Readest 每用户对象：`objects/<userID>/<sha256[:2]>/<sha256>`
+  因此存量数据可直接用 `rclone copy` 同步至 S3 桶后切换环境变量启动，无需仓库内迁移命令。
+- **双端点预签名 307 直链（零 BookRoom VPS 出网流量）**：服务端写入、删除与内部读取走 `BOOKROOM_S3_ENDPOINT`（内网）；所有客户端下载（`GET /api/v1/books/{hash}/file`、`GET /opds/books/{hash}/file`、无 `?w=` 的原图封面、`/api/storage/download` 与 `GET /api/storage/objects/{token}`）在鉴权与 `304` 预检通过后，由独立 `PresignClient` 使用 `BOOKROOM_S3_PUBLIC_ENDPOINT` 签发预签名 GET 链接（`307 Temporary Redirect` 附带 `Cache-Control: private, no-store`，并在查询参数中携带 `response-content-type` 与 RFC 5987 `response-content-disposition`）。`HEAD` 请求直接返回 `200 OK` 元数据头而不重定向。
+- **本地 SSD 缩略图缓存**：带 `?w=` 的封面缩略图请求始终优先命中内存与本地 `DATA_DIR/thumbs/` 缓存；`s3` 模式下仅首次未命中时从内网 `BOOKROOM_S3_ENDPOINT` 拉取原图并缩放落盘，避免书架滚动消耗 S3/Worker 请求配额。
+- **流式分片上传**：`<= 32 MiB` 走单次 `PutObject`；`> 32 MiB` 或未知长度流自动走 `16 MiB` S3 Multipart Upload，任意错误或上下文取消时均用独立超时上下文调用 `AbortMultipartUpload` 清理残片。
+- **用户对象持久化清理（`DATA_DIR/pending-purges/`）**：删除账号时会先在本地 `DATA_DIR/pending-purges/<userID>` 写入标记文件，再通过批量 `DeleteObjects`（遇到返回 `4xx`/`501` 的网关自动降级为 8 路并发 `DeleteObject`）清理 `objects/<userID>/`；仅当清理零错误完成时删除该标记。若因网络中断或超时未完成，服务启动及每小时定时巡检都会自动重试直到彻底清空。
 
 ## 备份与恢复
 

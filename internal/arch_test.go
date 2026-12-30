@@ -58,6 +58,7 @@ func TestArchitectureBoundaries(t *testing.T) {
 		"internal/searchrank",
 		"internal/netutil",
 		"internal/hash",
+		"internal/blobstore",
 	}
 
 	// serviceDAGForbidden lists the higher layers each domain/service package must never import.
@@ -175,13 +176,23 @@ func TestArchitectureBoundaries(t *testing.T) {
 			isLeaf := pkgDir == "internal/apperr" ||
 				pkgDir == "internal/netutil" ||
 				pkgDir == "internal/hash" ||
-				pkgDir == "internal/searchrank"
+				pkgDir == "internal/searchrank" ||
+				pkgDir == "internal/blobstore"
 			if isLeaf && (strings.HasPrefix(impPath, "bookroom/internal/httpapi") ||
 				strings.HasPrefix(impPath, "bookroom/internal/store") ||
 				strings.HasPrefix(impPath, "bookroom/internal/library") ||
+				strings.HasPrefix(impPath, "bookroom/internal/readest") ||
 				strings.HasPrefix(impPath, "bookroom/internal/legado") ||
 				strings.HasPrefix(impPath, "bookroom/internal/serial")) {
 				t.Errorf("%s: DAG violation — leaf package %s must not import %q", rel, pkgDir, impPath)
+			}
+
+			// 5a. internal/blobstore is a strict leaf adapter package with zero internal dependencies
+			// (external *_test.go may import internal/blobstore itself and internal/testutil).
+			if pkgDir == "internal/blobstore" && strings.HasPrefix(impPath, "bookroom/internal/") {
+				if !strings.HasSuffix(rel, "_test.go") || (impPath != "bookroom/internal/testutil" && impPath != "bookroom/internal/blobstore") {
+					t.Errorf("%s: DAG violation — internal/blobstore must be a leaf with no internal imports (%q)", rel, impPath)
+				}
 			}
 
 			// 5b. Strict service DAG: no reverse dependencies between sibling services or on HTTP transport.

@@ -40,6 +40,20 @@ type Config struct {
 	MaxUpload        int64    `env:"MAX_UPLOAD_BYTES" envDefault:"2147483648"`
 	HotCacheMaxBytes int64    `env:"HOT_CACHE_MAX_BYTES" envDefault:"4294967296"`
 
+	// Object storage backend ("local" or "s3"). When "s3", books, covers, and per-user
+	// Readest sync objects are stored in S3 while SQLite, secrets, tmp spools, and local
+	// thumbnail/hot caches remain under DATA_DIR.
+	StorageBackend   string        `env:"STORAGE_BACKEND" envDefault:"local"`
+	S3Endpoint       string        `env:"S3_ENDPOINT"`
+	S3PublicEndpoint string        `env:"S3_PUBLIC_ENDPOINT"`
+	S3Region         string        `env:"S3_REGION" envDefault:"us-east-1"`
+	S3Bucket         string        `env:"S3_BUCKET"`
+	S3AccessKey      string        `env:"S3_ACCESS_KEY"`
+	S3SecretKey      string        `env:"S3_SECRET_KEY"`
+	S3PathStyle      bool          `env:"S3_PATH_STYLE" envDefault:"true"`
+	S3PresignTTL     time.Duration `env:"S3_PRESIGN_TTL" envDefault:"30m"`
+	S3Prefix         string        `env:"S3_PREFIX"`
+
 	// Per-route request body ceilings (F-02/F-52) and the global in-flight body budget. The HTTP
 	// layer falls back to these defaults when a Config is built directly with zero values.
 	BodyLimitAuthBytes    int64 `env:"BODY_LIMIT_AUTH_BYTES" envDefault:"16384"`
@@ -120,6 +134,9 @@ func (c *Config) finish() error {
 		return err
 	}
 	if err := c.normalizeTrustedProxies(); err != nil {
+		return err
+	}
+	if err := c.normalizeStorage(); err != nil {
 		return err
 	}
 	c.AccessTTL = clampDuration(c.AccessTTL, time.Hour, time.Minute, 7*24*time.Hour)
@@ -265,10 +282,75 @@ func clampDuration(v, def, lo, hi time.Duration) time.Duration {
 }
 
 func validatePublicURL(raw string) error {
+	return validateOriginURL("BOOKROOM_PUBLIC_URL", raw)
+}
+
+func validateOriginURL(envName, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-		return fmt.Errorf("config: BOOKROOM_PUBLIC_URL %q must be an http(s) origin without userinfo, path, query or fragment", raw)
+		return fmt.Errorf("config: %s %q must be an http(s) origin without userinfo, path, query or fragment", envName, raw)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("config: %s %q must not contain control characters", envName, raw)
+		}
+	}
+	return nil
+}
+
+func (c *Config) normalizeStorage() error {
+	c.StorageBackend = strings.ToLower(strings.TrimSpace(c.StorageBackend))
+	if c.StorageBackend == "" {
+		c.StorageBackend = "local"
+	}
+	if c.StorageBackend != "local" && c.StorageBackend != "s3" {
+		return fmt.Errorf("config: BOOKROOM_STORAGE_BACKEND %q must be \"local\" or \"s3\"", c.StorageBackend)
+	}
+	c.S3Endpoint = strings.TrimRight(strings.TrimSpace(c.S3Endpoint), "/")
+	c.S3PublicEndpoint = strings.TrimRight(strings.TrimSpace(c.S3PublicEndpoint), "/")
+	c.S3Region = strings.TrimSpace(c.S3Region)
+	if c.S3Region == "" {
+		c.S3Region = "us-east-1"
+	}
+	c.S3Bucket = strings.TrimSpace(c.S3Bucket)
+	c.S3AccessKey = strings.TrimSpace(c.S3AccessKey)
+	c.S3SecretKey = strings.TrimSpace(c.S3SecretKey)
+	c.S3Prefix = strings.Trim(strings.TrimSpace(c.S3Prefix), "/")
+	c.S3PresignTTL = clampDuration(c.S3PresignTTL, 30*time.Minute, time.Minute, 24*time.Hour)
+
+	if c.S3Prefix != "" {
+		if strings.ContainsAny(c.S3Prefix, "\\\x00") {
+			return fmt.Errorf("config: BOOKROOM_S3_PREFIX %q must not contain backslashes or NUL bytes", c.S3Prefix)
+		}
+		for _, seg := range strings.Split(c.S3Prefix, "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return fmt.Errorf("config: BOOKROOM_S3_PREFIX %q contains invalid path segment", c.S3Prefix)
+			}
+		}
+	}
+	if c.StorageBackend != "s3" {
+		return nil
+	}
+	if c.S3Endpoint == "" {
+		return errors.New("config: BOOKROOM_S3_ENDPOINT is required when BOOKROOM_STORAGE_BACKEND=s3")
+	}
+	if err := validateOriginURL("BOOKROOM_S3_ENDPOINT", c.S3Endpoint); err != nil {
+		return err
+	}
+	if c.S3PublicEndpoint == "" {
+		c.S3PublicEndpoint = c.S3Endpoint
+	} else if err := validateOriginURL("BOOKROOM_S3_PUBLIC_ENDPOINT", c.S3PublicEndpoint); err != nil {
+		return err
+	}
+	if c.S3Bucket == "" || strings.ContainsAny(c.S3Bucket, "/\\ \t\r\n") {
+		return errors.New("config: BOOKROOM_S3_BUCKET is required when BOOKROOM_STORAGE_BACKEND=s3")
+	}
+	if c.S3AccessKey == "" {
+		return errors.New("config: BOOKROOM_S3_ACCESS_KEY is required when BOOKROOM_STORAGE_BACKEND=s3")
+	}
+	if c.S3SecretKey == "" {
+		return errors.New("config: BOOKROOM_S3_SECRET_KEY is required when BOOKROOM_STORAGE_BACKEND=s3")
 	}
 	return nil
 }

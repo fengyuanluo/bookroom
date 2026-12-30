@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -26,6 +29,7 @@ import (
 	"github.com/google/uuid"
 
 	"bookroom/internal/auth"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
@@ -47,11 +51,13 @@ const (
 )
 
 // Storage implements /api/storage. Book files resolve to the shared library; every other object (fonts,
-// textures, replica files) is stored per user under DATA_DIR/objects.
+// textures, replica files) is stored per user under objects/<userID>/... in the active BlobStore.
 type Storage struct {
 	st                *store.Store
 	lib               *library.Service
+	blobs             blobstore.Store
 	objDir            string
+	pendingPurgeDir   string
 	publicURL         string
 	secret            []byte
 	locks             [1024]sync.Mutex
@@ -62,6 +68,11 @@ type Storage struct {
 	uploadMu          sync.Mutex
 	userUploads       map[string]int
 	lastPruneMs       atomic.Int64
+	sweepMu           sync.Mutex
+	closed            bool
+	sweepCtx          context.Context
+	sweepCancel       context.CancelFunc
+	sweepWg           sync.WaitGroup
 }
 
 // SetPublicURL pins signed object URLs to an explicit configured origin, ignoring request-derived baseURLs.
@@ -79,19 +90,84 @@ func (s *Storage) lock(userID, key string) func() {
 	return mu.Unlock
 }
 
-// NewStorage builds the storage service.
+// NewStorage builds the storage service, inheriting lib's BlobStore when present.
 func NewStorage(st *store.Store, lib *library.Service, dataDir, secret string) (*Storage, error) {
+	var blobs blobstore.Store
+	if lib != nil {
+		blobs = lib.BlobStore()
+	}
+	if blobs == nil {
+		var err error
+		blobs, err = blobstore.NewLocal(dataDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	sweepCtx, sweepCancel := context.WithCancel(context.Background())
 	s := &Storage{
 		st:                st,
 		lib:               lib,
+		blobs:             blobs,
 		objDir:            filepath.Join(dataDir, "objects"),
+		pendingPurgeDir:   filepath.Join(dataDir, "pending-purges"),
 		secret:            []byte("storage:" + secret),
 		usedPutGrants:     make(map[string]time.Time),
 		inFlightPutGrants: make(map[string]struct{}),
 		uploadSlots:       make(chan struct{}, maxConcurrentUploads),
 		userUploads:       make(map[string]int),
+		sweepCtx:          sweepCtx,
+		sweepCancel:       sweepCancel,
 	}
-	return s, os.MkdirAll(s.objDir, 0o750)
+	if blobs.Backend() == blobstore.BackendLocal {
+		if err := os.MkdirAll(s.objDir, 0o750); err != nil {
+			sweepCancel()
+			return nil, err
+		}
+	}
+	// If previous runs left incomplete user purges, kick off a bounded background sweep.
+	if entries, err := os.ReadDir(s.pendingPurgeDir); err == nil && len(entries) > 0 {
+		s.sweepWg.Add(1)
+		go func() {
+			defer s.sweepWg.Done()
+			ctx, cancel := context.WithTimeout(s.sweepCtx, 5*time.Minute)
+			defer cancel()
+			s.SweepPendingPurges(ctx)
+		}()
+	}
+	return s, nil
+}
+
+// Close cancels any background pending-purge sweep and waits for it to exit cleanly.
+func (s *Storage) Close() {
+	if s == nil {
+		return
+	}
+	s.sweepMu.Lock()
+	s.closed = true
+	cancel := s.sweepCancel
+	s.sweepMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.sweepWg.Wait()
+}
+
+// BlobStore returns the underlying object storage backend.
+func (s *Storage) BlobStore() blobstore.Store { return s.blobs }
+
+func (s *Storage) isRemoteStorage() bool {
+	return s != nil && s.blobs != nil && s.blobs.Backend() == blobstore.BackendS3
+}
+
+func (s *Storage) deleteBlobBestEffort(key string) {
+	if s == nil || s.blobs == nil || key == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := s.blobs.Delete(ctx, key); err != nil {
+		slog.Warn("readest: delete blob failed", "key", key, "err", err)
+	}
 }
 
 // objectKind classifies a file name below the user prefix.
@@ -519,6 +595,106 @@ func (s *Storage) storeObject(ctx context.Context, userID, key string, body io.R
 	unlock := s.lock(userID, key)
 	defer unlock()
 
+	if s.isRemoteStorage() {
+		prev, prevErr := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: userID, FileKey: key})
+		if prevErr != nil && !store.IsNotFound(prevErr) {
+			return prevErr
+		}
+		hadExisting := prevErr == nil && prev.Stored == 1
+		objKey := blobstore.ObjectKey(userID, key)
+
+		// When overwriting an existing S3 object, stream a local backup into tmpDir first so a
+		// subsequent SQLite commit failure can restore the previous bytes cleanly.
+		var backupTmp string
+		defer func() {
+			if backupTmp != "" {
+				_ = os.Remove(backupTmp)
+			}
+		}()
+		if hadExisting {
+			rc, _, oerr := s.blobs.Open(ctx, objKey)
+			if errors.Is(oerr, blobstore.ErrNotExist) || errors.Is(oerr, os.ErrNotExist) {
+				hadExisting = false
+			} else if oerr != nil {
+				return oerr
+			} else {
+				bf, berr := os.CreateTemp(s.lib.TmpDir(), "s3bak-*")
+				if berr != nil {
+					_ = rc.Close()
+					return berr
+				}
+				backupTmp = bf.Name()
+				_, cerr := io.Copy(bf, rc)
+				_ = rc.Close()
+				if cerr != nil {
+					_ = bf.Close()
+					return cerr
+				}
+				if serr := bf.Sync(); serr != nil {
+					_ = bf.Close()
+					return serr
+				}
+				if cerr := bf.Close(); cerr != nil {
+					return cerr
+				}
+			}
+		}
+
+		userStillExists := func() bool {
+			if s.st == nil || s.st.R == nil {
+				return true
+			}
+			uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer uCancel()
+			var dummy int
+			uerr := s.st.R.QueryRowContext(uCtx, `SELECT 1 FROM users WHERE id = ? LIMIT 1`, userID).Scan(&dummy)
+			return !errors.Is(uerr, sql.ErrNoRows)
+		}
+
+		restoreOrCleanupS3 := func() {
+			// If the user was concurrently deleted/purged, never restore backupTmp and
+			// resurrect a deleted user's object; delete the S3 key instead.
+			if hadExisting && backupTmp != "" && userStillExists() {
+				restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer restoreCancel()
+				if _, rerr := s.blobs.PutFromFile(restoreCtx, objKey, backupTmp, blobstore.PutOptions{
+					ContentType: "application/octet-stream",
+				}); rerr != nil {
+					slog.Warn("readest: restore previous s3 object after rollback failed", "key", objKey, "err", rerr)
+				}
+				return
+			}
+			s.deleteBlobBestEffort(objKey)
+		}
+
+		if _, err := s.blobs.PutFromFile(ctx, objKey, tmp, blobstore.PutOptions{
+			ContentType: "application/octet-stream",
+		}); err != nil {
+			// Unconditionally restore/clean up on any PutFromFile error because a response
+			// timeout or dropped reply (even while ctx is still alive) may have already
+			// committed the new bytes on the S3 server.
+			restoreOrCleanupS3()
+			return err
+		}
+
+		// Once S3 Put has succeeded, detach from client cancellation with a bounded timeout so a
+		// client disconnect immediately after upload does not leave S3 and SQLite out of sync.
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer dbCancel()
+		now := time.Now().UnixMilli()
+		if err := s.st.Tx(dbCtx, func(q *db.Queries) error {
+			if err := q.ReserveFile(dbCtx, db.ReserveFileParams{UserID: userID, FileKey: key, BookHash: bookHash,
+				FileSize: st.Size(), CreatedAt: now, UpdatedAt: now}); err != nil {
+				return err
+			}
+			return q.MarkFileStored(dbCtx, db.MarkFileStoredParams{FileSize: st.Size(), UpdatedAt: now, UserID: userID, FileKey: key})
+		}); err != nil {
+			restoreOrCleanupS3()
+			return err
+		}
+		return nil
+	}
+
 	p := s.objectPath(userID, key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return err
@@ -663,9 +839,19 @@ func (s *Storage) ResolveObject(ctx context.Context, token string) (StorageObjec
 	}
 	userID, fileName, _ := strings.Cut(g.Key, "/")
 	if f, err := s.st.Q.GetFile(ctx, db.GetFileParams{UserID: userID, FileKey: g.Key}); err == nil && f.Stored == 1 {
+		objKey := blobstore.ObjectKey(userID, g.Key)
+		lf := library.File{
+			BlobKey:  objKey,
+			Name:     path.Base(fileName),
+			MIME:     "application/octet-stream",
+			Size:     f.FileSize,
+			Modified: time.UnixMilli(f.UpdatedAt),
+		}
+		if p, ok := s.blobs.LocalPath(objKey); ok {
+			lf.Path = p
+		}
 		return StorageObject{
-			File: library.File{Path: s.objectPath(userID, g.Key), Name: path.Base(fileName), MIME: "application/octet-stream",
-				Size: f.FileSize, Modified: time.UnixMilli(f.UpdatedAt)},
+			File:      lf,
 			UserID:    userID,
 			Immutable: false,
 		}, nil
@@ -740,32 +926,57 @@ func (s *Storage) DownloadURLs(ctx context.Context, user auth.User, keys []strin
 			needHashes = append(needHashes, hash)
 		}
 	}
-	hasBook := make(map[string]bool, len(needHashes))
-	hasCover := make(map[string]bool, len(needHashes))
+	booksByHash := make(map[string]db.LibraryBook, len(needHashes))
+	coverFilesByHash := make(map[string]string, len(needHashes))
 	for start := 0; start < len(needHashes); start += batch {
 		rows, err := s.st.Q.GetLibraryBooksWithWorkByHashes(ctx, needHashes[start:min(start+batch, len(needHashes))])
 		if err != nil {
 			return nil, err
 		}
 		for _, r := range rows {
-			hasBook[r.LibraryBook.Hash] = true
+			booksByHash[r.LibraryBook.Hash] = r.LibraryBook
 			if r.Work.CoverFile != "" {
-				hasCover[r.LibraryBook.Hash] = true
+				coverFilesByHash[r.LibraryBook.Hash] = r.Work.CoverFile
 			}
 		}
 	}
+	remote := s.isRemoteStorage()
 	for _, k := range own {
+		var blobKey, contentType string
 		ok := stored[k]
-		if !ok {
+		if ok {
+			blobKey = blobstore.ObjectKey(user.ID, k)
+			contentType = "application/octet-stream"
+		} else {
 			switch ck := classified[k]; ck.kind {
 			case kindBook:
-				ok = hasBook[ck.hash]
+				if lb, found := booksByHash[ck.hash]; found {
+					ok = true
+					blobKey = blobstore.BookKey(lb.Hash, lb.FileName)
+					contentType = library.Format(lb.Format).MIME()
+				}
 			case kindCover:
-				ok = hasCover[ck.hash]
+				if cf, found := coverFilesByHash[ck.hash]; found {
+					ok = true
+					blobKey = blobstore.CoverKey(cf)
+					contentType = library.CoverMIME(cf)
+				}
 			}
 		}
 		if !ok {
 			continue
+		}
+		if remote {
+			signedURL, presigned, err := s.blobs.PresignGet(ctx, blobKey, blobstore.PresignGetOptions{
+				ContentType: contentType,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if presigned {
+				out[k] = new(signedURL)
+				continue
+			}
 		}
 		token, err := s.sign(user.ID, k, "get", 0, signedURLTTL, user.TokenVersion)
 		if err != nil {
@@ -858,7 +1069,11 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 			return err == nil && f.Stored == 1 && f.BookHash != nil && *f.BookHash == p.BookHash
 		}
 		if bf, err := s.lib.BookFile(ctx, p.BookHash); err == nil {
-			key := fmt.Sprintf("%s/Readest/Books/%s/%s", user.ID, p.BookHash, filepath.Base(bf.Path))
+			bookBase := path.Base(bf.BlobKey)
+			if bookBase == "" || bookBase == "." || bookBase == "/" {
+				bookBase = filepath.Base(bf.Path)
+			}
+			key := fmt.Sprintf("%s/Readest/Books/%s/%s", user.ID, p.BookHash, bookBase)
 			if matchesSearch(key) && !inBaseQuery(key) {
 				created := bf.Modified.UnixMilli()
 				synthetic = append(synthetic, model.StorageFile{FileKey: key, FileSize: bf.Size, BookHash: &p.BookHash,
@@ -867,10 +1082,9 @@ func (s *Storage) List(ctx context.Context, user auth.User, p ListParams) (model
 			if cf, _, err := s.lib.CoverFile(ctx, p.BookHash); err == nil {
 				coverKey := fmt.Sprintf("%s/Readest/Books/%s/cover.png", user.ID, p.BookHash)
 				if matchesSearch(coverKey) && !inBaseQuery(coverKey) {
-					st, _ := os.Stat(cf.Path)
 					size := int64(0)
-					if st != nil {
-						size = st.Size()
+					if sz, serr := s.lib.CoverSize(ctx, cf.BlobKey); serr == nil {
+						size = sz
 					}
 					mod := cf.Modified.UnixMilli()
 					synthetic = append(synthetic, model.StorageFile{FileKey: coverKey, FileSize: size, BookHash: &p.BookHash,
@@ -974,7 +1188,7 @@ func (s *Storage) Delete(ctx context.Context, user auth.User, key string) error 
 		if err := s.st.WQ.DeleteFile(ctx, db.DeleteFileParams{UserID: user.ID, FileKey: key}); err != nil {
 			return err
 		}
-		os.Remove(s.objectPath(user.ID, key))
+		s.deleteBlobBestEffort(blobstore.ObjectKey(user.ID, key))
 		return nil
 	} else if !store.IsNotFound(err) {
 		return err
@@ -999,10 +1213,165 @@ func (s *Storage) Delete(ctx context.Context, user auth.User, key string) error 
 	return Fail(http.StatusNotFound, "File not found")
 }
 
-// PurgeUser removes a deleted user's objects from disk.
-func (s *Storage) PurgeUser(userID string) error {
-	if userID == "" || strings.ContainsAny(userID, `/\.`) {
+func isSafePurgeUserID(userID string) bool {
+	return userID != "" &&
+		filepath.Base(userID) == userID &&
+		!strings.ContainsAny(userID, "/\\.\x00")
+}
+
+func (s *Storage) pendingPurgePath(userID string) string {
+	return filepath.Join(s.pendingPurgeDir, userID)
+}
+
+const pendingPurgePreparingPrefix = "preparing "
+
+func (s *Storage) writePendingPurgeMarker(userID string) error {
+	return s.writePendingPurgeMarkerWithContent(userID, time.Now().UTC().Format(time.RFC3339)+"\n")
+}
+
+func (s *Storage) writePendingPurgeMarkerWithContent(userID, content string) error {
+	if s.pendingPurgeDir == "" {
 		return nil
 	}
-	return os.RemoveAll(filepath.Join(s.objDir, userID))
+	if err := os.MkdirAll(s.pendingPurgeDir, 0o750); err != nil {
+		return err
+	}
+	return os.WriteFile(s.pendingPurgePath(userID), []byte(content), 0o600)
+}
+
+func (s *Storage) removePendingPurgeMarker(userID string) {
+	if s.pendingPurgeDir == "" {
+		return
+	}
+	_ = os.Remove(s.pendingPurgePath(userID))
+}
+
+// PreparePurgeUser records a durable "preparing" marker under DATA_DIR/pending-purges/<userID>
+// BEFORE the user row is deleted from SQLite so a crash between DB deletion and async purge
+// startup never leaks S3 objects. Call CancelPurgeUser if DB deletion fails.
+func (s *Storage) PreparePurgeUser(userID string) error {
+	if !isSafePurgeUserID(userID) {
+		return nil
+	}
+	return s.writePendingPurgeMarkerWithContent(userID, pendingPurgePreparingPrefix+time.Now().UTC().Format(time.RFC3339)+"\n")
+}
+
+// CancelPurgeUser removes a prepared purge marker when user deletion in SQLite fails.
+func (s *Storage) CancelPurgeUser(userID string) {
+	if !isSafePurgeUserID(userID) {
+		return
+	}
+	s.removePendingPurgeMarker(userID)
+}
+
+// PurgeUser removes a deleted user's objects from storage synchronously. A durable marker under
+// DATA_DIR/pending-purges/<userID> is recorded before deletion and removed only once
+// DeletePrefix succeeds cleanly, so partial/timed-out purges are retried on restart or sweep.
+func (s *Storage) PurgeUser(userID string) error {
+	if !isSafePurgeUserID(userID) {
+		return nil
+	}
+	if err := s.writePendingPurgeMarker(userID); err != nil {
+		slog.Warn("readest: write pending purge marker failed", "user", userID, "err", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := s.blobs.DeletePrefix(ctx, blobstore.UserObjectsPrefix(userID)); err != nil {
+		slog.Warn("readest: purge user objects incomplete; retaining marker for retry", "user", userID, "err", err)
+		return err
+	}
+	s.removePendingPurgeMarker(userID)
+	return nil
+}
+
+// PurgeUserAsync records the durable DATA_DIR/pending-purges/<userID> marker immediately and
+// runs object deletion in a tracked background goroutine (bounded by Close), waiting up to
+// syncBudget before returning so HTTP user deletion stays well within WriteTimeout while small
+// purges still finish before the 204 response is sent.
+func (s *Storage) PurgeUserAsync(userID string, syncBudget time.Duration) error {
+	if !isSafePurgeUserID(userID) {
+		return nil
+	}
+	if err := s.writePendingPurgeMarker(userID); err != nil {
+		slog.Warn("readest: write pending purge marker failed", "user", userID, "err", err)
+	}
+	s.sweepMu.Lock()
+	if s.closed {
+		s.sweepMu.Unlock()
+		return nil
+	}
+	s.sweepWg.Add(1)
+	baseCtx := s.sweepCtx
+	s.sweepMu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		defer s.sweepWg.Done()
+		ctx, cancel := context.WithTimeout(baseCtx, 5*time.Minute)
+		defer cancel()
+		err := s.blobs.DeletePrefix(ctx, blobstore.UserObjectsPrefix(userID))
+		if err != nil {
+			slog.Warn("readest: purge user objects incomplete; retaining marker for retry", "user", userID, "err", err)
+		} else {
+			s.removePendingPurgeMarker(userID)
+		}
+		done <- err
+	}()
+
+	if syncBudget <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(syncBudget)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		slog.Info("readest: user object purge continuing in background", "user", userID)
+		return nil
+	}
+}
+
+// SweepPendingPurges retries any leftover DATA_DIR/pending-purges/* markers from previous
+// partial or interrupted user deletions.
+func (s *Storage) SweepPendingPurges(ctx context.Context) {
+	if s == nil || s.pendingPurgeDir == "" || s.blobs == nil {
+		return
+	}
+	entries, err := os.ReadDir(s.pendingPurgeDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.IsDir() {
+			continue
+		}
+		uid := e.Name()
+		if !isSafePurgeUserID(uid) {
+			continue
+		}
+		// If the marker was written by PreparePurgeUser before DB user deletion and the
+		// user still exists in SQLite, a crash happened before DeleteUser committed: clear
+		// the stale marker without deleting the live user's objects.
+		if raw, rerr := os.ReadFile(s.pendingPurgePath(uid)); rerr == nil &&
+			strings.HasPrefix(string(raw), pendingPurgePreparingPrefix) && s.st != nil && s.st.R != nil {
+			var dummy int
+			uerr := s.st.R.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id = ? LIMIT 1`, uid).Scan(&dummy)
+			if uerr == nil {
+				s.removePendingPurgeMarker(uid)
+				continue
+			}
+			if !errors.Is(uerr, sql.ErrNoRows) {
+				continue
+			}
+		}
+		if err := s.blobs.DeletePrefix(ctx, blobstore.UserObjectsPrefix(uid)); err != nil {
+			slog.Warn("readest: pending user purge retry failed", "user", uid, "err", err)
+			continue
+		}
+		s.removePendingPurgeMarker(uid)
+	}
 }

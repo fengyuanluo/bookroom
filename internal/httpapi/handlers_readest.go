@@ -191,14 +191,14 @@ func (s *Server) StoragePutObject(ctx context.Context, r api.StoragePutObjectReq
 	return api.StoragePutObject200Response{}, nil
 }
 
-func (s *Server) StorageGetObject(ctx context.Context, r api.StorageGetObjectRequestObject) (api.StorageGetObjectResponseObject, error) {
-	obj, err := s.Storage.ResolveObject(rc(ctx), r.Token)
+func (s *Server) storageObjectResponse(ctx context.Context, token string) (fileResponse, error) {
+	obj, err := s.Storage.ResolveObject(rc(ctx), token)
 	if err != nil {
-		return nil, err
+		return fileResponse{}, err
 	}
 	release, err := s.acquireDownloadSlot(obj.UserID)
 	if err != nil {
-		return nil, err
+		return fileResponse{}, err
 	}
 	cache := "private, no-store"
 	etag := ""
@@ -206,5 +206,31 @@ func (s *Server) StorageGetObject(ctx context.Context, r api.StorageGetObjectReq
 		cache = "private, max-age=31536000, immutable"
 		etag = obj.Hash
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: obj.File, etag: etag, cache: cache, release: release}, nil
+	// Shared covers lack a stored size column in SQLite, while books and per-user objects
+	// carry exact byte sizes in SQLite (including 0-byte objects).
+	isCover := strings.HasPrefix(obj.File.BlobKey, "covers/")
+	var statFn func(context.Context) (int64, error)
+	if isCover {
+		statFn = func(sctx context.Context) (int64, error) {
+			return s.Lib.CoverSize(sctx, obj.File.BlobKey)
+		}
+	}
+	return fileResponse{
+		req:       ginCtx(ctx).Request,
+		file:      obj.File,
+		etag:      etag,
+		cache:     cache,
+		release:   release,
+		blobs:     s.Storage.BlobStore(),
+		sizeKnown: !isCover,
+		statSize:  statFn,
+	}, nil
+}
+
+func (s *Server) StorageGetObject(ctx context.Context, r api.StorageGetObjectRequestObject) (api.StorageGetObjectResponseObject, error) {
+	return s.storageObjectResponse(ctx, r.Token)
+}
+
+func (s *Server) HeadStorageObject(ctx context.Context, r api.HeadStorageObjectRequestObject) (api.HeadStorageObjectResponseObject, error) {
+	return s.storageObjectResponse(ctx, r.Token)
 }

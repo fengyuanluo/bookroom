@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/legado"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
@@ -331,13 +332,13 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
 
-	coverFile, coverHash, createdCover, err := s.prepareCoverFile(workID, in.CoverBytes, in.CoverMIME)
+	coverFile, coverHash, createdCover, err := s.prepareCoverFileCtx(ctx, workID, in.CoverBytes, in.CoverMIME)
 	if err != nil {
 		return AudioIngestResult{}, err
 	}
 	cleanupCover := func() {
-		if createdCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		if createdCover && coverFile != "" {
+			s.deleteBlobBestEffort(blobstore.CoverKey(coverFile))
 		}
 	}
 	if coverFile != "" {
@@ -368,6 +369,7 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 	var projWork db.Work
 	var propagateReuse bool
 	var adoptedCoverReuse bool
+	var postCommitDeleteCoverKey string
 	if reused {
 		qTx := db.New(tx)
 		wRow, werr := qTx.GetWork(ctx, workID)
@@ -387,9 +389,11 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 			Webnovel:    in.Webnovel,
 		}
 		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
-		if createdCover && !adoptedCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
-			createdCover = false
+		if createdCover && !adoptedCover && coverFile != "" && wRow.CoverFile != coverFile {
+			// Defer unused cover deletion until strictly after tx.Commit() so we never hold
+			// the SQLite write lock across S3 network I/O; rollback still removes via cleanupCover().
+			// Never delete when wRow.CoverFile == coverFile (healing a previously missing cover blob).
+			postCommitDeleteCoverKey = blobstore.CoverKey(coverFile)
 		}
 		if changed || wnChanged {
 			propagateReuse = true
@@ -510,6 +514,9 @@ WHERE book_hash = ? AND deleted_at IS NULL`,
 		return AudioIngestResult{}, err
 	}
 	committed = true
+	if postCommitDeleteCoverKey != "" {
+		s.deleteBlobBestEffort(postCommitDeleteCoverKey)
+	}
 
 	var outAuthors []string
 	_ = json.Unmarshal([]byte(projWork.Authors), &outAuthors)

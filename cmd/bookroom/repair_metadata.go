@@ -65,6 +65,7 @@ func (a *app) repairMetadataCmd(ctx context.Context, args []string) error {
 	}
 
 	ser := serial.New(a.store, a.cfg.DataDir)
+	ser.ConfigureBlobStore(a.blobs)
 	_, err := runRepairMetadata(ctx, a.store, a.lib, ser, opts, os.Stdout)
 	return err
 }

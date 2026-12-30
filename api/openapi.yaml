@@ -546,7 +546,7 @@ paths:
       tags: [books]
       operationId: downloadBook
       summary: Download the book file
-      description: Supports `Range` and conditional requests.
+      description: Supports `Range` and conditional requests. In `s3` storage mode, returns a `307 Temporary Redirect` to a short-lived presigned S3 URL.
       responses:
         '200':
           description: The file.
@@ -558,6 +558,18 @@ paths:
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+        '307':
+          description: Temporary redirect to a presigned S3 object URL (when `BOOKROOM_STORAGE_BACKEND=s3`).
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+    head:
+      tags: [books]
+      operationId: headDownloadBook
+      summary: Probe book file metadata headers
+      description: Returns book file headers (`Content-Type`, `Content-Length`, `ETag`, `Content-Disposition`, `Accept-Ranges`) without reading storage bytes.
+      responses:
+        '200': {description: File metadata.}
+        '304': {description: Not modified.}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/NotFound'}
   /api/v1/books/{hash}/cover:
@@ -570,7 +582,9 @@ paths:
       description: |
         Serves the cover image of the work owning `{hash}`. Passing `v` matching the stored `coverHash` marks
         the response `immutable`; passing `w` generates a safe bucketed thumbnail (`160`, `320`, or `640` px wide,
-        never upscaled) and falls back to the stored original if `w` is omitted or the format cannot be re-encoded.
+        never upscaled) cached on local disk and falls back to the stored original if `w` is omitted or the format
+        cannot be re-encoded. Full-size requests (without `w`) in `s3` mode return a `307 Temporary Redirect` to a
+        presigned S3 URL.
       parameters:
         - $ref: '#/components/parameters/CoverVersion'
         - $ref: '#/components/parameters/CoverWidth'
@@ -580,6 +594,25 @@ paths:
           content:
             image/*:
               schema: {type: string, format: binary}
+        '304': {description: Not modified.}
+        '307': {description: Temporary redirect to a presigned S3 object URL for full-size covers in `s3` mode.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422':
+          description: Cover image exceeds thumbnail dimension/pixel safety limits (`/problems/image-too-large`).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+    head:
+      tags: [books]
+      operationId: headBookCover
+      summary: Probe cover image headers
+      parameters:
+        - $ref: '#/components/parameters/CoverVersion'
+        - $ref: '#/components/parameters/CoverWidth'
+      responses:
+        '200': {description: Cover image metadata.}
         '304': {description: Not modified.}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
@@ -1543,7 +1576,7 @@ paths:
       tags: [readest-storage]
       operationId: storageGetObject
       summary: Download target of a signed URL
-      description: Supports `Range`.
+      description: Supports `Range`. In `s3` storage mode, returns a `307 Temporary Redirect` to a presigned S3 object URL.
       security: []
       responses:
         '200':
@@ -1556,6 +1589,17 @@ paths:
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+        '307': {description: Temporary redirect to a presigned S3 object URL (when `BOOKROOM_STORAGE_BACKEND=s3`).}
+        '403': {$ref: '#/components/responses/ReadestError'}
+        '404': {$ref: '#/components/responses/ReadestError'}
+    head:
+      tags: [readest-storage]
+      operationId: headStorageObject
+      summary: Probe headers of a signed download URL
+      security: []
+      responses:
+        '200': {description: Object metadata.}
+        '304': {description: Not modified.}
         '403': {$ref: '#/components/responses/ReadestError'}
         '404': {$ref: '#/components/responses/ReadestError'}
 
@@ -1803,6 +1847,18 @@ paths:
           content:
             application/octet-stream:
               schema: {type: string, format: binary}
+        '307': {description: Temporary redirect to a presigned S3 object URL (when `BOOKROOM_STORAGE_BACKEND=s3`).}
+        '401': {$ref: '#/components/responses/OpdsUnauthorized'}
+        '404': {description: Unknown book.}
+    head:
+      tags: [opds]
+      operationId: headOpdsDownload
+      summary: Probe acquisition link metadata headers
+      security:
+        - basicAuth: []
+      responses:
+        '200': {description: File metadata.}
+        '304': {description: Not modified.}
         '401': {$ref: '#/components/responses/OpdsUnauthorized'}
         '404': {description: Unknown book.}
   /opds/books/{hash}/cover:
@@ -1823,6 +1879,23 @@ paths:
           content:
             image/*:
               schema: {type: string, format: binary}
+        '304': {description: Not modified.}
+        '307': {description: Temporary redirect to a presigned S3 object URL for full-size covers in `s3` mode.}
+        '400': {description: Invalid cover parameters.}
+        '401': {$ref: '#/components/responses/OpdsUnauthorized'}
+        '404': {description: No cover.}
+        '422': {description: Cover image exceeds thumbnail dimension/pixel safety limits.}
+    head:
+      tags: [opds]
+      operationId: headOpdsCover
+      summary: Probe OPDS cover image headers
+      parameters:
+        - $ref: '#/components/parameters/CoverVersion'
+        - $ref: '#/components/parameters/CoverWidth'
+      security:
+        - basicAuth: []
+      responses:
+        '200': {description: Cover image metadata.}
         '304': {description: Not modified.}
         '400': {description: Invalid cover parameters.}
         '401': {$ref: '#/components/responses/OpdsUnauthorized'}

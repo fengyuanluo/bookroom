@@ -17,7 +17,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,6 +32,7 @@ import (
 	"github.com/google/uuid"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/hash"
 	"bookroom/internal/legado"
 	"bookroom/internal/library"
@@ -209,6 +212,8 @@ func (k *keyedMutex) lock(key string) func() {
 // Service orchestrates crash-safe EPUB3 serial ingest, incremental updates, and static TXT snapshots.
 type Service struct {
 	st             *store.Store
+	blobs          blobstore.Store
+	dataDir        string
 	libDir         string
 	coverDir       string
 	tmpDir         string
@@ -217,21 +222,88 @@ type Service struct {
 	onScrapeQueued func()
 
 	// TestHookFailBeforeCommit lets tests inject a simulated SQLite TX failure AFTER the
-	// new EPUB3 has been fsync'd to FUSE/disk, verifying orphan-file cleanup.
+	// new EPUB3 has been published to storage, verifying orphan-file cleanup.
 	TestHookFailBeforeCommit func() error
 
 	workLocks     keyedMutex
+	bookLocks     [256]sync.Mutex // hash-sharded locks serializing concurrent publishes/cleanups on the same bookHash (strictly after workLocks)
 	repairRunning atomic.Bool
+}
+
+func (s *Service) lockBookHash(bookHash string) func() {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(bookHash))
+	mu := &s.bookLocks[h.Sum32()%uint32(len(s.bookLocks))]
+	mu.Lock()
+	unlockShared := library.LockBookHash(bookHash)
+	return func() {
+		unlockShared()
+		mu.Unlock()
+	}
 }
 
 // New creates a serial Service writing physical books under filepath.Join(dataDir, "library").
 func New(st *store.Store, dataDir string) *Service {
+	blobs, _ := blobstore.NewLocal(dataDir)
 	return &Service{
 		st:       st,
+		blobs:    blobs,
+		dataDir:  dataDir,
 		libDir:   filepath.Join(dataDir, "library"),
 		coverDir: filepath.Join(dataDir, "covers"),
 		tmpDir:   filepath.Join(dataDir, "tmp"),
 	}
+}
+
+// ConfigureBlobStore attaches the shared object storage backend (local or S3).
+func (s *Service) ConfigureBlobStore(blobs blobstore.Store) {
+	if s != nil && blobs != nil {
+		s.blobs = blobs
+	}
+}
+
+func (s *Service) blobStore() blobstore.Store {
+	if s.blobs != nil {
+		return s.blobs
+	}
+	b, _ := blobstore.NewLocal(s.dataDir)
+	return b
+}
+
+func (s *Service) isRemoteStorage() bool {
+	return s != nil && s.blobs != nil && s.blobs.Backend() == blobstore.BackendS3
+}
+
+func (s *Service) deleteBlobBestEffort(key string) {
+	if s == nil || key == "" {
+		return
+	}
+	b := s.blobStore()
+	if b == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := b.Delete(ctx, key); err != nil {
+		slog.Warn("serial: best-effort blob delete failed", "key", key, "err", err)
+	}
+}
+
+func (s *Service) sha256Blob(ctx context.Context, key string) (string, error) {
+	b := s.blobStore()
+	if b == nil {
+		return "", errors.New("serial: blob store not initialized")
+	}
+	rc, _, err := b.Open(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ConfigureHotCache attaches a shared local SSD download cache for newly packaged books.
@@ -324,15 +396,11 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	metaHash := ComputeMetaHash(in.Title, displayAuthor, identifier)
 
 	var (
-		ext         string
-		cachedChs   []cachedChapterRow
-		isSerial    bool
-		bookHash    string
-		fullSHA     string
-		dstPath     string
-		fileSize    int64
-		createdFile bool
-		err         error
+		ext       string
+		cachedChs []cachedChapterRow
+		isSerial  bool
+		pub       publishedLibraryFile
+		err       error
 	)
 
 	// Stream the packaged book to a temp file (hashing as we go) instead of
@@ -346,7 +414,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		ext = "txt"
 		isSerial = false
 		prep := newChapterBatchPreparer(ctx, in.Chapters, 0, titlePlan, contentPlan, false, in.OnProgress)
-		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
+		pub, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteStaticTXTStream(ctx, w, packager.EPUBMeta{
 				Title: in.Title, Author: displayAuthor, Description: in.Description,
 			}, func() (packager.TXTChapter, bool, error) {
@@ -362,7 +430,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		isSerial = true
 		cachedChs = make([]cachedChapterRow, 0, len(in.Chapters))
 		prep := newChapterBatchPreparer(ctx, in.Chapters, 0, titlePlan, contentPlan, true, in.OnProgress)
-		bookHash, fullSHA, dstPath, fileSize, createdFile, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
+		pub, err = s.buildAndPublishLibraryFile(ctx, "", ext, func(w io.Writer) error {
 			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 				Identifier: identifier, Title: in.Title, Author: displayAuthor, Authors: cleanAuthors,
 				Description: in.Description, Language: epubLang, Publisher: in.Publisher,
@@ -389,23 +457,39 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	if err != nil {
 		return IngestResult{}, err
 	}
+	bookHash := pub.bookHash
+	fullSHA := pub.fullSHA
+	dstPath := pub.dstPath
+	fileSize := pub.fileSize
+	createdFile := pub.created
+	lockedWorkID := pub.lockedWorkID
+	unlockWork := pub.unlockWork
+	unlockBook := pub.unlockBook
+	defer func() {
+		if unlockBook != nil {
+			unlockBook()
+		}
+		if unlockWork != nil {
+			unlockWork()
+		}
+	}()
 	cleanupNewFiles := func() {
 		if createdFile {
-			_ = removeFileAndEmptyDir(dstPath)
+			s.deleteBlobBestEffort(blobstore.BookKey(bookHash, bookHash+"."+ext))
 		}
 	}
 
-	coverFile, coverHash, createdCover, err := s.prepareCoverFile(workID, in.CoverBytes, in.CoverMIME)
+	coverFile, coverHash, createdCover, err := s.prepareCoverFileCtx(ctx, workID, in.CoverBytes, in.CoverMIME)
 	if err != nil {
 		cleanupNewFiles()
 		return IngestResult{}, err
 	}
 	if createdCover {
 		prevCleanup := cleanupNewFiles
-		coverPath := s.coverPath(coverFile)
+		coverKey := blobstore.CoverKey(coverFile)
 		cleanupNewFiles = func() {
 			prevCleanup()
-			_ = removeFileAndEmptyDir(coverPath)
+			s.deleteBlobBestEffort(coverKey)
 		}
 	}
 
@@ -455,21 +539,6 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 	// Serialize reuseWork against concurrent AppendChapters / RebuildAllChapters / IngestBook
 	// by acquiring the target work's per-work lock whenever this content hash already exists.
 	var (
-		lockedWorkID string
-		unlockWork   func()
-	)
-	defer func() {
-		if unlockWork != nil {
-			unlockWork()
-		}
-	}()
-	var peekWorkID string
-	if perr := s.st.R.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&peekWorkID); perr == nil && peekWorkID != "" {
-		unlockWork = s.workLocks.lock(peekWorkID)
-		lockedWorkID = peekWorkID
-	}
-
-	var (
 		tx           *sql.Tx
 		committed    bool
 		reuseWork    bool
@@ -489,11 +558,17 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		lookupErr := tx.QueryRowContext(ctx, `SELECT work_id, superseded_at FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&existingWorkID, &supersededAt)
 		if lookupErr == nil && existingWorkID != lockedWorkID {
 			_ = tx.Rollback()
+			// Preserve canonical lock order (workLocks -> bookLocks) when switching workLock.
+			if unlockBook != nil {
+				unlockBook()
+				unlockBook = nil
+			}
 			if unlockWork != nil {
 				unlockWork()
 			}
 			unlockWork = s.workLocks.lock(existingWorkID)
 			lockedWorkID = existingWorkID
+			unlockBook = s.lockBookHash(bookHash)
 			continue
 		}
 		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
@@ -511,6 +586,7 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 		}
 	}()
 
+	var postCommitDeleteKeys []string
 	if reuseWork {
 		var existingWorkID string
 		var supersededAt sql.NullInt64
@@ -536,8 +612,10 @@ func (s *Service) IngestBook(ctx context.Context, in IngestInput) (IngestResult,
 			Webnovel:    in.Webnovel,
 		}
 		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
-		if createdCover && !adoptedCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		if createdCover && !adoptedCover && coverFile != "" && wRow.CoverFile != coverFile {
+			// Defer unused cover deletion until strictly after tx.Commit() so we never hold
+			// the SQLite write lock across S3 network I/O (and rollback still cleans it up).
+			postCommitDeleteKeys = append(postCommitDeleteKeys, blobstore.CoverKey(coverFile))
 		}
 		if changed || wnChanged {
 			wRow.UpdatedAt = now
@@ -656,7 +734,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	}
 
 	if !reuseWork {
-		if err := verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, fileSize, fullSHA, dstPath); err != nil {
+		if err := s.verifyExistingLibraryHashTx(ctx, tx, workID, bookHash, fileSize, fullSHA); err != nil {
 			return IngestResult{}, err
 		}
 
@@ -909,6 +987,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		return IngestResult{}, err
 	}
 	committed = true
+	for _, k := range postCommitDeleteKeys {
+		s.deleteBlobBestEffort(k)
+	}
 	if queuedScrape && s.onScrapeQueued != nil {
 		s.onScrapeQueued()
 	}
@@ -1092,7 +1173,10 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 	if epubLang == "" {
 		epubLang = "zh-CN"
 	}
-	coverBytes, coverMIME := s.loadWorkCover(coverFile)
+	coverBytes, coverMIME, err := s.loadWorkCover(ctx, coverFile)
+	if err != nil {
+		return IngestResult{}, err
+	}
 
 	// Aggregate first so budgets are enforced before streaming anything.
 	var existingCount, existingMaxIdx int
@@ -1129,7 +1213,7 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	titlePlan := legado.CompileReplacePlan(replaceRules, true, sourceScope)
 	contentPlan := legado.CompileReplacePlan(replaceRules, false, sourceScope)
 	prep := newChapterBatchPreparer(ctx, newChapters, baseIdx, titlePlan, contentPlan, true, nil)
-	newHash, fullSHA, dstPath, fileSize, createdFile, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
+	pub, err := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
 		return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 			Identifier: identifier, Title: title, Author: author, Authors: authors,
 			Description: desc, Language: epubLang, Publisher: publisher, Published: published, ISBN: isbn,
@@ -1173,6 +1257,8 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	if err != nil {
 		return IngestResult{}, err
 	}
+	defer pub.unlockBook()
+	newHash, fullSHA, dstPath, fileSize, createdFile := pub.bookHash, pub.fullSHA, pub.dstPath, pub.fileSize, pub.created
 
 	now := time.Now().UnixMilli()
 	origName := sanitizeFileName(title) + ".epub"
@@ -1180,10 +1266,11 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
 
 	// Step 2: Single SQLite transaction migrating active version and all user-facing references.
+	newBookKey := blobstore.BookKey(newHash, newHash+".epub")
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
 		if createdFile {
-			_ = removeFileAndEmptyDir(dstPath)
+			s.deleteBlobBestEffort(newBookKey)
 		}
 		return IngestResult{}, err
 	}
@@ -1192,7 +1279,7 @@ FROM serial_chapters WHERE work_id = ? ORDER BY chapter_idx ASC`, workID)
 		if !committed {
 			_ = tx.Rollback()
 			if createdFile {
-				_ = removeFileAndEmptyDir(dstPath)
+				s.deleteBlobBestEffort(newBookKey)
 			}
 		}
 	}()
@@ -1215,7 +1302,7 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &chapterCount)
 		return IngestResult{}, apperr.Conflict("serial: concurrent chapter update detected")
 	}
 
-	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA, dstPath); err != nil {
+	if err := s.verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA); err != nil {
 		return IngestResult{}, err
 	}
 
@@ -1223,7 +1310,7 @@ WHERE w.id = ?`, workID).Scan(&oldHash, &chapterCount)
 		return IngestResult{}, err
 	}
 
-	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, dstPath, now); err != nil {
+	if err := s.upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, now); err != nil {
 		return IngestResult{}, err
 	}
 
@@ -1298,7 +1385,10 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 	if epubLang == "" {
 		epubLang = "zh-CN"
 	}
-	coverBytes, coverMIME := s.loadWorkCover(coverFile)
+	coverBytes, coverMIME, err := s.loadWorkCover(ctx, coverFile)
+	if err != nil {
+		return IngestResult{}, err
+	}
 
 	if err := validateChapterInputs(ctx, allChapters, 0, 0); err != nil {
 		return IngestResult{}, err
@@ -1307,10 +1397,10 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 	metaHash := ComputeMetaHash(title, author, identifier)
 	titlePlan := legado.CompileReplacePlan(replaceRules, true, sourceScope)
 	contentPlan := legado.CompileReplacePlan(replaceRules, false, sourceScope)
-	buildRebuild := func(contentTag string) ([]cachedChapterRow, string, string, string, int64, bool, error) {
+	buildRebuild := func(contentTag string) ([]cachedChapterRow, publishedLibraryFile, error) {
 		rows := make([]cachedChapterRow, 0, len(allChapters))
 		prep := newChapterBatchPreparer(ctx, allChapters, 0, titlePlan, contentPlan, true, onProgress)
-		h, sha, p, sz, created, berr := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
+		pub, berr := s.buildAndPublishLibraryFile(ctx, workID, "epub", func(w io.Writer) error {
 			return packager.WriteReproducibleEPUBStream(ctx, w, packager.EPUBMeta{
 				Identifier: identifier, Title: title, Author: author, Authors: authors,
 				Description: desc, Language: epubLang, Publisher: publisher, Published: published, ISBN: isbn,
@@ -1332,27 +1422,30 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 				return packager.EPUBChapter{Index: pc.idx, Title: pc.title, CleanXHTML: pc.cleanXHTML}, true, nil
 			})
 		})
-		return rows, h, sha, p, sz, created, berr
+		return rows, pub, berr
 	}
-	rows, newHash, fullSHA, dstPath, fileSize, createdFile, err := buildRebuild("")
+	rows, pub, err := buildRebuild("")
 	if err != nil {
 		var selfCol *selfPartialMD5CollisionError
 		if errors.As(err, &selfCol) && len(selfCol.fullSHA) >= 16 {
-			rows, newHash, fullSHA, dstPath, fileSize, createdFile, err = buildRebuild(selfCol.fullSHA[:16])
+			rows, pub, err = buildRebuild(selfCol.fullSHA[:16])
 		}
 		if err != nil {
 			return IngestResult{}, err
 		}
 	}
+	defer pub.unlockBook()
+	newHash, fullSHA, dstPath, fileSize, createdFile := pub.bookHash, pub.fullSHA, pub.dstPath, pub.fileSize, pub.created
 	now := time.Now().UnixMilli()
 	origName := sanitizeFileName(title) + ".epub"
 	fnMD5Sum := md5.Sum([]byte(origName))
 	fnMD5 := hex.EncodeToString(fnMD5Sum[:])
 
+	newBookKey := blobstore.BookKey(newHash, newHash+".epub")
 	tx, err := s.st.W.BeginTx(ctx, nil)
 	if err != nil {
 		if createdFile {
-			_ = removeFileAndEmptyDir(dstPath)
+			s.deleteBlobBestEffort(newBookKey)
 		}
 		return IngestResult{}, err
 	}
@@ -1361,7 +1454,7 @@ WHERE w.id = ?`, workID).Scan(&title, &authorsJSON, &desc, &tagsJSON, &coverFile
 		if !committed {
 			_ = tx.Rollback()
 			if createdFile {
-				_ = removeFileAndEmptyDir(dstPath)
+				s.deleteBlobBestEffort(newBookKey)
 			}
 		}
 	}()
@@ -1379,7 +1472,7 @@ WHERE w.id = ?`, workID).Scan(&oldHash)
 		return IngestResult{}, fmt.Errorf("serial: load serial work %s: %w", workID, err)
 	}
 
-	if err := verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA, dstPath); err != nil {
+	if err := s.verifyExistingLibraryHashTx(ctx, tx, workID, newHash, fileSize, fullSHA); err != nil {
 		return IngestResult{}, err
 	}
 
@@ -1390,7 +1483,7 @@ WHERE w.id = ?`, workID).Scan(&oldHash)
 		return IngestResult{}, err
 	}
 
-	if err := upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, dstPath, now); err != nil {
+	if err := s.upsertSerialLibraryBookTx(ctx, tx, workID, newHash, origName, fnMD5, fileSize, fullSHA, now); err != nil {
 		return IngestResult{}, err
 	}
 	if newHash != oldHash {
@@ -1633,24 +1726,36 @@ type selfPartialMD5CollisionError struct {
 func (e *selfPartialMD5CollisionError) Error() string { return e.err.Error() }
 func (e *selfPartialMD5CollisionError) Unwrap() error { return e.err }
 
+type publishedLibraryFile struct {
+	bookHash     string
+	fullSHA      string
+	dstPath      string
+	fileSize     int64
+	created      bool
+	lockedWorkID string
+	unlockWork   func()
+	unlockBook   func()
+}
+
 // buildAndPublishLibraryFile streams a packaged book to a temp file under the
-// library dir (hashing and size-capping as it writes, fsync before publish),
-// then publishes it to its content-addressed path without ever clobbering an
-// existing file. created reports whether this call actually created dstPath
-// (the only case callers may delete on TX rollback). Peak memory is one
+// library tmp dir (hashing and size-capping as it writes, fsync before publish),
+// then acquires the per-bookHash lock in canonical (workLocks -> bookLocks) order
+// and publishes it to its content-addressed path without clobbering. On success,
+// lock ownership is transferred to the caller via unlockWork/unlockBook so the
+// lock stays held across DB commit and rollback cleanup. Peak memory is one
 // chapter plus writer buffers, independent of book size (F-20).
-func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext string, build func(w io.Writer) error) (bookHash, fullSHA, dstPath string, fileSize int64, created bool, err error) {
+func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext string, build func(w io.Writer) error) (publishedLibraryFile, error) {
 	tmpDir := s.tmpDir
 	if tmpDir == "" {
 		tmpDir = filepath.Join(filepath.Dir(s.libDir), "tmp")
 	}
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
 	tmpPath := filepath.Join(tmpDir, ".serial-"+uuid.NewString())
 	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o640)
 	if err != nil {
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
 	cleanupTmp := func() { _ = os.Remove(tmpPath) }
 	defer cleanupTmp()
@@ -1660,27 +1765,73 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 	cw := &cappedHashWriter{w: buf, h: h256, limit: MaxSerialFileBytes}
 	if err := build(cw); err != nil {
 		_ = tmp.Close()
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
 	if err := buf.Flush(); err != nil {
 		_ = tmp.Close()
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
-	fileSize = cw.size
-	fullSHA = hex.EncodeToString(h256.Sum(nil))
-	bookHash, err = hash.PartialMD5(tmp, fileSize)
+	fileSize := cw.size
+	fullSHA := hex.EncodeToString(h256.Sum(nil))
+	bookHash, err := hash.PartialMD5(tmp, fileSize)
 	if err != nil {
 		_ = tmp.Close()
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
 	if err := tmp.Close(); err != nil {
-		return "", "", "", 0, false, err
+		return publishedLibraryFile{}, err
 	}
-	dstPath = s.libraryFilePath(bookHash, ext)
+	dstPath := s.libraryFilePath(bookHash, ext)
+
+	var (
+		lockedWorkID  string
+		unlockWork    func()
+		unlockBook    func()
+		transferLocks bool
+	)
+	defer func() {
+		if !transferLocks {
+			if unlockBook != nil {
+				unlockBook()
+			}
+			if unlockWork != nil {
+				unlockWork()
+			}
+		}
+	}()
+
+	// Acquire workLocks (when needed) strictly BEFORE bookLocks to keep a deadlock-free DAG.
+	if workID != "" {
+		lockedWorkID = workID
+		unlockBook = s.lockBookHash(bookHash)
+	} else {
+		for {
+			var peekWorkID string
+			_ = s.st.R.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&peekWorkID)
+			if peekWorkID != "" {
+				unlockWork = s.workLocks.lock(peekWorkID)
+				lockedWorkID = peekWorkID
+			}
+			unlockBook = s.lockBookHash(bookHash)
+			var curWorkID string
+			qerr := s.st.R.QueryRowContext(ctx, `SELECT work_id FROM library_books WHERE hash = ? LIMIT 1`, bookHash).Scan(&curWorkID)
+			if qerr == nil && curWorkID != lockedWorkID {
+				unlockBook()
+				unlockBook = nil
+				if unlockWork != nil {
+					unlockWork()
+					unlockWork = nil
+				}
+				lockedWorkID = ""
+				continue
+			}
+			break
+		}
+	}
 
 	reusableWork := false
 	existingVerifiedSHA := false
@@ -1692,17 +1843,17 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 			}
 		} else {
 			if existing.WorkID != workID {
-				return "", "", "", 0, false, apperr.Conflict("file hash already belongs to another work")
+				return publishedLibraryFile{}, apperr.Conflict("file hash already belongs to another work")
 			}
 			if existing.Size != fileSize {
-				return "", "", "", 0, false, &selfPartialMD5CollisionError{
+				return publishedLibraryFile{}, &selfPartialMD5CollisionError{
 					fullSHA: fullSHA,
 					err:     apperr.Conflict("partial MD5 collision: existing book has different file size"),
 				}
 			}
 			if existing.FullSha256 != "" {
 				if existing.FullSha256 != fullSHA {
-					return "", "", "", 0, false, &selfPartialMD5CollisionError{
+					return publishedLibraryFile{}, &selfPartialMD5CollisionError{
 						fullSHA: fullSHA,
 						err:     apperr.Conflict("partial MD5 collision: existing book has different content"),
 					}
@@ -1711,107 +1862,92 @@ func (s *Service) buildAndPublishLibraryFile(ctx context.Context, workID, ext st
 			}
 		}
 	} else if !store.IsNotFound(qerr) {
-		return "", "", "", 0, false, qerr
+		return publishedLibraryFile{}, qerr
 	}
 
 	warmCache := func() {
-		if s.hotCache != nil && s.hotCache.Enabled() {
+		if !s.isRemoteStorage() && s.hotCache != nil && s.hotCache.Enabled() {
 			s.hotCache.StoreFromLocalFile(bookHash, tmpPath, fileSize, strings.EqualFold(ext, "txt"))
 		}
 	}
 
-	if info, statErr := os.Stat(dstPath); statErr == nil {
-		if info.IsDir() {
-			return "", "", "", 0, false, apperr.Conflict("library file path is a directory")
+	blobs := s.blobStore()
+	bookKey := blobstore.BookKey(bookHash, bookHash+"."+strings.ToLower(ext))
+	if localP, ok := blobs.LocalPath(bookKey); ok {
+		dstPath = localP
+		if fi, lerr := os.Stat(localP); lerr == nil && fi.IsDir() {
+			return publishedLibraryFile{}, apperr.Conflict("library file path is a directory")
 		}
+	} else {
+		dstPath = bookKey
+	}
+
+	if _, statErr := blobs.Stat(ctx, bookKey); statErr == nil {
 		if !existingVerifiedSHA {
-			diskSHA, herr := fileSHA256(dstPath)
+			diskSHA, herr := s.sha256Blob(ctx, bookKey)
 			if herr != nil {
-				return "", "", "", 0, false, herr
+				return publishedLibraryFile{}, herr
 			}
 			if !reusableWork && diskSHA != fullSHA {
-				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+				return publishedLibraryFile{}, apperr.Conflict("partial MD5 collision: existing file in storage has different content")
 			}
 			fullSHA = diskSHA
 		}
 		warmCache()
-		return bookHash, fullSHA, dstPath, fileSize, false, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", "", "", 0, false, statErr
+		transferLocks = true
+		return publishedLibraryFile{
+			bookHash: bookHash, fullSHA: fullSHA, dstPath: dstPath, fileSize: fileSize,
+			created: false, lockedWorkID: lockedWorkID, unlockWork: unlockWork, unlockBook: unlockBook,
+		}, nil
+	} else if !errors.Is(statErr, blobstore.ErrNotExist) && !errors.Is(statErr, os.ErrNotExist) {
+		return publishedLibraryFile{}, statErr
 	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o750); err != nil {
-		return "", "", "", 0, false, err
-	}
-	published, err := publishFileNoClobber(tmpPath, dstPath)
+
+	contentType := library.Format(strings.ToUpper(ext)).MIME()
+	published, err := blobs.PutFromFile(ctx, bookKey, tmpPath, blobstore.PutOptions{
+		ContentType: contentType,
+		NoClobber:   true,
+	})
 	if err != nil {
-		return "", "", "", 0, false, err
+		// Because bookLocks serializes concurrent publishes on bookHash, no in-flight peer
+		// holds an uncommitted upload for this key; delete bookKey when no committed row owns it.
+		if !reusableWork && !errors.Is(err, blobstore.ErrAlreadyExists) {
+			checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, qerr := s.st.Q.GetLibraryBook(checkCtx, bookHash)
+			cancel()
+			if store.IsNotFound(qerr) {
+				s.deleteBlobBestEffort(bookKey)
+			}
+		}
+		return publishedLibraryFile{}, err
 	}
 	if !published {
 		if !existingVerifiedSHA {
-			diskSHA, herr := fileSHA256(dstPath)
+			diskSHA, herr := s.sha256Blob(ctx, bookKey)
 			if herr != nil {
-				return "", "", "", 0, false, herr
+				return publishedLibraryFile{}, herr
 			}
 			if !reusableWork && diskSHA != fullSHA {
-				return "", "", "", 0, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+				return publishedLibraryFile{}, apperr.Conflict("partial MD5 collision: existing file in storage has different content")
 			}
 			fullSHA = diskSHA
 		}
 	}
 	warmCache()
-	return bookHash, fullSHA, dstPath, fileSize, published, nil
-}
-
-// publishFileNoClobber atomically copies tmp via a .part staging file (fsync + rename)
-// so a mid-write FUSE interruption never leaves a partial file at dst.
-// tmp is kept intact for the caller's HotCache warming / defer cleanup.
-func publishFileNoClobber(tmp, dst string) (bool, error) {
-	if _, err := os.Stat(dst); err == nil {
-		return false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	src, err := os.Open(tmp)
-	if err != nil {
-		return false, err
-	}
-	defer src.Close()
-	part := dst + ".part-" + uuid.NewString()[:8]
-	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return false, err
-	}
-	if _, err := io.Copy(out, src); err != nil {
-		_ = out.Close()
-		_ = os.Remove(part)
-		return false, err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(part)
-		return false, err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(part)
-		return false, err
-	}
-	if _, err := os.Stat(dst); err == nil {
-		_ = os.Remove(part)
-		return false, nil
-	}
-	if err := os.Rename(part, dst); err != nil {
-		_ = os.Remove(part)
-		if _, serr := os.Stat(dst); serr == nil {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	transferLocks = true
+	return publishedLibraryFile{
+		bookHash: bookHash, fullSHA: fullSHA, dstPath: dstPath, fileSize: fileSize,
+		created: published, lockedWorkID: lockedWorkID, unlockWork: unlockWork, unlockBook: unlockBook,
+	}, nil
 }
 
 // prepareCoverFile persists an optional cover image using the same work-sharded, content-addressed
 // layout as library.Service so CoverFile lookups/ETags stay consistent across both ingests.
 func (s *Service) prepareCoverFile(workID string, data []byte, mime string) (coverFile, coverHash string, created bool, err error) {
+	return s.prepareCoverFileCtx(context.Background(), workID, data, mime)
+}
+
+func (s *Service) prepareCoverFileCtx(ctx context.Context, workID string, data []byte, mime string) (coverFile, coverHash string, created bool, err error) {
 	if len(data) == 0 {
 		return "", "", false, nil
 	}
@@ -1820,61 +1956,50 @@ func (s *Service) prepareCoverFile(workID string, data []byte, mime string) (cov
 	ext := coverFileExt(mime, data)
 	workHex := strings.TrimPrefix(workID, "wk_")
 	coverFile = workHex + "-" + coverHash + "." + ext
-	dst := s.coverPath(coverFile)
-	if _, statErr := os.Stat(dst); statErr == nil {
+	coverKey := blobstore.CoverKey(coverFile)
+	blobs := s.blobStore()
+	if _, statErr := blobs.Stat(ctx, coverKey); statErr == nil {
 		return coverFile, coverHash, false, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
+	} else if !errors.Is(statErr, blobstore.ErrNotExist) && !errors.Is(statErr, os.ErrNotExist) {
 		return "", "", false, statErr
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+	if err := blobs.Put(ctx, coverKey, bytes.NewReader(data), int64(len(data)), blobstore.PutOptions{
+		ContentType: library.CoverMIME(coverFile),
+		NoClobber:   true,
+	}); err != nil {
+		if errors.Is(err, blobstore.ErrAlreadyExists) {
+			return coverFile, coverHash, false, nil
+		}
 		return "", "", false, err
 	}
-	tmp := dst + ".tmp-" + uuid.NewString()[:8]
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return "", "", false, err
-	}
-	defer func() { _ = os.Remove(tmp) }()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return "", "", false, err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return "", "", false, err
-	}
-	if err := f.Close(); err != nil {
-		return "", "", false, err
-	}
-	published, err := publishFileNoClobber(tmp, dst)
-	if err != nil {
-		return "", "", false, err
-	}
-	return coverFile, coverHash, published, nil
+	return coverFile, coverHash, true, nil
 }
 
 // loadWorkCover reads the existing work cover image so incremental serial
-// rebuilds keep the cover embedded in the EPUB. Missing/oversized files are
-// ignored (no cover).
-func (s *Service) loadWorkCover(coverFile string) ([]byte, string) {
+// rebuilds keep the cover embedded in the EPUB. Only empty coverFile,
+// missing blobs (ErrNotExist), or oversized/empty data degrade to no cover;
+// transient S3 or I/O failures abort the rebuild so a coverless EPUB is never committed.
+func (s *Service) loadWorkCover(ctx context.Context, coverFile string) ([]byte, string, error) {
 	if coverFile == "" {
-		return nil, ""
+		return nil, "", nil
 	}
-	data, err := os.ReadFile(s.coverPath(coverFile))
-	if err != nil || len(data) == 0 || len(data) > packager.MaxCoverBytes {
-		return nil, ""
+	blobs := s.blobStore()
+	rc, _, err := blobs.Open(ctx, blobstore.CoverKey(coverFile))
+	if err != nil {
+		if errors.Is(err, blobstore.ErrNotExist) || errors.Is(err, os.ErrNotExist) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("serial: load cover %q: %w", coverFile, err)
 	}
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(coverFile), "."))
-	mime := "image/jpeg"
-	switch ext {
-	case "png":
-		mime = "image/png"
-	case "gif":
-		mime = "image/gif"
-	case "webp":
-		mime = "image/webp"
+	defer rc.Close()
+	data, err := io.ReadAll(io.LimitReader(rc, packager.MaxCoverBytes+1))
+	if err != nil {
+		return nil, "", fmt.Errorf("serial: read cover %q: %w", coverFile, err)
 	}
-	return data, mime
+	if len(data) == 0 || len(data) > packager.MaxCoverBytes {
+		return nil, "", nil
+	}
+	return data, library.CoverMIME(coverFile), nil
 }
 
 func coverFileExt(mime string, data []byte) string {
@@ -1910,7 +2035,33 @@ func groupUpdatedAtValue(shelf string, now int64) int64 {
 
 // verifyExistingLibraryHashTx applies the same partialMD5 + size + full_sha256 409 conflict
 // policy as library.Service inside the caller's write transaction.
+// Service methods pre-verify fullSHA against storage in buildAndPublishLibraryFile BEFORE opening
+// the write transaction, so verifyExistingLibraryHashTx never performs network/blob I/O inside tx.
 func verifyExistingLibraryHashTx(ctx context.Context, tx *sql.Tx, workID, hash string, size int64, fullSHA, diskPath string) error {
+	return verifyExistingLibraryHashTxWithLookup(ctx, tx, workID, hash, size, fullSHA, func(ctx context.Context) (string, bool, error) {
+		if diskPath == "" {
+			return "", false, nil
+		}
+		if _, statErr := os.Stat(diskPath); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return "", false, nil
+			}
+			return "", false, statErr
+		}
+		sum, err := fileSHA256(diskPath)
+		return sum, err == nil, err
+	})
+}
+
+func (s *Service) verifyExistingLibraryHashTx(ctx context.Context, tx *sql.Tx, workID, hash string, size int64, fullSHA string) error {
+	return verifyExistingLibraryHashTxWithLookup(ctx, tx, workID, hash, size, fullSHA, func(context.Context) (string, bool, error) {
+		// buildAndPublishLibraryFile already verified fullSHA against the stored blob outside
+		// this write transaction; backfill legacy empty full_sha256 directly without network I/O.
+		return fullSHA, fullSHA != "", nil
+	})
+}
+
+func verifyExistingLibraryHashTxWithLookup(ctx context.Context, tx *sql.Tx, workID, hash string, size int64, fullSHA string, lookupSHA func(context.Context) (string, bool, error)) error {
 	var existingWorkID, existingSHA string
 	var existingSize int64
 	err := tx.QueryRowContext(ctx, `SELECT work_id, size, full_sha256 FROM library_books WHERE hash = ?`, hash).
@@ -1928,11 +2079,11 @@ func verifyExistingLibraryHashTx(ctx context.Context, tx *sql.Tx, workID, hash s
 		return apperr.Conflict("partial MD5 collision: existing book has different file size")
 	}
 	if existingSHA == "" {
-		if _, statErr := os.Stat(diskPath); statErr == nil {
-			diskSHA, herr := fileSHA256(diskPath)
-			if herr != nil {
-				return herr
-			}
+		diskSHA, found, herr := lookupSHA(ctx)
+		if herr != nil {
+			return herr
+		}
+		if found {
 			if diskSHA != fullSHA {
 				return apperr.Conflict("partial MD5 collision: existing book has different content")
 			}
@@ -1948,10 +2099,21 @@ func verifyExistingLibraryHashTx(ctx context.Context, tx *sql.Tx, workID, hash s
 	return nil
 }
 
+func (s *Service) upsertSerialLibraryBookTx(ctx context.Context, tx *sql.Tx, workID, hash, origName, fnMD5 string, size int64, fullSHA string, now int64) error {
+	if err := s.verifyExistingLibraryHashTx(ctx, tx, workID, hash, size, fullSHA); err != nil {
+		return err
+	}
+	return execUpsertSerialLibraryBookTx(ctx, tx, workID, hash, origName, fnMD5, size, fullSHA, now)
+}
+
 func upsertSerialLibraryBookTx(ctx context.Context, tx *sql.Tx, workID, hash, origName, fnMD5 string, size int64, fullSHA, dstPath string, now int64) error {
 	if err := verifyExistingLibraryHashTx(ctx, tx, workID, hash, size, fullSHA, dstPath); err != nil {
 		return err
 	}
+	return execUpsertSerialLibraryBookTx(ctx, tx, workID, hash, origName, fnMD5, size, fullSHA, now)
+}
+
+func execUpsertSerialLibraryBookTx(ctx context.Context, tx *sql.Tx, workID, hash, origName, fnMD5 string, size int64, fullSHA string, now int64) error {
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO library_books (
   hash, work_id, format, size, file_name, original_filename, filename_md5, full_sha256,
@@ -2176,15 +2338,6 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func removeFileAndEmptyDir(path string) error {
-	if path == "" {
-		return nil
-	}
-	err := os.Remove(path)
-	_ = os.Remove(filepath.Dir(path))
-	return err
 }
 
 func nonEmptySlice(s string) []string {

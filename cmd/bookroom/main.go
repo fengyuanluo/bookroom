@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"bookroom/internal/auth"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/config"
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
@@ -94,7 +95,11 @@ func run(args []string) error {
 		if err := app.store.Backup(ctx, args[0]); err != nil {
 			return fmt.Errorf("backup: %w", err)
 		}
-		fmt.Println("database copied to", args[0], "- also back up the library, covers and objects directories")
+		if app.cfg.StorageBackend == string(blobstore.BackendS3) {
+			fmt.Println("database copied to", args[0], "- books, covers and objects are stored in S3")
+		} else {
+			fmt.Println("database copied to", args[0], "- also back up the library, covers and objects directories")
+		}
 		return nil
 	}
 	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
@@ -116,6 +121,7 @@ type app struct {
 	log           *slog.Logger
 	memLimitBytes int64
 	store         *store.Store
+	blobs         blobstore.Store
 	auth          *auth.Service
 	lib           *library.Service
 	scrape        *scrape.Service
@@ -134,6 +140,21 @@ func newLogger(cfg *config.Config) *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
+func openBlobStore(cfg *config.Config) (blobstore.Store, error) {
+	if cfg.StorageBackend == string(blobstore.BackendS3) {
+		return blobstore.NewS3(blobstore.S3Config{
+			Endpoint:       cfg.S3Endpoint,
+			PublicEndpoint: cfg.S3PublicEndpoint,
+			Region:         cfg.S3Region,
+			Bucket:         cfg.S3Bucket,
+			PathStyle:      cfg.S3PathStyle,
+			PresignTTL:     cfg.S3PresignTTL,
+			Prefix:         cfg.S3Prefix,
+		}.WithCredentials(cfg.S3AccessKey, cfg.S3SecretKey))
+	}
+	return blobstore.NewLocal(cfg.DataDir)
+}
+
 func open(ctx context.Context) (*app, error) {
 	cfg, err := config.Load()
 	if err != nil {
@@ -141,11 +162,15 @@ func open(ctx context.Context) (*app, error) {
 	}
 	log := newLogger(cfg)
 	memLimitBytes := auth.ConfigureMemoryLimit(0.5, nil)
+	blobs, err := openBlobStore(cfg)
+	if err != nil {
+		return nil, err
+	}
 	st, err := store.Open(ctx, cfg.DBPath())
 	if err != nil {
 		return nil, err
 	}
-	lib, err := library.New(st, cfg.DataDir, cfg.MaxUpload, cfg.ScrapeAuto)
+	lib, err := library.NewWithBlobStore(st, cfg.DataDir, cfg.MaxUpload, cfg.ScrapeAuto, blobs)
 	if err != nil {
 		st.Close()
 		return nil, err
@@ -162,7 +187,7 @@ func open(ctx context.Context) (*app, error) {
 	authSvc := auth.New(st, cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL, nil)
 	authSvc.SetRefreshGrace(cfg.RefreshGrace)
 	a := &app{
-		cfg: cfg, log: log, memLimitBytes: memLimitBytes, store: st, lib: lib, storage: storage,
+		cfg: cfg, log: log, memLimitBytes: memLimitBytes, store: st, blobs: blobs, lib: lib, storage: storage,
 		auth: authSvc,
 	}
 	sc, err := scrape.BuildFromRegistry(st, lib, cfg.ScrapeInterval, log, cfg)
@@ -199,6 +224,7 @@ func (a *app) serve(ctx context.Context) error {
 	})
 	defer workerSup.Close()
 	serialSvc := serial.New(a.store, a.cfg.DataDir)
+	serialSvc.ConfigureBlobStore(a.blobs)
 	serialSvc.ConfigureHotCache(a.lib.HotCache())
 	serialSvc.ConfigureAutoScrape(a.cfg.ScrapeAuto, a.lib.WakeScrape)
 
@@ -243,6 +269,7 @@ func (a *app) serve(ctx context.Context) error {
 		if !waitGroupTimeout(&wg, 5*time.Second) {
 			a.log.Warn("background goroutines did not stop within 5s; continuing shutdown")
 		}
+		a.storage.Close()
 		a.auth.Close()
 	}()
 	// Request contexts derive from serveCtx (not the signal ctx) so shutdown
@@ -261,7 +288,7 @@ func (a *app) serve(ctx context.Context) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- hs.ListenAndServe() }()
-	a.log.Info("bookroom listening", "addr", a.cfg.Addr, "data", a.cfg.DataDir, "version", version)
+	a.log.Info("bookroom listening", "addr", a.cfg.Addr, "data", a.cfg.DataDir, "storage", a.cfg.StorageBackend, "version", version)
 	select {
 	case err := <-errc:
 		serveCancel()
@@ -296,6 +323,7 @@ func (a *app) housekeeping(ctx context.Context) {
 				os.Remove(filepath.Join(a.lib.TmpDir(), e.Name()))
 			}
 		}
+		a.storage.SweepPendingPurges(ctx)
 		select {
 		case <-ctx.Done():
 			return

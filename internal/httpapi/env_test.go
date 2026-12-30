@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"bookroom/internal/auth"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/config"
 	"bookroom/internal/httpapi"
 	"bookroom/internal/kosync"
@@ -56,6 +57,7 @@ type envOptions struct {
 	providers     []scrape.Provider
 	importFetcher *httpapi.ImportFetcher
 	trustedHosts  []string
+	blobStore     blobstore.Store
 }
 
 func allowLoopbackImportFetcher() *httpapi.ImportFetcher {
@@ -76,7 +78,7 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 	st, err := store.Open(ctx, filepath.Join(dir, "bookroom.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { st.Close() })
-	lib, err := library.New(st, dir, cfg.MaxUpload, true)
+	lib, err := library.NewWithBlobStore(st, dir, cfg.MaxUpload, true, o.blobStore)
 	require.NoError(t, err)
 	storage, err := readest.NewStorage(st, lib, dir, cfg.JWTSecret)
 	require.NoError(t, err)
@@ -104,6 +106,7 @@ func newEnv(t *testing.T, opts ...envOptions) *env {
 		ts.Close()
 		stop()
 		wg.Wait()
+		deps.Storage.Close()
 		deps.Auth.Close()
 	})
 	e := &env{t: t, srv: ts, dataDir: dir, deps: deps, scrape: sc}
