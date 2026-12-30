@@ -7,12 +7,12 @@ import (
 	"errors"
 	"image"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
@@ -193,7 +193,8 @@ func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (model.B
 		}
 
 		unlock := s.lockMany(hash, preWorkID)
-		var oldCoverPath string
+		var oldCoverKey string
+		var oldCoverHash string
 		err := s.st.Tx(ctx, func(q *db.Queries) error {
 			_, w, err := workByHashInTx(ctx, q, hash)
 			if err != nil {
@@ -203,7 +204,8 @@ func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (model.B
 				return errRetryLock
 			}
 			if w.CoverFile != "" {
-				oldCoverPath = s.workCoverPath(w.CoverFile)
+				oldCoverKey = blobstore.CoverKey(w.CoverFile)
+				oldCoverHash = w.CoverHash
 			}
 			now := time.Now().UnixMilli()
 			w.CoverFile = ""
@@ -223,8 +225,9 @@ func (s *Service) DeleteCover(ctx context.Context, userID, hash string) (model.B
 			unlock()
 			return model.Book{}, err
 		}
-		if oldCoverPath != "" {
-			os.Remove(oldCoverPath)
+		if oldCoverKey != "" {
+			s.deleteBlobBestEffort(oldCoverKey)
+			s.evictCoverCache(oldCoverKey, oldCoverHash)
 		}
 		unlock()
 		return s.GetByHash(ctx, userID, hash)
@@ -409,9 +412,9 @@ func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Qu
 	prepared := map[string]*preparedCover{}
 	defer func() {
 		for _, pre := range prepared {
-			if pre != nil && pre.createdPath != "" {
-				if staged == nil || staged.created != pre.createdPath {
-					_ = os.Remove(pre.createdPath)
+			if pre != nil && pre.createdKey != "" {
+				if staged == nil || staged.createdKey != pre.createdKey {
+					s.deleteBlobBestEffort(pre.createdKey)
 				}
 			}
 		}
@@ -471,7 +474,7 @@ func (s *Service) saveMetadataLocked(ctx context.Context, loadWork func(q *db.Qu
 			return propagateWork(ctx, q, &w, "", "", now, coverMode)
 		})
 		if errors.Is(err, errNeedCoverStage) && needCoverWorkID != "" {
-			pre, perr := s.prepareCoverFile(needCoverWorkID, m.Cover, m.CoverExt)
+			pre, perr := s.prepareCoverFile(ctx, needCoverWorkID, m.Cover, m.CoverExt)
 			if perr != nil {
 				return nil, perr
 			}

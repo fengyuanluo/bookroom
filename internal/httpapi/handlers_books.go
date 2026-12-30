@@ -940,17 +940,34 @@ func (s *Server) DeleteBook(ctx context.Context, r api.DeleteBookRequestObject) 
 	return api.DeleteBook204Response{}, nil
 }
 
-func (s *Server) DownloadBook(ctx context.Context, r api.DownloadBookRequestObject) (api.DownloadBookResponseObject, error) {
+func (s *Server) bookDownloadResponse(ctx context.Context, hash string) (fileResponse, error) {
 	release, err := s.acquireDownloadSlot(currentUser(ctx).ID)
 	if err != nil {
-		return nil, err
+		return fileResponse{}, err
 	}
-	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
+	f, err := s.Lib.BookFile(rc(ctx), hash)
 	if err != nil {
 		release()
-		return nil, err
+		return fileResponse{}, err
 	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable", release: release}, nil
+	return fileResponse{
+		req:        ginCtx(ctx).Request,
+		file:       f,
+		etag:       hash,
+		attachment: true,
+		cache:      "private, max-age=31536000, immutable",
+		release:    release,
+		blobs:      s.Lib.BlobStore(),
+		sizeKnown:  true,
+	}, nil
+}
+
+func (s *Server) DownloadBook(ctx context.Context, r api.DownloadBookRequestObject) (api.DownloadBookResponseObject, error) {
+	return s.bookDownloadResponse(ctx, r.Hash)
+}
+
+func (s *Server) HeadDownloadBook(ctx context.Context, r api.HeadDownloadBookRequestObject) (api.HeadDownloadBookResponseObject, error) {
+	return s.bookDownloadResponse(ctx, r.Hash)
 }
 
 func coverCacheControl(v *string, coverHash string) string {
@@ -971,10 +988,18 @@ func (s *Server) coverResponse(ctx context.Context, hash string, v *string, w *i
 		data:  cov.Data,
 		etag:  cov.ETag,
 		cache: coverCacheControl(v, cov.CoverHash),
+		blobs: s.Lib.BlobStore(),
+		statSize: func(sctx context.Context) (int64, error) {
+			return s.Lib.CoverSize(sctx, cov.File.BlobKey)
+		},
 	}, nil
 }
 
 func (s *Server) GetBookCover(ctx context.Context, r api.GetBookCoverRequestObject) (api.GetBookCoverResponseObject, error) {
+	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
+}
+
+func (s *Server) HeadBookCover(ctx context.Context, r api.HeadBookCoverRequestObject) (api.HeadBookCoverResponseObject, error) {
 	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 

@@ -582,6 +582,139 @@ func (hc *HotCache) StoreFromLocalFile(hash, localPath string, origSize int64, c
 	})
 }
 
+// PopulateFromReader populates the hot cache from an arbitrary streaming reader factory
+// (such as BlobStore.Open in S3 mode) via singleflight and returns the cached .bin path
+// when stored, or ("", nil) when caching is disabled or bypassed by size limits.
+func (hc *HotCache) PopulateFromReader(ctx context.Context, hash string, origSize int64, makeGZ bool, openFn func(context.Context) (io.ReadCloser, error)) (string, error) {
+	if hc == nil || !hc.Enabled() || !IsHash(hash) || origSize <= 0 || openFn == nil {
+		return "", nil
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	hc.mu.Lock()
+	maxFile := clampHotCacheFileBytes(hc.maxFileBytes, hc.maxBytes)
+	if el, ok := hc.entries[hash]; ok {
+		ent := el.Value.(*hotCacheEntry)
+		if ent.binSize == origSize {
+			if _, serr := os.Stat(ent.binPath); serr == nil {
+				hc.lru.MoveToFront(el)
+				bp := ent.binPath
+				hc.mu.Unlock()
+				return bp, nil
+			}
+		}
+		removed := hc.evictElementLocked(el)
+		hc.mu.Unlock()
+		removeFiles(removed...)
+	} else {
+		hc.mu.Unlock()
+	}
+	if maxFile <= 0 || origSize > maxFile || origSize >= hc.maxBytes {
+		return "", nil
+	}
+
+	ch := hc.sf.DoChan(hash, func() (any, error) {
+		hc.mu.Lock()
+		if el, ok := hc.entries[hash]; ok {
+			ent := el.Value.(*hotCacheEntry)
+			if ent.binSize == origSize {
+				if _, serr := os.Stat(ent.binPath); serr == nil {
+					hc.lru.MoveToFront(el)
+					r := hotCacheResolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}
+					hc.mu.Unlock()
+					return r, nil
+				}
+			}
+			removed := hc.evictElementLocked(el)
+			hc.mu.Unlock()
+			removeFiles(removed...)
+		} else {
+			hc.mu.Unlock()
+		}
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hotCachePopulateTimeout)
+		defer cancel()
+		ent, stored, err := hc.populateFromStream(workCtx, hash, origSize, makeGZ, openFn)
+		if err != nil {
+			return nil, err
+		}
+		if !stored {
+			return hotCacheResolved{servePath: "", cached: false}, nil
+		}
+		return hotCacheResolved{servePath: ent.binPath, gzPath: ent.gzPath, gzSize: ent.gzSize, cached: true}, nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		r, ok := res.Val.(hotCacheResolved)
+		if !ok || !r.cached || r.servePath == "" {
+			return "", nil
+		}
+		return r.servePath, nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// ResolveLocalPath returns a pinned local SSD path for hash, fetching from openFn on miss.
+// Callers MUST invoke the returned release callback when finished reading the file so LRU
+// eviction cannot unlink it while in use. Returns ("", nil, false, nil) when caching is
+// disabled or the object exceeds cache limits.
+func (hc *HotCache) ResolveLocalPath(ctx context.Context, hash string, origSize int64, openFn func(context.Context) (io.ReadCloser, error)) (string, func(), bool, error) {
+	if hc == nil || !hc.Enabled() || !IsHash(hash) || origSize <= 0 || openFn == nil {
+		return "", nil, false, nil
+	}
+	tryPin := func() (string, func(), bool) {
+		hc.mu.Lock()
+		el, ok := hc.entries[hash]
+		if !ok {
+			hc.mu.Unlock()
+			return "", nil, false
+		}
+		ent := el.Value.(*hotCacheEntry)
+		if ent.binSize != origSize {
+			removed := hc.evictElementLocked(el)
+			hc.mu.Unlock()
+			removeFiles(removed...)
+			return "", nil, false
+		}
+		hc.lru.MoveToFront(el)
+		pinnedBin, pinnedGZ := hc.pinLocked(ent)
+		bp := ent.binPath
+		hc.mu.Unlock()
+		if _, err := os.Stat(bp); err != nil {
+			hc.unpin(ent, pinnedBin, pinnedGZ)
+			if errors.Is(err, os.ErrNotExist) {
+				hc.mu.Lock()
+				if curEl, ok := hc.entries[hash]; ok && curEl == el {
+					removed := hc.evictElementLocked(curEl)
+					hc.mu.Unlock()
+					removeFiles(removed...)
+				} else {
+					hc.mu.Unlock()
+				}
+			}
+			return "", nil, false
+		}
+		var once sync.Once
+		return bp, func() { once.Do(func() { hc.unpin(ent, pinnedBin, pinnedGZ) }) }, true
+	}
+
+	if bp, rel, ok := tryPin(); ok {
+		return bp, rel, true, nil
+	}
+	bp, err := hc.PopulateFromReader(ctx, hash, origSize, false, openFn)
+	if err != nil || bp == "" {
+		return "", nil, false, err
+	}
+	if bp, rel, ok := tryPin(); ok {
+		return bp, rel, true, nil
+	}
+	return "", nil, false, nil
+}
+
 // Delete evicts hash from memory and removes its cached files from disk.
 // A per-hash generation counter prevents concurrent in-flight populateFromFile or
 // ensureGzipSidecar calls from resurrecting the deleted entry.
@@ -615,11 +748,17 @@ func (c ctxReader) Read(p []byte) (int, error) {
 }
 
 func (hc *HotCache) populateFromFile(ctx context.Context, hash, srcPath string, origSize int64, makeGZ bool) (hotCacheEntry, bool, error) {
+	return hc.populateFromStream(ctx, hash, origSize, makeGZ, func(context.Context) (io.ReadCloser, error) {
+		return os.Open(srcPath)
+	})
+}
+
+func (hc *HotCache) populateFromStream(ctx context.Context, hash string, origSize int64, makeGZ bool, openFn func(context.Context) (io.ReadCloser, error)) (hotCacheEntry, bool, error) {
 	hc.mu.Lock()
 	startGen := hc.currentGenLocked(hash)
 	hc.mu.Unlock()
 
-	in, err := os.Open(srcPath)
+	in, err := openFn(ctx)
 	if err != nil {
 		return hotCacheEntry{}, false, err
 	}

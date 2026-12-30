@@ -564,7 +564,7 @@ func (w *gzipResponseWriter) decide() {
 }
 
 func (w *gzipResponseWriter) WriteHeader(code int) {
-	if code >= 200 && code != http.StatusNoContent && code != http.StatusNotModified {
+	if code >= 200 && code != http.StatusNoContent && !(code >= 300 && code < 400) {
 		w.decide()
 	}
 	w.wroteHeader = true

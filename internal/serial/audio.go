@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/legado"
 	"bookroom/internal/library"
 	"bookroom/internal/model"
@@ -331,13 +332,13 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 	unlock := s.workLocks.lock(workID)
 	defer unlock()
 
-	coverFile, coverHash, createdCover, err := s.prepareCoverFile(workID, in.CoverBytes, in.CoverMIME)
+	coverFile, coverHash, createdCover, err := s.prepareCoverFileCtx(ctx, workID, in.CoverBytes, in.CoverMIME)
 	if err != nil {
 		return AudioIngestResult{}, err
 	}
 	cleanupCover := func() {
-		if createdCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+		if createdCover && coverFile != "" {
+			s.deleteBlobBestEffort(blobstore.CoverKey(coverFile))
 		}
 	}
 	if coverFile != "" {
@@ -388,7 +389,7 @@ LIMIT 1`, in.SourceID, in.BookURL, string(model.WorkTypeAudiobook)).Scan(&existi
 		}
 		changed, adoptedCover, wnChanged := mergeSerialWorkRow(&wRow, incomingMeta, coverFile, coverHash, seedSrc, fsMap)
 		if createdCover && !adoptedCover {
-			_ = removeFileAndEmptyDir(s.coverPath(coverFile))
+			s.deleteBlobBestEffort(blobstore.CoverKey(coverFile))
 			createdCover = false
 		}
 		if changed || wnChanged {

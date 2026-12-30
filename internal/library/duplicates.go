@@ -6,13 +6,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
@@ -715,8 +715,12 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 		}
 	}
 
+	type coverCleanupItem struct {
+		key  string
+		hash string
+	}
 	unlock := s.lockMany(allWorkIDs...)
-	var coversToDelete []string
+	var coversToDelete []coverCleanupItem
 	var queuedScrape bool
 
 	err := s.st.Tx(ctx, func(q *db.Queries) error {
@@ -765,7 +769,10 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 				src := workMap[sID]
 				adoptedCover := mergeWorkFieldsFromSource(&target, &src)
 				if src.CoverFile != "" && !adoptedCover && src.CoverFile != target.CoverFile {
-					coversToDelete = append(coversToDelete, s.workCoverPath(src.CoverFile))
+					coversToDelete = append(coversToDelete, coverCleanupItem{
+						key:  blobstore.CoverKey(src.CoverFile),
+						hash: src.CoverHash,
+					})
 				}
 				srcIDs = append(srcIDs, sID)
 				sourceIDsAll = append(sourceIDsAll, sID)
@@ -840,9 +847,10 @@ func (s *Service) MergeWorks(ctx context.Context, userID string, merges []model.
 		return model.MergeWorksResponse{}, err
 	}
 
-	// Strictly after Tx commit (and still holding work locks): clean up superseded source cover files on disk.
-	for _, p := range coversToDelete {
-		os.Remove(p)
+	// Strictly after Tx commit (and still holding work locks): clean up superseded source covers.
+	for _, c := range coversToDelete {
+		s.deleteBlobBestEffort(c.key)
+		s.evictCoverCache(c.key, c.hash)
 	}
 	unlock()
 

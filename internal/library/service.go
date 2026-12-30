@@ -4,6 +4,7 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -22,37 +23,66 @@ import (
 	"time"
 
 	"bookroom/internal/apperr"
+	"bookroom/internal/blobstore"
 	"bookroom/internal/model"
 	"bookroom/internal/store"
 	"bookroom/internal/store/db"
 )
 
-// Service is the library. All file paths are below DataDir.
+// Service is the library. Local metadata/tmp/thumb/cache paths live under DataDir;
+// books and covers are persisted via blobs (local filesystem or S3).
 type Service struct {
 	st         *store.Store
+	blobs      blobstore.Store
 	dataDir    string
 	libDir     string
 	coverDir   string
+	thumbDir   string
 	tmpDir     string
 	maxUpload  int64
 	autoScrape bool
 
 	hotCache *HotCache
 	thumbs   thumbCache
-	locks    [1024]sync.Mutex // hash-sharded locks serializing concurrent filesystem operations on the same hash
+	locks    [1024]sync.Mutex // hash-sharded locks serializing concurrent storage operations on the same hash
 	cache    libCache
 
 	// OnScrapeQueued is called after an ingest queued a scrape job (the scraper's wake-up).
 	OnScrapeQueued func()
 }
 
-// New prepares the directory layout under dataDir.
+// New prepares a local-filesystem-backed library under dataDir.
 func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Service, error) {
-	s := &Service{
-		st: st, dataDir: dataDir, libDir: filepath.Join(dataDir, "library"), coverDir: filepath.Join(dataDir, "covers"),
-		tmpDir: filepath.Join(dataDir, "tmp"), maxUpload: maxUpload, autoScrape: autoScrape,
+	blobs, err := blobstore.NewLocal(dataDir)
+	if err != nil {
+		return nil, err
 	}
-	for _, d := range []string{s.libDir, s.coverDir, s.tmpDir} {
+	return NewWithBlobStore(st, dataDir, maxUpload, autoScrape, blobs)
+}
+
+// NewWithBlobStore prepares the library backed by blobs (local or S3) while keeping
+// upload spools, thumbnail cache, and HotCache under local dataDir.
+func NewWithBlobStore(st *store.Store, dataDir string, maxUpload int64, autoScrape bool, blobs blobstore.Store) (*Service, error) {
+	if blobs == nil {
+		var err error
+		blobs, err = blobstore.NewLocal(dataDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	s := &Service{
+		st: st, blobs: blobs, dataDir: dataDir,
+		libDir:    filepath.Join(dataDir, "library"),
+		coverDir:  filepath.Join(dataDir, "covers"),
+		thumbDir:  filepath.Join(dataDir, "thumbs"),
+		tmpDir:    filepath.Join(dataDir, "tmp"),
+		maxUpload: maxUpload, autoScrape: autoScrape,
+	}
+	dirs := []string{s.tmpDir, s.thumbDir}
+	if blobs.Backend() == blobstore.BackendLocal {
+		dirs = append(dirs, s.libDir, s.coverDir)
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return nil, err
 		}
@@ -64,6 +94,17 @@ func New(st *store.Store, dataDir string, maxUpload int64, autoScrape bool) (*Se
 	s.hotCache = hc
 	return s, nil
 }
+
+// BlobStore returns the underlying object storage backend.
+func (s *Service) BlobStore() blobstore.Store { return s.blobs }
+
+// IsRemoteStorage reports whether books/covers are stored in remote object storage (S3).
+func (s *Service) IsRemoteStorage() bool {
+	return s != nil && s.blobs != nil && s.blobs.Backend() == blobstore.BackendS3
+}
+
+// ThumbDir is the local SSD directory caching resized cover thumbnails.
+func (s *Service) ThumbDir() string { return s.thumbDir }
 
 // ConfigureHotCache sets the local SSD hot cache byte budget (0 disables caching).
 func (s *Service) ConfigureHotCache(maxBytes int64) error {
@@ -454,26 +495,30 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		return model.Book{}, false, false, err
 	}
 
+	bookKey := blobstore.BookKey(lb.Hash, lb.FileName)
 	dest := s.bookPath(&lb)
 	placedNewFile := false
-	if info, statErr := os.Lstat(dest); statErr == nil {
-		if info.IsDir() {
-			return model.Book{}, false, false, apperr.Conflict("library file path is a directory")
-		}
-		diskSHA, herr := sha256File(dest)
+	if _, statErr := s.blobs.Stat(ctx, bookKey); statErr == nil {
+		existingSHA, herr := s.sha256Blob(ctx, bookKey)
 		if herr != nil {
 			return model.Book{}, false, false, herr
 		}
-		if diskSHA != incomingSHA256 {
-			return model.Book{}, false, false, apperr.Conflict("partial MD5 collision: existing file on disk has different content")
+		if existingSHA != incomingSHA256 {
+			return model.Book{}, false, false, apperr.Conflict("partial MD5 collision: existing file in storage has different content")
 		}
 		// Reuse the identical pre-existing file; never overwrite or delete it.
-	} else if errors.Is(statErr, os.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(dest), 0o750); err != nil {
-			return model.Book{}, false, false, err
+	} else if errors.Is(statErr, blobstore.ErrNotExist) || errors.Is(statErr, os.ErrNotExist) {
+		if localDest, ok := s.blobs.LocalPath(bookKey); ok {
+			if info, lerr := os.Lstat(localDest); lerr == nil && info.IsDir() {
+				return model.Book{}, false, false, apperr.Conflict("library file path is a directory")
+			}
 		}
-		if err := placeFile(src, dest, owned); err != nil {
-			removeFileAndEmptyDir(dest)
+		if _, err := s.blobs.PutFromFile(ctx, bookKey, src, blobstore.PutOptions{
+			ContentType:    format.MIME(),
+			MoveSource:     owned,
+			HardlinkSource: !owned,
+		}); err != nil {
+			s.deleteBlobBestEffort(bookKey)
 			return model.Book{}, false, false, err
 		}
 		placedNewFile = true
@@ -488,9 +533,9 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	preparedCovers := map[string]*preparedCover{}
 	defer func() {
 		for _, pre := range preparedCovers {
-			if pre != nil && pre.createdPath != "" {
-				if staged == nil || staged.created != pre.createdPath {
-					_ = os.Remove(pre.createdPath)
+			if pre != nil && pre.createdKey != "" {
+				if staged == nil || staged.createdKey != pre.createdKey {
+					s.deleteBlobBestEffort(pre.createdKey)
 				}
 			}
 		}
@@ -502,10 +547,10 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		} else if len(precollectIDs) == 1 {
 			seedCoverWorkID = precollectIDs[0]
 		}
-		pre, perr := s.prepareCoverFile(seedCoverWorkID, coverData, coverExt)
+		pre, perr := s.prepareCoverFile(ctx, seedCoverWorkID, coverData, coverExt)
 		if perr != nil {
 			if placedNewFile {
-				removeFileAndEmptyDir(dest)
+				s.deleteBlobBestEffort(bookKey)
 			}
 			return model.Book{}, false, false, perr
 		}
@@ -701,7 +746,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 			continue
 		}
 		if errors.Is(err, errNeedCoverStage) && needCoverWorkID != "" {
-			pre, perr := s.prepareCoverFile(needCoverWorkID, coverData, coverExt)
+			pre, perr := s.prepareCoverFile(ctx, needCoverWorkID, coverData, coverExt)
 			if perr != nil {
 				err = perr
 				break
@@ -714,7 +759,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 	if err != nil {
 		staged.abort()
 		if !alreadyExisted && placedNewFile {
-			removeFileAndEmptyDir(dest)
+			s.deleteBlobBestEffort(bookKey)
 		}
 		return model.Book{}, false, false, err
 	}
@@ -726,7 +771,7 @@ func (s *Service) ingestWithDigest(ctx context.Context, src string, owned bool, 
 		return model.Book{}, false, false, err
 	}
 	releaseLocks()
-	if s.hotCache != nil && s.hotCache.Enabled() {
+	if !s.IsRemoteStorage() && s.hotCache != nil && s.hotCache.Enabled() {
 		warmSrc := dest
 		if _, statErr := os.Stat(src); statErr == nil {
 			warmSrc = src
@@ -825,7 +870,7 @@ func (s *Service) verifyExistingFileIntegrity(ctx context.Context, hash string, 
 	}
 	existingSHA := existing.FullSha256
 	if existingSHA == "" {
-		diskSHA, err := sha256File(s.bookPath(&existing))
+		diskSHA, err := s.sha256Blob(ctx, blobstore.BookKey(existing.Hash, existing.FileName))
 		if err != nil {
 			return err
 		}
@@ -1081,107 +1126,149 @@ func (s *Service) workCoverPath(coverFile string) string {
 }
 
 type stagedCover struct {
-	created string
-	old     string
+	svc          *Service
+	createdKey   string
+	oldKey       string
+	oldCoverHash string
 }
 
 func (c *stagedCover) commit() error {
-	if c == nil {
+	if c == nil || c.svc == nil {
 		return nil
 	}
-	if c.old != "" && c.old != c.created {
-		os.Remove(c.old)
+	if c.oldKey != "" && c.oldKey != c.createdKey {
+		c.svc.deleteBlobBestEffort(c.oldKey)
+		c.svc.evictCoverCache(c.oldKey, c.oldCoverHash)
 	}
 	return nil
 }
 
 func (c *stagedCover) abort() {
-	if c != nil && c.created != "" {
-		os.Remove(c.created)
+	if c != nil && c.svc != nil && c.createdKey != "" {
+		c.svc.deleteBlobBestEffort(c.createdKey)
 	}
 }
 
 var errNeedCoverStage = errors.New("library: stage cover outside tx")
 
 type preparedCover struct {
-	workID      string
-	name        string
-	coverHash   string
-	path        string
-	createdPath string
+	workID     string
+	name       string
+	coverHash  string
+	key        string
+	createdKey string
 }
 
-func (s *Service) prepareCoverFile(workID string, data []byte, ext string) (*preparedCover, error) {
+func (s *Service) prepareCoverFile(ctx context.Context, workID string, data []byte, ext string) (*preparedCover, error) {
 	sum := sha256.Sum256(data)
 	coverHash := hex.EncodeToString(sum[:8])
 	workHex := strings.TrimPrefix(workID, "wk_")
 	name := workHex + "-" + coverHash + "." + ext
-	p := s.workCoverPath(name)
-	if _, statErr := os.Stat(p); statErr == nil {
-		return &preparedCover{workID: workID, name: name, coverHash: coverHash, path: p}, nil
-	} else if !errors.Is(statErr, os.ErrNotExist) {
+	key := blobstore.CoverKey(name)
+	if _, statErr := s.blobs.Stat(ctx, key); statErr == nil {
+		return &preparedCover{workID: workID, name: name, coverHash: coverHash, key: key}, nil
+	} else if !errors.Is(statErr, blobstore.ErrNotExist) && !errors.Is(statErr, os.ErrNotExist) {
 		return nil, statErr
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+	if err := s.blobs.Put(ctx, key, bytes.NewReader(data), int64(len(data)), blobstore.PutOptions{
+		ContentType: CoverMIME(name),
+	}); err != nil {
 		return nil, err
 	}
-	f, err := os.CreateTemp(filepath.Dir(p), filepath.Base(p)+".part-*")
-	if err != nil {
-		return nil, err
-	}
-	tmp := f.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := f.Chmod(0o640); err != nil {
-		return nil, err
-	}
-	if _, err := f.Write(data); err != nil {
-		return nil, err
-	}
-	if err := f.Sync(); err != nil {
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		return nil, err
-	}
-	cleanup = false
-	return &preparedCover{workID: workID, name: name, coverHash: coverHash, path: p, createdPath: p}, nil
+	s.thumbs.putSize(key, int64(len(data)))
+	return &preparedCover{workID: workID, name: name, coverHash: coverHash, key: key, createdKey: key}, nil
 }
 
 func (s *Service) applyPreparedCover(w *db.Work, pre *preparedCover) *stagedCover {
-	oldPath := ""
+	oldKey := ""
+	oldHash := ""
 	if w.CoverFile != "" && w.CoverFile != pre.name {
-		oldPath = s.workCoverPath(w.CoverFile)
+		oldKey = blobstore.CoverKey(w.CoverFile)
+		oldHash = w.CoverHash
 	}
 	created := ""
-	if w.CoverFile != pre.name && pre.createdPath != "" {
-		created = pre.createdPath
+	if w.CoverFile != pre.name && pre.createdKey != "" {
+		created = pre.createdKey
 	}
 	w.CoverFile, w.CoverHash = pre.name, pre.coverHash
-	return &stagedCover{created: created, old: oldPath}
+	return &stagedCover{svc: s, createdKey: created, oldKey: oldKey, oldCoverHash: oldHash}
 }
 
 // stageCover atomically writes cover bytes outside SQLite Tx paths when called via prepareCoverFile;
 // retained as a wrapper for direct callers.
 func (s *Service) stageCover(w *db.Work, data []byte, ext string) (*stagedCover, error) {
-	pre, err := s.prepareCoverFile(w.ID, data, ext)
+	pre, err := s.prepareCoverFile(context.Background(), w.ID, data, ext)
 	if err != nil {
 		return nil, err
 	}
 	return s.applyPreparedCover(w, pre), nil
 }
 
+func (s *Service) sha256Blob(ctx context.Context, key string) (string, error) {
+	rc, _, err := s.blobs.Open(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, rc); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Service) deleteBlobBestEffort(key string) {
+	if s == nil || s.blobs == nil || key == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = s.blobs.Delete(ctx, key)
+}
+
+// parseStoredBook parses embedded metadata and cover from an already-ingested book.
+// In local mode it opens the on-disk path directly; in S3 mode it uses HotCache (or a
+// temporary spool file when uncacheable) backed by BlobStore.Open.
+func (s *Service) parseStoredBook(ctx context.Context, lb *db.LibraryBook) Metadata {
+	bookKey := blobstore.BookKey(lb.Hash, lb.FileName)
+	if p, ok := s.blobs.LocalPath(bookKey); ok {
+		return Parse(ctx, p, Format(lb.Format), lb.OriginalFilename)
+	}
+	openFn := func(fctx context.Context) (io.ReadCloser, error) {
+		rc, _, err := s.blobs.Open(fctx, bookKey)
+		return rc, err
+	}
+	if s.hotCache != nil && s.hotCache.Enabled() {
+		if bp, rel, ok, err := s.hotCache.ResolveLocalPath(ctx, lb.Hash, lb.Size, openFn); err == nil && ok {
+			defer rel()
+			return Parse(ctx, bp, Format(lb.Format), lb.OriginalFilename)
+		}
+	}
+	rc, _, err := s.blobs.Open(ctx, bookKey)
+	if err != nil {
+		return Metadata{}
+	}
+	defer rc.Close()
+	tmp, err := os.CreateTemp(s.tmpDir, "reparse-*")
+	if err != nil {
+		return Metadata{}
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := io.Copy(tmp, rc); err != nil {
+		_ = tmp.Close()
+		return Metadata{}
+	}
+	if err := tmp.Close(); err != nil {
+		return Metadata{}
+	}
+	return Parse(ctx, tmpPath, Format(lb.Format), lb.OriginalFilename)
+}
+
 // File locates a book file or cover for download.
 type File struct {
-	Path     string
+	Path     string // non-empty in local mode; empty in S3 mode
+	BlobKey  string // canonical 1:1 storage key (library/..., covers/..., objects/...)
 	Name     string // download file name
 	MIME     string
 	Size     int64
@@ -1200,19 +1287,24 @@ func (s *Service) BookFile(ctx context.Context, hash string) (File, error) {
 	if name == "" {
 		name = lb.FileName
 	}
-	return File{
-		Path:     s.bookPath(&lb),
+	key := blobstore.BookKey(lb.Hash, lb.FileName)
+	f := File{
+		BlobKey:  key,
 		Name:     name,
 		MIME:     Format(lb.Format).MIME(),
 		Size:     lb.Size,
 		Modified: time.UnixMilli(lb.CreatedAt),
 		Hash:     lb.Hash,
-		HotCache: s.hotCache,
-	}, nil
+	}
+	if p, ok := s.blobs.LocalPath(key); ok {
+		f.Path = p
+		f.HotCache = s.hotCache
+	}
+	return f, nil
 }
 
-// coverMIME maps a cover file name to its image MIME type.
-func coverMIME(coverFile string) string {
+// CoverMIME maps a cover file name to its image MIME type.
+func CoverMIME(coverFile string) string {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(coverFile), "."))
 	switch ext {
 	case "jpg", "jpeg":
@@ -1226,6 +1318,8 @@ func coverMIME(coverFile string) string {
 	}
 	return "image/jpeg"
 }
+
+func coverMIME(coverFile string) string { return CoverMIME(coverFile) }
 
 func (s *Service) loadWorkCoverMeta(ctx context.Context, hash string) (File, string, error) {
 	row, err := s.st.Q.GetLibraryBookWithWork(ctx, hash)
@@ -1245,12 +1339,17 @@ func (s *Service) loadWorkCoverMeta(ctx context.Context, hash string) (File, str
 			return File{}, "", apperr.NotFound("book has no cover")
 		}
 		ext := strings.TrimPrefix(filepath.Ext(coverFile), ".")
-		return File{
-			Path:     s.workCoverPath(coverFile),
+		key := blobstore.CoverKey(coverFile)
+		f := File{
+			BlobKey:  key,
 			Name:     "cover." + ext,
-			MIME:     coverMIME(coverFile),
+			MIME:     CoverMIME(coverFile),
 			Modified: time.UnixMilli(updatedAt),
-		}, coverHash, nil
+		}
+		if p, ok := s.blobs.LocalPath(key); ok {
+			f.Path = p
+		}
+		return f, coverHash, nil
 	}
 	if err != nil {
 		return File{}, "", err
@@ -1260,12 +1359,17 @@ func (s *Service) loadWorkCoverMeta(ctx context.Context, hash string) (File, str
 		return File{}, "", apperr.NotFound("book has no cover")
 	}
 	ext := strings.TrimPrefix(filepath.Ext(w.CoverFile), ".")
-	return File{
-		Path:     s.workCoverPath(w.CoverFile),
+	key := blobstore.CoverKey(w.CoverFile)
+	f := File{
+		BlobKey:  key,
 		Name:     "cover." + ext,
-		MIME:     coverMIME(w.CoverFile),
+		MIME:     CoverMIME(w.CoverFile),
 		Modified: time.UnixMilli(w.UpdatedAt),
-	}, w.CoverHash, nil
+	}
+	if p, ok := s.blobs.LocalPath(key); ok {
+		f.Path = p
+	}
+	return f, w.CoverHash, nil
 }
 
 // CoverFile returns the stored cover metadata of the work owning hash using DB-only state (zero disk I/O).
@@ -1350,7 +1454,8 @@ func (s *Service) Delete(ctx context.Context, hash string) error {
 
 		unlock := s.lockMany(hash, preWorkID)
 		var removedBook db.LibraryBook
-		var coverToRemove string
+		var coverKeyToRemove string
+		var coverHashToRemove string
 
 		err := s.st.Tx(ctx, func(q *db.Queries) error {
 			pair, err := q.GetLibraryBookWithWork(ctx, hash)
@@ -1416,7 +1521,8 @@ func (s *Service) Delete(ctx context.Context, hash string) error {
 			}
 
 			if w.CoverFile != "" {
-				coverToRemove = s.workCoverPath(w.CoverFile)
+				coverKeyToRemove = blobstore.CoverKey(w.CoverFile)
+				coverHashToRemove = w.CoverHash
 			}
 			if err := q.DeleteKosyncLinksByBookHash(ctx, hash); err != nil {
 				return err
@@ -1438,10 +1544,11 @@ func (s *Service) Delete(ctx context.Context, hash string) error {
 			unlock()
 			return err
 		}
-		os.RemoveAll(filepath.Dir(s.bookPath(&removedBook)))
+		s.deleteBlobBestEffort(blobstore.BookKey(removedBook.Hash, removedBook.FileName))
 		s.hotCache.Delete(hash)
-		if coverToRemove != "" {
-			os.Remove(coverToRemove)
+		if coverKeyToRemove != "" {
+			s.deleteBlobBestEffort(coverKeyToRemove)
+			s.evictCoverCache(coverKeyToRemove, coverHashToRemove)
 		}
 		unlock()
 		return nil
@@ -1470,7 +1577,8 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 
 		unlock := s.lockMany(keys...)
 		var filesToRemove []db.LibraryBook
-		var coverToRemove string
+		var coverKeyToRemove string
+		var coverHashToRemove string
 
 		err = s.st.Tx(ctx, func(q *db.Queries) error {
 			w, err := q.GetWork(ctx, workID)
@@ -1491,7 +1599,8 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 			}
 			filesToRemove = files
 			if w.CoverFile != "" {
-				coverToRemove = s.workCoverPath(w.CoverFile)
+				coverKeyToRemove = blobstore.CoverKey(w.CoverFile)
+				coverHashToRemove = w.CoverHash
 			}
 			now := time.Now().UnixMilli()
 			if len(files) > 0 {
@@ -1517,11 +1626,12 @@ func (s *Service) DeleteWork(ctx context.Context, workID string) error {
 			return err
 		}
 		for i := range filesToRemove {
-			os.RemoveAll(filepath.Dir(s.bookPath(&filesToRemove[i])))
+			s.deleteBlobBestEffort(blobstore.BookKey(filesToRemove[i].Hash, filesToRemove[i].FileName))
 			s.hotCache.Delete(filesToRemove[i].Hash)
 		}
-		if coverToRemove != "" {
-			os.Remove(coverToRemove)
+		if coverKeyToRemove != "" {
+			s.deleteBlobBestEffort(coverKeyToRemove)
+			s.evictCoverCache(coverKeyToRemove, coverHashToRemove)
 		}
 		unlock()
 		return nil
@@ -1608,7 +1718,7 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 	var reparsed Metadata
 	newWorkID := ""
 	if destID == "" {
-		reparsed = Parse(ctx, s.bookPath(&pair0.LibraryBook), Format(pair0.LibraryBook.Format), pair0.LibraryBook.OriginalFilename)
+		reparsed = s.parseStoredBook(ctx, &pair0.LibraryBook)
 		newWorkID, err = NewWorkID()
 		if err != nil {
 			return model.Book{}, err
@@ -1632,14 +1742,15 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 		var preSplitCover *preparedCover
 		if destID == "" && len(reparsed.Cover) > 0 && reparsed.CoverExt != "" {
 			var cerr error
-			preSplitCover, cerr = s.prepareCoverFile(newWorkID, reparsed.Cover, reparsed.CoverExt)
+			preSplitCover, cerr = s.prepareCoverFile(ctx, newWorkID, reparsed.Cover, reparsed.CoverExt)
 			if cerr != nil {
 				unlock()
 				return model.Book{}, cerr
 			}
 		}
 		var staged *stagedCover
-		var oldWorkACover string
+		var oldWorkACoverKey string
+		var oldWorkACoverHash string
 		var queuedScrape bool
 
 		err = s.st.Tx(ctx, func(q *db.Queries) error {
@@ -1795,7 +1906,8 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 				// Sole file moved out of workA: complement empty unlocked fields of workB from workA before deleting workA.
 				adoptedCover := mergeWorkFieldsFromSource(&workB, &workA)
 				if workA.CoverFile != "" && !adoptedCover && workA.CoverFile != workB.CoverFile {
-					oldWorkACover = s.workCoverPath(workA.CoverFile)
+					oldWorkACoverKey = blobstore.CoverKey(workA.CoverFile)
+					oldWorkACoverHash = workA.CoverHash
 				}
 				if err := q.UpdateWorkMetadata(ctx, updateWorkParams(&workB)); err != nil {
 					return err
@@ -1839,13 +1951,20 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 			}
 			return nil
 		})
+		cleanupSplitCover := func() {
+			if staged != nil {
+				staged.abort()
+			} else if preSplitCover != nil && preSplitCover.createdKey != "" {
+				s.deleteBlobBestEffort(preSplitCover.createdKey)
+			}
+		}
 		if errors.Is(err, errRetryLock) {
-			staged.abort()
+			cleanupSplitCover()
 			unlock()
 			continue
 		}
 		if err != nil {
-			staged.abort()
+			cleanupSplitCover()
 			unlock()
 			return model.Book{}, err
 		}
@@ -1853,8 +1972,9 @@ func (s *Service) MoveFile(ctx context.Context, userID, hash string, targetWorkI
 			unlock()
 			return model.Book{}, err
 		}
-		if oldWorkACover != "" {
-			os.Remove(oldWorkACover)
+		if oldWorkACoverKey != "" {
+			s.deleteBlobBestEffort(oldWorkACoverKey)
+			s.evictCoverCache(oldWorkACoverKey, oldWorkACoverHash)
 		}
 		unlock()
 		if queuedScrape {

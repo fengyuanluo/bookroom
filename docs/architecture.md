@@ -29,11 +29,11 @@ Web 端由独立的 Next.js `standalone` 容器提供（ADR 0021），本服务�
 
 | 层 | 包 | 职责 | 手写还是生成 |
 |---|---|---|---|
-| 契约 | `api/openapi.yaml` | 全部 **104 条路径 / 127 个操作**、请求响应结构、鉴权方式（唯一真相源，ADR 0021 后共享 Go SDK 已归档） | 手写 |
+| 契约 | `api/openapi.yaml` | 全部 **104 条路径 / 132 个操作**、请求响应结构、鉴权方式（唯一真相源，ADR 0021 后共享 Go SDK 已归档） | 手写 |
 | 路由与类型 | `internal/api` | Gin 路由、参数绑定、`StrictServerInterface`、内嵌规格（**仅允许 `httpapi`、`internal/api` 与 `cmd/bookroom` 引用**，由 `internal/arch_test.go` 守卫） | oapi-codegen 生成 |
 | HTTP 适配 | `internal/httpapi` | 实现 `StrictServerInterface`：把 API 类型与 `internal/model` 领域对象互转；按规格 `security` 鉴权；按协议族渲染错误；规格校验中间件；SSE 流式响应 | 手写，薄 |
 | 领域模型 | `internal/model` | 跨服务共享的纯 Go 领域结构（`Work`、`BookFile`、`WorkState`、`Candidate` 等），**零 Gin 与零 `internal/api` 依赖** | 手写 |
-| 服务 | `internal/{auth,library,readest,kosync,opds,stats,scrape,legado,legadoworker,serial,packager,searchrank,netutil}` | 业务规则，仅依赖 `internal/model`、`internal/store` 与允许的底层包，不依赖 Gin 或 `internal/api`；`internal/arch_test.go` 校验严格 DAG | 手写 |
+| 服务 | `internal/{auth,blobstore,library,readest,kosync,opds,stats,scrape,legado,legadoworker,serial,packager,searchrank,netutil}` | 业务规则与叶子对象存储适配，仅依赖 `internal/model`、`internal/store` 与允许的底层包，不依赖 Gin 或 `internal/api`；`internal/arch_test.go` 校验严格 DAG | 手写 |
 | 数据访问 | `internal/store` + `internal/store/db` | 连接池、事务、迁移；类型安全的查询 | 迁移与查询 SQL 手写，Go 代码 sqlc 生成 |
 | 入口 | `cmd/bookroom` | `serve`、`import`、`user`、`backup`、`legado-worker` 命令，依赖装配 | 手写 |
 

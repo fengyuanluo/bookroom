@@ -146,19 +146,18 @@ func (s *Server) OpdsOpenSearch(ctx context.Context, _ api.OpdsOpenSearchRequest
 }
 
 func (s *Server) OpdsDownload(ctx context.Context, r api.OpdsDownloadRequestObject) (api.OpdsDownloadResponseObject, error) {
-	release, err := s.acquireDownloadSlot(currentUser(ctx).ID)
-	if err != nil {
-		return nil, err
-	}
-	f, err := s.Lib.BookFile(rc(ctx), r.Hash)
-	if err != nil {
-		release()
-		return nil, err
-	}
-	return fileResponse{req: ginCtx(ctx).Request, file: f, etag: r.Hash, attachment: true, cache: "private, max-age=31536000, immutable", release: release}, nil
+	return s.bookDownloadResponse(ctx, r.Hash)
+}
+
+func (s *Server) HeadOpdsDownload(ctx context.Context, r api.HeadOpdsDownloadRequestObject) (api.HeadOpdsDownloadResponseObject, error) {
+	return s.bookDownloadResponse(ctx, r.Hash)
 }
 
 func (s *Server) OpdsCover(ctx context.Context, r api.OpdsCoverRequestObject) (api.OpdsCoverResponseObject, error) {
+	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
+}
+
+func (s *Server) HeadOpdsCover(ctx context.Context, r api.HeadOpdsCoverRequestObject) (api.HeadOpdsCoverResponseObject, error) {
 	return s.coverResponse(ctx, r.Hash, r.Params.V, r.Params.W)
 }
 
