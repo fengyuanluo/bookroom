@@ -1,42 +1,26 @@
-# AGENTS.md
+# AGENTS.md — BookRoom
 
-BookRoom：Go + Gin + SQLite 的自托管书库服务端，兼容 Readest 云契约、KOSync 与 OPDS 1.2，并内置 Legado 3.x 文本书源引擎。先读 `docs/architecture.md`、`docs/adr/0021-slim-v2-architecture.md` 与 `GLOSSARY.md`。
+Go + Gin + SQLite 纯 API 书库服务端，兼容 Readest、KOSync 与 OPDS 1.2，内置 Legado 3.x 引擎。先读 `docs/architecture.md`、`docs/adr/0021-slim-v2-architecture.md` 与 `GLOSSARY.md`。
+> 全局规则、保密边界与派代理规则见全局 `AGENTS.md`，此处不重复。
 
-## 必须遵守
+## 核心结构
+- `internal/{httpapi,library,readest,kosync,scrape,legado}`。
+- **生成物（禁手改）**：`internal/api/api.gen.go` 与 `internal/store/db/*`；改 `api/openapi.yaml`（只向后兼容新增）或 SQL 后跑 `make generate`。
 
-- **`api/openapi.yaml` 是唯一接口真相源**：先改规格（只做向后兼容新增），再执行 `make generate`，最后实现 `internal/httpapi`。**绝不手改** `internal/api/api.gen.go` 或 `internal/store/db/*`。跨仓共享 Go SDK 已按 ADR 0021 归档，禁止重新引入。
-- **外部协议线格式禁止破坏**：Readest 兼容端点（`/api/sync*`、`/api/storage/*`、`/auth/v1/*`）、`/kosync/*`、`/opds*` 由客户端决定；Readest 合并逻辑位于 `internal/readest/merge.go`（与上游 `v0.12.26` `pages/api/sync.ts` 同名对照，禁止对 `INV-1.1` / `1.5(a)` / `1.6` 做单边 CRDT 分叉，详见 `docs/compatibility.md`）。
-- **严格分层边界（`internal/arch_test.go` 守卫）**：handler 调服务只传 `rc(ctx)`（`ginCtx(` 仅允许出现在 `internal/httpapi`）；服务只返回 `apperr`；`internal/model` 保持 **100% 脱离 `internal/api` / Gin**；`internal/scrape/providers/*` 禁止 import `internal/store`、`internal/httpapi`、`internal/legado`、`internal/library`；严格 DAG 禁止服务层反向依赖。ADR 0021 机械禁止退役代理目录与 `go.mod` 中的退役依赖。
-- **v2 架构（ADR 0021/0022）**：服务端是纯 API 服务，不托管 Web 静态文件；Web 由独立 Next.js standalone 容器同域分流。旧跨域代理与推荐搜索路由返回 `410 Gone` + `problem+json`。不可信 Legado 规则只在 `legado-worker` 子进程执行（`GOMEMLIMIT` + RSS 看门狗），受信源仅由 `BOOKROOM_TRUSTED_SOURCE_HOSTS` 精确放行。
-- **性能与内存门禁**：相关性搜索 `listRelevance` 严禁把 `works.norm_title` 喂给 `internal/searchrank`（仅传原始 `works.title`），改动后必须通过 `TestListRelevanceAllocationBudget`（`go test -count=1 ./internal/library -run '^TestListRelevanceAllocationBudget$'`）与 `make bench` 2 万书基准。
-- **安全与 SSRF / 完整性 / 缓存不变量**：刮削、Legado 引擎、外部导入与封面代理拨号统一经 `internal/netutil` 守卫；`Storage.Put` 与 `POST /api/v1/books/import` 对同 `partialMD5` 但 `size`/`full_sha256` 冲突强制返回 `409 Conflict`；封面响应（`/api/v1/books/{hash}/cover`、`/opds/books/{hash}/cover`）保持 `Cache-Control: private`（仅 `?v=` 命中非空 `coverHash` 时返回 `immutable`）。
-- **元数据源治理**：28 个内置源通过嵌入 `scrape.BaseProvider` 与 `RegisterSimple`/`RegisterConfigured` 自注册，保留 `EnvLookupFunc(cfg)` 兼容性；密钥仅从环境变量注入，严禁写入 SQLite 或硬编码。
-- **决策与术语**：新架构取舍写 `docs/adr/NNNN-*.md`；术语变更同步 `GLOSSARY.md`（只写术语不写实现）。
+## 本仓硬规矩
+1. **分层与协议（`internal/arch_test.go`）**：handler 仅传 `rc(ctx)`（`ginCtx(` 限 `internal/httpapi`）；服务返 `apperr`；`internal/model` 零 Gin/API 依赖；`internal/scrape/providers/*` 禁引 store/httpapi/legado/library。Readest（`internal/readest/merge.go` 对齐 `v0.12.26`）/KOSync/OPDS 线格式不可破。
+2. **安全与隔离**：不可信 Legado 规则只在 `legado-worker` 子进程跑，受信源由 `BOOKROOM_TRUSTED_SOURCE_HOSTS` 放行；外联经 `internal/netutil` 防 SSRF；同 `partialMD5` 冲突返 `409`；封面默认 `Cache-Control: private`；28 源密钥仅用环境变量（禁入库）。
+3. **性能与规范**：`listRelevance` 只传 `works.title`（禁传 `works.norm_title`），改查询须过 `TestListRelevanceAllocationBudget` 与 `make bench`。新决策写 `docs/adr/`，术语同步 `GLOSSARY.md`。
 
-## 命令
+## 三档验证命令
+- **第 1 档（本机，`<10` 秒）**：`make test-fast`（定向：`PKG=./internal/library RUN=TestX`）；日常禁 `-race`。
+- **第 2 档（提交前，`<60` 秒）**：`make check`（`lint` + `check-drift` + `check-generated` + `test-fast`）。
+- **第 3 档（热沙盒，改并发或发版前）**：`sandboxctl run --sync . -- "make test-full"`（单次 `-race` + 静态构建）。
 
-```bash
-make generate        # 规格或 SQL 改动后
-make test            # 全部测试
-make check           # 提交前：vet、gofmt、退役依赖/文档漂移（check-drift）、生成代码只读校验、race 测试
-make bench           # 两万本书列表与同步基准
-```
-
-## 验证
-
-- 端点改动：在 `internal/httpapi` 写端到端测试（`newEnv` + `e.call` + `e.expect`），外部服务用 `httptest` 假冒。
-- 合并规则改动：在 `internal/readest/merge_test.go` 覆盖新分支。
-- 查询改动：运行 `go test -count=1 ./internal/library -run '^TestListRelevanceAllocationBudget$'` 与 `make bench`。
-- 架构改动：运行 `go test -race -count=1 ./internal -run TestArch`。
-
-## Agent Skills 目录（`.agents/skills/`）
-
-当前仓库内置 5 个 Agent Skills（使用端 2 个 + 开发端 3 个），详见 [`docs/agent-skills.md`](docs/agent-skills.md)。
-
-| Skill | 角色 | 用途 |
-|---|---|---|
-| [`bookroom-library`](.agents/skills/bookroom-library/SKILL.md) | 使用端 | 登录、检索、上传/导入、作品管理、统计、设备密钥、刮削探测与 Legado 发现 API 调用 |
-| [`bookroom-ops`](.agents/skills/bookroom-ops/SKILL.md) | 使用端/运维 | `serve`/`import`/`user`/`backup` CLI、`BOOKROOM_*` 环境变量、Docker/Caddy、28 源与客户端接入 |
-| [`bookroom-dev-api-and-db`](.agents/skills/bookroom-dev-api-and-db/SKILL.md) | 开发端 | OpenAPI SSoT、`make generate`、`mapper_model.go`、`arch_test` 与 goose/sqlc/Tx 模式 |
-| [`bookroom-dev-sync-and-perf`](.agents/skills/bookroom-dev-sync-and-perf/SKILL.md) | 开发端 | Readest/KOSync 不变量、`token_version`/`revoked_jtis`、`listRelevance` 零退化、`BaseProvider`、`internal/netutil` 与 Fuzz 门禁 |
-| [`bookroom-ecosystem-release`](.agents/skills/bookroom-ecosystem-release/SKILL.md) | 开发端 | 单仓 OpenAPI 契约发布、金向量与外部 Reader 契约零漂移巡检脚本 |
+## 仓库内置技能（`.agents/skills/`）
+| 技能 | 何时打开 |
+|---|---|
+| `bookroom-library` / `bookroom-ops` | REST API、CLI 运维、环境变量、28 源与客户端接入 |
+| `bookroom-dev-api-and-db` | OpenAPI、`make generate`、`arch_test`、goose/sqlc |
+| `bookroom-dev-sync-and-perf` | Readest/KOSync、认证、`listRelevance` 性能、刮削/Legado 隔离 |
+| `bookroom-ecosystem-release` | 契约发布、金向量与外部客户端契约零漂移检查 |
