@@ -848,10 +848,10 @@ func (s *Service) completeExistingIngest(ctx context.Context, hash string, incom
 	}); err != nil {
 		return model.Book{}, false, false, err
 	}
+	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
 	if queuedScrape && !opts.DeferScrapeWake {
 		s.WakeScrape()
 	}
-	b, err := s.GetByHash(ctx, opts.AddedBy, hash)
 	return b, false, false, err
 }
 
